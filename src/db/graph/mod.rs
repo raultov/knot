@@ -14,6 +14,7 @@ mod incoming;
 mod query;
 mod query_repo;
 mod query_subgraph;
+mod supertypes;
 mod upsert;
 mod utils;
 
@@ -42,6 +43,7 @@ pub use incoming::{IncomingEdge, IncomingEdgeExt};
 pub use query::QueryExt;
 pub use query_repo::{RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
+pub use supertypes::SupertypeContextExt;
 pub use upsert::{EntityMappings, UpsertExt};
 
 #[cfg(test)]

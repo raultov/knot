@@ -282,6 +282,15 @@ impl EntityKind {
     pub fn all_wire_kinds() -> impl Iterator<Item = &'static str> {
         KIND_LABELS.iter().map(|(_, label)| *label)
     }
+
+    /// The kind whose wire-format label (the stored `kind` property) is
+    /// `label`.
+    pub fn from_wire(label: &str) -> Option<Self> {
+        KIND_LABELS
+            .iter()
+            .find(|(_, l)| *l == label)
+            .map(|(kind, _)| kind.clone())
+    }
 }
 
 /// A raw entity extracted from the AST before embedding.
@@ -587,6 +596,15 @@ mod tests {
         for (kind, label) in cases {
             assert_eq!(kind.to_string(), label);
         }
+    }
+
+    #[test]
+    fn test_from_wire_round_trips_every_label() {
+        for label in EntityKind::all_wire_kinds() {
+            let kind = EntityKind::from_wire(label).expect(label);
+            assert_eq!(kind.to_string(), label);
+        }
+        assert_eq!(EntityKind::from_wire("no_such_kind"), None);
     }
 
     #[test]

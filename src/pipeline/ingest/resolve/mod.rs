@@ -17,7 +17,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::graph::{EntityMappings, GraphDb, RepoQueryExt, UpsertExt};
+use crate::db::graph::{EntityMappings, GraphDb, RepoQueryExt, SupertypeContextExt, UpsertExt};
 use crate::models::{EntityKind, ImportScope, ReferenceIntent, RelationshipType, ResolutionEntity};
 
 pub use context::{ResolutionContext, RunMetrics};
@@ -61,7 +61,16 @@ pub async fn resolve_and_save_relationships(
             mappings.name_to_uuids.len()
         );
 
-        let metrics = resolve_reference_intents_with_mappings(entities, mappings);
+        let metrics = resolve_intents(entities, mappings);
+
+        // Method-level OVERRIDES, with the supertypes the batch extends or
+        // implements but does not hold read from the graph: an incremental
+        // run re-indexes a class without its unchanged interface (issue #61).
+        let outside = overrides::outside_supertypes(entities);
+        let context = graph_db
+            .supertype_context(&cfg.repo_name, &outside.roots, &outside.method_names)
+            .await?;
+        overrides::link_method_overrides_with_context(entities, &context);
 
         info!("Creating typed relationships in Neo4j...");
         graph_db.upsert_relationships(entities).await?;
@@ -330,6 +339,20 @@ pub fn resolve_reference_intents_with_mappings(
     entities: &mut [ResolutionEntity],
     mappings: EntityMappings,
 ) -> RunMetrics {
+    let metrics = resolve_intents(entities, mappings);
+
+    // JVM method-level OVERRIDES linking. Runs after type-level
+    // Extends/Implements edges are resolved and before upsert. Additive and
+    // batch-local here (see `overrides::link_method_overrides`);
+    // `resolve_and_save_relationships` adds the supertypes outside the batch.
+    overrides::link_method_overrides(entities);
+
+    metrics
+}
+
+/// Resolves the reference intents of the batch into relationships, without
+/// the method-level OVERRIDES pass.
+fn resolve_intents(entities: &mut [ResolutionEntity], mappings: EntityMappings) -> RunMetrics {
     let maps = LookupMaps::build(entities, mappings);
     let ctx = maps.context();
     let metrics = RunMetrics::new(entities.len() as u64);
@@ -346,11 +369,6 @@ pub fn resolve_reference_intents_with_mappings(
             push_relationship(uuid, rel_type, entity, &ctx, &mut seen);
         }
     });
-
-    // JVM method-level OVERRIDES linking. Runs after type-level
-    // Extends/Implements edges are resolved above and before upsert. Additive
-    // and batch-local (see `overrides::link_method_overrides`).
-    overrides::link_method_overrides(entities);
 
     metrics
 }

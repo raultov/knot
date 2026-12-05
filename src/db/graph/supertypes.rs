@@ -1,0 +1,163 @@
+//! Supertypes outside an indexing batch, read back from the graph so that
+//! method-level `OVERRIDES` edges reach them (issue #61).
+//!
+//! An incremental run re-indexes a modified class without its unchanged
+//! interface, and the overrides pass only links a method to declarations it
+//! can see. This module gives it the types the batch extends or implements,
+//! their ancestors, and the same-named methods they declare.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result};
+use neo4rs::{Row, query};
+use uuid::Uuid;
+
+use super::GraphDb;
+use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
+
+/// `roots` and their ancestors in the repository, up to 32 levels up, each
+/// with the UUIDs of its direct supertypes.
+const ANCESTORS_QUERY: &str = "UNWIND $roots AS root
+     MATCH (r:Entity {uuid: root})
+     WHERE r.repo_name = $repo_name
+     MATCH (r)-[:EXTENDS|IMPLEMENTS*0..32]->(a:Entity)
+     WHERE a.repo_name = $repo_name
+     WITH DISTINCT a
+     RETURN a.uuid AS uuid, a.name AS name, a.fqn AS fqn, a.kind AS kind,
+            a.file_path AS file_path, a.signature AS signature,
+            [(a)-[:EXTENDS|IMPLEMENTS]->(p:Entity) | p.uuid] AS parents";
+
+/// The members named in `$names` of the types `$type_fqns`, looked up in
+/// every file declaring such a type (a C# partial class spans several).
+const METHODS_QUERY: &str = "UNWIND $type_fqns AS type_fqn
+     MATCH (t:Entity {repo_name: $repo_name, fqn: type_fqn})
+     WITH DISTINCT type_fqn, t.file_path AS file
+     MATCH (m:Entity {file_path: file})
+     WHERE m.repo_name = $repo_name AND m.name IN $names
+       AND m.fqn = type_fqn + '.' + m.name
+     RETURN DISTINCT m.uuid AS uuid, m.name AS name, m.fqn AS fqn, m.kind AS kind,
+            m.file_path AS file_path, m.signature AS signature";
+
+#[expect(
+    async_fn_in_trait,
+    reason = "async trait method is required for the db interfaces"
+)]
+pub trait SupertypeContextExt {
+    /// The types `roots` of `repo_name`, their ancestors, and the members
+    /// named in `method_names` they declare, as resolution entities. Types
+    /// carry their direct supertypes as `Extends` relationships.
+    async fn supertype_context(
+        &self,
+        repo_name: &str,
+        roots: &[Uuid],
+        method_names: &[String],
+    ) -> Result<Vec<ResolutionEntity>>;
+}
+
+impl SupertypeContextExt for GraphDb {
+    async fn supertype_context(
+        &self,
+        repo_name: &str,
+        roots: &[Uuid],
+        method_names: &[String],
+    ) -> Result<Vec<ResolutionEntity>> {
+        if roots.is_empty() || method_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let roots: Vec<String> = roots.iter().map(Uuid::to_string).collect();
+        let mut rows = self
+            .graph
+            .execute(
+                query(ANCESTORS_QUERY)
+                    .param("repo_name", repo_name)
+                    .param("roots", roots),
+            )
+            .await
+            .context("Failed to read the supertypes outside the batch")?;
+        let mut context = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Some(mut supertype) = entity_from_row(&row) {
+                supertype.relationships = parent_edges(row.get("parents").unwrap_or_default());
+                context.push(supertype);
+            }
+        }
+        if context.is_empty() {
+            return Ok(context);
+        }
+
+        let type_fqns: BTreeSet<String> = context.iter().map(|t| t.fqn.clone()).collect();
+        let mut rows = self
+            .graph
+            .execute(
+                query(METHODS_QUERY)
+                    .param("repo_name", repo_name)
+                    .param("type_fqns", type_fqns.into_iter().collect::<Vec<_>>())
+                    .param("names", method_names.to_vec()),
+            )
+            .await
+            .context("Failed to read the methods of the supertypes outside the batch")?;
+        while let Some(row) = rows.next().await? {
+            context.extend(entity_from_row(&row));
+        }
+        Ok(context)
+    }
+}
+
+/// A stored entity as a resolution entity; `None` when a column is missing
+/// or the kind is unknown.
+fn entity_from_row(row: &Row) -> Option<ResolutionEntity> {
+    let uuid = Uuid::parse_str(&row.get::<String>("uuid").ok()?).ok()?;
+    let kind = EntityKind::from_wire(&row.get::<String>("kind").ok()?)?;
+    Some(ResolutionEntity {
+        uuid,
+        name: row.get("name").ok()?,
+        fqn: row.get("fqn").ok()?,
+        file_path: row.get("file_path").ok()?,
+        kind,
+        enclosing_class: None,
+        enclosing_class_fqn: None,
+        signature: row.get("signature").ok(),
+        reference_intents: Vec::new(),
+        relationships: Vec::new(),
+        alias_module_path: None,
+        original_export_name: None,
+        default_export: None,
+        is_test_context: false,
+        import_scope: None,
+    })
+}
+
+/// The direct supertypes of a type as the `Extends` relationships the
+/// overrides pass walks; unreadable UUIDs are left out.
+fn parent_edges(parents: Vec<String>) -> Vec<(Uuid, RelationshipType)> {
+    parents
+        .iter()
+        .filter_map(|p| Uuid::parse_str(p).ok())
+        .map(|p| (p, RelationshipType::Extends))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_edges_are_extends_and_skip_unreadable_uuids() {
+        let parent = Uuid::new_v4();
+        let edges = parent_edges(vec![parent.to_string(), "not-a-uuid".to_string()]);
+        assert_eq!(edges, vec![(parent, RelationshipType::Extends)]);
+    }
+
+    #[test]
+    fn ancestors_query_stays_in_the_repository() {
+        assert!(ANCESTORS_QUERY.contains("WHERE r.repo_name = $repo_name"));
+        assert!(ANCESTORS_QUERY.contains("WHERE a.repo_name = $repo_name"));
+        assert!(ANCESTORS_QUERY.contains("[:EXTENDS|IMPLEMENTS*0..32]"));
+    }
+
+    #[test]
+    fn methods_query_selects_members_by_name_and_fqn() {
+        assert!(METHODS_QUERY.contains("m.name IN $names"));
+        assert!(METHODS_QUERY.contains("m.fqn = type_fqn + '.' + m.name"));
+    }
+}

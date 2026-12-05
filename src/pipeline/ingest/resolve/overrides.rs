@@ -23,8 +23,13 @@
 //!   [`params`]); when several survive, the most specific wins. Methods
 //!   without a parseable signature (e.g. synthetic Groovy accessors) fall back
 //!   to name-only matching.
-//! - **Batch-local** — only links methods whose supertype methods are present
-//!   in the same indexing batch (incremental limitation, documented in the spec).
+//! - **Batch plus graph context** — links the methods of the batch to the
+//!   supertype declarations of the batch and, when indexing, to those of the
+//!   supertypes outside it read from the graph (issue #61), so re-indexing a
+//!   class alone keeps its edges to an unchanged interface. Edges from an
+//!   unchanged subtype into a re-indexed supertype are restored, not
+//!   recomputed: a method added to the supertype gains no edge from it
+//!   until the subtype is re-indexed.
 
 mod params;
 
@@ -179,10 +184,21 @@ fn is_constructor(method_name: &str, enclosing_type_name: &str) -> bool {
     method_name == "<init>" || method_name == enclosing_type_name
 }
 
-fn build_type_index(entities: &[ResolutionEntity]) -> (HashMap<&str, Uuid>, HashMap<Uuid, usize>) {
+/// `entities` holds the batch first, then the context; for an FQN declared
+/// by both, the batch type wins.
+fn build_type_index<'a>(
+    entities: &[&'a ResolutionEntity],
+    batch_len: usize,
+) -> (HashMap<&'a str, Uuid>, HashMap<Uuid, usize>) {
     let mut type_fqn_to_uuid = HashMap::new();
     let mut uuid_to_index = HashMap::new();
-    for (idx, e) in entities.iter().enumerate() {
+    let (batch, context) = entities.split_at(batch_len);
+    let context_then_batch = context
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (batch_len + i, *e))
+        .chain(batch.iter().copied().enumerate());
+    for (idx, e) in context_then_batch {
         uuid_to_index.insert(e.uuid, idx);
         if is_override_capable_file(&e.file_path) && is_override_capable_type(&e.kind) {
             type_fqn_to_uuid.insert(e.fqn.as_str(), e.uuid);
@@ -197,14 +213,14 @@ type HierarchyMaps<'a> = (
 );
 
 fn collect_hierarchy<'a>(
-    entities: &'a [ResolutionEntity],
+    entities: &[&'a ResolutionEntity],
     type_fqn_to_uuid: &HashMap<&str, Uuid>,
     uuid_to_index: &HashMap<Uuid, usize>,
 ) -> HierarchyMaps<'a> {
     let mut supertypes: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     let mut methods_by_type: HashMap<Uuid, Vec<MethodEntry<'_>>> = HashMap::new();
 
-    for (idx, e) in entities.iter().enumerate() {
+    for (idx, &e) in entities.iter().enumerate() {
         if !is_override_capable_file(&e.file_path) {
             continue;
         }
@@ -341,15 +357,38 @@ fn apply_override_edges(entities: &mut [ResolutionEntity], edges: Vec<(usize, Uu
 /// upsert. Pure in-memory, batch-local, additive: it only pushes new
 /// `RelationshipType::Overrides` tuples onto method entities' `relationships`.
 pub(crate) fn link_method_overrides(entities: &mut [ResolutionEntity]) {
-    let (type_fqn_to_uuid, uuid_to_index) = build_type_index(entities);
-    let (supertypes, methods_by_type) =
-        collect_hierarchy(entities, &type_fqn_to_uuid, &uuid_to_index);
+    link_method_overrides_with_context(entities, &[]);
+}
+
+/// [`link_method_overrides`], with `context` standing in for the supertypes
+/// the batch does not hold: an incremental run re-indexes a class without
+/// its unchanged interface (issue #61). `context` holds those types, each
+/// carrying its own supertypes as `Extends` relationships, and their
+/// methods, as read from the graph. Its entities are only declarations to
+/// link to: they gain no edge, and those also in the batch are ignored.
+pub(crate) fn link_method_overrides_with_context(
+    entities: &mut [ResolutionEntity],
+    context: &[ResolutionEntity],
+) {
+    let edges = override_edges(entities, context);
+    apply_override_edges(entities, edges);
+}
+
+/// The `(batch index, declaration)` override edges of the batch methods.
+fn override_edges(batch: &[ResolutionEntity], context: &[ResolutionEntity]) -> Vec<(usize, Uuid)> {
+    let batch_uuids: HashSet<Uuid> = batch.iter().map(|e| e.uuid).collect();
+    let all: Vec<&ResolutionEntity> = batch
+        .iter()
+        .chain(context.iter().filter(|e| !batch_uuids.contains(&e.uuid)))
+        .collect();
+    let (type_fqn_to_uuid, uuid_to_index) = build_type_index(&all, batch.len());
+    let (supertypes, methods_by_type) = collect_hierarchy(&all, &type_fqn_to_uuid, &uuid_to_index);
 
     let mut edges: Vec<(usize, Uuid)> = Vec::new();
     let mut emitted: HashSet<(usize, Uuid)> = HashSet::new();
 
     for (&type_uuid, methods) in &methods_by_type {
-        for method in methods {
+        for method in methods.iter().filter(|m| m.idx < batch.len()) {
             let decls = nearest_declarations(type_uuid, method, &supertypes, &methods_by_type);
             for decl_uuid in decls {
                 if emitted.insert((method.idx, decl_uuid)) {
@@ -358,8 +397,54 @@ pub(crate) fn link_method_overrides(entities: &mut [ResolutionEntity]) {
             }
         }
     }
+    edges
+}
 
-    apply_override_edges(entities, edges);
+/// What the graph must supply for [`link_method_overrides_with_context`]:
+/// the supertypes the batch's types extend or implement but the batch does
+/// not hold, and the names of the batch methods that may override one of
+/// their declarations.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutsideSupertypes {
+    pub roots: Vec<Uuid>,
+    pub method_names: Vec<String>,
+}
+
+/// The [`OutsideSupertypes`] of the batch; empty when every supertype is in
+/// the batch or no batch method can override.
+pub(crate) fn outside_supertypes(entities: &[ResolutionEntity]) -> OutsideSupertypes {
+    let in_batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+    let capable = || {
+        entities
+            .iter()
+            .filter(|e| is_override_capable_file(&e.file_path))
+    };
+    let mut roots: Vec<Uuid> = capable()
+        .filter(|e| is_override_capable_type(&e.kind))
+        .flat_map(|e| e.relationships.iter())
+        .filter(|(uuid, rel)| {
+            matches!(
+                rel,
+                RelationshipType::Extends | RelationshipType::Implements
+            ) && !in_batch.contains(uuid)
+        })
+        .map(|(uuid, _)| *uuid)
+        .collect();
+    let mut method_names: Vec<String> = capable()
+        .filter(|e| is_override_capable_method(&e.kind))
+        .map(|e| e.name.clone())
+        .collect();
+    if roots.is_empty() || method_names.is_empty() {
+        return OutsideSupertypes::default();
+    }
+    roots.sort();
+    roots.dedup();
+    method_names.sort();
+    method_names.dedup();
+    OutsideSupertypes {
+        roots,
+        method_names,
+    }
 }
 
 #[cfg(test)]
@@ -1343,5 +1428,132 @@ mod tests {
         );
         // No phantom entity named 'name' should exist in any test data
         // (verified by construction — we never create such entities here)
+    }
+
+    // --- Scenario M2 — Supertypes outside the batch, from the graph (#61) --
+    /// The graph's copy of a type outside the batch: its supertypes become
+    /// `Extends` relationships.
+    fn context_type(name: &str, fqn: &str, file: &str, parents: &[Uuid]) -> ResolutionEntity {
+        let mut t = capable_type(name, fqn, file, EntityKind::Interface);
+        t.relationships = parents
+            .iter()
+            .map(|p| (*p, RelationshipType::Extends))
+            .collect();
+        t
+    }
+
+    #[test]
+    fn scenario_m2_context_supplies_the_unchanged_interface() {
+        let shape = context_type("Shape", "qa.Shape", "src/qa/Shape.java", &[]);
+        let shape_area = method_with_sig(
+            "area",
+            "qa.Shape.area",
+            "src/qa/Shape.java",
+            EntityKind::Method,
+            "()",
+        );
+        let mut square = capable_type(
+            "Square",
+            "qa.Square",
+            "src/qa/Square.java",
+            EntityKind::Class,
+        );
+        square
+            .relationships
+            .push((shape.uuid, RelationshipType::Implements));
+        let square_area = method_with_sig(
+            "area",
+            "qa.Square.area",
+            "src/qa/Square.java",
+            EntityKind::Method,
+            "()",
+        );
+
+        let mut batch = vec![square, square_area];
+        assert_eq!(
+            outside_supertypes(&batch),
+            OutsideSupertypes {
+                roots: vec![shape.uuid],
+                method_names: vec!["area".to_string()],
+            }
+        );
+
+        let shape_area_uuid = shape_area.uuid;
+        let context = vec![shape, shape_area];
+        link_method_overrides_with_context(&mut batch, &context);
+
+        assert!(has_override(&batch[1], shape_area_uuid));
+        assert_eq!(override_count(&batch[1]), 1);
+        assert_eq!(override_count(&context[1]), 0);
+    }
+
+    #[test]
+    fn scenario_m3_context_walks_through_a_supertype_without_the_method() {
+        let a = context_type("A", "A", "A.java", &[]);
+        let a_run = capable_method("run", "A.run", "A.java", EntityKind::Method);
+        // B, outside the batch too, does not declare run.
+        let b = context_type("B", "B", "B.java", &[a.uuid]);
+        let mut c = capable_type("C", "C", "C.java", EntityKind::Class);
+        c.relationships.push((b.uuid, RelationshipType::Extends));
+        let c_run = capable_method("run", "C.run", "C.java", EntityKind::Method);
+
+        let a_run_uuid = a_run.uuid;
+        let mut batch = vec![c, c_run];
+        assert_eq!(outside_supertypes(&batch).roots, vec![b.uuid]);
+        link_method_overrides_with_context(&mut batch, &[a, a_run, b]);
+
+        assert!(has_override(&batch[1], a_run_uuid));
+        assert_eq!(override_count(&batch[1]), 1);
+    }
+
+    #[test]
+    fn scenario_m4_context_and_batch_supertypes_share_one_nearest_level() {
+        // C extends B (graph) declaring f, and implements I (batch) without
+        // f whose parent J (batch) declares f: B.f is the nearest one.
+        let b = context_type("B", "B", "B.java", &[]);
+        let b_f = capable_method("f", "B.f", "B.java", EntityKind::Method);
+        let j = capable_type("J", "J", "J.java", EntityKind::Interface);
+        let j_f = capable_method("f", "J.f", "J.java", EntityKind::Method);
+        let mut i = capable_type("I", "I", "I.java", EntityKind::Interface);
+        i.relationships.push((j.uuid, RelationshipType::Extends));
+        let mut c = capable_type("C", "C", "C.java", EntityKind::Class);
+        c.relationships.push((b.uuid, RelationshipType::Extends));
+        c.relationships.push((i.uuid, RelationshipType::Implements));
+        let c_f = capable_method("f", "C.f", "C.java", EntityKind::Method);
+
+        let (b_f_uuid, j_f_uuid) = (b_f.uuid, j_f.uuid);
+        let mut batch = vec![j, j_f, i, c, c_f];
+        link_method_overrides_with_context(&mut batch, &[b, b_f]);
+
+        assert!(has_override(&batch[4], b_f_uuid));
+        assert!(!has_override(&batch[4], j_f_uuid));
+        assert_eq!(override_count(&batch[4]), 1);
+    }
+
+    #[test]
+    fn scenario_m5_context_entities_already_in_the_batch_are_ignored() {
+        let iface = capable_type("I", "I", "I.java", EntityKind::Interface);
+        let iface_m = capable_method("m", "I.m", "I.java", EntityKind::Method);
+        let mut cls = capable_type("C", "C", "C.java", EntityKind::Class);
+        cls.relationships
+            .push((iface.uuid, RelationshipType::Implements));
+        let cls_m = capable_method("m", "C.m", "C.java", EntityKind::Method);
+
+        let context = vec![iface.clone(), iface_m.clone()];
+        let iface_m_uuid = iface_m.uuid;
+        let mut batch = vec![iface, iface_m, cls, cls_m];
+        assert_eq!(outside_supertypes(&batch), OutsideSupertypes::default());
+        link_method_overrides_with_context(&mut batch, &context);
+
+        assert!(has_override(&batch[3], iface_m_uuid));
+        assert_eq!(override_count(&batch[3]), 1);
+    }
+
+    #[test]
+    fn outside_supertypes_needs_an_override_capable_method() {
+        let mut cls = capable_type("C", "C", "C.java", EntityKind::Class);
+        cls.relationships
+            .push((Uuid::new_v4(), RelationshipType::Implements));
+        assert_eq!(outside_supertypes(&[cls]), OutsideSupertypes::default());
     }
 }
