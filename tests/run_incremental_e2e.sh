@@ -13,6 +13,8 @@
 # 3. Replaces the tree with v2 and re-indexes incrementally
 # 4. Verifies explore_file, find_callers (CLI + MCP) and search see one copy
 #    of each entity, and none of the removed ones
+# 5. Wipes the repository from both databases and re-indexes without --clean:
+#    the state file left on disk must not stop a full index (issue #57)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -29,6 +31,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURES_DIR="$SCRIPT_DIR/testing_files/incremental"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_incremental_data"
@@ -39,6 +42,7 @@ NEO4J_URI="bolt://localhost:17687"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
 QDRANT_URL="http://localhost:16334"
+QDRANT_REST_URL="http://localhost:16333"
 QDRANT_COLLECTION="knot_incremental_e2e_test"
 
 TIMEOUT_SECONDS=60
@@ -231,6 +235,23 @@ SEARCH_AUDIT=$(start_lines "$SEARCH" fqn "$LEDGER_FQN.audit")
 echo -e "${GREEN}✓ CLI: search returns Ledger.post once (line 8), no Ledger.audit${NC}"
 
 echo ""
+echo "Test 5: a repository wiped from the databases is indexed in full again despite its state file (#57)..."
+[ -f "$WORK_DIR/.knot/index_state.json" ] || fail "the incremental run left no state file to test with"
+neo4j_query_rows "MATCH (n) WHERE n.repo_name = '$REPO_NAME' DETACH DELETE n" >/dev/null
+neo4j_query_rows "MATCH (r:Repository {name: '$REPO_NAME'}) DETACH DELETE r" >/dev/null
+curl -sS -X DELETE "$QDRANT_REST_URL/collections/$QDRANT_COLLECTION" >/dev/null
+WIPED=$("$KNOT_CLI_BIN" explore "$LEDGER_FILE" -r "$REPO_NAME" -o json 2>/dev/null || true)
+[ -z "$(start_lines "$WIPED" name "post")" ] || fail "wipe: Ledger.post is still in the graph" "$WIPED"
+index_work_tree
+EXPLORE=$("$KNOT_CLI_BIN" explore "$LEDGER_FILE" -r "$REPO_NAME" -o json 2>/dev/null)
+POST_LINES=$(start_lines "$EXPLORE" name "post")
+[ "$POST_LINES" = "8" ] || fail "re-index: Ledger.post expected at line [8], got [$POST_LINES]; the run trusted the state file and skipped every file" "$EXPLORE"
+SEARCH=$("$KNOT_CLI_BIN" search "ledger post records one entry" -r "$REPO_NAME" -m 20 -o json 2>/dev/null)
+SEARCH_LINES=$(start_lines "$SEARCH" fqn "$LEDGER_FQN.post")
+[ "$SEARCH_LINES" = "8" ] || fail "re-index: search expected Ledger.post at line [8], got [$SEARCH_LINES]" "$SEARCH"
+echo -e "${GREEN}✓ Every file indexed again: explore and search return Ledger.post (line 8)${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -238,6 +259,7 @@ echo ""
 echo "Validated incremental re-indexing:"
 echo "  ✓ Entities of a modified file are replaced, not duplicated (graph and vectors)"
 echo "  ✓ Entities removed from a modified file and deleted files disappear"
+echo "  ✓ A repository wiped from the databases is indexed in full despite its state file"
 echo ""
 
 exit 0
