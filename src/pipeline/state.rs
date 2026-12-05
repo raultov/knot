@@ -296,14 +296,6 @@ impl IndexState {
             .cloned()
             .collect();
 
-        info!(
-            "File classification: {} unchanged, {} modified, {} added, {} deleted",
-            unchanged.len(),
-            modified.len(),
-            added.len(),
-            deleted.len()
-        );
-
         Ok((unchanged, modified, added, deleted))
     }
 

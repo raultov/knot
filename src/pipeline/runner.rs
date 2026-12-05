@@ -334,30 +334,29 @@ fn classify_pipeline_inputs(
     progress: &Arc<ProgressTracker>,
 ) -> Result<Option<PipelineInputs>> {
     let all_files = discover_files(&cfg.repo_path, cfg.include_config_files)?;
-    if all_files.is_empty() {
+    // A state that still tracks files has their deletion to apply, even when
+    // none is left (issue #62).
+    if all_files.is_empty() && index_state.file_hashes.is_empty() {
         log_nothing_to_index("No supported source files found.");
         return Ok(None);
     }
 
     progress.set_stage(IndexingStage::Classifying);
     let repo_root = PathBuf::from(&cfg.repo_path);
-    let (_, modified_files, added_files, deleted_files) =
+    let (unchanged_files, modified_files, added_files, deleted_files) =
         classify_files_for_indexing(&all_files, index_state, cfg.clean, &repo_root)?;
 
-    let unchanged_count =
-        all_files.len() - modified_files.len() - added_files.len() - deleted_files.len();
-
-    if unchanged_count == all_files.len() && deleted_files.is_empty() {
-        log_nothing_to_index("No files changed — index is up to date!");
-        return Ok(None);
-    }
-
     log_file_classification(
-        unchanged_count,
+        unchanged_files.len(),
         modified_files.len(),
         added_files.len(),
         deleted_files.len(),
     );
+
+    if modified_files.is_empty() && added_files.is_empty() && deleted_files.is_empty() {
+        log_nothing_to_index("No files changed — index is up to date!");
+        return Ok(None);
+    }
 
     Ok(Some(PipelineInputs {
         modified_files,
