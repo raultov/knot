@@ -15,6 +15,7 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_cpp_repo"
 
@@ -111,9 +112,10 @@ DOCKEREOF
     echo -n "Starting Neo4j + Qdrant... "
     docker compose -f "$E2E_DATA_DIR/docker-compose.yml" up -d
     NEO4J_URI="bolt://localhost:18000"
+    NEO4J_HTTP_URL="http://localhost:18001"
     QDRANT_URL="http://localhost:16550"
     for i in $(seq 1 30); do
-        if docker exec knot_neo4j_cpp_e2e cypher-shell -u neo4j -p e2e_test_password "RETURN 1" > /dev/null 2>&1; then
+        if neo4j_query_value "RETURN 1" > /dev/null 2>&1; then
             break
         fi
         sleep 2
@@ -121,7 +123,6 @@ DOCKEREOF
     sleep 8
     echo -e "${GREEN}✓${NC}"
 else
-    NEO4J_CONTAINER="knot_neo4j_e2e"
     echo -e "${YELLOW}Using shared DB (KNOT_E2E_EXTERNAL_DB set)${NC}"
     echo -e "${GREEN}✓${NC}"
 fi
@@ -349,16 +350,9 @@ run_mcp() {
     echo "$1" | env "${KNOT_ENV[@]}" "$KNOT_MCP_BIN" 2>/dev/null | tail -1
 }
 
-# Pick the right Neo4j container name for cypher-shell invocations
-if [[ -n "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-    NEO4J_CYPHER_CONTAINER="knot_neo4j_e2e"
-else
-    NEO4J_CYPHER_CONTAINER="knot_neo4j_cpp_e2e"
-fi
-
 # ── Test 1: Class & Method Extraction with Namespaces ─
 echo -n "Test 1: FQN extraction for Engine::MyClass::start... "
-if retry_match "Engine::MyClass::start" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'start'}) RETURN e.fqn"; then
+if retry_match "Engine::MyClass::start" neo4j_query_rows "MATCH (e:Entity {name: 'start'}) RETURN e.fqn"; then
     echo -e "${GREEN}✓ Engine::MyClass::start found${NC}"
 else
     echo -e "${RED}✗ Engine::MyClass::start NOT found in FQNs${NC}"
@@ -394,7 +388,7 @@ fi
 
 # ── Test 5: Operator Overload & Reference Return ─
 echo -n "Test 5: operator = extracted with FQN... "
-if retry_match "String::operator =" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'operator ='}) RETURN e.fqn"; then
+if retry_match "String::operator =" neo4j_query_rows "MATCH (e:Entity {name: 'operator ='}) RETURN e.fqn"; then
     echo -e "${GREEN}✓ operator = extracted${NC}"
 else
     echo -e "${RED}✗ operator = NOT found${NC}"
@@ -402,7 +396,7 @@ else
 fi
 
 echo -n "Test 6: copy() ref-return method extracted... "
-if retry_match "String::copy" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'copy'}) RETURN e.fqn"; then
+if retry_match "String::copy" neo4j_query_rows "MATCH (e:Entity {name: 'copy'}) RETURN e.fqn"; then
     echo -e "${GREEN}✓ ref-return method extracted${NC}"
 else
     echo -e "${RED}✗ ref-return method NOT found${NC}"
@@ -427,7 +421,7 @@ fi
 
 # ── Test 9: WString.cpp qualified definitions in Neo4j ─
 echo -n "Test 9: String::copy in Neo4j... "
-if retry_match "String::copy" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'copy'}) RETURN e.fqn"; then
+if retry_match "String::copy" neo4j_query_rows "MATCH (e:Entity {name: 'copy'}) RETURN e.fqn"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ String::copy NOT found${NC}"
@@ -435,7 +429,7 @@ else
 fi
 
 echo -n "Test 9: String::operator = in Neo4j... "
-if retry_match "String::operator =" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'operator ='}) RETURN e.fqn"; then
+if retry_match "String::operator =" neo4j_query_rows "MATCH (e:Entity {name: 'operator ='}) RETURN e.fqn"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ String::operator = NOT found${NC}"
@@ -443,7 +437,7 @@ else
 fi
 
 echo -n "Test 9: operator = CALLS copy edge in Neo4j... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity {name:'operator ='})-[r:CALLS]->(p:Entity {name:'copy'}) RETURN r"; then
+if retry_match "CALLS" neo4j_query_rows "MATCH (c:Entity {name:'operator ='})-[r:CALLS]->(p:Entity {name:'copy'}) RETURN type(r)"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ operator = -[CALLS]-> copy NOT found${NC}"
@@ -451,7 +445,7 @@ else
 fi
 
 echo -n "Test 10: Overload resolution - 3 write() overloads in Neo4j... "
-if retry_count 3 "Printer::write" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'write'}) RETURN e.fqn"; then
+if retry_count 3 "Printer::write" neo4j_query_rows "MATCH (e:Entity {name: 'write'}) RETURN e.fqn"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ Expected 3 write overloads in Neo4j${NC}"
@@ -467,7 +461,7 @@ else
 fi
 
 echo -n "Test 10: Overload resolution - printf CALLS 2-arg write... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity {name:'printf'})-[r:CALLS]->(e:Entity {name:'write'}) WHERE c.fqn CONTAINS 'Printer' RETURN r"; then
+if retry_match "CALLS" neo4j_query_rows "MATCH (c:Entity {name:'printf'})-[r:CALLS]->(e:Entity {name:'write'}) WHERE c.fqn CONTAINS 'Printer' RETURN type(r)"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ printf not calling write overload${NC}"
@@ -475,7 +469,7 @@ else
 fi
 
 echo -n "Test 10: Overload resolution - write(char*) CALLS write (any overload)... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity)-[r:CALLS]->(e:Entity) WHERE c.name='write' AND e.name='write' AND c.fqn CONTAINS 'Printer' RETURN r"; then
+if retry_match "CALLS" neo4j_query_rows "MATCH (c:Entity)-[r:CALLS]->(e:Entity) WHERE c.name='write' AND e.name='write' AND c.fqn CONTAINS 'Printer' RETURN type(r)"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ write(char*) not calling another write overload${NC}"
@@ -483,7 +477,7 @@ else
 fi
 
 echo -n "Test 10: Overload resolution - test_overloads CALLS write (any overload)... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity {name:'test_overloads'})-[r:CALLS]->(e:Entity {name:'write'}) RETURN r"; then
+if retry_match "CALLS" neo4j_query_rows "MATCH (c:Entity {name:'test_overloads'})-[r:CALLS]->(e:Entity {name:'write'}) RETURN type(r)"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ test_overloads not calling write${NC}"
@@ -492,7 +486,7 @@ fi
 
 # ── Test 11: Signature-based overload disambiguation ─
 echo -n "Test 11: Signature stored for C++ write overloads... "
-if retry_match "write" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'write'}) WHERE e.signature IS NOT NULL RETURN e.name"; then
+if retry_match "write" neo4j_query_rows "MATCH (e:Entity {name: 'write'}) WHERE e.signature IS NOT NULL RETURN e.name"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ No write entities have signature stored${NC}"
@@ -500,7 +494,7 @@ else
 fi
 
 echo -n "Test 11: Signature contains parameter info (const uint8_t)... "
-if retry_match "Printer::write" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity {name: 'write', fqn: 'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN e.fqn"; then
+if retry_match "Printer::write" neo4j_query_rows "MATCH (e:Entity {name: 'write', fqn: 'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN e.fqn"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ No write signature contains 'const uint8_t'${NC}"
@@ -533,7 +527,7 @@ else
 fi
 
 echo -n "Test 12: printf CALLS the 2-arg write (const uint8_t* signature)... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity {name:'printf'})-[r:CALLS]->(e:Entity {name:'write', fqn:'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN r"; then
+if retry_match "CALLS" neo4j_query_rows "MATCH (c:Entity {name:'printf'})-[r:CALLS]->(e:Entity {name:'write', fqn:'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN type(r)"; then
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${RED}✗ printf does not call write(const uint8_t*)${NC}"
@@ -543,7 +537,7 @@ fi
 echo -n "Test 12: test_overloads CALLS the 1-arg write (NOT const uint8_t*)... "
 # Wait for stabilization, then ensure 0 CALLS to the 2-arg version exist
 sleep 2
-if ! docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (c:Entity {name:'test_overloads'})-[r:CALLS]->(e:Entity {name:'write', fqn:'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN r" 2>/dev/null | grep -q "CALLS"; then
+if [ "$(neo4j_query_value "MATCH (c:Entity {name:'test_overloads'})-[r:CALLS]->(e:Entity {name:'write', fqn:'Printer::write'}) WHERE e.signature CONTAINS 'const uint8_t' RETURN count(r)")" = "0" ]; then
     echo -e "${GREEN}✓ test_overloads calls 1-arg write, not const uint8_t* version${NC}"
 else
     echo -e "${RED}✗ test_overloads should call write(uint8_t), not write(const uint8_t*)${NC}"
@@ -552,7 +546,7 @@ fi
 
 # ── Test 13: Print.cpp entities extracted with correct FQN ─
 echo -n "Test 13: Print.cpp entities extracted (Print::print and Print::println)... "
-if retry_count 3 "Print::print" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password "MATCH (e:Entity) WHERE e.fqn = 'Print::print' AND e.file_path CONTAINS 'Print.cpp' RETURN e.fqn"; then
+if retry_count 3 "Print::print" neo4j_query_rows "MATCH (e:Entity) WHERE e.fqn = 'Print::print' AND e.file_path CONTAINS 'Print.cpp' RETURN e.fqn"; then
     echo -e "${GREEN}✓ (print overloads found)${NC}"
 else
     echo -e "${RED}✗ Expected Print::print entities in Print.cpp not found${NC}"
@@ -561,10 +555,10 @@ fi
 
 # ── Test 14: println CALLS print (internal cross-method call) ─
 echo -n "Test 14: println CALLS print in Print.cpp... "
-if retry_match "CALLS" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password \
+if retry_match "CALLS" neo4j_query_rows \
     "MATCH (c:Entity {name:'println'})-[r:CALLS]->(p:Entity {name:'print'}) \
      WHERE c.file_path CONTAINS 'Print.cpp' AND p.fqn = 'Print::print' \
-     RETURN r"; then
+     RETURN type(r)"; then
     echo -e "${GREEN}✓ (CALLS edges found)${NC}"
 else
     echo -e "${RED}✗ println does NOT call print in Print.cpp${NC}"
@@ -582,7 +576,7 @@ fi
 
 # ── Test 16: Print.h parsed correctly (class Print extracted) ─
 echo -n "Test 16: Print class extracted from Print.h... "
-if retry_match "cpp_class" docker exec $NEO4J_CYPHER_CONTAINER cypher-shell -u neo4j -p e2e_test_password \
+if retry_match "cpp_class" neo4j_query_rows \
     "MATCH (e:Entity {name:'Print'}) WHERE e.file_path CONTAINS 'Print.h' RETURN e.kind"; then
     echo -e "${GREEN}✓ Print.h parsed as C++ (CppClass found)${NC}"
 else

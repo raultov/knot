@@ -35,6 +35,7 @@ export KNOT_FASTEMBED_CACHE_DIR="${KNOT_FASTEMBED_CACHE_DIR:-$HOME/.cache/knot/f
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_data"
@@ -784,19 +785,10 @@ fi
 # ═══════════════════════════════════════════════════════════
 echo -e "\n${BLUE}── Group E: Docstrings (GroovyDoc) ──${NC}"
 
-# Use cypher-shell from the running Neo4j container (same pattern as the
-# rust_reference_resolution suite) so we don't depend on a host installation.
-run_neo4j_cypher() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/ { print; exit }'
-}
 # Test E1: Neo4j — the abstract `init` node carries its GroovyDoc.
-# Note: cypher-shell --format plain renders booleans as TRUE/FALSE (uppercase).
 echo ""
 echo "Test E1: Neo4j docstring of PluginExtensionPoint.init contains the GroovyDoc..."
-E1=$(run_neo4j_cypher "MATCH (e:Entity {name:'init', repo_name:'$REPO_D'}) WHERE e.file_path ENDS WITH 'PluginExtensionPoint.groovy' RETURN e.docstring CONTAINS 'Channel factory initialization' AS has_doc;" | tr '[:upper:]' '[:lower:]')
+E1=$(neo4j_query_value "MATCH (e:Entity {name:'init', repo_name:'$REPO_D'}) WHERE e.file_path ENDS WITH 'PluginExtensionPoint.groovy' RETURN e.docstring CONTAINS 'Channel factory initialization' AS has_doc;" | tr '[:upper:]' '[:lower:]')
 if [ "$E1" = "true" ]; then
     echo -e "${GREEN}✓ init docstring contains 'Channel factory initialization'${NC}"
 else
@@ -807,7 +799,7 @@ fi
 # Test E2: Neo4j — `checkInit` has NO docstring in the fixture (explicit).
 echo ""
 echo "Test E2: Neo4j docstring of checkInit is empty (fixture has no GroovyDoc on it)..."
-E2=$(run_neo4j_cypher "MATCH (e:Entity {name:'checkInit', repo_name:'$REPO_D'}) RETURN (e.docstring IS NULL OR e.docstring = '') AS no_doc;" | tr '[:upper:]' '[:lower:]')
+E2=$(neo4j_query_value "MATCH (e:Entity {name:'checkInit', repo_name:'$REPO_D'}) RETURN (e.docstring IS NULL OR e.docstring = '') AS no_doc;" | tr '[:upper:]' '[:lower:]')
 if [ "$E2" = "true" ]; then
     echo -e "${GREEN}✓ checkInit docstring is empty as expected${NC}"
 else
@@ -818,7 +810,7 @@ fi
 # Test E3: Neo4j — at least one Groovy entity of the repo now has a docstring.
 echo ""
 echo "Test E3: Neo4j count of Groovy entities with non-empty docstring > 0..."
-E3=$(run_neo4j_cypher "MATCH (e:Entity {language:'groovy', repo_name:'$REPO_D'}) WHERE e.docstring <> '' RETURN count(e) AS cnt;")
+E3=$(neo4j_query_value "MATCH (e:Entity {language:'groovy', repo_name:'$REPO_D'}) WHERE e.docstring <> '' RETURN count(e) AS cnt;")
 E3=${E3:-0}
 if [ "$E3" -ge 1 ] 2>/dev/null; then
     echo -e "${GREEN}✓ $E3 Groovy entity(ies) carry a docstring${NC}"
@@ -992,7 +984,7 @@ fi
 # Test G6: Neo4j — exactly one setBaseDir (no synthetic duplicate)
 echo ""
 echo "Test G6: Neo4j count of setBaseDir = 1 (no synthetic duplicate)..."
-G6=$(run_neo4j_cypher "MATCH (e:Entity {repo_name:'$REPO_G', name:'setBaseDir'}) RETURN count(e) AS cnt;")
+G6=$(neo4j_query_value "MATCH (e:Entity {repo_name:'$REPO_G', name:'setBaseDir'}) RETURN count(e) AS cnt;")
 G6=${G6:-0}
 if [ "$G6" -eq 1 ] 2>/dev/null; then
     echo -e "${GREEN}✓ exactly one setBaseDir (explicit setter, no synthetic duplicate)${NC}"
@@ -1004,7 +996,7 @@ fi
 # Test G7: Neo4j — property node baseDir has ZERO OVERRIDES edges
 echo ""
 echo "Test G7: Neo4j — baseDir property node has no OVERRIDES edges..."
-G7=$(run_neo4j_cypher "MATCH (e:Entity {fqn:'nextflow.Session.baseDir', repo_name:'$REPO_G'})-[r:OVERRIDES]->() RETURN count(r) AS cnt;")
+G7=$(neo4j_query_value "MATCH (e:Entity {fqn:'nextflow.Session.baseDir', repo_name:'$REPO_G'})-[r:OVERRIDES]->() RETURN count(r) AS cnt;")
 G7=${G7:-0}
 if [ "$G7" -eq 0 ] 2>/dev/null; then
     echo -e "${GREEN}✓ baseDir property node has zero OVERRIDES edges${NC}"

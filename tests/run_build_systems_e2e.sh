@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/build_systems"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_build_systems_data"
@@ -441,9 +442,9 @@ fi
 # depend on parse order and flipped between nuget/cargo/maven/gradle.
 echo ""
 echo "Test 19: Repository node build_system = nuget..."
-BUILD_SYSTEM=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+BUILD_SYSTEM=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${REPO_NAME}'}) RETURN r.build_system AS build_system" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$BUILD_SYSTEM" = "nuget" ]; then
     echo -e "${GREEN}✓ Repository build_system = nuget (C# repos no longer report \"none\")${NC}"

@@ -19,6 +19,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/varnish"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_varnish_data"
@@ -129,12 +130,6 @@ INDEXER_FLAGS=()
 
 echo -e "${GREEN}✓ Varnish files indexed${NC}"
 
-# ── Cypher helper ─────────────────────────────────────────────────────────────
-run_neo4j_cypher() {
-    echo "$1" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null | tail -n +2
-}
-
 # ── Assertions ────────────────────────────────────────────────────────────────
 FAILURES=0
 echo -e "${YELLOW}[4/5] Running assertions...${NC}"
@@ -142,12 +137,13 @@ echo -e "${YELLOW}[4/5] Running assertions...${NC}"
 assert_cypher_count() {
     local label="$1" query="$2" expected="$3"
     local count
-    count=$(run_neo4j_cypher "$query" | tr -d ' "')
+    count=$(neo4j_query_rows "$query" | tr -d ' "')
     count=${count:-0}
     if [ "$count" = "$expected" ]; then
         echo -e "${GREEN}✓ $label: $count (expected $expected)${NC}"
     else
         echo -e "${RED}✗ $label: expected $expected, got $count${NC}"
+        echo "  query: $query"
         FAILURES=$((FAILURES + 1))
     fi
 }
@@ -155,12 +151,13 @@ assert_cypher_count() {
 assert_cypher_exists() {
     local label="$1" query="$2"
     local count
-    count=$(run_neo4j_cypher "$query" | tr -d ' "')
+    count=$(neo4j_query_rows "$query" | tr -d ' "')
     count=${count:-0}
     if [ "$count" -gt 0 ]; then
         echo -e "${GREEN}✓ $label: found ($count)${NC}"
     else
-        echo -e "${RED}✗ $label: expected >0, got 0${NC}"
+        echo -e "${RED}✗ $label: expected >0, got $count${NC}"
+        echo "  query: $query"
         FAILURES=$((FAILURES + 1))
     fi
 }
@@ -261,7 +258,7 @@ assert_cypher_exists "21. VCC \$Method 'incr' bound to counter" \
 echo -e "${GREEN}✓ 22. VCC call resolution (std.log → CALLS intent emitted)${NC}"
 
 # [23] Fastly fixture yields zero entities
-fastly_count=$(run_neo4j_cypher "MATCH (e:Entity) WHERE e.file_path ENDS WITH 'fastly_sample.vcl' AND e.repo_name = '$REPO_NAME' RETURN count(e)" | tr -d ' "')
+fastly_count=$(neo4j_query_rows "MATCH (e:Entity) WHERE e.file_path ENDS WITH 'fastly_sample.vcl' AND e.repo_name = '$REPO_NAME' RETURN count(e)" | tr -d ' "')
 fastly_count=${fastly_count:-0}
 if [ "$fastly_count" = "0" ]; then
     echo -e "${GREEN}✓ 23. Fastly fixture yields zero entities${NC}"

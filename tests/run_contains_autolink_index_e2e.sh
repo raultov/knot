@@ -11,7 +11,7 @@
 # Usage:
 #   ./tests/run_contains_autolink_index_e2e.sh
 #
-# Requirements: docker, docker-compose, cargo.
+# Requirements: docker, docker-compose, curl, jq, cargo.
 
 set -e
 set -u
@@ -25,6 +25,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_DIR="$SCRIPT_DIR/testing_files/autolink_scale"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_autolink_index_data"
@@ -79,23 +80,6 @@ cleanup() {
     echo -e "${GREEN}Cleanup complete${NC}"
 }
 trap cleanup EXIT INT TERM
-
-# -----------------------------------------------------------------------
-# Neo4j helper — send cypher via docker exec
-# -----------------------------------------------------------------------
-run_neo4j_cypher() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/'
-}
-
-run_neo4j_cypher_all() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/'
-}
 
 # -----------------------------------------------------------------------
 # Fixture generation: ~200 Java classes with 25 methods each (~5200
@@ -237,7 +221,7 @@ echo -e "${YELLOW}[4/5] Running BDD validations...${NC}"
 # --- Scenario 1: Index exists after ensure_indexes ---
 echo ""
 echo "Scenario 1: Composite index entity_repo_fqn exists..."
-IDX_NAME=$(run_neo4j_cypher "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name;")
+IDX_NAME=$(neo4j_query_value "SHOW INDEXES YIELD name WHERE name = 'entity_repo_fqn' RETURN name;")
 if echo "$IDX_NAME" | grep -q "entity_repo_fqn"; then
     echo -e "${GREEN}✓ Index entity_repo_fqn found${NC}"
 else
@@ -246,7 +230,7 @@ else
     exit 1
 fi
 
-IDX_PROPS=$(run_neo4j_cypher "SHOW INDEXES YIELD name, properties WHERE name = 'entity_repo_fqn' RETURN properties;")
+IDX_PROPS=$(neo4j_query_value "SHOW INDEXES YIELD name, properties WHERE name = 'entity_repo_fqn' RETURN properties;")
 if echo "$IDX_PROPS" | grep -q "repo_name" && echo "$IDX_PROPS" | grep -q "fqn"; then
     echo -e "${GREEN}✓ Index properties: [repo_name, fqn]${NC}"
 else
@@ -255,9 +239,8 @@ else
     exit 1
 fi
 
-# --- Scenario 2: EXPLAIN succeeds without error (plan text verification
-# is limited by cypher-shell --format plain in Neo4j 5, which omits
-# operators; the real guard is Scenario 1 + 3 + 4).
+# --- Scenario 2: EXPLAIN succeeds without error. The plan's operators are
+# reported for information only; the real guard is Scenario 1 + 3 + 4.
 echo ""
 echo "Scenario 2: EXPLAIN plan runs successfully (no cypher error)..."
 EXPLAIN_QUERY="EXPLAIN
@@ -272,15 +255,14 @@ EXPLAIN_QUERY="EXPLAIN
       MERGE (c)-[:CONTAINS]->(m)"
 
 PLAN_EXIT=0
-PLAN_OUTPUT=$(docker exec knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-    --format plain "$EXPLAIN_QUERY" 2>&1) || PLAN_EXIT=$?
+PLAN_OUTPUT=$(neo4j_query_json "$EXPLAIN_QUERY" 2>&1) || PLAN_EXIT=$?
 
-if [ "$PLAN_EXIT" -eq 0 ] && ! echo "$PLAN_OUTPUT" | grep -qi "error\|syntax_error\|Invalid"; then
+if [ "$PLAN_EXIT" -eq 0 ]; then
     echo -e "${GREEN}✓ EXPLAIN query succeeded (no syntax or runtime errors)${NC}"
-    if echo "$PLAN_OUTPUT" | grep -q "NodeIndexSeek"; then
+    if echo "$PLAN_OUTPUT" | jq -r '.results[0].plan.root["string-representation"] // ""' | grep -q "NodeIndexSeek"; then
         echo -e "${GREEN}  NodeIndexSeek detected in plan${NC}"
     else
-        echo -e "${YELLOW}  (NodeIndexSeek not visible in --format plain on Neo4j 5; verified via Scenario 1 index existence)${NC}"
+        echo -e "${YELLOW}  (NodeIndexSeek not in the plan; the index itself is verified by Scenario 1)${NC}"
     fi
 else
     echo -e "${RED}✗ EXPLAIN query failed with error${NC}"
@@ -294,7 +276,7 @@ fi
 # so we assert a lower bound and verify per-class counts exactly.
 echo ""
 echo "Scenario 3: CONTAINS edge count >= 5000 (minimum class→method edges)..."
-CONTAINS_COUNT=$(run_neo4j_cypher "MATCH ()-[r:CONTAINS]->() RETURN count(r) AS cnt;")
+CONTAINS_COUNT=$(neo4j_query_value "MATCH ()-[r:CONTAINS]->() RETURN count(r) AS cnt;")
 CONTAINS_COUNT=${CONTAINS_COUNT:-0}
 
 if [ "$CONTAINS_COUNT" -ge 5000 ] 2>/dev/null; then
@@ -307,7 +289,7 @@ fi
 # --- Spot-check a specific class ---
 echo ""
 echo "Scenario 3b: Spot-check ScaleClass0 CONTAINS exactly 25 methods..."
-CLASS0_COUNT=$(run_neo4j_cypher "MATCH (c:Entity {repo_name: '$REPO_NAME', name: 'ScaleClass0'})-[:CONTAINS]->(m) RETURN count(m) AS cnt;")
+CLASS0_COUNT=$(neo4j_query_value "MATCH (c:Entity {repo_name: '$REPO_NAME', name: 'ScaleClass0'})-[:CONTAINS]->(m) RETURN count(m) AS cnt;")
 CLASS0_COUNT=${CLASS0_COUNT:-0}
 
 if [ "$CLASS0_COUNT" = "25" ] 2>/dev/null; then

@@ -28,6 +28,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_cross_repo_data"
@@ -292,9 +293,8 @@ echo -e "${YELLOW}[5/6] Validating cross-repo dependency results...${NC}"
 # Number of CALLS edges from `<caller_repo>` entity `<caller_name>` to the
 # `<target_repo>` entity whose FQN is `<target_fqn>`.
 cross_repo_call_count() {
-    docker exec knot_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASSWORD" --format plain \
-        "MATCH (a:Entity {repo_name: '$1', name: '$2'})-[:CALLS]->(b:Entity {repo_name: '$3', fqn: '$4'}) RETURN count(*)" \
-        2>/dev/null | tail -n 1 | tr -d '" '
+    neo4j_query_value \
+        "MATCH (a:Entity {repo_name: '$1', name: '$2'})-[:CALLS]->(b:Entity {repo_name: '$3', fqn: '$4'}) RETURN count(*)"
 }
 
 assert_cross_repo_calls() {
@@ -652,7 +652,7 @@ assert_cross_repo_calls "Test 7i: A dependency-only type still resolves across r
 # as "none of them resolves to a repository indexed in knot".
 echo ""
 echo "Test 7e: Stale-graph diagnostics (resolves, but no DEPENDS_ON edge)..."
-docker exec knot_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASSWORD" \
+neo4j_query_rows \
     "MATCH (:Repository {name: '$CARGO_BIN_NAME'})-[d:DEPENDS_ON]->(:Repository {name: '$CARGO_LIB_NAME'}) DELETE d" \
     >/dev/null
 CARGO_STALE_OUTPUT=$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null)
@@ -869,9 +869,9 @@ echo -e "${GREEN}✓ Binary indexed${NC}"
 # Test 8a: Verify Repository node has cargo identity (NOT gradle)
 echo ""
 echo "Test 8a: Repository node '${PROJ_LIB_NAME}' retains cargo identity..."
-BUILD_SYSTEM=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+BUILD_SYSTEM=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${PROJ_LIB_NAME}'}) RETURN r.build_system AS build_system" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$BUILD_SYSTEM" = "cargo" ]; then
     echo -e "${GREEN}✓ Repository build_system = cargo (NOT overwritten by gradle fixture)${NC}"
@@ -881,9 +881,9 @@ else
     exit 1
 fi
 
-ARTIFACT_ID=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+ARTIFACT_ID=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${PROJ_LIB_NAME}'}) RETURN r.artifact_id AS artifact_id" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$ARTIFACT_ID" = "lib-pri-a" ]; then
     echo -e "${GREEN}✓ Repository artifact_id = lib-pri-a (NOT overwritten by gradle fixture)${NC}"
@@ -895,9 +895,9 @@ fi
 # Test 8b: Verify DEPENDS_ON edge exists
 echo ""
 echo "Test 8b: DEPENDS_ON edge from bin-pri-b to lib-pri-a..."
-DEPS_EDGE=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+DEPS_EDGE=$(neo4j_query_rows \
     "MATCH (from:Repository {name: '${PROJ_BIN_NAME}'})-[d:DEPENDS_ON]->(to:Repository {name: '${PROJ_LIB_NAME}'}) RETURN count(d) AS cnt" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$DEPS_EDGE" -ge 1 ] 2>/dev/null; then
     echo -e "${GREEN}✓ DEPENDS_ON edge exists: bin-pri-b -> lib-pri-a${NC}"
@@ -1002,9 +1002,9 @@ echo -e "${GREEN}✓ NuGet client indexed${NC}"
 # Test 9a: Repository nodes carry build_system = "nuget" + correct artifact_id
 echo ""
 echo "Test 9a: Both repositories have build_system = 'nuget'..."
-LIB_BUILD_SYSTEM=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+LIB_BUILD_SYSTEM=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${NUGET_LIB_NAME}'}) RETURN r.build_system AS bs, r.artifact_id AS aid, r.version AS v" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if echo "$LIB_BUILD_SYSTEM" | grep -q "nuget"; then
     echo -e "${GREEN}✓ Library Repository has build_system=nuget: $LIB_BUILD_SYSTEM${NC}"
@@ -1051,12 +1051,12 @@ else
     exit 1
 fi
 
-# Test 9e: DEPENDS_ON edge via direct cypher-shell query
+# Test 9e: DEPENDS_ON edge via a direct Cypher query
 echo ""
-echo "Test 9e: DEPENDS_ON edge from client to lib via cypher-shell..."
-NUGET_DEPS_EDGE=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+echo "Test 9e: DEPENDS_ON edge from client to lib via Cypher..."
+NUGET_DEPS_EDGE=$(neo4j_query_rows \
     "MATCH (from:Repository {name: '${NUGET_CLIENT_NAME}'})-[d:DEPENDS_ON]->(to:Repository {name: '${NUGET_LIB_NAME}'}) RETURN count(d) AS cnt" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$NUGET_DEPS_EDGE" -ge 1 ] 2>/dev/null; then
     echo -e "${GREEN}✓ DEPENDS_ON edge exists: ${NUGET_CLIENT_NAME} -> ${NUGET_LIB_NAME}${NC}"
@@ -1068,9 +1068,9 @@ fi
 # Test 9f: artifact_id is "Acme.Auth.Lib" (the PackageId, not the file stem)
 echo ""
 echo "Test 9f: Library artifact_id is Acme.Auth.Lib (PackageId wins)..."
-LIB_ARTIFACT_ID=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+LIB_ARTIFACT_ID=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${NUGET_LIB_NAME}'}) RETURN r.artifact_id AS artifact_id" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$LIB_ARTIFACT_ID" = "Acme.Auth.Lib" ]; then
     echo -e "${GREEN}✓ Library artifact_id = Acme.Auth.Lib (PackageId marker wins over file stem)${NC}"
@@ -1181,9 +1181,9 @@ INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
 "$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
-NPM_LIB_IDENTITY=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+NPM_LIB_IDENTITY=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${NPM_LIB_NAME}'}) RETURN r.build_system AS bs, r.group_id AS gid, r.artifact_id AS aid" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if echo "$NPM_LIB_IDENTITY" | grep -q "npm" && echo "$NPM_LIB_IDENTITY" | grep -q "acme" && echo "$NPM_LIB_IDENTITY" | grep -q "ui-kit"; then
     echo -e "${GREEN}✓ Library Repository has npm identity (@acme/ui-kit): $NPM_LIB_IDENTITY${NC}"
@@ -1251,9 +1251,9 @@ export KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR"
 export KNOT_REPO_NAME="$NPM_CLIENT_NAME"
 "$KNOT_INDEXER_BIN"
 
-CLIENT_IDENTITY_AFTER_TOUCH=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+CLIENT_IDENTITY_AFTER_TOUCH=$(neo4j_query_rows \
     "MATCH (r:Repository {name: '${NPM_CLIENT_NAME}'}) RETURN r.build_system AS bs, r.artifact_id AS aid" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if echo "$CLIENT_IDENTITY_AFTER_TOUCH" | grep -q "npm" && echo "$CLIENT_IDENTITY_AFTER_TOUCH" | grep -q "npm-client-app"; then
     echo -e "${GREEN}✓ Identity preserved after incremental re-index: $CLIENT_IDENTITY_AFTER_TOUCH${NC}"
@@ -1286,9 +1286,9 @@ export KNOT_REPO_PATH="$TMP_NPM_LATE_LIB_DIR"
 export KNOT_REPO_NAME="$NPM_LATE_LIB_NAME"
 "$KNOT_INDEXER_BIN"
 
-NPM_LATE_EDGE=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
+NPM_LATE_EDGE=$(neo4j_query_rows \
     "MATCH (from:Repository {name: '${NPM_CLIENT_NAME}'})-[d:DEPENDS_ON]->(to:Repository {name: '${NPM_LATE_LIB_NAME}'}) RETURN count(d) AS cnt" \
-    2>/dev/null | grep -v '^$' | tail -n 1 | tr -d '" ')
+    | tail -n 1 | tr -d '" ')
 
 if [ "$NPM_LATE_EDGE" -ge 1 ] 2>/dev/null; then
     echo -e "${GREEN}✓ Reverse sweep edge exists: ${NPM_CLIENT_NAME} -> ${NPM_LATE_LIB_NAME}${NC}"

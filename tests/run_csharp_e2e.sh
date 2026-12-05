@@ -23,6 +23,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/csharp"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_csharp_data"
@@ -156,12 +157,6 @@ fi
 
 echo -e "${GREEN}✓ C# files indexed${NC}"
 
-
-# ── Cypher helper ─────────────────────────────────────────────────────────────
-run_neo4j_cypher() {
-    echo "$1" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null | tail -n +2
-}
 # ── Assertions ────────────────────────────────────────────────────────────────
 FAILURES=0
 echo -e "${YELLOW}[4/5] Running assertions...${NC}"
@@ -169,12 +164,13 @@ echo -e "${YELLOW}[4/5] Running assertions...${NC}"
 assert_cypher_count() {
     local label="$1" query="$2" expected="$3"
     local count
-    count=$(run_neo4j_cypher "$query" | tr -d ' "')
+    count=$(neo4j_query_rows "$query" | tr -d ' "')
     count=${count:-0}
     if [ "$count" = "$expected" ]; then
         echo -e "${GREEN}✓ $label: $count (expected $expected)${NC}"
     else
         echo -e "${RED}✗ $label: expected $expected, got $count${NC}"
+        echo "  query: $query"
         FAILURES=$((FAILURES + 1))
     fi
 }
@@ -182,12 +178,13 @@ assert_cypher_count() {
 assert_cypher_exists() {
     local label="$1" query="$2"
     local count
-    count=$(run_neo4j_cypher "$query" | tr -d ' "')
+    count=$(neo4j_query_rows "$query" | tr -d ' "')
     count=${count:-0}
     if [ "$count" -gt 0 ]; then
         echo -e "${GREEN}✓ $label: found ($count)${NC}"
     else
-        echo -e "${RED}✗ $label: expected >0, got 0${NC}"
+        echo -e "${RED}✗ $label: expected >0, got $count${NC}"
+        echo "  query: $query"
         FAILURES=$((FAILURES + 1))
     fi
 }
@@ -436,7 +433,7 @@ echo "C21. Point (struct) never extends — zero outgoing EXTENDS edges..."
 # contract here is the negative half: a struct_declaration maps every base
 # entry to IMPLEMENTS and none to EXTENDS. Positive IMPLEMENTS coverage for
 # in-repo interfaces is asserted by C19/C20.
-POINT_EXTENDS_COUNT=$(run_neo4j_cypher \
+POINT_EXTENDS_COUNT=$(neo4j_query_rows \
     "MATCH (a:Entity)-[:EXTENDS]->(b) WHERE a.fqn = 'MyApp.Domain.Point' AND a.repo_name = '$REPO_NAME' RETURN count(b)" | tr -d ' "')
 POINT_EXTENDS_COUNT=${POINT_EXTENDS_COUNT:-0}
 if [ "$POINT_EXTENDS_COUNT" = "0" ]; then
@@ -462,7 +459,7 @@ echo "C23. new UserDto(...) redirects to constructor..."
 # the constructor to exist (A11 covers a different ctor; we assert here that
 # at least one CALLS edge from GetUserAsync targets a UserDto constructor or
 # record candidate).
-USERDTO_CTOR_COUNT=$(run_neo4j_cypher \
+USERDTO_CTOR_COUNT=$(neo4j_query_rows \
     "MATCH (a:Entity)-[:CALLS]->(b:Entity) WHERE a.fqn = 'MyApp.Services.UserService.GetUserAsync' AND (b.kind = 'csharp_constructor' AND b.name = 'UserDto' OR b.kind = 'csharp_record' AND b.name = 'UserDto') AND a.repo_name = '$REPO_NAME' RETURN count(b)" | tr -d ' "')
 USERDTO_CTOR_COUNT=${USERDTO_CTOR_COUNT:-0}
 if [ "$USERDTO_CTOR_COUNT" -gt 0 ]; then
@@ -517,7 +514,7 @@ fi
 assert_override_pairs() {
     local label="$1" fqn="$2" expected="$3"
     local actual
-    actual=$(run_neo4j_cypher \
+    actual=$(neo4j_query_rows \
         "MATCH (a:Entity)-[:OVERRIDES]->(b:Entity) WHERE a.fqn = '$fqn' AND a.repo_name = '$REPO_NAME' RETURN a.signature + ' -> ' + b.signature AS pair ORDER BY pair" \
         | tr -d '"' | paste -sd'|' -)
     echo ""
@@ -543,7 +540,7 @@ assert_override_pairs "D27c. CounterStore.Put overloads match type parameters of
 assert_call_targets() {
     local label="$1" caller="$2" method="$3" expected="$4"
     local actual
-    actual=$(run_neo4j_cypher \
+    actual=$(neo4j_query_rows \
         "MATCH (a:Entity)-[:CALLS]->(b:Entity) WHERE a.fqn = '$caller' AND a.repo_name = '$REPO_NAME' AND b.name = '$method' RETURN b.fqn + b.signature AS target ORDER BY target" \
         | tr -d '"' | paste -sd'|' -)
     echo ""
@@ -568,7 +565,7 @@ assert_call_targets "D27f. Report.ScalePair calls the inherited BaseScaler.Scale
 
 echo ""
 echo "D27g. OtherFormatter (same names and arities) has no caller..."
-OTHER_CALLERS=$(run_neo4j_cypher \
+OTHER_CALLERS=$(neo4j_query_rows \
     "MATCH (a:Entity)-[:CALLS]->(b:Entity) WHERE b.fqn STARTS WITH 'MyApp.Overloads.Other.OtherFormatter.' AND b.repo_name = '$REPO_NAME' RETURN count(a)" | tr -d '"')
 if [ "$OTHER_CALLERS" = "0" ]; then
     echo -e "${GREEN}✓ D27g. OtherFormatter has no caller${NC}"

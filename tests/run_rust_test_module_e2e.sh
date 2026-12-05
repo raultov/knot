@@ -34,6 +34,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust_test_module"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_test_module_data"
@@ -165,13 +166,6 @@ echo -e "${GREEN}✓ Fixture indexed${NC}"
 # ---- Step 4: BDD validation ----
 echo -e "${YELLOW}[4/5] Validating test-module indexing...${NC}"
 
-run_neo4j_cypher() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/ { print; exit }'
-}
-
 assert_count_ge() {
     local label="$1"
     local actual="$2"
@@ -211,7 +205,7 @@ TEST_FQNS=(
 )
 MISSING=0
 for fqn in "${TEST_FQNS[@]}"; do
-    CNT=$(run_neo4j_cypher "MATCH (n:Entity {fqn:'$fqn', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
+    CNT=$(neo4j_query_value "MATCH (n:Entity {fqn:'$fqn', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
     CNT=${CNT:-0}
     if [ "$CNT" -ge 1 ] 2>/dev/null; then
         echo -e "${GREEN}  ✓ ${fqn}${NC}"
@@ -228,7 +222,7 @@ fi
 # Test 2: production caller resolves correctly.
 echo ""
 echo "Test 2: production_caller --[CALLS]--> is_supported..."
-    PROD_CALLS=$(run_neo4j_cypher "MATCH (a:Entity {fqn:'test_module_repo::production_caller', repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(r) AS cnt;")
+    PROD_CALLS=$(neo4j_query_value "MATCH (a:Entity {fqn:'test_module_repo::production_caller', repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(r) AS cnt;")
 
 assert_count_ge "Production CALLS edge" "$PROD_CALLS" 1 || exit 1
 
@@ -243,7 +237,7 @@ EXPECTED_TEST_CALLERS=(
 )
 TEST_CALL_FAILS=0
 for fqn in "${EXPECTED_TEST_CALLERS[@]}"; do
-    CNT=$(run_neo4j_cypher "MATCH (a:Entity {fqn:'$fqn', repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(r) AS cnt;")
+    CNT=$(neo4j_query_value "MATCH (a:Entity {fqn:'$fqn', repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(r) AS cnt;")
     CNT=${CNT:-0}
     if [ "$CNT" -ge 1 ] 2>/dev/null; then
         echo -e "${GREEN}  ✓ ${fqn} → is_supported${NC}"
@@ -260,14 +254,14 @@ fi
 # Test 4: total CALLERS of is_supported include both production and tests.
 echo ""
 echo "Test 4: is_supported has >=5 callers (1 production + 4 tests + helper crossover)..."
-    TOTAL_CALLERS=$(run_neo4j_cypher "MATCH (a:Entity {repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(DISTINCT a) AS cnt;")
+    TOTAL_CALLERS=$(neo4j_query_value "MATCH (a:Entity {repo_name: '$REPO_NAME'})-[r:CALLS]->(b:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN count(DISTINCT a) AS cnt;")
 
 assert_count_ge "Distinct callers of is_supported" "$TOTAL_CALLERS" 5 || exit 1
 
 # Test 5: entities under #[cfg(test)] mod tests carry is_test_context = true.
 echo ""
 echo "Test 5: Test entities expose is_test_context = true..."
-    TEST_FLAG_CNT=$(run_neo4j_cypher "MATCH (n:Entity {fqn:'test_module_repo::tests::test_is_supported_rs', repo_name: '$REPO_NAME'}) RETURN n.is_test_context AS flag;")
+    TEST_FLAG_CNT=$(neo4j_query_value "MATCH (n:Entity {fqn:'test_module_repo::tests::test_is_supported_rs', repo_name: '$REPO_NAME'}) RETURN n.is_test_context AS flag;")
 
 if [ "$TEST_FLAG_CNT" = "TRUE" ] || [ "$TEST_FLAG_CNT" = "true" ]; then
     echo -e "${GREEN}✓ test_is_supported_rs.is_test_context = true${NC}"
@@ -276,7 +270,7 @@ else
     exit 1
 fi
 
-    PROD_FLAG=$(run_neo4j_cypher "MATCH (n:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN n.is_test_context AS flag;")
+    PROD_FLAG=$(neo4j_query_value "MATCH (n:Entity {fqn:'test_module_repo::is_supported', repo_name: '$REPO_NAME'}) RETURN n.is_test_context AS flag;")
 
 if [ "$PROD_FLAG" = "FALSE" ] || [ "$PROD_FLAG" = "false" ] || [ -z "$PROD_FLAG" ] || [ "$PROD_FLAG" = "NULL" ] || [ "$PROD_FLAG" = "null" ]; then
     echo -e "${GREEN}✓ is_supported.is_test_context is falsy (production code)${NC}"
@@ -288,8 +282,8 @@ fi
 # Test 6: helpers::tests namespace is distinct from root::tests.
 echo ""
 echo "Test 6: helpers::tests and tests are distinct namespaces..."
-    ROOT_TESTS_CNT=$(run_neo4j_cypher "MATCH (n:Entity {fqn:'test_module_repo::tests', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
-    HELP_TESTS_CNT=$(run_neo4j_cypher "MATCH (n:Entity {fqn:'test_module_repo::helpers::tests', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
+    ROOT_TESTS_CNT=$(neo4j_query_value "MATCH (n:Entity {fqn:'test_module_repo::tests', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
+    HELP_TESTS_CNT=$(neo4j_query_value "MATCH (n:Entity {fqn:'test_module_repo::helpers::tests', repo_name: '$REPO_NAME'}) RETURN count(n) AS cnt;")
 
 assert_count_eq "test_module_repo::tests RustModule entity" "$ROOT_TESTS_CNT" 1 || exit 1
 assert_count_eq "test_module_repo::helpers::tests RustModule entity" "$HELP_TESTS_CNT" 1 || exit 1

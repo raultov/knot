@@ -24,6 +24,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/markdown"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_markdown_data"
@@ -157,15 +158,6 @@ echo -e "${GREEN}✓ Markdown files indexed${NC}"
 echo -e "${YELLOW}[4/5] Validating Markdown entities via knot-mcp and knot CLI...${NC}"
 
 
-# Helper: run a Cypher query against the E2E Neo4j and return the first
-# data row. Used for structural assertions that bypass MCP/search ranking.
-run_neo4j_cypher() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | tail -n +2
-}
-
 echo ""
 echo "Test 1: Searching for a body-only phrase to prove section body is in embed_text..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"SPHINX_WIDGET_TOKEN_42\",\"repo_name\":\"$REPO_NAME\"}}}"
@@ -220,7 +212,7 @@ fi
 # returned separately by search. Repo-scoped on purpose: the fast E2E
 # orchestrator shares one database across every language suite, so an
 # unscoped count would count other suites' markdown sections too.
-SETUP_COUNT=$(run_neo4j_cypher "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.repo_name = '$REPO_NAME' RETURN count(s) AS cnt;")
+SETUP_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.repo_name = '$REPO_NAME' RETURN count(s) AS cnt;")
 SETUP_COUNT=${SETUP_COUNT:-0}
 
 if [ "$SETUP_COUNT" = "3" ]; then
@@ -230,7 +222,7 @@ else
     exit 1
 fi
 
-GUIDE_EMBED=$(run_neo4j_cypher "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.embed_text AS et;")
+GUIDE_EMBED=$(neo4j_query_rows "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.embed_text AS et;")
 
 if echo "$GUIDE_EMBED" | grep -q "GIZMO_ARTIFACT_99"; then
     echo -e "${GREEN}✓ Cypher: GUIDE.md Setup embed_text contains its own body token${NC}"
@@ -299,7 +291,7 @@ echo ""
 echo "Test 5: Deep nesting and within-file FQN disambiguation..."
 # Verify both 'Examples' sections exist as distinct nodes under
 # different parents.
-EXAMPLES_COUNT=$(run_neo4j_cypher "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Examples' AND s.file_path ENDS WITH 'nested.md' RETURN count(s) AS cnt;")
+EXAMPLES_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Examples' AND s.file_path ENDS WITH 'nested.md' RETURN count(s) AS cnt;")
 EXAMPLES_COUNT=${EXAMPLES_COUNT:-0}
 
 if [ "$EXAMPLES_COUNT" = "2" ]; then
@@ -329,9 +321,7 @@ fi
 echo ""
 echo "Test 6: Section line numbers are real, not placeholders..."
 
-PLACEHOLDER_COUNT=$(echo "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND (s.end_line <= 1 OR s.end_line < s.start_line) RETURN count(s) AS cnt;" \
-    | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" --format plain 2>/dev/null \
-    | tail -n +2 | head -n 1 | tr -d ' ')
+PLACEHOLDER_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND (s.end_line <= 1 OR s.end_line < s.start_line) RETURN count(s) AS cnt;")
 PLACEHOLDER_COUNT=${PLACEHOLDER_COUNT:-0}
 
 if [ "$PLACEHOLDER_COUNT" = "0" ]; then
@@ -343,9 +333,7 @@ fi
 
 # Sanity check: a specific known section should have plausible line range.
 # GUIDE.md's Setup heading is on line 5; its body extends a few lines below.
-SETUP_RANGE=$(echo "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.start_line + '-' + s.end_line AS range;" \
-    | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" --format plain 2>/dev/null \
-    | tail -n +2 | head -n 1 | tr -d ' "')
+SETUP_RANGE=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.start_line + '-' + s.end_line AS range;")
 
 START=$(echo "$SETUP_RANGE" | cut -d'-' -f1)
 END=$(echo "$SETUP_RANGE" | cut -d'-' -f2)

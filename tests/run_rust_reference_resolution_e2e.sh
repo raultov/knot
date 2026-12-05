@@ -17,7 +17,7 @@
 #
 # The script runs by default. Set KNOT_E2E_REGRESSIONS=skip to disable.
 #
-# Requirements: docker, docker-compose, cypher-shell (Neo4j client), nc, cargo.
+# Requirements: docker, docker-compose, curl, jq, nc, cargo.
 
 set -e
 set -u
@@ -32,6 +32,7 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust_reference_resolution"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_ref_resol_data"
@@ -227,26 +228,11 @@ fi
 echo ""
 echo "Test 3: No spurious REFERENCES edge between the two Config types in crate_a..."
 
-# Use cypher-shell from the running Neo4j container so we don't depend
-# on a host installation.
-run_neo4j_cypher() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/ { print; exit }'
-}
-
-run_neo4j_cypher_all() {
-    local query="$1"
-    echo "$query" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
-        --format plain 2>/dev/null \
-        | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/'
-}
 # First, make sure both Config types are actually indexed. After Phase 3,
 # Rust FQNs are qualified: crate_a::config::Config and
 # crate_a::other_module::types::Config.
 QUERY_PRESENCE="MATCH (n {repo_name: '$REPO_NAME'}) WHERE n.fqn IN ['crate_a::config::Config', 'crate_a::other_module::types::Config'] RETURN count(n) AS cnt;"
-PRESENCE_COUNT=$(run_neo4j_cypher "$QUERY_PRESENCE")
+PRESENCE_COUNT=$(neo4j_query_value "$QUERY_PRESENCE")
 PRESENCE_COUNT=${PRESENCE_COUNT:-0}
 
 if [ "$PRESENCE_COUNT" -lt 2 ] 2>/dev/null; then
@@ -258,11 +244,11 @@ fi
 
 # Now assert no REFERENCES edge connects them in either direction.
 QUERY_CROSS="MATCH (a {repo_name: '$REPO_NAME'})-[r:REFERENCES]->(b {repo_name: '$REPO_NAME'}) WHERE a.fqn = 'crate_a::config::Config' AND b.fqn = 'crate_a::other_module::types::Config' RETURN count(r) AS cnt;"
-CROSS_FORWARD=$(run_neo4j_cypher "$QUERY_CROSS")
+CROSS_FORWARD=$(neo4j_query_value "$QUERY_CROSS")
 CROSS_FORWARD=${CROSS_FORWARD:-0}
 
 QUERY_CROSS_REV="MATCH (a {repo_name: '$REPO_NAME'})-[r:REFERENCES]->(b {repo_name: '$REPO_NAME'}) WHERE a.fqn = 'crate_a::other_module::types::Config' AND b.fqn = 'crate_a::config::Config' RETURN count(r) AS cnt;"
-CROSS_REVERSE=$(run_neo4j_cypher "$QUERY_CROSS_REV")
+CROSS_REVERSE=$(neo4j_query_value "$QUERY_CROSS_REV")
 CROSS_REVERSE=${CROSS_REVERSE:-0}
 
 if [ "$CROSS_FORWARD" != "0" ] || [ "$CROSS_REVERSE" != "0" ]; then
@@ -284,7 +270,7 @@ echo "Test 4: Helper library — assert that crate_b's lib.rs resolves the Crate
 # edge from `CrateAConfig` (or the import site) to `crate_a::config::Config`.
 # We allow either of the two canonical forms the parser may emit.
 QUERY_USE="MATCH (a {repo_name: '$REPO_NAME'})-[r:REFERENCES]->(b {repo_name: '$REPO_NAME'}) WHERE b.fqn = 'crate_a::config::Config' AND a.file_path ENDS WITH 'crate_b/src/lib.rs' RETURN count(r) AS cnt;"
-USE_HITS=$(run_neo4j_cypher "$QUERY_USE")
+USE_HITS=$(neo4j_query_value "$QUERY_USE")
 USE_HITS=${USE_HITS:-0}
 
 if [ "$USE_HITS" -ge 1 ] 2>/dev/null; then
@@ -299,7 +285,7 @@ fi
 # crate_a::config::Config has outgoing REFERENCES edges (to String, Result, etc.)
 # so we verify that assert_edge_count accepts the real count and assert_no_edge
 # correctly rejects a non-existent edge.
-CONFIG_REFS=$(run_neo4j_cypher "MATCH (a {repo_name: '$REPO_NAME'})-[r:REFERENCES]->() WHERE a.fqn = 'crate_a::config::Config' RETURN count(r) AS cnt;")
+CONFIG_REFS=$(neo4j_query_value "MATCH (a {repo_name: '$REPO_NAME'})-[r:REFERENCES]->() WHERE a.fqn = 'crate_a::config::Config' RETURN count(r) AS cnt;")
 CONFIG_REFS=${CONFIG_REFS:-0}
 
 if assert_edge_count "crate_a::config::Config" "REFERENCES" "$CONFIG_REFS"; then
@@ -364,7 +350,7 @@ echo "$COLLISION_OUTPUT" | tail -5
 echo ""
 echo "Test PR1-1: Real Config CONTAINS load_mcp (FQN-based match)..."
 QUERY_REAL_CONTAINS="MATCH (c:Entity {repo_name: '$COLLISION_REPO_NAME', fqn:'collision_test::config::Config'})-[:CONTAINS]->(m:Entity {name:'load_mcp'}) RETURN count(m) AS cnt;"
-REAL_COUNT=$(run_neo4j_cypher "$QUERY_REAL_CONTAINS")
+REAL_COUNT=$(neo4j_query_value "$QUERY_REAL_CONTAINS")
 REAL_COUNT=${REAL_COUNT:-0}
 
 if [ "$REAL_COUNT" = "1" ] 2>/dev/null; then
@@ -378,7 +364,7 @@ fi
 echo ""
 echo "Test PR1-2: Fixture Config does NOT CONTAIN load_mcp (no spurious edge)..."
 QUERY_FIXTURE_CONTAINS="MATCH (c:Entity {repo_name: '$COLLISION_REPO_NAME'})-[:CONTAINS]->(m:Entity {name:'load_mcp'}) WHERE c.fqn STARTS WITH '__fixture::' RETURN count(m) AS cnt;"
-FIXTURE_COUNT=$(run_neo4j_cypher "$QUERY_FIXTURE_CONTAINS")
+FIXTURE_COUNT=$(neo4j_query_value "$QUERY_FIXTURE_CONTAINS")
 FIXTURE_COUNT=${FIXTURE_COUNT:-0}
 
 if [ "$FIXTURE_COUNT" = "0" ] 2>/dev/null; then
@@ -394,7 +380,7 @@ echo "Test PR2-1: Fixture Config entity has __fixture:: FQN prefix..."
 # File paths are now repo-relative (per docs/specs/relative_file_paths.md),
 # so the fixture file is referenced without the absolute prefix.
 QUERY_FIXTURE_FQN="MATCH (e:Entity {repo_name: '$COLLISION_REPO_NAME'}) WHERE e.file_path = 'tests/testing_files/sample.rs' AND e.name = 'Config' RETURN e.fqn AS fqn;"
-FIXTURE_FQN=$(run_neo4j_cypher "$QUERY_FIXTURE_FQN")
+FIXTURE_FQN=$(neo4j_query_value "$QUERY_FIXTURE_FQN")
 
 if echo "$FIXTURE_FQN" | grep -q "__fixture::"; then
     echo -e "${GREEN}✓ Fixture Config FQN starts with __fixture:: (fqn=$FIXTURE_FQN)${NC}"
@@ -407,15 +393,12 @@ fi
 echo ""
 echo "Test PR2-2: Real Config entity has standard crate FQN..."
 QUERY_REAL_FQN="MATCH (e:Entity {repo_name: '$COLLISION_REPO_NAME', fqn:'collision_test::config::Config'}) RETURN e.file_path AS fp;"
-REAL_FP=$(run_neo4j_cypher "$QUERY_REAL_FQN")
+REAL_FP=$(neo4j_query_value "$QUERY_REAL_FQN")
 
-# cypher-shell --format plain wraps string values in quotes; strip them
-# so the substring check below sees the raw path.
-REAL_FP_CLEAN=$(echo "$REAL_FP" | sed 's/^"//;s/"$//')
-if echo "$REAL_FP_CLEAN" | grep -qE "(^|/)src/"; then
-    echo -e "${GREEN}✓ Real Config is in src/ (file_path=$REAL_FP_CLEAN)${NC}"
+if echo "$REAL_FP" | grep -qE "(^|/)src/"; then
+    echo -e "${GREEN}✓ Real Config is in src/ (file_path=$REAL_FP)${NC}"
 else
-    echo -e "${RED}✗ Real Config should be in src/, got file_path=$REAL_FP_CLEAN${NC}"
+    echo -e "${RED}✗ Real Config should be in src/, got file_path=$REAL_FP${NC}"
     exit 1
 fi
 
@@ -423,7 +406,7 @@ fi
 echo ""
 echo "Test PR2-3: Fixture method 'new' has __fixture:: enclosing_class_fqn..."
 QUERY_FIXTURE_METHOD="MATCH (e:Entity {repo_name: '$COLLISION_REPO_NAME'}) WHERE e.file_path = 'tests/testing_files/sample.rs' AND e.name = 'new' RETURN e.enclosing_class_fqn AS fqn;"
-FIXTURE_METHOD_FQN=$(run_neo4j_cypher "$QUERY_FIXTURE_METHOD")
+FIXTURE_METHOD_FQN=$(neo4j_query_value "$QUERY_FIXTURE_METHOD")
 
 if echo "$FIXTURE_METHOD_FQN" | grep -q "__fixture::"; then
     echo -e "${GREEN}✓ Fixture method 'new' has __fixture:: enclosing_class_fqn (fqn=$FIXTURE_METHOD_FQN)${NC}"
