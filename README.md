@@ -500,6 +500,7 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 - Automatically detects: modified, added, and deleted files
 - Only re-parses and re-embeds changed files; a modified file's previous entities are deleted first, so an entity that moved or was removed never lingers as a duplicate
 - Preserves graph relationships to unchanged files: edges from unchanged files (or other repositories) into a modified file are re-pointed at its re-indexed entities (same file, FQN, kind and signature); edges into entities that no longer exist are dropped
+- Indexes every file again when Neo4j has no `:Repository` node for the repository, even with a state file on disk: databases emptied or replaced since the last run no longer leave an incremental run with nothing to index
 - Processes entities in memory-efficient 512-entity chunks
 
 **Performance:**
@@ -621,7 +622,44 @@ To ensure indexer stability, run the E2E integration test suite:
 
 # Run only Varnish E2E tests
 ./tests/run_varnish_e2e.sh
+
+# Static checks on the E2E scripts (no database needed; part of `make check`)
+./tests/lint_e2e_scripts.sh
 ```
+
+By default `run_all_e2e_fast.sh` starts Neo4j and Qdrant with
+`tests/docker-compose.e2e.yml`, builds the three binaries once and removes the
+containers at the end. Graph assertions query Neo4j over its HTTP API with
+`curl` and `jq`; no suite needs `cypher-shell` or `docker exec`.
+
+**Pre-built binaries.** `KNOT_SKIP_BUILD=1` tests the binaries already in
+`target/release/` and no suite invokes `cargo`; `KNOT_BIN_DIR=/path/to/bin`
+tests the binaries in another directory (for example ones built with
+`--features ort-load-dynamic`). The suites run them through
+`tests/lib/knot_bins.sh`.
+
+**Databases that are already up.** With `KNOT_E2E_EXTERNAL_DB=1` the
+orchestrator and every suite use databases they do not manage (CI service
+containers, a sandbox, another host forwarded to the e2e ports) and run no
+Docker command. Start from empty databases; they are left running.
+
+| Service | Address | Credentials |
+|---------|---------|-------------|
+| Neo4j Bolt | `bolt://localhost:17687` | `neo4j` / `e2e_test_password` |
+| Neo4j HTTP | `http://localhost:17474` | same |
+| Qdrant REST | `http://localhost:16333` | none |
+| Qdrant gRPC | `http://localhost:16334` | none |
+
+```bash
+KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e_fast.sh
+
+# A single suite against the same databases
+KNOT_E2E_EXTERNAL_DB=1 ./tests/run_rust_e2e.sh
+```
+
+The suites use these addresses as they are: forward the ports when the
+databases run elsewhere. Each suite indexes its fixtures from scratch, so it
+can run again after the databases are emptied.
 
 See `tests/KOTLIN_E2E_TESTS.md` for detailed coverage and troubleshooting.
 

@@ -460,12 +460,23 @@ itself documents the contract).
 4. `test-performance` — `./tests/benchmark_e2e.sh` with `KNOT_SKIP_BUILD=1`, reusing
    the same pre-built binaries.
 
-**Build reuse pattern (`KNOT_SKIP_BUILD`):** `run_all_e2e_fast.sh` and
-`benchmark_e2e.sh` honour `KNOT_SKIP_BUILD=1` to skip their internal
-`cargo build --release` step, expecting pre-built binaries in
-`target/release/`. CI sets this env var in `test-e2e` and `test-performance`
-to avoid rebuilding knot three times per push. Locally, leave it unset and
-the scripts build normally.
+**Build reuse pattern (`KNOT_SKIP_BUILD`):** `run_all_e2e_fast.sh`, every
+`run_*_e2e.sh` suite and `benchmark_e2e.sh` honour `KNOT_SKIP_BUILD=1` to skip
+their `cargo build --release` step, expecting pre-built binaries in
+`target/release/` (or in `KNOT_BIN_DIR`). CI sets this env var in `test-e2e`
+and `test-performance` to avoid rebuilding knot three times per push. Locally,
+leave it unset and the scripts build normally. Suites never call `cargo`
+themselves: they source `tests/lib/knot_bins.sh` and run `$KNOT_INDEXER_BIN`,
+`$KNOT_CLI_BIN` and `$KNOT_MCP_BIN` (issue #55). Graph assertions go through
+`tests/lib/neo4j_query.sh` (Neo4j HTTP API, `curl` + `jq`), never `docker exec`
+or `cypher-shell` (issue #56). `tests/lint_e2e_scripts.sh` (in `make check`
+and the CI `test-unit` job) enforces both.
+
+**External databases (`KNOT_E2E_EXTERNAL_DB=1`):** set before
+`run_all_e2e_fast.sh` starts, the orchestrator runs no Docker command and
+leaves the databases running; each suite deletes its fixtures'
+`.knot/index_state.json` before indexing so it can run again against emptied
+databases (issue #57).
 
 **Release always runs (on push of a `vX.Y.Z` tag):**
 1. `test-unit` (fmt + clippy -D warnings + `cargo test --lib --all-features` + `cargo build --release --all-features`)
