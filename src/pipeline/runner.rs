@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::db::{
@@ -102,6 +102,8 @@ async fn run_pipeline_inner(
     index_state: &mut IndexState,
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
+    forget_state_if_repo_missing_from_graph(graph_db, cfg, index_state).await?;
+
     let Some(PipelineInputs {
         modified_files,
         added_files,
@@ -235,6 +237,47 @@ struct PipelineInputs {
     added_files: Vec<PathBuf>,
     deleted_files: Vec<String>,
     repo_root: PathBuf,
+}
+
+/// The state file can outlive the databases: emptied, replaced, or the
+/// repository deleted from them. Trusting it would classify every file as
+/// unchanged and index nothing, so when the graph has no `:Repository` node
+/// for this repository the run indexes every file instead (issue #57). Every
+/// completed run upserts that node before it saves the state.
+async fn forget_state_if_repo_missing_from_graph(
+    graph_db: &GraphDb,
+    cfg: &Config,
+    index_state: &mut IndexState,
+) -> Result<()> {
+    if cfg.clean || index_state.file_hashes.is_empty() {
+        return Ok(());
+    }
+    let markers = graph_db
+        .repo_embed_markers(std::slice::from_ref(&cfg.repo_name))
+        .await
+        .context("Failed to look up this repository's :Repository node")?;
+    let tracked = index_state.file_hashes.len();
+    if forget_state_unless_repo_in_graph(index_state, !markers.is_empty()) {
+        log_state_without_repository(&cfg.repo_name, tracked);
+    }
+    Ok(())
+}
+
+/// Drops the tracked file hashes when the repository is not in the graph, so
+/// the run classifies every file as added. Returns whether it did.
+fn forget_state_unless_repo_in_graph(index_state: &mut IndexState, repo_in_graph: bool) -> bool {
+    if repo_in_graph || index_state.file_hashes.is_empty() {
+        return false;
+    }
+    index_state.file_hashes.clear();
+    true
+}
+
+fn log_state_without_repository(repo_name: &str, tracked: usize) {
+    warn!(
+        "The index state tracks {tracked} file(s) of repository '{repo_name}', but the graph \
+         has no :Repository node for it (databases emptied or replaced?) — indexing every file"
+    );
 }
 
 /// Index-time model guard (§F4.4): if this repository's persisted marker
@@ -718,6 +761,36 @@ fn build_parse_config(
 mod tests {
     use super::*;
     use crate::config::OutputFormat;
+
+    fn state_tracking(files: &[&str]) -> IndexState {
+        let mut state = IndexState::default();
+        for file in files {
+            state
+                .file_hashes
+                .insert((*file).to_string(), "hash".to_string());
+        }
+        state
+    }
+
+    #[test]
+    fn forget_state_when_repo_missing_from_graph() {
+        let mut state = state_tracking(&["src/a.rs", "src/b.rs"]);
+        assert!(forget_state_unless_repo_in_graph(&mut state, false));
+        assert!(state.file_hashes.is_empty());
+    }
+
+    #[test]
+    fn keep_state_when_repo_in_graph() {
+        let mut state = state_tracking(&["src/a.rs"]);
+        assert!(!forget_state_unless_repo_in_graph(&mut state, true));
+        assert_eq!(state.file_hashes.len(), 1);
+    }
+
+    #[test]
+    fn empty_state_has_nothing_to_forget() {
+        let mut state = IndexState::default();
+        assert!(!forget_state_unless_repo_in_graph(&mut state, false));
+    }
 
     #[test]
     fn test_build_parse_config_variants() {
