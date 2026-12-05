@@ -150,6 +150,9 @@ export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 knot_build_bins
 
 echo "Running indexer for build system files..."
+# A state file left by an earlier run would make this run index nothing
+# when the databases were emptied since: index from scratch (#57).
+rm -f "$TEST_FILES_DIR/.knot/index_state.json"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
 "$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
