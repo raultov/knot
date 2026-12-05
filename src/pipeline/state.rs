@@ -19,7 +19,7 @@ use tracing::info;
 use crate::pipeline::files::to_repo_relative;
 
 /// State directory name within the repository.
-const STATE_DIR: &str = ".knot";
+pub(crate) const STATE_DIR: &str = ".knot";
 
 /// State file name containing file hashes.
 const STATE_FILE: &str = "index_state.json";

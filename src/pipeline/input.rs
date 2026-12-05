@@ -8,6 +8,8 @@ use ignore::WalkBuilder;
 use std::path::PathBuf;
 use tracing::{debug, info};
 
+use crate::pipeline::state::STATE_DIR;
+
 /// Source-code file extensions — always indexed.
 const CORE_EXTENSIONS: &[&str] = &[
     "java", "ts", "tsx", "cts", "js", "mjs", "cjs", "jsx", "kt", "kts", "py", "pyi", "pyw", "html",
@@ -104,12 +106,24 @@ pub(crate) fn is_config_extension(ext: &str) -> bool {
     CONFIG_EXTENSIONS.contains(&ext)
 }
 
+/// Whether `entry` is a `.knot/` directory below the walk root: knot's own
+/// index state and model cache, never repository content (issue #60).
+fn is_knot_state_dir(entry: &ignore::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_some_and(|t| t.is_dir())
+        && entry.file_name() == STATE_DIR
+}
+
 /// Recursively discover all supported source files under `repo_path`.
 ///
 /// Respects `.gitignore` and other ignore files found during traversal.
 /// When `include_config_files` is `false`, configuration and K8s/Helm files
 /// (`.yml`, `.yaml`, `.json`, `.properties`, `.tpl`) are excluded, except for
 /// build-system files like `package.json` and `tsconfig.json`.
+///
+/// Only regular files are returned: symlinks are never followed, so a link
+/// to a file outside the repository cannot reach the index (issue #58), and
+/// `.knot/` directories are skipped.
 ///
 /// Returns absolute [`PathBuf`]s sorted for deterministic processing order.
 pub fn discover_files(repo_path: &str, include_config_files: bool) -> Result<Vec<PathBuf>> {
@@ -120,14 +134,17 @@ pub fn discover_files(repo_path: &str, include_config_files: bool) -> Result<Vec
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .filter_entry(|entry| !is_knot_state_dir(entry))
         .build()
         .filter_map(|entry| {
             let entry = entry.ok()?;
-            let path = entry.path().to_path_buf();
 
-            if !path.is_file() {
+            // The entry's own type: a symlink is not a file, whatever it
+            // points at.
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
                 return None;
             }
+            let path = entry.path().to_path_buf();
 
             // Exclude lock files and generated files by name
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -432,5 +449,52 @@ mod tests {
             filenames.contains(&"Directory.Packages.props"),
             "exact filename match should win, got {filenames:?}"
         );
+    }
+
+    /// Issue #58: a symlink to a file outside the repository is not read.
+    #[cfg(unix)]
+    #[test]
+    fn test_discover_files_skips_symlinks() {
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.py"), "def leaked(): pass").unwrap();
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        fs::write(dir.path().join("main.py"), "def inside(): pass").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.py"),
+            dir.path().join("linked.py"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path().join("main.py"), dir.path().join("alias.py"))
+            .unwrap();
+
+        let files = discover_files(repo_path, true).unwrap();
+
+        assert_eq!(files, vec![dir.path().join("main.py")]);
+    }
+
+    /// Issue #60: knot's own `.knot/` directory is never indexed, even with
+    /// config files on, at the root or in a nested project.
+    #[test]
+    fn test_discover_files_skips_knot_state_dirs() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        fs::write(dir.path().join("app.py"), "def load(): pass").unwrap();
+        for state_dir in [
+            dir.path().join(".knot"),
+            dir.path().join("sub").join(".knot"),
+        ] {
+            fs::create_dir_all(state_dir.join("fastembed_cache")).unwrap();
+            fs::write(state_dir.join("index_state.json"), "{}").unwrap();
+            fs::write(
+                state_dir.join("fastembed_cache").join("tokenizer.json"),
+                "{}",
+            )
+            .unwrap();
+        }
+
+        let files = discover_files(repo_path, true).unwrap();
+
+        assert_eq!(files, vec![dir.path().join("app.py")]);
     }
 }
