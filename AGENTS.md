@@ -41,6 +41,7 @@ cargo test
 ./tests/run_repo_scope_e2e.sh        # Repository scope selection (all / multi-repo)
 ./tests/run_http_clients_e2e.sh      # HTTP client calls → endpoints (HTTP_CALLS)
 ./tests/run_incremental_e2e.sh       # Incremental re-index: modified files replaced, edges re-pointed
+./tests/run_index_lifecycle_e2e.sh   # Discovery boundaries, state file across failed/renamed/emptied runs, deep globs
 ```
 
 **Quick Commands:**
@@ -239,6 +240,8 @@ RUST_LOG=info  # debug, info, warn, error
 Default behavior: only re-parses changed files. Tracked via `.knot/index_state.json` (SHA-256 hashes).
 
 Database `file_path` values are repo-relative, while discovered paths live under the repo root: always convert with `to_repo_relative` before deleting by path (issue #53). Entity UUIDs include the start line, so a modified file's entities are deleted and re-created; `clean_stale_data` captures the edges from other files into them and the runner re-points them after ingestion (`src/db/graph/incoming.rs`).
+
+The state file is per directory and records `repo_name`: the runner drops the tracked hashes when they belong to another repository name (issue #64) or when the graph has no `:Repository` node (issue #57), and deletes the file before any wipe (`--clean` or a full index) so a run failing after the wipe cannot leave a stale state behind (issue #59). Discovery reads regular files only (no symlinks, issue #58) and skips `.knot/` (issue #60). Method-level `OVERRIDES` linking runs on the batch plus the supertypes outside it read from the graph (`src/db/graph/supertypes.rs`, issue #61).
 
 ```bash
 ./target/release/knot-indexer          # Incremental (fast)

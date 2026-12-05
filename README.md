@@ -497,10 +497,13 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 **How it works:**
 - Tracks file content via SHA-256 hashes in `.knot/index_state.json`
 - Stores the downloaded `fastembed` model in `.knot/fastembed_cache/` to keep the workspace clean
-- Automatically detects: modified, added, and deleted files
+- Automatically detects: modified, added, and deleted files — deleting every supported file removes them all from the index too
 - Only re-parses and re-embeds changed files; a modified file's previous entities are deleted first, so an entity that moved or was removed never lingers as a duplicate
 - Preserves graph relationships to unchanged files: edges from unchanged files (or other repositories) into a modified file are re-pointed at its re-indexed entities (same file, FQN, kind and signature); edges into entities that no longer exist are dropped
 - Indexes every file again when Neo4j has no `:Repository` node for the repository, even with a state file on disk: databases emptied or replaced since the last run no longer leave an incremental run with nothing to index
+- Deletes the state file before a run wipes the repository from the databases (`--clean`, or a full index): if that run fails, the next one indexes every file instead of trusting the old state
+- Records the repository name in the state file: a directory indexed under several `--repo-name` values keeps one state file, so a run under another name than the last one indexes every file (a state file written by an earlier version carries no name and is trusted)
+- Reads regular files only: symlinks are never followed, so a link to a file outside the repository is never indexed, and knot's own `.knot/` directories are always skipped, `--include-config-files` included
 - Processes entities in memory-efficient 512-entity chunks
 
 **Performance:**
@@ -622,6 +625,10 @@ To ensure indexer stability, run the E2E integration test suite:
 
 # Run only Varnish E2E tests
 ./tests/run_varnish_e2e.sh
+
+# Run only the index lifecycle tests (symlinks, .knot/, failed --clean,
+# deleted files, two names on one directory, deep --path globs)
+./tests/run_index_lifecycle_e2e.sh
 
 # Static checks on the E2E scripts (no database needed; part of `make check`)
 ./tests/lint_e2e_scripts.sh
@@ -784,7 +791,11 @@ echo '{"method":"tools/call","params":{"name":"find_callers","arguments":{"entit
   claims to override `update(List)`); type variables match concrete types
   (`put(T)` ← `put(Setting)`), the most specific overload wins when several fit,
   and Groovy default parameters count for every arity they generate. Methods
-  without a readable signature fall back to name-only matching.
+  without a readable signature fall back to name-only matching. An incremental
+  run that re-indexes a subtype alone links it to its unchanged supertypes read
+  back from the graph; a supertype re-indexed alone keeps the edges from its
+  unchanged subtypes, but a method newly added to it gains them only once those
+  subtypes are re-indexed (or with `--clean`).
 - **Dynamic Dispatch (JVM + C#)**: a **Dispatched calls** group lists the callers
   whose `CALLS` edge is bound to a method related to the target through
   `OVERRIDES` — calls on the interface when you query the implementation, and
