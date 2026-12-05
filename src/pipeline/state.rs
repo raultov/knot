@@ -101,6 +101,12 @@ pub struct IndexState {
     /// indexer run without graph access.
     #[serde(default)]
     pub embed_model: Option<String>,
+    /// The repository name the tracked files were indexed under. The state
+    /// file is per directory, so a directory indexed under two names holds
+    /// the hashes of the last one (issue #64). Absent in files written by
+    /// earlier versions (deserialized to `None` — absent-tolerant).
+    #[serde(default)]
+    pub repo_name: Option<String>,
 }
 
 impl Default for IndexState {
@@ -109,6 +115,7 @@ impl Default for IndexState {
             version: CURRENT_STATE_VERSION,
             file_hashes: HashMap::new(),
             embed_model: None,
+            repo_name: None,
         }
     }
 }
@@ -205,6 +212,7 @@ impl IndexState {
             version: CURRENT_STATE_VERSION,
             file_hashes: self.file_hashes.clone(),
             embed_model: self.embed_model.clone(),
+            repo_name: self.repo_name.clone(),
         };
 
         let content = serde_json::to_string_pretty(&to_persist)
@@ -220,6 +228,19 @@ impl IndexState {
         );
 
         Ok(())
+    }
+
+    /// Delete the state file, if any. A run that wipes the repository from
+    /// the databases calls it first: if the run fails after the wipe, the
+    /// next one finds no state and indexes every file (issue #59).
+    pub fn discard(repo_path: &str) -> Result<()> {
+        let state_path = Self::state_file_path(repo_path);
+        match fs::remove_file(&state_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e)
+                .with_context(|| format!("Failed to delete state file: {}", state_path.display())),
+        }
     }
 
     /// Compute the SHA-256 hash of a file.
@@ -478,8 +499,7 @@ mod tests {
 
         let mut state = IndexState {
             version: 0,
-            file_hashes: HashMap::new(),
-            embed_model: None,
+            ..Default::default()
         };
         state
             .file_hashes
@@ -568,6 +588,55 @@ mod tests {
             Some("BGEBaseENV15"),
             "save() must round-trip the active model"
         );
+    }
+
+    #[test]
+    fn test_save_round_trips_repo_name() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+
+        let state = IndexState {
+            repo_name: Some("repo-a".to_string()),
+            ..Default::default()
+        };
+        state.save(repo_path).unwrap();
+
+        let loaded = IndexState::load(repo_path).unwrap();
+        assert_eq!(loaded.repo_name.as_deref(), Some("repo-a"));
+    }
+
+    #[test]
+    fn test_load_state_without_repo_name_is_accepted() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        fs::create_dir_all(dir.path().join(STATE_DIR)).unwrap();
+        fs::write(
+            dir.path().join(STATE_DIR).join(STATE_FILE),
+            r#"{"version":7,"file_hashes":{"a.rs":"h"},"embed_model":"AllMiniLML6V2"}"#,
+        )
+        .unwrap();
+
+        let loaded = IndexState::load(repo_path).unwrap();
+        assert_eq!(loaded.repo_name, None);
+        assert_eq!(loaded.file_hashes.len(), 1);
+    }
+
+    #[test]
+    fn test_discard_deletes_the_state_file() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let mut state = IndexState::default();
+        state
+            .file_hashes
+            .insert("a.rs".to_string(), "h".to_string());
+        state.save(repo_path).unwrap();
+
+        IndexState::discard(repo_path).unwrap();
+
+        assert!(!IndexState::state_file_path(repo_path).exists());
+        assert!(IndexState::load(repo_path).unwrap().file_hashes.is_empty());
+        // Nothing left to delete is not an error.
+        IndexState::discard(repo_path).unwrap();
     }
 
     #[test]

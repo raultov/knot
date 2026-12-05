@@ -102,7 +102,11 @@ async fn run_pipeline_inner(
     index_state: &mut IndexState,
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
+    if forget_state_of_other_repo(index_state, &cfg.repo_name) {
+        log_state_of_other_repo(&cfg.repo_name);
+    }
     forget_state_if_repo_missing_from_graph(graph_db, cfg, index_state).await?;
+    index_state.repo_name = Some(cfg.repo_name.clone());
 
     let Some(PipelineInputs {
         modified_files,
@@ -125,6 +129,13 @@ async fn run_pipeline_inner(
     // `delete_by_repo` query. Without this, initial indexing on a populated
     // database would issue one DELETE per file in the repo.
     let is_full_index = index_state.file_hashes.is_empty();
+
+    // The wipe below empties the repository long before the new state is
+    // saved: with the old state still on disk, a run failing in between
+    // would leave the next one trusting it and indexing nothing (issue #59).
+    if cfg.clean || is_full_index {
+        IndexState::discard(&cfg.repo_path)?;
+    }
 
     // Clean stale data before re-indexing.
     progress.set_stage(IndexingStage::CleaningStaleData);
@@ -271,6 +282,30 @@ fn forget_state_unless_repo_in_graph(index_state: &mut IndexState, repo_in_graph
     }
     index_state.file_hashes.clear();
     true
+}
+
+/// Drops the tracked file hashes when they were indexed under another
+/// repository name: the state file is per directory, so a directory indexed
+/// under two names holds the hashes of the name that ran last (issue #64).
+/// A state written before the name was recorded is kept. Returns whether it
+/// dropped them.
+fn forget_state_of_other_repo(index_state: &mut IndexState, repo_name: &str) -> bool {
+    let other = index_state
+        .repo_name
+        .as_deref()
+        .is_some_and(|name| name != repo_name);
+    if !other || index_state.file_hashes.is_empty() {
+        return false;
+    }
+    index_state.file_hashes.clear();
+    true
+}
+
+fn log_state_of_other_repo(repo_name: &str) {
+    warn!(
+        "The index state of this directory was written for another repository name than \
+         '{repo_name}' — indexing every file"
+    );
 }
 
 fn log_state_without_repository(repo_name: &str, tracked: usize) {
@@ -789,6 +824,29 @@ mod tests {
     fn empty_state_has_nothing_to_forget() {
         let mut state = IndexState::default();
         assert!(!forget_state_unless_repo_in_graph(&mut state, false));
+    }
+
+    #[test]
+    fn forget_state_written_for_another_repo_name() {
+        let mut state = state_tracking(&["src/a.rs"]);
+        state.repo_name = Some("repo-b".to_string());
+        assert!(forget_state_of_other_repo(&mut state, "repo-a"));
+        assert!(state.file_hashes.is_empty());
+    }
+
+    #[test]
+    fn keep_state_written_for_the_same_repo_name() {
+        let mut state = state_tracking(&["src/a.rs"]);
+        state.repo_name = Some("repo-a".to_string());
+        assert!(!forget_state_of_other_repo(&mut state, "repo-a"));
+        assert_eq!(state.file_hashes.len(), 1);
+    }
+
+    #[test]
+    fn keep_state_written_before_the_name_was_recorded() {
+        let mut state = state_tracking(&["src/a.rs"]);
+        assert!(!forget_state_of_other_repo(&mut state, "repo-a"));
+        assert_eq!(state.file_hashes.len(), 1);
     }
 
     #[test]
