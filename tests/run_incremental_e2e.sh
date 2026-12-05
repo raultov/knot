@@ -15,6 +15,8 @@
 #    of each entity, and none of the removed ones
 # 5. Wipes the repository from both databases and re-indexes without --clean:
 #    the state file left on disk must not stop a full index (issue #57)
+# 6. Re-indexes a class alone: its OVERRIDES edge to the unchanged interface
+#    it implements must survive (issue #61)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -252,6 +254,27 @@ SEARCH_LINES=$(start_lines "$SEARCH" fqn "$LEDGER_FQN.post")
 echo -e "${GREEN}✓ Every file indexed again: explore and search return Ledger.post (line 8)${NC}"
 
 echo ""
+echo "Test 6: re-indexing only an implementing class keeps its OVERRIDES edge to the unchanged interface (#61)..."
+OVR_DIR="$WORK_DIR/overrides"
+OVR_REPO="incremental_overrides_e2e_repo"
+OVR_PKG="$OVR_DIR/src/com/qa/ovr"
+mkdir -p "$OVR_PKG"
+printf 'package com.qa.ovr;\npublic interface Shape {\n    double area();\n}\n' > "$OVR_PKG/Shape.java"
+printf 'package com.qa.ovr;\npublic class Square implements Shape {\n    @Override\n    public double area() { return 4.0; }\n}\n' > "$OVR_PKG/Square.java"
+printf 'package com.qa.ovr;\npublic class Report {\n    public double total(Shape s) { return s.area(); }\n}\n' > "$OVR_PKG/Report.java"
+overrides_count() {
+    neo4j_query_value "MATCH (m:Entity {repo_name: '$OVR_REPO', fqn: 'com.qa.ovr.Square.area'})-[r:OVERRIDES]->(:Entity {fqn: 'com.qa.ovr.Shape.area'}) RETURN count(r)"
+}
+KNOT_REPO_PATH="$OVR_DIR" KNOT_REPO_NAME="$OVR_REPO" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+[ "$(overrides_count)" = "1" ] || fail "full index: Square.area expected one OVERRIDES edge to Shape.area, got $(overrides_count)"
+printf '// edited\n' >> "$OVR_PKG/Square.java"
+KNOT_REPO_PATH="$OVR_DIR" KNOT_REPO_NAME="$OVR_REPO" "$KNOT_INDEXER_BIN" > /dev/null 2>&1
+[ "$(overrides_count)" = "1" ] || fail "incremental: Square.area expected one OVERRIDES edge to Shape.area, got $(overrides_count)"
+OVR_CALLERS=$("$KNOT_CLI_BIN" callers com.qa.ovr.Square.area -r "$OVR_REPO" -o markdown 2>/dev/null)
+echo "$OVR_CALLERS" | grep -q "Overrides" || fail "callers: Square.area lost its Overrides group" "$OVR_CALLERS"
+echo -e "${GREEN}✓ Square.area still overrides Shape.area after Square.java alone was re-indexed${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -260,6 +283,7 @@ echo "Validated incremental re-indexing:"
 echo "  ✓ Entities of a modified file are replaced, not duplicated (graph and vectors)"
 echo "  ✓ Entities removed from a modified file and deleted files disappear"
 echo "  ✓ A repository wiped from the databases is indexed in full despite its state file"
+echo "  ✓ A class re-indexed alone keeps its OVERRIDES edge to an unchanged interface"
 echo ""
 
 exit 0
