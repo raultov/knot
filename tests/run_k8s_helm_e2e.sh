@@ -15,6 +15,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/k8s_helm"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_k8s_helm_data"
@@ -111,24 +112,21 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 echo "Running indexer..."
 INDEXER_FLAGS=("--include-config-files")
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 echo -e "${GREEN}✓ K8s/Helm files indexed${NC}"
 
 echo -e "${YELLOW}[4/5] Validating via MCP and CLI...${NC}"
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Search for K8s Deployment
 echo ""
 echo "Test 1: Searching for K8s Deployment nginx..."
 MCP_REQ='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"nginx deployment","max_results":10,"repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- search "nginx deployment" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" search "nginx deployment" -r "$REPO_NAME" -m 10 2>/dev/null)
 if echo "$MCP_RESP" | grep -qE "nginx|deployment" && echo "$CLI_RESP" | grep -qE "nginx|deployment"; then
     echo -e "${GREEN}✓ Found K8s Deployment (MCP & CLI)${NC}"
 else
@@ -140,8 +138,8 @@ echo ""
 echo "Test 2: Exploring deployment.yaml..."
 DEP="$TEST_FILES_DIR/k8s/deployment.yaml"
 MCP_REQ='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"'"$DEP"'","repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- explore "$DEP" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" explore "$DEP" -r "$REPO_NAME" -o markdown 2>/dev/null)
 if echo "$MCP_RESP" | grep -qE "nginx|replicas" && echo "$CLI_RESP" | grep -qE "Kubernetes|nginx"; then
     echo -e "${GREEN}✓ deployment.yaml entities found (MCP & CLI)${NC}"
 else
@@ -152,8 +150,8 @@ fi
 echo ""
 echo "Test 3: Searching for K8s Service backend..."
 MCP_REQ='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"backend service","max_results":10,"repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- search "backend service" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" search "backend service" -r "$REPO_NAME" -m 10 2>/dev/null)
 if echo "$MCP_RESP" | grep -qi "service" && echo "$CLI_RESP" | grep -qi "service"; then
     echo -e "${GREEN}✓ Found K8s Service (MCP & CLI)${NC}"
 else
@@ -164,8 +162,8 @@ fi
 echo ""
 echo "Test 4: Searching for ConfigMap app-config..."
 MCP_REQ='{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"app-config","max_results":10,"repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- search "app-config" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" search "app-config" -r "$REPO_NAME" -m 10 2>/dev/null)
 if echo "$MCP_RESP" | grep -q "app-config" && echo "$CLI_RESP" | grep -q "app-config"; then
     echo -e "${GREEN}✓ Found ConfigMap app-config (MCP & CLI)${NC}"
 else
@@ -177,8 +175,8 @@ echo ""
 echo "Test 5: Exploring Chart.yaml..."
 CHART="$TEST_FILES_DIR/helm/charts/sample-app/Chart.yaml"
 MCP_REQ='{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"'"$CHART"'","repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- explore "$CHART" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" explore "$CHART" -r "$REPO_NAME" -o markdown 2>/dev/null)
 if echo "$MCP_RESP" | grep -q "sample-app" && echo "$CLI_RESP" | grep -q "sample-app"; then
     echo -e "${GREEN}✓ Chart.yaml entities found (MCP & CLI)${NC}"
 else
@@ -189,8 +187,8 @@ fi
 echo ""
 echo "Test 6: Searching for Helm value replicaCount..."
 MCP_REQ='{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"replicaCount","max_results":10,"repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- search "replicaCount" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" search "replicaCount" -r "$REPO_NAME" -m 10 2>/dev/null)
 if echo "$MCP_RESP" | grep -q "replicaCount" && echo "$CLI_RESP" | grep -q "replicaCount"; then
     echo -e "${GREEN}✓ Found Helm value replicaCount (MCP & CLI)${NC}"
 else
@@ -202,8 +200,8 @@ echo ""
 echo "Test 7: Exploring values.yaml..."
 VALS="$TEST_FILES_DIR/helm/charts/sample-app/values.yaml"
 MCP_REQ='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"'"$VALS"'","repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- explore "$VALS" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" explore "$VALS" -r "$REPO_NAME" -o markdown 2>/dev/null)
 if echo "$MCP_RESP" | grep -qE "replicaCount|helm_value" && echo "$CLI_RESP" | grep -qE "Helm Values|helm_value"; then
     echo -e "${GREEN}✓ values.yaml entities found (MCP & CLI)${NC}"
 else
@@ -214,8 +212,8 @@ fi
 echo ""
 echo "Test 8: Searching for Helm template variable image.repository..."
 MCP_REQ='{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"Values.image.repository","max_results":10,"repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- search "Values.image.repository" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" search "Values.image.repository" -r "$REPO_NAME" -m 10 2>/dev/null)
 if echo "$MCP_RESP" | grep -qi "repository" && echo "$CLI_RESP" | grep -qi "repository"; then
     echo -e "${GREEN}✓ Found Helm template variable (MCP & CLI)${NC}"
 else
@@ -227,8 +225,8 @@ echo ""
 echo "Test 9: Exploring Helm template deployment.yaml..."
 TMPL="$TEST_FILES_DIR/helm/charts/sample-app/templates/deployment.yaml"
 MCP_REQ='{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"'"$TMPL"'","repo_name":"'"$REPO_NAME"'"}}}'
-MCP_RESP=$(echo "$MCP_REQ" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESP=$(cargo run --release --bin knot -- explore "$TMPL" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESP=$(echo "$MCP_REQ" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESP=$("$KNOT_CLI_BIN" explore "$TMPL" -r "$REPO_NAME" -o markdown 2>/dev/null)
 if echo "$MCP_RESP" | grep -qi "template" && echo "$CLI_RESP" | grep -qE "Template Variables"; then
     echo -e "${GREEN}✓ Helm template variables found (MCP & CLI)${NC}"
 else

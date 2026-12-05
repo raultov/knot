@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_data"
@@ -146,13 +147,12 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for Rust files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-INDEXER_OUTPUT=$(cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}" 2>&1)
+INDEXER_OUTPUT=$("$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}" 2>&1)
 echo "$INDEXER_OUTPUT"
 
 # Verify [Progress] log lines are emitted when files are actually parsed
@@ -177,9 +177,6 @@ echo -e "${GREEN}✓ Rust file indexed${NC}"
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating Rust entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Rust struct extraction
 echo ""
@@ -187,8 +184,8 @@ echo "Test 1: Exploring sample.rs - Rust struct extraction..."
 RS_FILE="$TEST_FILES_DIR/sample.rs"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$RS_FILE\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Counter" && echo "$CLI_RESPONSE" | grep -q "Counter"; then
     echo -e "${GREEN}✓ Found Rust struct Counter (MCP & CLI)${NC}"
@@ -202,8 +199,8 @@ echo ""
 echo "Test 2: Searching for Rust trait Incrementable..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"Incrementable","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "Incrementable" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "Incrementable" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Incrementable" && echo "$CLI_RESPONSE" | grep -q "Incrementable"; then
     echo -e "${GREEN}✓ Found Rust trait Incrementable (MCP & CLI)${NC}"
@@ -217,8 +214,8 @@ echo ""
 echo "Test 3: Searching for Rust enum Color..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"enum Color\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "enum Color" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "enum Color" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Color" && echo "$CLI_RESPONSE" | grep -q "Color"; then
     echo -e "${GREEN}✓ Found Rust enum Color (MCP & CLI)${NC}"
@@ -233,8 +230,8 @@ echo "Test 4: Verifying Rust functions are indexed in sample.rs..."
 RS_FILE="$TEST_FILES_DIR/sample.rs"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$RS_FILE\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 # Check for Functions (Rust) header and specific function names
 if (echo "$MCP_RESPONSE" | grep -q "## Functions (Rust)" && echo "$MCP_RESPONSE" | grep -qE "add|longest|fetch_data") && (echo "$CLI_RESPONSE" | grep -q "## Functions (Rust)"); then
@@ -249,8 +246,8 @@ echo ""
 echo "Test 5: Searching for Rust function longest..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"longest\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "longest" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "longest" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "longest" && echo "$CLI_RESPONSE" | grep -q "longest"; then
     echo -e "${GREEN}✓ Found Rust function longest (MCP & CLI)${NC}"
@@ -265,8 +262,8 @@ echo "Test 6: Verifying Rust module inner in sample.rs..."
 RS_FILE="$TEST_FILES_DIR/sample.rs"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$RS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "inner" && echo "$CLI_RESPONSE" | grep -q "inner"; then
     echo -e "${GREEN}✓ Found Rust module inner (MCP & CLI)${NC}"
@@ -280,8 +277,8 @@ echo ""
 echo "Test 7: Searching for Rust impl blocks on Counter..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"Counter","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "Counter" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "Counter" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Counter" && echo "$CLI_RESPONSE" | grep -q "Counter"; then
     echo -e "${GREEN}✓ Found Rust struct Counter with impl blocks (MCP & CLI)${NC}"
@@ -295,8 +292,8 @@ echo ""
 echo "Test 8: Searching for Rust type alias Callback..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"Callback type alias\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "Callback" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "Callback" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Callback" && echo "$CLI_RESPONSE" | grep -q "Callback"; then
     echo -e "${GREEN}✓ Found Rust type alias Callback (MCP & CLI)${NC}"
@@ -310,8 +307,8 @@ echo ""
 echo "Test 9: Searching for Rust constant MAX_SIZE..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"MAX_SIZE constant\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "MAX_SIZE" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "MAX_SIZE" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "MAX_SIZE" && echo "$CLI_RESPONSE" | grep -q "MAX_SIZE"; then
     echo -e "${GREEN}✓ Found Rust constant MAX_SIZE (MCP & CLI)${NC}"
@@ -325,8 +322,8 @@ echo ""
 echo "Test 10: Searching for Rust static COUNTER..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"COUNTER static\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "COUNTER" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "COUNTER" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "COUNTER" && echo "$CLI_RESPONSE" | grep -q "COUNTER"; then
     echo -e "${GREEN}✓ Found Rust static COUNTER (MCP & CLI)${NC}"
@@ -342,8 +339,8 @@ echo ""
 echo "Test 12: Searching for Rust generic struct Container..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"generic struct Container\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "generic struct Container" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "generic struct Container" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Container" && echo "$CLI_RESPONSE" | grep -q "Container"; then
     echo -e "${GREEN}✓ Found Rust generic struct Container (MCP & CLI)${NC}"
@@ -357,8 +354,8 @@ echo ""
 echo "Test 13: Searching for Rust trait Repository with associated type..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"trait Repository associated type\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "trait Repository associated type" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "trait Repository associated type" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Repository" && echo "$CLI_RESPONSE" | grep -q "Repository"; then
     echo -e "${GREEN}✓ Found Rust trait Repository with associated type (MCP & CLI)${NC}"
@@ -372,8 +369,8 @@ echo ""
 echo "Test 14: Searching for Rust async function fetch_data..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"fetch_data\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "fetch_data" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "fetch_data" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "fetch_data" && echo "$CLI_RESPONSE" | grep -q "fetch_data"; then
     echo -e "${GREEN}✓ Found Rust async function fetch_data (MCP & CLI)${NC}"
@@ -387,8 +384,8 @@ echo ""
 echo "Test 15: Searching for Rust struct Config with derive..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"struct Config derive macros\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "struct Config derive macros" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "struct Config derive macros" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Config" && echo "$CLI_RESPONSE" | grep -q "Config"; then
     echo -e "${GREEN}✓ Found Rust struct Config with derive macros (MCP & CLI)${NC}"
@@ -402,8 +399,8 @@ echo ""
 echo "Test 16: Searching for Rust union MaybeFloat..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"MaybeFloat union\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "MaybeFloat" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "MaybeFloat" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "MaybeFloat" && echo "$CLI_RESPONSE" | grep -q "MaybeFloat"; then
     echo -e "${GREEN}✓ Found Rust union MaybeFloat (MCP & CLI)${NC}"
@@ -418,8 +415,8 @@ echo "Test 17: Verifying Rust methods are indexed in sample.rs..."
 RS_FILE="$TEST_FILES_DIR/sample.rs"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$RS_FILE\",\"repo_name\":\"rust_e2e_test_repo\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$RS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 # Check for Methods (Rust) header and specific method names like get_count, increment
 if (echo "$MCP_RESPONSE" | grep -q "## Methods (Rust)" && echo "$MCP_RESPONSE" | grep -qE "get_count|increment|with_label") && (echo "$CLI_RESPONSE" | grep -q "## Methods (Rust)"); then
@@ -434,8 +431,8 @@ echo ""
 echo "Test 18: Testing find_callers for Incrementable trait implementations..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"Incrementable","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "Incrementable" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "Incrementable" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Counter" || echo "$CLI_RESPONSE" | grep -q "Counter"; then
     echo -e "${GREEN}✓ Found callers of Incrementable trait (MCP & CLI)${NC}"
@@ -449,8 +446,8 @@ echo ""
 echo "Test 19: Searching for Rust function process_value..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"process_value","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "process_value" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "process_value" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "process_value" && echo "$CLI_RESPONSE" | grep -q "process_value"; then
     echo -e "${GREEN}✓ Found Rust function process_value (MCP & CLI)${NC}"
@@ -464,8 +461,8 @@ echo ""
 echo "Test 20: Searching for re-exported function inner_function..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"inner_function","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "inner_function" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "inner_function" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "inner_function" && echo "$CLI_RESPONSE" | grep -q "inner_function"; then
     echo -e "${GREEN}✓ Found re-exported function inner_function (MCP & CLI)${NC}"
@@ -479,7 +476,7 @@ echo ""
 echo "Test 21: Verify doc comments are indexed for inner module..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"inner module documentation","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "inner"; then
     echo -e "${GREEN}✓ Inner module documentation indexed (MCP)${NC}"
@@ -492,8 +489,8 @@ echo ""
 echo "Test 22: Searching for macro invocation println..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"println","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "println" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "println" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "println" && echo "$CLI_RESPONSE" | grep -q "println"; then
     echo -e "${GREEN}✓ Found macro invocation println (MCP & CLI)${NC}"
@@ -507,7 +504,7 @@ fi
 # those MACRO_CALLS edges existing in the graph.
 echo ""
 echo "Test 22b: find_callers lists init_vec macro call sites (MACRO_CALLS bucket)..."
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "init_vec" -r "$REPO_NAME" -o markdown 2>/dev/null)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "init_vec" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$CLI_RESPONSE" | grep -q "Macro calls" && echo "$CLI_RESPONSE" | grep -q "sample.rs"; then
     if echo "$CLI_RESPONSE" | grep -q "This entity may be unused"; then
@@ -526,8 +523,8 @@ echo ""
 echo "Test 23: Verifying Rust use statement capture — find_callers for BracedTrait..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"BracedTrait","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "BracedTrait" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "BracedTrait" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "user.rs" || echo "$CLI_RESPONSE" | grep -q "user.rs"; then
     echo -e "${GREEN}✓ Found user.rs as caller of BracedTrait via use statement (MCP or CLI)${NC}"
@@ -541,8 +538,8 @@ echo ""
 echo "Test 24: Verifying Rust use-as capture — find_callers for AliasedTrait (not Renamed)..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"AliasedTrait","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "AliasedTrait" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "AliasedTrait" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "user.rs" || echo "$CLI_RESPONSE" | grep -q "user.rs"; then
     echo -e "${GREEN}✓ Found user.rs as caller of AliasedTrait via use-as statement (MCP or CLI)${NC}"
@@ -556,7 +553,7 @@ echo ""
 echo "Test 24b: Verifying alias Renamed does NOT have callers..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"Renamed","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "user.rs"; then
     echo -e "${RED}✗ Alias Renamed should NOT have callers (alias should be resolved to AliasedTrait)${NC}"
@@ -571,8 +568,8 @@ echo "Test 25: Verifying explore_file on user.rs shows Imports / Referenced Type
 USER_RS="$TEST_FILES_DIR/rust_use_imports/user.rs"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$USER_RS\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$USER_RS" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$USER_RS" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "## Imports / Referenced Types" && echo "$CLI_RESPONSE" | grep -q "## Imports / Referenced Types"; then
     echo -e "${GREEN}✓ explore_file shows Imports / Referenced Types section (MCP & CLI)${NC}"
@@ -595,8 +592,8 @@ echo ""
 echo "Test 26: Testing find_callers for with_label resolves from main..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"with_label","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "with_label" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "with_label" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "main" || echo "$CLI_RESPONSE" | grep -q "main"; then
     echo -e "${GREEN}✓ Found main as caller of with_label (MCP or CLI)${NC}"
@@ -614,8 +611,8 @@ echo ""
 echo "Test 27: Verifying new disambiguation — WidgetA::new is targeted, not WidgetB::new..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"new","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "new" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "new" -r "$REPO_NAME" 2>/dev/null)
 
 # The caller exercise_qualified_calls must appear; WidgetA must appear in
 # the returned target/path. We accept either MCP or CLI succeeding.
@@ -636,7 +633,7 @@ fi
 # `search` command to confirm the entity exists with the qualified FQN.
 echo ""
 echo "Test 28: Verifying Logger::new has FQN Logger::new (impl Trait for Type)..."
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "Logger::new" -r "$REPO_NAME" -m 10 2>/dev/null)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "Logger::new" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$CLI_RESPONSE" | grep -q "Logger"; then
     echo -e "${GREEN}✓ Logger::new indexed with qualified FQN (CLI)${NC}"
@@ -651,8 +648,8 @@ echo ""
 echo "Test 29: Recall — paraphrase of a doc-less definition reaches the top slots..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"authenticate user with email and password\",\"max_results\":8,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "authenticate user with email and password" -r "$REPO_NAME" -m 8 -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "authenticate user with email and password" -r "$REPO_NAME" -m 8 -o markdown 2>/dev/null)
 
 # The `login` definition must appear within the leading result slots
 # (recall contract; near-verbatim name queries keep it at #1).
@@ -679,7 +676,7 @@ echo ""
 echo "Test 30: kinds=definition filter excludes markdown sections..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"authenticate user with email and password","max_results":8,"repo_name":"rust_e2e_test_repo","kinds":"definition"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "login" && ! echo "$MCP_RESPONSE" | grep -q "markdown_section"; then
     echo -e "${GREEN}✓ kinds=definition returns login and no markdown sections${NC}"
@@ -694,7 +691,7 @@ echo ""
 echo "Test 31: kinds=markdown_section filter returns prose only..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"authenticate user with email and password","max_results":8,"repo_name":"rust_e2e_test_repo","kinds":"markdown_section"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "markdown_section" && ! echo "$MCP_RESPONSE" | grep -q "rust_function"; then
     echo -e "${GREEN}✓ kinds=markdown_section returns prose only${NC}"
@@ -709,8 +706,8 @@ echo ""
 echo "Test 32: list_files — 'search_rank/src' prefix lists the fixture file..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"list_files","arguments":{"path":"search_rank/src","repo_name":"rust_e2e_test_repo"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- files --path "search_rank/src" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" files --path "search_rank/src" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 for RESPONSE in MCP CLI; do
     RESPONSE_VAL=$(eval "echo \"\$$RESPONSE"_"RESPONSE\"")
@@ -728,8 +725,8 @@ echo ""
 echo "Test 33: search path filter — scoped results stay inside the prefix..."
 MCP_REQUEST='{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"session token generation","max_results":5,"repo_name":"rust_e2e_test_repo","path":"search_rank/src"}}}'
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "session token generation" -r "$REPO_NAME" -m 5 -o markdown --path "search_rank/src" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "session token generation" -r "$REPO_NAME" -m 5 -o markdown --path "search_rank/src" 2>/dev/null)
 
 MCP_ITEMS=$(echo "$MCP_RESPONSE" | grep -o 'search_rank/src/[^`]*' | sort -u)
 if [ -n "$MCP_ITEMS" ]; then
@@ -751,8 +748,8 @@ echo ""
 echo "Test 15: Searching for doc-less function by outgoing call names in role sentence..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"exercise qualified calls\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "exercise qualified calls" -r "$REPO_NAME" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "exercise qualified calls" -r "$REPO_NAME" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "exercise_qualified_calls" && echo "$CLI_RESPONSE" | grep -q "exercise_qualified_calls"; then
     echo -e "${GREEN}✓ Found doc-less function exercise_qualified_calls via role sentence (MCP & CLI)${NC}"
@@ -775,7 +772,7 @@ assert_search_summary_matches_callers() {
     echo "Test $id: Search caller summary of $fqn matches find_callers ($expected_calls caller(s))..."
 
     local truth_calls
-    truth_calls=$(cargo run --release --bin knot -- callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
+    truth_calls=$("$KNOT_CLI_BIN" callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq '.calls | length')
     if [ "$truth_calls" != "$expected_calls" ]; then
         echo -e "${RED}✗ find_callers: expected $expected_calls caller(s) of $fqn, got $truth_calls${NC}"
@@ -783,7 +780,7 @@ assert_search_summary_matches_callers() {
     fi
 
     local row
-    row=$(cargo run --release --bin knot -- search "$query" -r "$REPO_NAME" -m 10 -o json 2>/dev/null \
+    row=$("$KNOT_CLI_BIN" search "$query" -r "$REPO_NAME" -m 10 -o json 2>/dev/null \
         | jq -c --arg fqn "$fqn" '[.[] | select(.fqn == $fqn)] | first // empty')
     if [ -z "$row" ]; then
         echo -e "${RED}✗ CLI: $fqn not found in search results for '$query'${NC}"
@@ -801,7 +798,7 @@ assert_search_summary_matches_callers() {
 
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"$query\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
     local section
-    section=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    section=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk -v fqn="**FQN:** \`$fqn\`" '
             /^## `/ { if (hit) printf "%s", buf; buf = ""; hit = 0 }
@@ -836,7 +833,7 @@ assert_exact_callers() {
     echo "Test $id: find_callers of $fqn is exactly [$expected]..."
 
     local cli_callers
-    cli_callers=$(cargo run --release --bin knot -- callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
+    cli_callers=$("$KNOT_CLI_BIN" callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '[.calls[].name] | sort | join(",")')
     if [ "$cli_callers" != "$expected" ]; then
         echo -e "${RED}✗ CLI: expected callers [$expected], got [$cli_callers]${NC}"
@@ -846,7 +843,7 @@ assert_exact_callers() {
 
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$fqn\",\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_callers
-    mcp_callers=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    mcp_callers=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk '/^## /{ in_calls = ($0 ~ /^## Calls/) } in_calls && /^- \*\*`/' \
         | sed -E 's/^- \*\*`([^`]*)`.*/\1/' | sort | paste -sd, -)

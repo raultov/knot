@@ -23,6 +23,7 @@ NC='\033[0m'
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/markdown"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_markdown_data"
@@ -39,7 +40,7 @@ REPO_NAME="markdown_e2e_test_repo"
 TIMEOUT_SECONDS=60
 HEALTH_CHECK_INTERVAL=2
 
-# Export common env for child cargo invocations
+# Export common env for the knot binaries
 export KNOT_NEO4J_URI="$NEO4J_URI"
 export KNOT_NEO4J_USER="$NEO4J_USER"
 export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
@@ -143,22 +144,18 @@ fi
 echo -e "${YELLOW}[3/5] Indexing Markdown fixture files...${NC}"
 cd "$PROJECT_ROOT"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for Markdown files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Markdown files indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating Markdown entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Helper: run a Cypher query against the E2E Neo4j and return the first
 # data row. Used for structural assertions that bypass MCP/search ranking.
@@ -173,7 +170,7 @@ echo ""
 echo "Test 1: Searching for a body-only phrase to prove section body is in embed_text..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"SPHINX_WIDGET_TOKEN_42\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # The token only appears in a code block inside the Setup section body.
 # If the search returns the Setup markdown_section, embed_text must contain
@@ -193,7 +190,7 @@ echo "Test 2: Same heading in two files — distinct entities, distinct bodies..
 
 # Search for the token unique to GUIDE.md's Setup section.
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"GIZMO_ARTIFACT_99\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # The token only appears in GUIDE.md's Setup body. The search should return
 # a Setup section whose FQN points to GUIDE.md, NOT README.md.
@@ -207,7 +204,7 @@ fi
 
 # Now verify the README.md token still resolves to README.md's Setup, not GUIDE's.
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"SPHINX_WIDGET_TOKEN_42\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "README.md" && echo "$MCP_RESPONSE" | grep -q "Setup"; then
     echo -e "${GREEN}✓ README.md Setup section still resolves correctly after adding GUIDE.md${NC}"
@@ -250,7 +247,7 @@ echo ""
 echo "Test 3: Heading with special characters (backticks, em-dash) parses correctly..."
 
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"reacting to real shell context\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # The phrase lives in a paragraph under the H3 heading
 # '### `next-cmd` — ghost completion'. If the search returns the
@@ -272,7 +269,7 @@ echo ""
 echo "Test 4: Natural-language query matches semantically correct section..."
 
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"how do I get started with this for the first time\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # A Setup section must surface, even though the query contains neither
 # "setup" nor any literal phrase from the section bodies.
@@ -315,7 +312,7 @@ fi
 # Verify H4 sections (the curl/Python sub-sections) exist with their
 # bodies indexed. Tokens are unique to each tree branch.
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"AUTH_TOKEN_FLOW_31\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "Authentication" && echo "$MCP_RESPONSE" | grep -q "Examples"; then
     echo -e "${GREEN}✓ Body content under deeply-nested H4 sections is searchable${NC}"
@@ -377,7 +374,7 @@ MCP_REQUEST='{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sea
 MCP_RESPONSE=$(echo "$MCP_REQUEST" \
     | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
       KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" \
-      cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+      "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 MCP_FIRST_NAME=$(echo "$MCP_RESPONSE" | grep -o '## `[^`]*`' | head -1)
 

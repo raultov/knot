@@ -33,6 +33,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_ROOT="$SCRIPT_DIR/testing_files/repo_scope"
 
@@ -175,11 +176,7 @@ fi
 echo -e "${YELLOW}[3/5] Building knot binaries...${NC}"
 cd "$PROJECT_ROOT"
 
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
-    cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-    cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
+knot_build_bins
 
 # ── Helpers (copied from run_groovy_e2e.sh L137-198) ─────────────────────────
 run_indexer() {
@@ -193,7 +190,7 @@ run_indexer() {
         KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
         KNOT_QDRANT_URL="$QDRANT_URL" \
         KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
-        ./target/release/knot-indexer $clean_flag 2>/dev/null
+        "$KNOT_INDEXER_BIN" $clean_flag 2>/dev/null
     echo -e "${GREEN}✓${NC}"
 }
 
@@ -205,7 +202,7 @@ call_mcp() {
         KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
         KNOT_QDRANT_URL="$QDRANT_URL" \
         KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
-        ./target/release/knot-mcp 2>/dev/null | tail -n 1
+        "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1
 }
 
 call_cli() {
@@ -217,7 +214,7 @@ call_cli() {
         KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
         KNOT_QDRANT_URL="$QDRANT_URL" \
         KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
-        "$PROJECT_ROOT/target/release/knot" "$@" ) 2>/dev/null
+        "$KNOT_CLI_BIN" "$@" ) 2>/dev/null
 }
 
 # Helper for eventually consistent searches (Qdrant)

@@ -23,6 +23,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/build_systems"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_build_systems_data"
@@ -145,30 +146,26 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for build system files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Build system files indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating build system entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Maven dependencies via search
 echo ""
 echo "Test 1: Searching for Maven dependency spring-core..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"spring-core\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "spring-core" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "spring-core" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "spring-core" && echo "$CLI_RESPONSE" | grep -q "spring-core"; then
     echo -e "${GREEN}✓ Found Maven dependency spring-core (MCP & CLI)${NC}"
@@ -183,8 +180,8 @@ echo "Test 2: Exploring pom.xml for dependency structure..."
 POM_FILE="$TEST_FILES_DIR/pom.xml"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$POM_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$POM_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$POM_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "spring-core|gson|log4j" && echo "$CLI_RESPONSE" | grep -qE "spring-core|gson|log4j"; then
     echo -e "${GREEN}✓ pom.xml dependencies found via explore (MCP & CLI)${NC}"
@@ -198,8 +195,8 @@ echo ""
 echo "Test 3: Searching for Gradle dependency spring-boot-starter-web..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"spring-boot-starter-web\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "spring-boot-starter-web" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "spring-boot-starter-web" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "spring-boot-starter-web" && echo "$CLI_RESPONSE" | grep -q "spring-boot-starter-web"; then
     echo -e "${GREEN}✓ Found Gradle dependency spring-boot-starter-web (MCP & CLI)${NC}"
@@ -213,8 +210,8 @@ echo ""
 echo "Test 4: Searching for Gradle task buildDocs..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"buildDocs Gradle task\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "buildDocs" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "buildDocs" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "buildDocs" && echo "$CLI_RESPONSE" | grep -q "buildDocs"; then
     echo -e "${GREEN}✓ Found Gradle task buildDocs (MCP & CLI)${NC}"
@@ -228,8 +225,8 @@ echo ""
 echo "Test 5: Searching for Jenkins pipeline stage Build..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"pipeline stage Build\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "pipeline stage Build" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "pipeline stage Build" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "stage: Build" && echo "$CLI_RESPONSE" | grep -q "stage: Build"; then
     echo -e "${GREEN}✓ Found Jenkins pipeline stage Build (MCP & CLI)${NC}"
@@ -242,8 +239,8 @@ echo ""
 echo "Test 6: Searching for Jenkins step sh: mvn compile..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"sh mvn compile Jenkins\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "sh: mvn" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "sh: mvn" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "sh:" && echo "$CLI_RESPONSE" | grep -q "sh:"; then
     echo -e "${GREEN}✓ Found Jenkins pipeline steps (MCP & CLI)${NC}"
@@ -257,8 +254,8 @@ echo "Test 7: Exploring build.gradle..."
 GRADLE_FILE="$TEST_FILES_DIR/build.gradle"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$GRADLE_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$GRADLE_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$GRADLE_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "spring-boot|gson|buildDocs" && echo "$CLI_RESPONSE" | grep -qE "spring-boot|gson|buildDocs"; then
     echo -e "${GREEN}✓ build.gradle entities found via explore (MCP & CLI)${NC}"
@@ -272,8 +269,8 @@ echo ""
 echo "Test 8: Searching for Maven plugin maven-compiler-plugin..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"maven-compiler-plugin\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "maven-compiler-plugin" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "maven-compiler-plugin" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "maven-compiler-plugin" && echo "$CLI_RESPONSE" | grep -q "maven-compiler-plugin"; then
     echo -e "${GREEN}✓ Found Maven plugin maven-compiler-plugin (MCP & CLI)${NC}"
@@ -287,8 +284,8 @@ echo ""
 echo "Test 9: Searching for Cargo dependency serde..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"serde\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "serde" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "serde" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "serde" && echo "$CLI_RESPONSE" | grep -q "serde"; then
     echo -e "${GREEN}✓ Found Cargo dependency serde (MCP & CLI)${NC}"
@@ -303,8 +300,8 @@ echo "Test 10: Exploring Cargo.toml for dependencies and features..."
 CARGO_FILE="$TEST_FILES_DIR/Cargo.toml"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$CARGO_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$CARGO_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$CARGO_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "serde|tokio" && echo "$CLI_RESPONSE" | grep -qE "serde|tokio"; then
     echo -e "${GREEN}✓ Cargo.toml dependencies found via explore (MCP & CLI)${NC}"
@@ -318,8 +315,8 @@ echo ""
 echo "Test 11: Searching for Cargo feature derive..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"derive feature\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "derive feature" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "derive feature" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qi "derive" && echo "$CLI_RESPONSE" | grep -qi "derive"; then
     echo -e "${GREEN}✓ Found Cargo feature derive (MCP & CLI)${NC}"
@@ -333,8 +330,8 @@ echo ""
 echo "Test 12: Searching for workspace member knot-core..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"knot-core\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "knot-core" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "knot-core" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "knot-core" && echo "$CLI_RESPONSE" | grep -q "knot-core"; then
     echo -e "${GREEN}✓ Found workspace member knot-core (MCP & CLI)${NC}"
@@ -348,8 +345,8 @@ echo ""
 echo "Test 13: Searching for Cargo package metadata..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"cargo package edition 2024\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "cargo package" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "cargo package" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "cargo_package" && echo "$CLI_RESPONSE" | grep -q "cargo_package"; then
     echo -e "${GREEN}✓ Found CargoPackage entity (MCP & CLI)${NC}"
@@ -363,8 +360,8 @@ echo ""
 echo "Test 14: Searching for dev-dependency criterion..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"criterion\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "criterion" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "criterion" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "criterion" && echo "$CLI_RESPONSE" | grep -q "criterion"; then
     echo -e "${GREEN}✓ Found dev-dependency criterion (MCP & CLI)${NC}"
@@ -380,8 +377,8 @@ echo ""
 echo "Test 15: Searching for NuGet attribute-form dependency Tomlyn..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"Tomlyn\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "Tomlyn" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "Tomlyn" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "Tomlyn" && echo "$CLI_RESPONSE" | grep -q "Tomlyn"; then
     echo -e "${GREEN}✓ Found NuGet attribute-form dependency Tomlyn (MCP & CLI)${NC}"
@@ -395,8 +392,8 @@ echo ""
 echo "Test 16: Searching for CPM-resolved dependency LibGit2Sharp..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"LibGit2Sharp\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "LibGit2Sharp" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "LibGit2Sharp" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "LibGit2Sharp" && echo "$CLI_RESPONSE" | grep -q "LibGit2Sharp"; then
     echo -e "${GREEN}✓ Found CPM-resolved dependency LibGit2Sharp (MCP & CLI)${NC}"
@@ -411,8 +408,8 @@ echo "Test 17: Exploring App.csproj for NuGet dependencies..."
 CSPROJ_FILE="$TEST_FILES_DIR/App.csproj"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$CSPROJ_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$CSPROJ_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$CSPROJ_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "Tomlyn|Newtonsoft" && echo "$CLI_RESPONSE" | grep -qE "Tomlyn|Newtonsoft"; then
     echo -e "${GREEN}✓ App.csproj dependencies found via explore (MCP & CLI)${NC}"
@@ -427,8 +424,8 @@ echo "Test 18: Exploring ClassLib.csproj (CPM-resolved version)..."
 CLASSLIB_FILE="$TEST_FILES_DIR/ClassLib.csproj"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$CLASSLIB_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$CLASSLIB_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$CLASSLIB_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 # CPM-resolved LibGit2Sharp@0.30.0 must appear.
 if echo "$MCP_RESPONSE" | grep -qE "0\.30\.0|nuget:LibGit2Sharp" && echo "$CLI_RESPONSE" | grep -qE "0\.30\.0|nuget:LibGit2Sharp"; then
@@ -468,7 +465,7 @@ echo ""
 echo "Test 19: find_callers log4j default scope hides build metadata (CLI)..."
 KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
 KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
-CLI_CALLERS=$(cargo run --release --bin knot -- callers "log4j" -r "$REPO_NAME" -o markdown 2>/dev/null)
+CLI_CALLERS=$("$KNOT_CLI_BIN" callers "log4j" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$CLI_CALLERS" | grep -q "(build_dependency)"; then
     echo -e "${RED}✗ find_callers still surfaces build_dependency by default${NC}"
@@ -484,7 +481,7 @@ fi
 # Test 20: kinds opt-in returns the hidden metadata (CLI)
 echo ""
 echo "Test 20: find_callers log4j --kinds all returns build dependencies (CLI)..."
-CLI_CALLERS=$(cargo run --release --bin knot -- callers "log4j" -r "$REPO_NAME" --kinds all -o markdown 2>/dev/null)
+CLI_CALLERS=$("$KNOT_CLI_BIN" callers "log4j" -r "$REPO_NAME" --kinds all -o markdown 2>/dev/null)
 
 if echo "$CLI_CALLERS" | grep -q "(build_dependency)"; then
     echo -e "${GREEN}✓ find_callers log4j --kinds all surfaces build dependencies (CLI)${NC}"
@@ -496,7 +493,7 @@ fi
 # Test 21: fuzzy matching is case-insensitive (CLI)
 echo ""
 echo "Test 21: find_callers LOG4J matches log4j like Hikari-style casing (CLI)..."
-CLI_CALLERS_UPPER=$(cargo run --release --bin knot -- callers "LOG4J" -r "$REPO_NAME" --kinds all -o markdown 2>/dev/null)
+CLI_CALLERS_UPPER=$("$KNOT_CLI_BIN" callers "LOG4J" -r "$REPO_NAME" --kinds all -o markdown 2>/dev/null)
 
 if echo "$CLI_CALLERS_UPPER" | grep -q "(build_dependency)"; then
     echo -e "${GREEN}✓ find_callers LOG4J matches lowercased log4j (case-insensitive fuzzy)${NC}"
@@ -509,7 +506,7 @@ fi
 echo ""
 echo "Test 22: find_callers log4j kind scope MCP parity..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"log4j\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # The Markdown disclosure bolds its headline (`**Non-code matches hidden** — N`);
 # strip the emphasis characters so the count parse is format-agnostic.
@@ -531,7 +528,7 @@ fi
 echo ""
 echo "Test 23: find_callers log4j kinds=all MCP parity..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"log4j\",\"repo_name\":\"$REPO_NAME\",\"kinds\":\"all\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "build_dependency"; then
     echo -e "${GREEN}✓ MCP find_callers kinds=all surfaces build dependencies${NC}"

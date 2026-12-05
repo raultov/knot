@@ -14,6 +14,7 @@ set -eu
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_cpp_repo"
 
@@ -308,8 +309,9 @@ if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
     export KNOT_CLEAN="true"
 fi
 
-echo -n "Indexing... "
 cd "$PROJECT_ROOT"
+knot_build_bins
+echo -n "Indexing... "
 IDX_OUT=$(env \
     KNOT_REPO_PATH="$TMP_REPO_DIR" \
     KNOT_REPO_NAME="$REPO_NAME" \
@@ -318,7 +320,7 @@ IDX_OUT=$(env \
     KNOT_NEO4J_URI="$NEO4J_URI" \
     KNOT_NEO4J_USER="$NEO4J_USER" \
     KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
-    cargo run --release --bin knot-indexer -- $CLEAN_FLAG 2>&1)
+    "$KNOT_INDEXER_BIN" $CLEAN_FLAG 2>&1)
 IDX_EXIT=$?
 if [ $IDX_EXIT -eq 0 ] && echo "$IDX_OUT" | grep -q "Incremental\|initial"; then
     echo -e "${GREEN}✓${NC}"
@@ -340,11 +342,11 @@ KNOT_ENV=(
 )
 
 run_knot() {
-    env "${KNOT_ENV[@]}" cargo run --release --bin knot -- "$@" 2>/dev/null
+    env "${KNOT_ENV[@]}" "$KNOT_CLI_BIN" "$@" 2>/dev/null
 }
 
 run_mcp() {
-    echo "$1" | env "${KNOT_ENV[@]}" cargo run --release --bin knot-mcp 2>/dev/null | tail -1
+    echo "$1" | env "${KNOT_ENV[@]}" "$KNOT_MCP_BIN" 2>/dev/null | tail -1
 }
 
 # Pick the right Neo4j container name for cypher-shell invocations

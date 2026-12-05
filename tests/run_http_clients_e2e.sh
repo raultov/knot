@@ -28,6 +28,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURES_DIR="$SCRIPT_DIR/testing_files/http_clients"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_http_clients_data"
@@ -136,17 +137,14 @@ else
 fi
 
 cd "$PROJECT_ROOT"
-echo "Building knot-indexer, knot and knot-mcp..."
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    cargo build --release --bin knot-indexer --bin knot --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
+knot_build_bins
 
 index_repo() {
     local repo=$1
     shift
     echo "Indexing $repo..."
     KNOT_REPO_PATH="$FIXTURES_DIR/$repo" KNOT_REPO_NAME="$repo" \
-        ./target/release/knot-indexer "$@" > /dev/null 2>&1
+        "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1
     echo -e "${GREEN}✓ $repo indexed${NC}"
 }
 
@@ -158,14 +156,14 @@ index_repo billing-server --clean
 
 # `<handler FQN>` → its HTTP callers, as `<client file>:<client call name>`.
 http_callers_cli() {
-    ./target/release/knot callers "$1" -r all -o json 2>/dev/null \
+    "$KNOT_CLI_BIN" callers "$1" -r all -o json 2>/dev/null \
         | jq -r '(.http_calls // [])[] | "\(.file_path | split("/") | last):\(.name)"' \
         | LC_ALL=C sort -u | paste -sd, -
 }
 
 http_callers_mcp() {
     local request="{\"jsonrpc\":\"2.0\",\"id\":$2,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$1\",\"repo_name\":\"all\"}}}"
-    echo "$request" | KNOT_REPO_PATH="$FIXTURES_DIR/shop-client" ./target/release/knot-mcp 2>/dev/null | tail -n 1 \
+    echo "$request" | KNOT_REPO_PATH="$FIXTURES_DIR/shop-client" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk '/^## /{ on = ($0 ~ /^## HTTP callers/) } on && /^- \*\*`/' \
         | sed -E 's/^- \*\*`([^`]*)`.* at `([^`:]*\/)?([^`/:]*):[0-9]+`.*/\3:\1/' \
@@ -184,7 +182,7 @@ assert_http_callers() {
     cli_actual=$(http_callers_cli "$fqn")
     if [ "$cli_actual" != "$expected" ]; then
         echo -e "${RED}✗ CLI: expected [$expected], got [$cli_actual]${NC}"
-        ./target/release/knot callers "$fqn" -r all -o markdown 2>/dev/null || true
+        "$KNOT_CLI_BIN" callers "$fqn" -r all -o markdown 2>/dev/null || true
         exit 1
     fi
     echo -e "${GREEN}✓ CLI: [$cli_actual]${NC}"
@@ -235,13 +233,13 @@ run_link_assertions 1
 
 echo ""
 echo "Test 401: the client method keeps its own callers; explore_file lists the client calls..."
-CHECKOUT=$(./target/release/knot callers "com.example.shop.ItemsClient.fetch" -r all -o json 2>/dev/null \
+CHECKOUT=$("$KNOT_CLI_BIN" callers "com.example.shop.ItemsClient.fetch" -r all -o json 2>/dev/null \
     | jq -r '[.calls[]?.name] | join(",")')
 if [ "$CHECKOUT" != "checkout" ]; then
     echo -e "${RED}✗ CLI: ItemsClient.fetch callers expected [checkout], got [$CHECKOUT]${NC}"
     exit 1
 fi
-EXPLORE=$(./target/release/knot explore "src/main/java/com/example/shop/ItemsClient.java" -r shop-client -o markdown 2>/dev/null)
+EXPLORE=$("$KNOT_CLI_BIN" explore "src/main/java/com/example/shop/ItemsClient.java" -r shop-client -o markdown 2>/dev/null)
 if ! echo "$EXPLORE" | grep -q "## HTTP Client Calls" || ! echo "$EXPLORE" | grep -qF 'GET /api/items/{id}'; then
     echo -e "${RED}✗ CLI: explore_file misses the HTTP Client Calls section:${NC}"
     echo "$EXPLORE"
@@ -251,11 +249,11 @@ echo -e "${GREEN}✓ CLI: checkout → ItemsClient.fetch; ItemsClient.java lists
 
 echo ""
 echo "Test 402: imperative calls are listed in their file; Map.put / Map.remove are not HTTP calls..."
-STOCK_CALLS=$(./target/release/knot explore "src/main/java/com/example/shop/StockGateway.java" -r shop-client -o json 2>/dev/null \
+STOCK_CALLS=$("$KNOT_CLI_BIN" explore "src/main/java/com/example/shop/StockGateway.java" -r shop-client -o json 2>/dev/null \
     | jq -r '[.. | objects | select(.kind? == "http_client_call") | .name] | sort | join(",")')
 if [ "$STOCK_CALLS" != "DELETE /api/items/{id},GET /api/items/{id}/stock" ]; then
     echo -e "${RED}✗ CLI: StockGateway.java client calls expected [DELETE /api/items/{id},GET /api/items/{id}/stock], got [$STOCK_CALLS]${NC}"
-    ./target/release/knot explore "src/main/java/com/example/shop/StockGateway.java" -r shop-client -o markdown 2>/dev/null || true
+    "$KNOT_CLI_BIN" explore "src/main/java/com/example/shop/StockGateway.java" -r shop-client -o markdown 2>/dev/null || true
     exit 1
 fi
 echo -e "${GREEN}✓ CLI: [$STOCK_CALLS]${NC}"

@@ -21,6 +21,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/config"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_config_data"
@@ -141,28 +142,24 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer WITHOUT --include-config-files (config files should be skipped)..."
 INDEXER_FLAGS=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Phase A indexing complete (config files skipped by default)${NC}"
 
 echo -e "${YELLOW}[3b/5] Validating skip-mode — config files NOT indexed, build-system files ARE...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test A1: Search for YAML config property — should NOT be found
 echo ""
 echo "Test A1: Searching for YAML property 'datasource url' (should NOT be found)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"datasource url\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "datasource url" -r "$REPO_NAME" -m 10 2>/dev/null || true)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "datasource url" -r "$REPO_NAME" -m 10 2>/dev/null || true)
 
 # YAML entities should NOT appear since --include-config-files was not passed
 if echo "$MCP_RESPONSE" | grep -qE "datasource|spring\.datasource" 2>/dev/null; then
@@ -181,7 +178,7 @@ echo ""
 echo "Test A2: Searching for properties 'app.name' (should NOT be found)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"app.name MyApplication\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -qi "MyApplication" 2>/dev/null; then
     echo -e "${RED}✗ UNEXPECTED: .properties config was indexed (should have been skipped)${NC}"
@@ -194,8 +191,8 @@ echo ""
 echo "Test A3: Searching for generic JSON 'compilerOptions' (should NOT be found)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"compilerOptions\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "compilerOptions" -r "$REPO_NAME" -m 10 2>/dev/null || true)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "compilerOptions" -r "$REPO_NAME" -m 10 2>/dev/null || true)
 
 if echo "$MCP_RESPONSE" | grep -qi "compilerOptions" 2>/dev/null; then
     echo -e "${RED}✗ UNEXPECTED: generic JSON config was indexed (should have been skipped)${NC}"
@@ -212,8 +209,8 @@ echo ""
 echo "Test A4: Searching for npm dependency 'express' (MUST be found — build-system)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"express dependency\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "express" -r "$REPO_NAME" -m 10 2>/dev/null || true)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "express" -r "$REPO_NAME" -m 10 2>/dev/null || true)
 
 if echo "$MCP_RESPONSE" | grep -qi "express" 2>/dev/null; then
     echo -e "${GREEN}✓ package.json dependency found (build-system files always indexed)${NC}"
@@ -228,8 +225,8 @@ echo "Test A5: Exploring package.json (should show entities)..."
 PKG_FILE="$TEST_FILES_DIR/package.json"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$PKG_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$PKG_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null || true)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$PKG_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null || true)
 
 if echo "$MCP_RESPONSE" | grep -qE "express|jest" 2>/dev/null && echo "$CLI_RESPONSE" | grep -qE "express|jest|configuration" 2>/dev/null; then
     echo -e "${GREEN}✓ package.json entities found via explore (build-system always indexed)${NC}"
@@ -244,7 +241,7 @@ echo "Test A6: Exploring application.yml (should NOT show config entities)..."
 YML_FILE="$TEST_FILES_DIR/application.yml"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$YML_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -qE "port|datasource|config_property" 2>/dev/null; then
     echo -e "${RED}✗ UNEXPECTED: YAML config entities found (should have been skipped)${NC}"
@@ -269,23 +266,20 @@ export KNOT_REPO_NAME="$REPO_NAME"
 
 echo "Running indexer WITH --include-config-files..."
 INDEXER_FLAGS=("--include-config-files" "--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Config files indexed${NC}"
 
 echo -e "${YELLOW}[4/5] Validating config entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Search for YAML property
 echo ""
 echo "Test 1: Searching for YAML property datasource url..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"datasource url\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "datasource url" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "datasource url" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "datasource|url" && echo "$CLI_RESPONSE" | grep -qE "datasource|url"; then
     echo -e "${GREEN}✓ Found YAML config property (MCP & CLI)${NC}"
@@ -300,8 +294,8 @@ echo "Test 2: Exploring application.yml..."
 YML_FILE="$TEST_FILES_DIR/application.yml"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$YML_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$YML_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$YML_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "port|datasource|config_property" && echo "$CLI_RESPONSE" | grep -qE "Configuration Properties|config_property"; then
     echo -e "${GREEN}✓ application.yml config properties found via explore (MCP & CLI)${NC}"
@@ -315,8 +309,8 @@ echo ""
 echo "Test 3: Searching for JSON config compilerOptions..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"compilerOptions target\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "compilerOptions" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "compilerOptions" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qi "compilerOptions" && echo "$CLI_RESPONSE" | grep -qi "target"; then
     echo -e "${GREEN}✓ Found JSON config property compilerOptions (MCP & CLI)${NC}"
@@ -330,8 +324,8 @@ echo ""
 echo "Test 4: Searching for npm dependency express..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"express dependency\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "express" -r "$REPO_NAME" -m 10 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "express" -r "$REPO_NAME" -m 10 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qi "express" && echo "$CLI_RESPONSE" | grep -qi "express"; then
     echo -e "${GREEN}✓ Found npm dependency express (MCP & CLI)${NC}"
@@ -346,8 +340,8 @@ echo "Test 5: Exploring app.properties..."
 PROPS_FILE="$TEST_FILES_DIR/app.properties"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$PROPS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$PROPS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$PROPS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "datasource|config_property" && echo "$CLI_RESPONSE" | grep -qE "Configuration Properties|config_property"; then
     echo -e "${GREEN}✓ app.properties config properties found via explore (MCP & CLI)${NC}"
@@ -362,8 +356,8 @@ echo "Test 6: Exploring package.json for dependencies and scripts..."
 PKG_FILE="$TEST_FILES_DIR/package.json"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$PKG_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$PKG_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$PKG_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qE "express|jest" && echo "$CLI_RESPONSE" | grep -qE "express|jest|configuration"; then
     echo -e "${GREEN}✓ package.json dependencies and scripts found via explore (MCP & CLI)${NC}"

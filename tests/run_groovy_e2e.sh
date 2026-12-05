@@ -34,6 +34,7 @@ export KNOT_FASTEMBED_CACHE_DIR="${KNOT_FASTEMBED_CACHE_DIR:-$HOME/.cache/knot/f
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_data"
@@ -137,9 +138,7 @@ fi
 # ── Build binaries once ─────────────────────────────────
 echo -e "\n${YELLOW}[1/4] Building knot binaries...${NC}"
 cd "$PROJECT_ROOT"
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 run_indexer() {
     local repo="$1"
@@ -154,7 +153,7 @@ run_indexer() {
         KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
         KNOT_QDRANT_URL="$QDRANT_URL" \
         KNOT_QDRANT_COLLECTION="$collection" \
-        cargo run --release --bin knot-indexer -- $clean_flag 2>/dev/null
+        "$KNOT_INDEXER_BIN" $clean_flag 2>/dev/null
     echo -e "${GREEN}✓${NC}"
 }
 
@@ -170,7 +169,7 @@ call_mcp() {
         KNOT_QDRANT_COLLECTION="$collection" \
         KNOT_REPO_PATH="$TMP_REPO_DIR" \
         KNOT_REPO_NAME="$repo" \
-        cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1
+        "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1
 }
 
 call_cli() {
@@ -185,7 +184,7 @@ call_cli() {
         KNOT_QDRANT_COLLECTION="$collection" \
         KNOT_REPO_PATH="$TMP_REPO_DIR" \
         KNOT_REPO_NAME="$repo" \
-        cargo run --release --bin knot -- "$@" 2>/dev/null
+        "$KNOT_CLI_BIN" "$@" 2>/dev/null
 }
 
 # Helper for eventually consistent searches (Qdrant)
@@ -793,7 +792,6 @@ run_neo4j_cypher() {
         --format plain 2>/dev/null \
         | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/ { print; exit }'
 }
-
 # Test E1: Neo4j — the abstract `init` node carries its GroovyDoc.
 # Note: cypher-shell --format plain renders booleans as TRUE/FALSE (uppercase).
 echo ""

@@ -11,6 +11,7 @@ set -eu
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_crosslang_repo"
 
 # Shared DB coordinates (used when KNOT_E2E_EXTERNAL_DB is set)
@@ -249,6 +250,7 @@ GROOVY
 # 3. Index
 echo -e "\n${YELLOW}[3/4] Indexing test repo...${NC}"
 cd "$PROJECT_ROOT"
+knot_build_bins
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
 env \
@@ -259,7 +261,7 @@ env \
     KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
     KNOT_REPO_PATH="$TMP_REPO_DIR" \
     KNOT_REPO_NAME="$REPO_NAME" \
-    cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}" 2>&1
+    "$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}" 2>&1
 
 IDX_EXIT=$?
 if [ $IDX_EXIT -ne 0 ]; then
@@ -282,7 +284,7 @@ call_mcp() {
         KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
         KNOT_REPO_PATH="$TMP_REPO_DIR" \
         KNOT_REPO_NAME="$REPO_NAME" \
-        cargo run --release --bin knot-mcp 2>/dev/null | tail -1
+        "$KNOT_MCP_BIN" 2>/dev/null | tail -1
 }
 
 # 4a: Should find callers of greet() from Main.java

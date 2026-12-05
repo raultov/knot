@@ -27,6 +27,7 @@ NC='\033[0m'
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_cross_repo_data"
@@ -195,8 +196,7 @@ public class AuditLog {
 }
 JAVAEOF
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Indexing library repo..."
 export KNOT_REPO_PATH="$TMP_LIB_DIR"
@@ -209,7 +209,7 @@ export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Library repo indexed${NC}"
 
@@ -281,16 +281,13 @@ export KNOT_REPO_NAME="$CLIENT_REPO_NAME"
 
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Client repo indexed${NC}"
 
 # Step 5: Validate results
 echo -e "${YELLOW}[5/6] Validating cross-repo dependency results...${NC}"
 
-echo "Building knot and knot-mcp..."
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Number of CALLS edges from `<caller_repo>` entity `<caller_name>` to the
 # `<target_repo>` entity whose FQN is `<target_fqn>`.
@@ -317,7 +314,7 @@ assert_cross_repo_calls() {
 # Test 1: knot deps shows client depends on auth-lib
 echo ""
 echo "Test 1: Forward dependency lookup 'knot deps client-app'..."
-DEPS_OUTPUT=$(cargo run --release --bin knot -- deps "$CLIENT_REPO_NAME" --depth 1 2>/dev/null)
+DEPS_OUTPUT=$("$KNOT_CLI_BIN" deps "$CLIENT_REPO_NAME" --depth 1 2>/dev/null)
 if echo "$DEPS_OUTPUT" | grep -q "auth-lib"; then
     echo -e "${GREEN}✓ Forward lookup: client-app depends on auth-lib${NC}"
 else
@@ -329,7 +326,7 @@ fi
 # Test 2: knot deps --reverse shows auth-lib dependents
 echo ""
 echo "Test 2: Reverse dependency lookup 'knot deps --reverse auth-lib'..."
-REV_OUTPUT=$(cargo run --release --bin knot -- deps "$LIB_REPO_NAME" --reverse 2>/dev/null)
+REV_OUTPUT=$("$KNOT_CLI_BIN" deps "$LIB_REPO_NAME" --reverse 2>/dev/null)
 if echo "$REV_OUTPUT" | grep -q "client-app"; then
     echo -e "${GREEN}✓ Reverse lookup: auth-lib is depended on by client-app${NC}"
 else
@@ -342,7 +339,7 @@ fi
 echo ""
 echo "Test 3: list_repo_dependencies MCP tool..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_repo_dependencies\",\"arguments\":{\"repo_name\":\"$CLIENT_REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "auth-lib"; then
     echo -e "${GREEN}✓ MCP list_repo_dependencies returns auth-lib as dependency${NC}"
@@ -355,7 +352,7 @@ fi
 # Test 4: Cross-repo find_callers for AuthService.login
 echo ""
 echo "Test 4: Cross-repo find_callers for AuthService.login..."
-CALLERS_OUTPUT=$(cargo run --release --bin knot -- callers "AuthService.login" 2>/dev/null)
+CALLERS_OUTPUT=$("$KNOT_CLI_BIN" callers "AuthService.login" 2>/dev/null)
 if echo "$CALLERS_OUTPUT" | grep -q "UserController"; then
     echo -e "${GREEN}✓ find_callers found UserController from client-app calling AuthService.login${NC}"
 else
@@ -375,7 +372,7 @@ assert_cross_repo_calls "Test 4a: Local AuditLog shadows the library's homonym" 
 # Test 5: Knot deps JSON output
 echo ""
 echo "Test 5: knot deps JSON output..."
-JSON_OUTPUT=$(cargo run --release --bin knot -- deps "$CLIENT_REPO_NAME" --depth 1 --output json 2>/dev/null)
+JSON_OUTPUT=$("$KNOT_CLI_BIN" deps "$CLIENT_REPO_NAME" --depth 1 --output json 2>/dev/null)
 if echo "$JSON_OUTPUT" | grep -q "auth-lib"; then
     echo -e "${GREEN}✓ JSON output contains auth-lib${NC}"
 else
@@ -386,7 +383,7 @@ fi
 # Test 6: No deps for library that has no dependencies
 echo ""
 echo "Test 6: Empty deps for library repo..."
-LIB_DEPS=$(cargo run --release --bin knot -- deps "$LIB_REPO_NAME" --depth 1 2>/dev/null)
+LIB_DEPS=$("$KNOT_CLI_BIN" deps "$LIB_REPO_NAME" --depth 1 2>/dev/null)
 # auth-lib depends on gson (we excluded -- it's not indexed as a repo, so no DEPENDS_ON edge)
 # Actually, gson won't match any repo since it's not indexed. So dependencies should be empty.
 echo -e "${GREEN}✓ Library dependency lookup completed${NC}"
@@ -400,7 +397,7 @@ echo -e "${BLUE}========================================${NC}"
 # Test 6a: knot repos lists all indexed repositories
 echo ""
 echo "Test 6a: knot repos lists all indexed repositories..."
-REPOS_OUTPUT=$(cargo run --release --bin knot -- repos 2>/dev/null)
+REPOS_OUTPUT=$("$KNOT_CLI_BIN" repos 2>/dev/null)
 if echo "$REPOS_OUTPUT" | grep -q "$LIB_REPO_NAME" && echo "$REPOS_OUTPUT" | grep -q "$CLIENT_REPO_NAME"; then
     echo -e "${GREEN}✓ knot repos lists both ${LIB_REPO_NAME} and ${CLIENT_REPO_NAME}${NC}"
 else
@@ -412,7 +409,7 @@ fi
 # Test 6b: knot repos --filter matches case-insensitively
 echo ""
 echo "Test 6b: knot repos --filter AUTH (case-insensitive)..."
-FILTER_OUTPUT=$(cargo run --release --bin knot -- repos --filter AUTH 2>/dev/null)
+FILTER_OUTPUT=$("$KNOT_CLI_BIN" repos --filter AUTH 2>/dev/null)
 if echo "$FILTER_OUTPUT" | grep -q "$LIB_REPO_NAME"; then
     echo -e "${GREEN}✓ --filter AUTH matched ${LIB_REPO_NAME} (case-insensitive)${NC}"
 else
@@ -430,7 +427,7 @@ fi
 # Test 6c: knot repos --filter with no matches
 echo ""
 echo "Test 6c: knot repos --filter nonexistent..."
-NO_MATCH_OUTPUT=$(cargo run --release --bin knot -- repos --filter nonexistent 2>/dev/null)
+NO_MATCH_OUTPUT=$("$KNOT_CLI_BIN" repos --filter nonexistent 2>/dev/null)
 if echo "$NO_MATCH_OUTPUT" | grep -q "No repositories found"; then
     echo -e "${GREEN}✓ --filter nonexistent returns 'No repositories found'${NC}"
 else
@@ -443,7 +440,7 @@ fi
 echo ""
 echo "Test 6d: MCP list_repositories (no filter)..."
 MCP_LIST_REQUEST='{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_repositories","arguments":{}}}'
-MCP_LIST_RESPONSE=$(echo "$MCP_LIST_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_LIST_RESPONSE=$(echo "$MCP_LIST_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$MCP_LIST_RESPONSE" | grep -q "$LIB_REPO_NAME" && echo "$MCP_LIST_RESPONSE" | grep -q "$CLIENT_REPO_NAME"; then
     echo -e "${GREEN}✓ MCP list_repositories returns both repositories${NC}"
 else
@@ -456,7 +453,7 @@ fi
 echo ""
 echo "Test 6e: MCP list_repositories with filter=client..."
 MCP_FILTER_REQUEST='{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"list_repositories","arguments":{"filter":"client"}}}'
-MCP_FILTER_RESPONSE=$(echo "$MCP_FILTER_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_FILTER_RESPONSE=$(echo "$MCP_FILTER_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CLIENT_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$MCP_FILTER_RESPONSE" | grep -q "$CLIENT_REPO_NAME"; then
     echo -e "${GREEN}✓ MCP list_repositories filter=client matched ${CLIENT_REPO_NAME}${NC}"
 else
@@ -577,7 +574,7 @@ export KNOT_REPO_PATH="$TMP_CARGO_LIB_DIR"
 export KNOT_REPO_NAME="$CARGO_LIB_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Cargo library indexed${NC}"
 
@@ -587,18 +584,15 @@ export KNOT_REPO_PATH="$TMP_CARGO_BIN_DIR"
 export KNOT_REPO_NAME="$CARGO_BIN_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Cargo binary indexed${NC}"
 
-echo "Building knot and knot-mcp..."
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 7a: knot deps forward shows rust-bin-b depends on rust-lib-a
 echo ""
 echo "Test 7a: Forward dependency lookup 'knot deps rust-bin-b'..."
-CARGO_DEPS_OUTPUT=$(cargo run --release --bin knot -- deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null)
+CARGO_DEPS_OUTPUT=$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null)
 if echo "$CARGO_DEPS_OUTPUT" | grep -q "rust-lib-a"; then
     echo -e "${GREEN}✓ Forward lookup: rust-bin-b depends on rust-lib-a${NC}"
 else
@@ -610,7 +604,7 @@ fi
 # Test 7b: knot deps --reverse shows rust-lib-a dependents
 echo ""
 echo "Test 7b: Reverse dependency lookup 'knot deps --reverse rust-lib-a'..."
-CARGO_REV_OUTPUT=$(cargo run --release --bin knot -- deps "$CARGO_LIB_NAME" --reverse 2>/dev/null)
+CARGO_REV_OUTPUT=$("$KNOT_CLI_BIN" deps "$CARGO_LIB_NAME" --reverse 2>/dev/null)
 if echo "$CARGO_REV_OUTPUT" | grep -q "rust-bin-b"; then
     echo -e "${GREEN}✓ Reverse lookup: rust-lib-a is depended on by rust-bin-b${NC}"
 else
@@ -623,7 +617,7 @@ fi
 echo ""
 echo "Test 7c: MCP list_repo_dependencies for Cargo..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_repo_dependencies\",\"arguments\":{\"repo_name\":\"$CARGO_BIN_NAME\"}}}"
-MCP_CARGO_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CARGO_BIN_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_CARGO_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_CARGO_BIN_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_CARGO_RESPONSE" | grep -q "rust-lib-a"; then
     echo -e "${GREEN}✓ MCP list_repo_dependencies returns rust-lib-a as Cargo dependency${NC}"
@@ -636,7 +630,7 @@ fi
 # Test 7d: Knot deps JSON output for Cargo
 echo ""
 echo "Test 7d: knot deps JSON output for Cargo..."
-CARGO_JSON_OUTPUT=$(cargo run --release --bin knot -- deps "$CARGO_BIN_NAME" --depth 1 --output json 2>/dev/null)
+CARGO_JSON_OUTPUT=$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 1 --output json 2>/dev/null)
 if echo "$CARGO_JSON_OUTPUT" | grep -q "rust-lib-a"; then
     echo -e "${GREEN}✓ JSON output contains rust-lib-a${NC}"
 else
@@ -660,8 +654,8 @@ echo ""
 echo "Test 7e: Stale-graph diagnostics (resolves, but no DEPENDS_ON edge)..."
 docker exec knot_neo4j_e2e cypher-shell -u neo4j -p "$NEO4J_PASSWORD" \
     "MATCH (:Repository {name: '$CARGO_BIN_NAME'})-[d:DEPENDS_ON]->(:Repository {name: '$CARGO_LIB_NAME'}) DELETE d" \
-    >/dev/null 2>&1
-CARGO_STALE_OUTPUT=$(cargo run --release --bin knot -- deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null)
+    >/dev/null
+CARGO_STALE_OUTPUT=$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null)
 if echo "$CARGO_STALE_OUTPUT" | grep -q "none of them resolves"; then
     echo -e "${RED}✗ Stale edge falsely reported as 'none of them resolves'. Output:${NC}"
     echo "$CARGO_STALE_OUTPUT"
@@ -682,7 +676,7 @@ fi
 # on X: none of them resolves back'.
 echo ""
 echo "Test 7f: Stale-graph reverse diagnostics..."
-CARGO_STALE_REV=$(cargo run --release --bin knot -- deps "$CARGO_LIB_NAME" --reverse --depth 1 2>/dev/null)
+CARGO_STALE_REV=$("$KNOT_CLI_BIN" deps "$CARGO_LIB_NAME" --reverse --depth 1 2>/dev/null)
 if echo "$CARGO_STALE_REV" | grep -q "none of them resolves back"; then
     echo -e "${RED}✗ Reverse stale edge falsely reported as 'none of them resolves back'. Output:${NC}"
     echo "$CARGO_STALE_REV"
@@ -701,7 +695,7 @@ fi
 # (linking is idempotent).
 export KNOT_REPO_PATH="$TMP_CARGO_BIN_DIR"
 export KNOT_REPO_NAME="$CARGO_BIN_NAME"
-cargo run --release --bin knot-indexer >/dev/null 2>&1
+"$KNOT_INDEXER_BIN" >/dev/null 2>&1
 
 # Test 7g: transitive reverse traversal — --depth applies to --reverse too.
 # Chain: rust-chain-base <- rust-lib-a <- rust-bin-b (indexed in that order).
@@ -741,15 +735,15 @@ export KNOT_REPO_PATH="$TMP_CARGO_CHAIN_DIR"
 export KNOT_REPO_NAME="$CARGO_CHAIN_BASE_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}" >/dev/null 2>&1
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}" >/dev/null 2>&1
 
 echo "Re-indexing '${CARGO_LIB_NAME}' (now depends on ${CARGO_CHAIN_BASE_NAME})..."
 export KNOT_REPO_PATH="$TMP_CARGO_LIB_DIR"
 export KNOT_REPO_NAME="$CARGO_LIB_NAME"
-cargo run --release --bin knot-indexer >/dev/null 2>&1
+"$KNOT_INDEXER_BIN" >/dev/null 2>&1
 
 # Forward transitive: depth 3 from the binary must reach the chain base.
-CARGO_FWD_DEPTH3=$(cargo run --release --bin knot -- deps "$CARGO_BIN_NAME" --depth 3 2>/dev/null)
+CARGO_FWD_DEPTH3=$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 3 2>/dev/null)
 if echo "$CARGO_FWD_DEPTH3" | grep -q "$CARGO_CHAIN_BASE_NAME"; then
     echo -e "${GREEN}✓ Forward depth 3 reaches ${CARGO_CHAIN_BASE_NAME}${NC}"
 else
@@ -759,7 +753,7 @@ else
 fi
 
 # Reverse transitive: depth 2 from the chain base must reach the binary.
-CARGO_REV_DEPTH2=$(cargo run --release --bin knot -- deps "$CARGO_CHAIN_BASE_NAME" --reverse --depth 2 2>/dev/null)
+CARGO_REV_DEPTH2=$("$KNOT_CLI_BIN" deps "$CARGO_CHAIN_BASE_NAME" --reverse --depth 2 2>/dev/null)
 if echo "$CARGO_REV_DEPTH2" | grep -q "$CARGO_BIN_NAME"; then
     echo -e "${GREEN}✓ Reverse depth 2 reaches ${CARGO_BIN_NAME}${NC}"
 else
@@ -769,7 +763,7 @@ else
 fi
 
 # Reverse depth 1 must NOT reach the binary (only rust-lib-a is direct).
-CARGO_REV_DEPTH1=$(cargo run --release --bin knot -- deps "$CARGO_CHAIN_BASE_NAME" --reverse --depth 1 2>/dev/null)
+CARGO_REV_DEPTH1=$("$KNOT_CLI_BIN" deps "$CARGO_CHAIN_BASE_NAME" --reverse --depth 1 2>/dev/null)
 if echo "$CARGO_REV_DEPTH1" | grep -q "$CARGO_BIN_NAME"; then
     echo -e "${RED}✗ Reverse depth 1 leaked a transitive dependent (${CARGO_BIN_NAME}). Output:${NC}"
     echo "$CARGO_REV_DEPTH1"
@@ -858,7 +852,7 @@ export KNOT_REPO_PATH="$TMP_PROJ_LIB_DIR"
 export KNOT_REPO_NAME="$PROJ_LIB_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Library indexed${NC}"
 
@@ -868,7 +862,7 @@ export KNOT_REPO_PATH="$TMP_PROJ_BIN_DIR"
 export KNOT_REPO_NAME="$PROJ_BIN_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Binary indexed${NC}"
 
@@ -991,7 +985,7 @@ export KNOT_REPO_PATH="$TMP_NUGET_LIB_DIR"
 export KNOT_REPO_NAME="$NUGET_LIB_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ NuGet library indexed${NC}"
 
@@ -1001,7 +995,7 @@ export KNOT_REPO_PATH="$TMP_NUGET_CLIENT_DIR"
 export KNOT_REPO_NAME="$NUGET_CLIENT_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ NuGet client indexed${NC}"
 
@@ -1022,7 +1016,7 @@ fi
 # Test 9b: knot deps forward lookup
 echo ""
 echo "Test 9b: 'knot deps ${NUGET_CLIENT_NAME}' reports the lib..."
-NUGET_DEPS_OUTPUT=$(cargo run --release --bin knot -- deps "$NUGET_CLIENT_NAME" --depth 1 2>/dev/null)
+NUGET_DEPS_OUTPUT=$("$KNOT_CLI_BIN" deps "$NUGET_CLIENT_NAME" --depth 1 2>/dev/null)
 if echo "$NUGET_DEPS_OUTPUT" | grep -q "$NUGET_LIB_NAME"; then
     echo -e "${GREEN}✓ Forward lookup: ${NUGET_CLIENT_NAME} depends on ${NUGET_LIB_NAME}${NC}"
 else
@@ -1034,7 +1028,7 @@ fi
 # Test 9c: knot deps --reverse
 echo ""
 echo "Test 9c: 'knot deps --reverse ${NUGET_LIB_NAME}' reports the client..."
-NUGET_REV_OUTPUT=$(cargo run --release --bin knot -- deps "$NUGET_LIB_NAME" --reverse 2>/dev/null)
+NUGET_REV_OUTPUT=$("$KNOT_CLI_BIN" deps "$NUGET_LIB_NAME" --reverse 2>/dev/null)
 if echo "$NUGET_REV_OUTPUT" | grep -q "$NUGET_CLIENT_NAME"; then
     echo -e "${GREEN}✓ Reverse lookup: ${NUGET_LIB_NAME} has dependent ${NUGET_CLIENT_NAME}${NC}"
 else
@@ -1047,7 +1041,7 @@ fi
 echo ""
 echo "Test 9d: MCP list_repo_dependencies for NuGet..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"list_repo_dependencies\",\"arguments\":{\"repo_name\":\"$NUGET_CLIENT_NAME\"}}}"
-MCP_NUGET_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_NUGET_CLIENT_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_NUGET_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_NUGET_CLIENT_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_NUGET_RESPONSE" | grep -q "$NUGET_LIB_NAME"; then
     echo -e "${GREEN}✓ MCP list_repo_dependencies returns ${NUGET_LIB_NAME} as NuGet dependency${NC}"
@@ -1185,7 +1179,7 @@ export KNOT_REPO_PATH="$TMP_NPM_LIB_DIR"
 export KNOT_REPO_NAME="$NPM_LIB_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 NPM_LIB_IDENTITY=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
     "MATCH (r:Repository {name: '${NPM_LIB_NAME}'}) RETURN r.build_system AS bs, r.group_id AS gid, r.artifact_id AS aid" \
@@ -1206,9 +1200,9 @@ export KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR"
 export KNOT_REPO_NAME="$NPM_CLIENT_NAME"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
-NPM_DEPS_OUTPUT=$(cargo run --release --bin knot -- deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
+NPM_DEPS_OUTPUT=$("$KNOT_CLI_BIN" deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
 if echo "$NPM_DEPS_OUTPUT" | grep -q "$NPM_LIB_NAME"; then
     echo -e "${GREEN}✓ Forward lookup: ${NPM_CLIENT_NAME} depends on ${NPM_LIB_NAME}${NC}"
 else
@@ -1220,7 +1214,7 @@ fi
 # Test 10c: reverse lookup + MCP + JSON output
 echo ""
 echo "Test 10c: Reverse lookup, MCP tool and JSON output..."
-NPM_REV_OUTPUT=$(cargo run --release --bin knot -- deps "$NPM_LIB_NAME" --reverse 2>/dev/null)
+NPM_REV_OUTPUT=$("$KNOT_CLI_BIN" deps "$NPM_LIB_NAME" --reverse 2>/dev/null)
 if echo "$NPM_REV_OUTPUT" | grep -q "$NPM_CLIENT_NAME"; then
     echo -e "${GREEN}✓ Reverse lookup: ${NPM_LIB_NAME} has dependent ${NPM_CLIENT_NAME}${NC}"
 else
@@ -1230,7 +1224,7 @@ else
 fi
 
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"list_repo_dependencies\",\"arguments\":{\"repo_name\":\"$NPM_CLIENT_NAME\"}}}"
-MCP_NPM_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR" cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_NPM_RESPONSE=$(echo "$MCP_REQUEST" | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_NPM_RESPONSE" | grep -q "$NPM_LIB_NAME"; then
     echo -e "${GREEN}✓ MCP list_repo_dependencies returns ${NPM_LIB_NAME} as npm dependency${NC}"
@@ -1240,7 +1234,7 @@ else
     exit 1
 fi
 
-NPM_JSON_OUTPUT=$(cargo run --release --bin knot -- deps "$NPM_CLIENT_NAME" --depth 1 --output json 2>/dev/null)
+NPM_JSON_OUTPUT=$("$KNOT_CLI_BIN" deps "$NPM_CLIENT_NAME" --depth 1 --output json 2>/dev/null)
 if echo "$NPM_JSON_OUTPUT" | grep -q "$NPM_LIB_NAME"; then
     echo -e "${GREEN}✓ JSON output contains ${NPM_LIB_NAME}${NC}"
 else
@@ -1255,7 +1249,7 @@ echo "Test 10d: Incremental re-index of client (source-only change) preserves id
 echo '// touched source line for incremental test' >> "$TMP_NPM_CLIENT_DIR/app.js"
 export KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR"
 export KNOT_REPO_NAME="$NPM_CLIENT_NAME"
-cargo run --release --bin knot-indexer
+"$KNOT_INDEXER_BIN"
 
 CLIENT_IDENTITY_AFTER_TOUCH=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
     "MATCH (r:Repository {name: '${NPM_CLIENT_NAME}'}) RETURN r.build_system AS bs, r.artifact_id AS aid" \
@@ -1273,9 +1267,9 @@ echo ""
 echo "Test 10e: Re-index client with no changes — linking must still run..."
 export KNOT_REPO_PATH="$TMP_NPM_CLIENT_DIR"
 export KNOT_REPO_NAME="$NPM_CLIENT_NAME"
-cargo run --release --bin knot-indexer
+"$KNOT_INDEXER_BIN"
 
-NPM_DEPS_AFTER_NOTHING=$(cargo run --release --bin knot -- deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
+NPM_DEPS_AFTER_NOTHING=$("$KNOT_CLI_BIN" deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
 if echo "$NPM_DEPS_AFTER_NOTHING" | grep -q "$NPM_LIB_NAME"; then
     echo -e "${GREEN}✓ Edge survives a no-change re-index${NC}"
 else
@@ -1290,7 +1284,7 @@ echo ""
 echo "Test 10f: Indexing '${NPM_LATE_LIB_NAME}' last — reverse sweep must link the client..."
 export KNOT_REPO_PATH="$TMP_NPM_LATE_LIB_DIR"
 export KNOT_REPO_NAME="$NPM_LATE_LIB_NAME"
-cargo run --release --bin knot-indexer
+"$KNOT_INDEXER_BIN"
 
 NPM_LATE_EDGE=$(docker exec knot_neo4j_e2e cypher-shell -u neo4j -p e2e_test_password \
     "MATCH (from:Repository {name: '${NPM_CLIENT_NAME}'})-[d:DEPENDS_ON]->(to:Repository {name: '${NPM_LATE_LIB_NAME}'}) RETURN count(d) AS cnt" \
@@ -1303,7 +1297,7 @@ else
     exit 1
 fi
 
-NPM_DEPS_AFTER_LATE=$(cargo run --release --bin knot -- deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
+NPM_DEPS_AFTER_LATE=$("$KNOT_CLI_BIN" deps "$NPM_CLIENT_NAME" --depth 1 2>/dev/null)
 if echo "$NPM_DEPS_AFTER_LATE" | grep -q "$NPM_LATE_LIB_NAME"; then
     echo -e "${GREEN}✓ 'knot deps ${NPM_CLIENT_NAME}' reports ${NPM_LATE_LIB_NAME}${NC}"
 else
@@ -1338,9 +1332,9 @@ export KNOT_REPO_PATH="$TMP_NPM_ORPHAN_DIR"
 export KNOT_REPO_NAME="npm-orphan-app"
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
-NPM_EMPTY_OUTPUT=$(cargo run --release --bin knot -- deps "npm-orphan-app" --depth 1 2>/dev/null)
+NPM_EMPTY_OUTPUT=$("$KNOT_CLI_BIN" deps "npm-orphan-app" --depth 1 2>/dev/null)
 if echo "$NPM_EMPTY_OUTPUT" | grep -q "declares 3 build dependencies" \
     && echo "$NPM_EMPTY_OUTPUT" | grep -q "never-indexed-pkg-a" \
     && echo "$NPM_EMPTY_OUTPUT" | grep -q "never-indexed-pkg-b" \
@@ -1358,7 +1352,7 @@ if echo "$NPM_EMPTY_OUTPUT" | grep -q "^No dependencies found\."; then
     exit 1
 fi
 
-NPM_UNINDEXED_OUTPUT=$(cargo run --release --bin knot -- deps "definitely-not-indexed-repo" --depth 1 2>/dev/null || true)
+NPM_UNINDEXED_OUTPUT=$("$KNOT_CLI_BIN" deps "definitely-not-indexed-repo" --depth 1 2>/dev/null || true)
 if echo "$NPM_UNINDEXED_OUTPUT" | grep -q "is not indexed"; then
     echo -e "${GREEN}✓ Unindexed repo query reports 'not indexed'${NC}"
 else

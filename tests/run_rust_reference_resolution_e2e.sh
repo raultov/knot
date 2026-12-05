@@ -31,6 +31,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust_reference_resolution"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_ref_resol_data"
@@ -155,22 +156,18 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for crate_a + crate_b..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Fixture repo indexed${NC}"
 
 # Step 4: Run BDD validation tests
 echo -e "${YELLOW}[4/5] Validating Rust reference resolution...${NC}"
 
-echo "Building knot and knot-mcp..."
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Load the helper library for Neo4j relationship assertions
 # shellcheck disable=SC1091
@@ -183,7 +180,7 @@ export KNOT_REPO_NAME="$REPO_NAME"
 # has zero callers in the fixture (it is a leaf constructor).
 echo ""
 echo "Test 1: knot callers on 'Config::load' must not include spurious references..."
-CALLERS_OUTPUT=$(env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot -- callers "Config::load" -r "$REPO_NAME" 2>/dev/null)
+CALLERS_OUTPUT=$(env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_CLI_BIN" callers "Config::load" -r "$REPO_NAME" 2>/dev/null)
 
 # The fixture has no callers for Config::load (it is a leaf method, only
 # crate_b/src/lib.rs calls it through CrateAConfig::load). The crucial
@@ -204,7 +201,7 @@ fi
 echo ""
 echo "Test 2: knot explore on crate_a/src/config.rs lists Config and its methods..."
 CONFIG_RS="$TEST_FILES_DIR/crate_a/src/config.rs"
-EXPLORE_OUTPUT=$(env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" cargo run --release --bin knot -- explore "$CONFIG_RS" -r "$REPO_NAME" -o markdown 2>/dev/null)
+EXPLORE_OUTPUT=$(env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" "$KNOT_CLI_BIN" explore "$CONFIG_RS" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 # Expect Config to be indexed and load()/process() to appear as methods.
 if echo "$EXPLORE_OUTPUT" | grep -q "Config"; then
@@ -245,7 +242,6 @@ run_neo4j_cypher_all() {
         --format plain 2>/dev/null \
         | awk 'NF && NR > 1 && $0 !~ /^(Available|neo4j>|Connection|Disconnect|Connected)/'
 }
-
 # First, make sure both Config types are actually indexed. After Phase 3,
 # Rust FQNs are qualified: crate_a::config::Config and
 # crate_a::other_module::types::Config.
@@ -360,7 +356,7 @@ COLLISION_OUTPUT=$(env KNOT_REPO_PATH="$COLLISION_REPO_DIR" \
     KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
     KNOT_QDRANT_URL="$QDRANT_URL" \
     KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" \
-    cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}" 2>&1)
+    "$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}" 2>&1)
 
 echo "$COLLISION_OUTPUT" | tail -5
 

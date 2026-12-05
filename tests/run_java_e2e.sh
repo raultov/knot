@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/java"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_java_data"
@@ -40,7 +41,7 @@ REPO_NAME="java_e2e_test_repo"
 TIMEOUT_SECONDS=60
 HEALTH_CHECK_INTERVAL=2
 
-# Export common env for child cargo invocations
+# Export common env for the knot binaries
 export KNOT_NEO4J_URI="$NEO4J_URI"
 export KNOT_NEO4J_USER="$NEO4J_USER"
 export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
@@ -145,30 +146,26 @@ fi
 echo -e "${YELLOW}[3/5] Indexing Java test file (test_java.java)...${NC}"
 cd "$PROJECT_ROOT"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for Java files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Java file indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating Java entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Search for UserService in Java
 echo ""
 echo "Test 1: Searching for UserService in Java files..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"UserService\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "UserService" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "UserService" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "UserService"; then
     echo -e "${GREEN}✓ MCP: Found UserService in search results${NC}"
@@ -189,7 +186,7 @@ echo ""
 echo "Test 2: Verifying Java FQN includes package name..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"UserService\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$MCP_RESPONSE" | grep -q "com.example.knot.test.UserService"; then
     echo -e "${GREEN}✓ FQN includes package prefix com.example.knot.test${NC}"
 else
@@ -202,8 +199,8 @@ echo ""
 echo "Test 3: Searching for callers of ChatMemory.add..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"ChatMemory.add\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "ChatMemory.add" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "ChatMemory.add" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "before" || echo "$CLI_RESPONSE" | grep -q "before"; then
     echo -e "${GREEN}✓ Found ChatMemoryAdvisor.before calling ChatMemory.add${NC}"
@@ -217,8 +214,8 @@ echo ""
 echo "Test 4: Searching for Java method by full signature registerUser(String..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"registerUser(String\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "registerUser(String" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "registerUser(String" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "createUser" || echo "$CLI_RESPONSE" | grep -q "createUser"; then
     echo -e "${GREEN}✓ Found callers of registerUser by signature${NC}"
@@ -232,8 +229,8 @@ echo ""
 echo "Test 5: Verifying Java IMPLEMENTS edge for LoggingHandler → MessageHandler..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"MessageHandler\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "MessageHandler" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "MessageHandler" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "LoggingHandler" || echo "$CLI_RESPONSE" | grep -q "LoggingHandler"; then
     echo -e "${GREEN}✓ Found IMPLEMENTS edge LoggingHandler → MessageHandler${NC}"
@@ -247,8 +244,8 @@ echo ""
 echo "Test 6: Verifying Java IMPLEMENTS edge for UserRepository → Repository..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"Repository\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "Repository" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "Repository" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "UserRepository" || echo "$CLI_RESPONSE" | grep -q "UserRepository"; then
     echo -e "${GREEN}✓ Found IMPLEMENTS edge UserRepository → Repository${NC}"
@@ -262,8 +259,8 @@ echo ""
 echo "Test 7: Verifying Java EXTENDS edge for AdminUser → User..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"User\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "User" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "User" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "AdminUser" || echo "$CLI_RESPONSE" | grep -q "AdminUser"; then
     echo -e "${GREEN}✓ Found EXTENDS edge AdminUser → User${NC}"
@@ -277,8 +274,8 @@ echo ""
 echo "Test 8: Verifying Java interface EXTENDS edge AuditableRepository → Repository..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"Repository\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "Repository" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "Repository" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "AuditableRepository" || echo "$CLI_RESPONSE" | grep -q "AuditableRepository"; then
     echo -e "${GREEN}✓ Found EXTENDS edge AuditableRepository → Repository${NC}"
@@ -292,8 +289,8 @@ echo ""
 echo "Test 9: Verifying anonymous class implementing interface (EventBroadcaster calls handle on MessageHandler)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"handle\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "handle" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "handle" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "sendMessage" || echo "$CLI_RESPONSE" | grep -q "sendMessage"; then
     echo -e "${GREEN}✓ Found caller sendMessage invoking handle on anonymous MessageHandler${NC}"
@@ -307,7 +304,7 @@ echo ""
 echo "Test 10: Verifying MessageHandler interface is searchable..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"MessageHandler\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$MCP_RESPONSE" | grep -q "MessageHandler"; then
     echo -e "${GREEN}✓ MessageHandler interface found in search results${NC}"
 else
@@ -321,8 +318,8 @@ echo ""
 echo "Test 11: Recall — paraphrase of a doc-less definition reaches the top slots..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"authenticate user with email and password\",\"max_results\":8,\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "authenticate user with email and password" -r "$REPO_NAME" -m 8 -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "authenticate user with email and password" -r "$REPO_NAME" -m 8 -o markdown 2>/dev/null)
 
 # The `login` method definition must appear within the leading result
 # slots (recall contract). Naming `login` verbatim keeps it at #1.
@@ -359,8 +356,8 @@ assert_interface_field_caller() {
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$entity\",\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_response
     local cli_response
-    mcp_response=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-    cli_response=$(cargo run --release --bin knot -- callers "$entity" 2>/dev/null)
+    mcp_response=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+    cli_response=$("$KNOT_CLI_BIN" callers "$entity" 2>/dev/null)
 
     if echo "$mcp_response" | grep -q "\*\*\`$caller\`\*\*"; then
         echo -e "${GREEN}✓ MCP: $caller listed as caller of $entity${NC}"
@@ -395,7 +392,7 @@ assert_interface_field_caller 17 "PreferenceService.store" "storeViaRenamedField
 # Test 18: Concrete implementation must NOT receive interface calls as direct Calls edges
 echo ""
 echo "Test 18: Verifying concrete implementation does not receive interface calls as direct Calls edges..."
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "HttpCatalogProvider.fetchItems" 2>/dev/null)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "HttpCatalogProvider.fetchItems" 2>/dev/null)
 if echo "$CLI_RESPONSE" | grep "Calls" | grep -q "buildWithRenamedField"; then
     echo -e "${RED}✗ CLI: HttpCatalogProvider.fetchItems erroneously listed interface caller buildWithRenamedField under Calls${NC}"
     echo "Response was: $CLI_RESPONSE"
@@ -417,7 +414,7 @@ assert_not_direct_caller() {
     echo ""
     echo "Test $id: $description ($caller must not call $entity directly)..."
     local cli_response
-    cli_response=$(cargo run --release --bin knot -- callers "$entity" 2>/dev/null)
+    cli_response=$("$KNOT_CLI_BIN" callers "$entity" 2>/dev/null)
     if echo "$cli_response" | grep "Calls " | grep -q "$caller"; then
         echo -e "${RED}✗ CLI: $entity erroneously lists $caller under Calls${NC}"
         echo "Response was: $cli_response"
@@ -438,8 +435,8 @@ assert_override_relationship() {
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$entity\",\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_response
     local cli_response
-    mcp_response=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-    cli_response=$(cargo run --release --bin knot -- callers "$entity" 2>/dev/null)
+    mcp_response=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+    cli_response=$("$KNOT_CLI_BIN" callers "$entity" 2>/dev/null)
 
     if echo "$cli_response" | grep "$label" | grep -q "$related"; then
         echo -e "${GREEN}✓ CLI: $entity $label $related${NC}"
@@ -467,7 +464,7 @@ assert_type_fqn() {
     echo "Test $id: Annotated type $type_name keeps the FQN $expected_fqn..."
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"$type_name\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_response
-    mcp_response=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+    mcp_response=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
     if echo "$mcp_response" | grep -q "$expected_fqn.$type_name\b"; then
         echo -e "${RED}✗ MCP: $type_name FQN is doubled ($expected_fqn.$type_name)${NC}"
@@ -515,8 +512,8 @@ assert_dispatched_caller() {
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$entity\",\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_response
     local cli_response
-    mcp_response=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-    cli_response=$(cargo run --release --bin knot -- callers "$entity" 2>/dev/null)
+    mcp_response=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+    cli_response=$("$KNOT_CLI_BIN" callers "$entity" 2>/dev/null)
 
     if echo "$cli_response" | grep "Dispatched call" | grep "\.$bound " | grep -q "$caller"; then
         echo -e "${GREEN}✓ CLI: $caller listed as dispatched caller of $entity (bound to $bound)${NC}"
@@ -546,7 +543,7 @@ assert_dispatched_caller 30 "LookupGateway.listOptions" "optionsViaConcreteType"
 
 echo ""
 echo "Test 31: Sibling implementations never leak into dispatched calls..."
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "DefaultLookupGateway.listOptions" 2>/dev/null)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "DefaultLookupGateway.listOptions" 2>/dev/null)
 if echo "$CLI_RESPONSE" | grep -q "optionsViaCachedGateway"; then
     echo -e "${RED}✗ CLI: DefaultLookupGateway.listOptions lists optionsViaCachedGateway (bound to a sibling)${NC}"
     echo "Response was: $CLI_RESPONSE"
@@ -570,7 +567,7 @@ assert_override_set() {
     echo ""
     echo "Test $id: $description ($entity $heading exactly $expected)..."
     local cli_actual
-    cli_actual=$(cargo run --release --bin knot -- callers "$entity" -o json 2>/dev/null \
+    cli_actual=$("$KNOT_CLI_BIN" callers "$entity" -o json 2>/dev/null \
         | jq -r ".${bucket}[] | \"\(.target_start_line)>\(.file_path | split(\"/\") | last):\(.start_line)\"" \
         | LC_ALL=C sort -u | paste -sd, -)
     if [ "$cli_actual" = "$expected" ]; then
@@ -584,7 +581,7 @@ assert_override_set() {
     local mcp_expected
     local mcp_actual
     mcp_expected=$(echo "$expected" | tr ',' '\n' | sed 's/^[0-9]*>//' | LC_ALL=C sort -u | paste -sd, -)
-    mcp_actual=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    mcp_actual=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk -v h="## $heading" 'index($0, h) == 1 { on = 1; next } /^## / { on = 0 } on && /^- \*\*/' \
         | grep -o '[A-Za-z]*\.java:[0-9]*' | LC_ALL=C sort -u | paste -sd, -)
@@ -614,7 +611,7 @@ assert_override_set 36 "SettingEntryStore.storeEntry" "overrides" "Overrides" \
 
 echo ""
 echo "Test 37: Dispatched calls never cross into a different-arity overload..."
-LEAKED=$(cargo run --release --bin knot -- callers "DefaultSettingsService.applySettings" -o json 2>/dev/null \
+LEAKED=$("$KNOT_CLI_BIN" callers "DefaultSettingsService.applySettings" -o json 2>/dev/null \
     | jq '[.dispatched_calls[] | select((.target_file_path | endswith("/SettingsService.java")) and .target_start_line == 10)] | length')
 if [ "$LEAKED" != "0" ]; then
     echo -e "${RED}✗ CLI: DefaultSettingsService.applySettings lists $LEAKED dispatched call(s) bound to the one-parameter default overload${NC}"
@@ -629,7 +626,7 @@ echo -e "${GREEN}✓ CLI: no dispatched call is bound to the one-parameter defau
 search_row_cli() {
     local query=$1
     local fqn=$2
-    cargo run --release --bin knot -- search "$query" -r "$REPO_NAME" -m 10 -o json 2>/dev/null \
+    "$KNOT_CLI_BIN" search "$query" -r "$REPO_NAME" -m 10 -o json 2>/dev/null \
         | jq -c --arg fqn "$fqn" '[.[] | select(.fqn == $fqn)] | first // empty'
 }
 
@@ -638,7 +635,7 @@ search_section_mcp() {
     local query=$2
     local fqn=$3
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"$query\",\"max_results\":10,\"repo_name\":\"$REPO_NAME\"}}}"
-    echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk -v fqn="**FQN:** \`$fqn\`" '
             /^## `/ { if (hit) printf "%s", buf; buf = ""; hit = 0 }
@@ -668,7 +665,7 @@ assert_search_summary_matches_callers() {
 
     # Ground truth: find_callers on the exact FQN.
     local callers_json
-    callers_json=$(cargo run --release --bin knot -- callers "$fqn" -o json 2>/dev/null)
+    callers_json=$("$KNOT_CLI_BIN" callers "$fqn" -o json 2>/dev/null)
     local truth_targets truth_calls truth_dispatched
     truth_targets=$(echo "$callers_json" | jq '.resolution.targets | length')
     truth_calls=$(echo "$callers_json" | jq '.calls | length')
@@ -761,7 +758,7 @@ assert_overload_callers() {
     echo ""
     echo "Test $id: $description ($fqn callers exactly [$expected])..."
     local cli_actual
-    cli_actual=$(cargo run --release --bin knot -- callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
+    cli_actual=$("$KNOT_CLI_BIN" callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '.calls[] | "\(.target_start_line)<\(.name)"' | LC_ALL=C sort -u | paste -sd, -)
     if [ "$cli_actual" != "$expected" ]; then
         echo -e "${RED}✗ CLI: $fqn callers expected [$expected], got [$cli_actual]${NC}"
@@ -773,7 +770,7 @@ assert_overload_callers() {
     local mcp_expected
     local mcp_actual
     mcp_expected=$(echo "$expected" | tr ',' '\n' | sed 's/^[0-9]*<//' | LC_ALL=C sort -u | paste -sd, -)
-    mcp_actual=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    mcp_actual=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk '/^## /{ on = ($0 ~ /^## Calls/) } on && /^- \*\*`/' \
         | sed -E 's/^- \*\*`([^`]*)`.*/\1/' | LC_ALL=C sort -u | paste -sd, -)
@@ -810,9 +807,9 @@ assert_overload_callers 49 "$EXT_PKG.codes.CodeTable.lookup" "4<translate" \
 echo ""
 echo "Test 50: explore_file lists no repo homonym of an external call in Imports / Referenced Types..."
 EXT_FILE="external_calls/com/example/knot/extcalls/app/ExampleResource.java"
-EXT_CLI=$(cargo run --release --bin knot -- explore "$EXT_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+EXT_CLI=$("$KNOT_CLI_BIN" explore "$EXT_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 EXT_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$EXT_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
-EXT_MCP=$(echo "$EXT_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+EXT_MCP=$(echo "$EXT_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
 for EXT_SOURCE in CLI MCP; do
     if [ "$EXT_SOURCE" = "CLI" ]; then EXT_OUT="$EXT_CLI"; else EXT_OUT="$EXT_MCP"; fi
     EXT_REFS=$(echo "$EXT_OUT" | awk '/^## /{ on = ($0 ~ /^## Imports/) } on && /^- /')
@@ -849,7 +846,7 @@ echo "Test 55: Extends follows the import (ExtendedConfig extends b.Config only)
 for IMP_TYPE in a b; do
     IMP_EXPECTED=""
     [ "$IMP_TYPE" = "b" ] && IMP_EXPECTED="ExtendedConfig"
-    IMP_ACTUAL=$(cargo run --release --bin knot -- callers "$IMP_PKG.$IMP_TYPE.Config" -r "$REPO_NAME" -o json 2>/dev/null \
+    IMP_ACTUAL=$("$KNOT_CLI_BIN" callers "$IMP_PKG.$IMP_TYPE.Config" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '[.extends[]?.name] | unique | join(",")')
     if [ "$IMP_ACTUAL" != "$IMP_EXPECTED" ]; then
         echo -e "${RED}✗ CLI: $IMP_PKG.$IMP_TYPE.Config extended by [$IMP_ACTUAL], expected [$IMP_EXPECTED]${NC}"
@@ -874,7 +871,7 @@ assert_endpoints() {
     echo ""
     echo "Test $id: $description (endpoints $* exactly [$expected])..."
     local actual
-    actual=$(cargo run --release --bin knot -- endpoints "$@" -r "$REPO_NAME" -o json 2>/dev/null \
+    actual=$("$KNOT_CLI_BIN" endpoints "$@" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '.endpoints[] | "\(.method) \(.path) \(.handler_fqn)"' | paste -sd, -)
     if [ "$actual" != "$expected" ]; then
         echo -e "${RED}✗ CLI: endpoints $* expected [$expected], got [$actual]${NC}"
@@ -894,7 +891,7 @@ assert_endpoints 59 "" "A @FeignClient interface serves no endpoint" --path /rem
 echo ""
 echo "Test 60: MCP list_endpoints renders the catalogue..."
 HTTP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"list_endpoints\",\"arguments\":{\"path\":\"/items\",\"repo_name\":\"$REPO_NAME\"}}}"
-HTTP_MCP=$(echo "$HTTP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+HTTP_MCP=$(echo "$HTTP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
 if ! echo "$HTTP_MCP" | grep -qF "| GET | \`/items/{id}\` | \`$HTTP_PKG.ItemsResource.read\` |"; then
     echo -e "${RED}✗ MCP: list_endpoints row for GET /items/{id} missing${NC}"
     echo "$HTTP_MCP"
@@ -904,14 +901,14 @@ echo -e "${GREEN}✓ MCP: list_endpoints lists GET /items/{id} → ItemsResource
 
 echo ""
 echo "Test 61: find_callers on a handler lists the endpoint routing to it..."
-HTTP_ROUTES=$(cargo run --release --bin knot -- callers "$HTTP_PKG.ItemsResource.read" -r "$REPO_NAME" -o json 2>/dev/null \
+HTTP_ROUTES=$("$KNOT_CLI_BIN" callers "$HTTP_PKG.ItemsResource.read" -r "$REPO_NAME" -o json 2>/dev/null \
     | jq -r '[.routes_to[]?.name] | join(",")')
 if [ "$HTTP_ROUTES" != "GET /items/{id}" ]; then
     echo -e "${RED}✗ CLI: ItemsResource.read routes expected [GET /items/{id}], got [$HTTP_ROUTES]${NC}"
     exit 1
 fi
 HTTP_CALLERS_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$HTTP_PKG.ItemsResource.read\",\"repo_name\":\"$REPO_NAME\"}}}"
-HTTP_CALLERS_MCP=$(echo "$HTTP_CALLERS_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+HTTP_CALLERS_MCP=$(echo "$HTTP_CALLERS_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
 if ! echo "$HTTP_CALLERS_MCP" | awk '/^## /{ on = ($0 ~ /^## HTTP routes/) } on' | grep -qF 'GET /items/{id}'; then
     echo -e "${RED}✗ MCP: find_callers misses the HTTP routes section${NC}"
     echo "$HTTP_CALLERS_MCP"
@@ -922,7 +919,7 @@ echo -e "${GREEN}✓ CLI & MCP: ItemsResource.read is routed from GET /items/{id
 echo ""
 echo "Test 62: explore_file groups the endpoints of a resource..."
 HTTP_EXPLORE_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"http_endpoints/com/example/knot/http/ItemsResource.java\",\"repo_name\":\"$REPO_NAME\"}}}"
-HTTP_EXPLORE=$(echo "$HTTP_EXPLORE_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+HTTP_EXPLORE=$(echo "$HTTP_EXPLORE_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
 HTTP_SECTION=$(echo "$HTTP_EXPLORE" | awk '/^## /{ on = ($0 ~ /^## HTTP Endpoints/) } on && /^- /' | grep -c '`')
 if [ "$HTTP_SECTION" != "4" ]; then
     echo -e "${RED}✗ MCP: explore_file HTTP Endpoints section expected 4 entries, got $HTTP_SECTION${NC}"
@@ -945,7 +942,7 @@ echo ""
 echo "Test 66: overloads are labelled by parameter list; an unknown one lists the declared overloads..."
 overload_mcp() {
     echo "{\"jsonrpc\":\"2.0\",\"id\":66,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$1\",\"repo_name\":\"$REPO_NAME\"}}}" \
-        | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
+        | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
 }
 OVERLOAD_BARE=$(overload_mcp "$OCALLS_PKG.x.Foo.bar")
 for label in "$OCALLS_PKG.x.Foo.bar(int, int)" "$OCALLS_PKG.x.Foo.bar(int)"; do
@@ -982,11 +979,11 @@ CCALLERS_PKG="com.example.knot.ccallers"
 callers_md_mcp() {
     local args="{\"entity_name\":\"$1\",\"repo_name\":\"$REPO_NAME\"${2:+,\"include_tests\":$2}}"
     echo "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":$args}}" \
-        | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
+        | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
 }
 
 callers_md_cli() {
-    cargo run --release --bin knot -- callers "$1" -r "$REPO_NAME" -o markdown "${@:2}" 2>/dev/null
+    "$KNOT_CLI_BIN" callers "$1" -r "$REPO_NAME" -o markdown "${@:2}" 2>/dev/null
 }
 
 # Names of the rows listed in bucket `$2` of the Markdown answer `$1`.

@@ -25,6 +25,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/web"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_web_data"
@@ -41,7 +42,7 @@ REPO_NAME="web_e2e_test_repo"
 TIMEOUT_SECONDS=60
 HEALTH_CHECK_INTERVAL=2
 
-# Export common env for child cargo invocations
+# Export common env for the knot binaries
 export KNOT_NEO4J_URI="$NEO4J_URI"
 export KNOT_NEO4J_USER="$NEO4J_USER"
 export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
@@ -146,22 +147,18 @@ fi
 echo -e "${YELLOW}[3/5] Indexing Web fixture files...${NC}"
 cd "$PROJECT_ROOT"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for Web files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Web files indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating Web entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: Explore JSX file - class discovery
 echo ""
@@ -169,8 +166,8 @@ echo "Test 1: Exploring test_javascript.jsx for class discovery..."
 JSX_FILE="$TEST_FILES_DIR/test_javascript.jsx"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$JSX_FILE\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$JSX_FILE" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$JSX_FILE" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "DataService"; then
     echo -e "${GREEN}✓ MCP: Found DataService in JavaScript file${NC}"
@@ -195,7 +192,7 @@ else
     exit 1
 fi
 
-CLI_FULL_RESPONSE=$(cargo run --release --bin knot -- explore "$JSX_FILE" --include-markup 2>/dev/null)
+CLI_FULL_RESPONSE=$("$KNOT_CLI_BIN" explore "$JSX_FILE" --include-markup 2>/dev/null)
 if echo "$CLI_FULL_RESPONSE" | grep -q "toolbar-expanded"; then
     echo -e "${GREEN}✓ CLI: --include-markup shows full markup reference list${NC}"
 else
@@ -208,8 +205,8 @@ echo ""
 echo "Test 2: Searching for HTML elements and attributes in test_angular.html..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"app-header\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "app-header" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "app-header" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "app-header"; then
     echo -e "${GREEN}✓ MCP: Found app-header custom element${NC}"
@@ -227,8 +224,8 @@ fi
 
 # Test for HTML id attribute
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"dashboard\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "dashboard" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "dashboard" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "dashboard" && echo "$CLI_RESPONSE" | grep -q "dashboard"; then
     echo -e "${GREEN}✓ Found HTML id 'dashboard' (both MCP and CLI)${NC}"
@@ -239,8 +236,8 @@ fi
 
 # Test for HTML class attribute
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"navbar\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "navbar" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "navbar" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "navbar" && echo "$CLI_RESPONSE" | grep -q "navbar"; then
     echo -e "${GREEN}✓ Found HTML class 'navbar' (MCP & CLI)${NC}"
@@ -254,8 +251,8 @@ echo ""
 echo "Test 3: Searching for JSX attributes in test_javascript.jsx..."
 # JSX id attribute
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"chart-toolbar\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "chart-toolbar" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "chart-toolbar" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "chart-toolbar" && echo "$CLI_RESPONSE" | grep -q "chart-toolbar"; then
     echo -e "${GREEN}✓ Found JSX id 'chart-toolbar' (MCP & CLI)${NC}"
@@ -266,8 +263,8 @@ fi
 
 # JSX className attribute
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"btn-primary\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "btn-primary" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "btn-primary" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "btn-primary" && echo "$CLI_RESPONSE" | grep -q "btn-primary"; then
     echo -e "${GREEN}✓ Found JSX className 'btn-primary' (MCP & CLI)${NC}"
@@ -278,8 +275,8 @@ fi
 
 # Multiple classes in JSX
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"profile-card\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "profile-card" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "profile-card" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "profile-card" && echo "$CLI_RESPONSE" | grep -q "profile-card"; then
     echo -e "${GREEN}✓ Found JSX className 'profile-card' (multiple classes, MCP & CLI)${NC}"
@@ -292,8 +289,8 @@ fi
 echo ""
 echo "Test 4: Searching for CSS classes in test_styles.css..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"btn-primary\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "btn-primary" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "btn-primary" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "btn-primary" && echo "$CLI_RESPONSE" | grep -q "btn-primary"; then
     echo -e "${GREEN}✓ Found CSS class 'btn-primary' (MCP & CLI)${NC}"
@@ -304,8 +301,8 @@ fi
 
 # CSS id
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"header-container\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "header-container" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "header-container" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "header-container" && echo "$CLI_RESPONSE" | grep -q "header-container"; then
     echo -e "${GREEN}✓ Found CSS id 'header-container' (MCP & CLI)${NC}"
@@ -318,8 +315,8 @@ fi
 echo ""
 echo "Test 5: Searching for SCSS classes in test_styles.scss..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"responsive-grid\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "responsive-grid" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "responsive-grid" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "responsive-grid" && echo "$CLI_RESPONSE" | grep -q "responsive-grid"; then
     echo -e "${GREEN}✓ Found SCSS class 'responsive-grid' (MCP & CLI)${NC}"
@@ -332,8 +329,8 @@ fi
 echo ""
 echo "Test 6: Hybrid search for CSS class 'btn-primary' (HTML+CSS+JS)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"btn-primary\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "btn-primary" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "btn-primary" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "btn-primary" && echo "$CLI_RESPONSE" | grep -q "btn-primary"; then
     echo -e "${GREEN}✓ CSS class 'btn-primary' cross-language reference found (MCP & CLI)${NC}"
@@ -346,8 +343,8 @@ fi
 echo ""
 echo "Test 7: Hybrid search for HTML id 'app-container' manipulated in JS..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"app-container\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "app-container" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "app-container" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "app-container" && echo "$CLI_RESPONSE" | grep -q "app-container"; then
     echo -e "${GREEN}✓ HTML id 'app-container' cross-language reference found (MCP & CLI)${NC}"
@@ -360,8 +357,8 @@ fi
 echo ""
 echo "Test 8: Hybrid search for HTML id 'toggle-btn' (theme switching)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"toggle-btn\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "toggle-btn" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "toggle-btn" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "toggle-btn" && echo "$CLI_RESPONSE" | grep -q "toggle-btn"; then
     echo -e "${GREEN}✓ HTML id 'toggle-btn' cross-language reference found (MCP & CLI)${NC}"
@@ -376,8 +373,8 @@ fi
 echo ""
 echo "Test 8b: find_callers lists 'app-container' DOM references..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"app-container\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "app-container" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "app-container" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -qi "DOM references" && echo "$CLI_RESPONSE" | grep -qi "DOM references"; then
     echo -e "${GREEN}✓ find_callers surfaces REFERENCES_DOM edges for app-container (MCP & CLI)${NC}"
@@ -397,8 +394,8 @@ fi
 echo ""
 echo "Test 8c: find_callers lists 'btn-disabled' CSS class usage..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"btn-disabled\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "btn-disabled" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "btn-disabled" -o markdown 2>/dev/null)
 
 if echo "$CLI_RESPONSE" | grep -qi "CSS class usage" && echo "$CLI_RESPONSE" | grep -q "btn-disabled"
 then
@@ -424,13 +421,13 @@ echo "Step 5: Running entity-identity regression test (deterministic markup UUID
 QDRANT_REST_URL="http://localhost:16333"
 
 # Index second time (incremental / clean sweep check) to collect point IDs from Qdrant
-INDEX_OUT_2=$(cargo run --release --bin knot-indexer -- --include-config-files 2>&1)
+INDEX_OUT_2=$("$KNOT_INDEXER_BIN" --include-config-files 2>&1)
 
 # Fetch point IDs using curl from Qdrant REST port
 QDRANT_POINTS_1=$(curl -s -X POST "$QDRANT_REST_URL/collections/$QDRANT_COLLECTION/points/scroll" -H 'Content-Type: application/json' -d '{"limit": 1000, "with_payload": true}')
 
 # Run indexer again with --clean to test determinism across clean re-indexes
-INDEX_OUT_3=$(cargo run --release --bin knot-indexer -- --clean --include-config-files 2>&1)
+INDEX_OUT_3=$("$KNOT_INDEXER_BIN" --clean --include-config-files 2>&1)
 QDRANT_POINTS_2=$(curl -s -X POST "$QDRANT_REST_URL/collections/$QDRANT_COLLECTION/points/scroll" -H 'Content-Type: application/json' -d '{"limit": 1000, "with_payload": true}')
 
 POINT_IDS_1=$(echo "$QDRANT_POINTS_1" | grep -o '"id":[^,}]*' | sort | uniq)

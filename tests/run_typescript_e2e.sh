@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/typescript"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_typescript_data"
@@ -40,7 +41,7 @@ REPO_NAME="typescript_e2e_test_repo"
 TIMEOUT_SECONDS=60
 HEALTH_CHECK_INTERVAL=2
 
-# Export common env for child cargo invocations
+# Export common env for the knot binaries
 export KNOT_NEO4J_URI="$NEO4J_URI"
 export KNOT_NEO4J_USER="$NEO4J_USER"
 export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
@@ -145,22 +146,18 @@ fi
 echo -e "${YELLOW}[3/5] Indexing TypeScript test files...${NC}"
 cd "$PROJECT_ROOT"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for TypeScript files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ TypeScript files indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating TypeScript entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: TypeScript class extraction via explore_file
 echo ""
@@ -168,8 +165,8 @@ echo "Test 1: Exploring test_typescript.ts for TS class extraction..."
 TS_FILE="$TEST_FILES_DIR/test_typescript.ts"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$TS_FILE\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$TS_FILE" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$TS_FILE" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "AppComponent"; then
     echo -e "${GREEN}✓ MCP: Found AppComponent${NC}"
@@ -206,8 +203,8 @@ echo ""
 echo "Test 2: Finding callers of AppComponent (decorator extraction)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"AppComponent\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "AppComponent" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "AppComponent" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "AppModule"; then
     echo -e "${GREEN}✓ MCP: AppModule references AppComponent (decorator extraction works!)${NC}"
@@ -228,8 +225,8 @@ echo ""
 echo "Test 3: Verifying TypeScript EXTENDS edge CacheService → BaseService..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"BaseService\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "BaseService" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "BaseService" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "CacheService" || echo "$CLI_RESPONSE" | grep -q "CacheService"; then
     echo -e "${GREEN}✓ Found EXTENDS edge CacheService → BaseService${NC}"
@@ -243,8 +240,8 @@ echo ""
 echo "Test 4: Verifying TypeScript IMPLEMENTS edge CacheService → IStorage..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"IStorage\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "IStorage" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "IStorage" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "CacheService" || echo "$CLI_RESPONSE" | grep -q "CacheService"; then
     echo -e "${GREEN}✓ Found IMPLEMENTS edge CacheService → IStorage${NC}"
@@ -258,8 +255,8 @@ echo ""
 echo "Test 5: Verifying TypeScript interface EXTENDS edge ICache → IStorage..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"IStorage\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "IStorage" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "IStorage" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "ICache" || echo "$CLI_RESPONSE" | grep -q "ICache"; then
     echo -e "${GREEN}✓ Found EXTENDS edge ICache → IStorage (interface inheritance)${NC}"
@@ -273,8 +270,8 @@ echo ""
 echo "Test 6: Verifying TypeScript top-level function type reference processPayload → IPayload..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"IPayload\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "IPayload" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "IPayload" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "processPayload" || echo "$CLI_RESPONSE" | grep -q "processPayload"; then
     echo -e "${GREEN}✓ Found top-level function processPayload using IPayload (type reference)${NC}"
@@ -288,8 +285,8 @@ echo ""
 echo "Test 7: Searching for TypeScript method by parameter type EventData..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"EventData\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "EventData" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "EventData" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "trackEvent" || echo "$CLI_RESPONSE" | grep -q "trackEvent"; then
     echo -e "${GREEN}✓ Found TypeScript methods using EventData type${NC}"
@@ -303,8 +300,8 @@ echo ""
 echo "Test 8: Verifying TypeScript value reference COMPONENT_REGISTRY → Engine..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"Engine\",\"repo_name\":\"$REPO_NAME\",\"include_tests\":true}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "Engine" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "Engine" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "COMPONENT_REGISTRY" || echo "$CLI_RESPONSE" | grep -q "COMPONENT_REGISTRY"; then
     echo -e "${GREEN}✓ Found value reference COMPONENT_REGISTRY → Engine${NC}"
@@ -318,8 +315,8 @@ echo ""
 echo "Test 9: Verifying prefix search returns exact name match first..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"IPa\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- search "IPa" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" search "IPa" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "IPayload" || echo "$CLI_RESPONSE" | grep -q "IPayload"; then
     echo -e "${GREEN}✓ Prefix search for 'IPa' returned IPayload (name prefix boost works)${NC}"
@@ -333,8 +330,8 @@ echo ""
 echo "Test 10: Verifying TypeScript cross-file alias resolution (MyTsAlias → MyTsTarget)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"MyTsTarget\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "MyTsTarget" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "MyTsTarget" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "callerTs" || echo "$CLI_RESPONSE" | grep -q "callerTs"; then
     echo -e "${GREEN}✓ Found cross-file alias resolution callerTs → MyTsTarget${NC}"
@@ -348,8 +345,8 @@ echo ""
 echo "Test 11: Verifying TypeScript import capture — find_callers for TsImportFoo..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"TsImportFoo\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "TsImportFoo" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "TsImportFoo" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "ts_imports_uses.ts" || echo "$CLI_RESPONSE" | grep -q "ts_imports_uses.ts"; then
     echo -e "${GREEN}✓ Found ts_imports_uses.ts as caller of TsImportFoo via import${NC}"
@@ -362,8 +359,8 @@ echo ""
 echo "Test 11b: Verifying TypeScript import-as capture — find_callers for TsImportQux..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"TsImportQux\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "TsImportQux" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "TsImportQux" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "ts_imports_uses.ts" || echo "$CLI_RESPONSE" | grep -q "ts_imports_uses.ts"; then
     echo -e "${GREEN}✓ Found ts_imports_uses.ts as caller of TsImportQux via import-as${NC}"
@@ -376,7 +373,7 @@ echo ""
 echo "Test 11c: Verifying alias TsImportBar does NOT have callers..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"TsImportBar\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 if echo "$MCP_RESPONSE" | grep -q "## Calls (" || echo "$MCP_RESPONSE" | grep -q "## References (" || echo "$MCP_RESPONSE" | grep -q "## Extends (" || echo "$MCP_RESPONSE" | grep -q "## Implements ("; then
     echo -e "${RED}✗ Alias TsImportBar should NOT have callers (alias should resolve to TsImportQux)${NC}"
@@ -391,8 +388,8 @@ echo "Test 12: Verifying explore_file on ts_imports_uses.ts shows Imports / Refe
 TS_IMPORTS_FILE="$TEST_FILES_DIR/ts_imports_uses.ts"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$TS_IMPORTS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$TS_IMPORTS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$TS_IMPORTS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "## Imports / Referenced Types" && echo "$CLI_RESPONSE" | grep -q "## Imports / Referenced Types"; then
     echo -e "${GREEN}✓ explore_file shows Imports / Referenced Types section (MCP & CLI)${NC}"
@@ -421,7 +418,7 @@ echo "Test: embedding recall — 'change password current user me hook' ranks su
 MCP_FIRST=$(echo '{"jsonrpc":"2.0","id":900,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"change password current user me hook","max_results":10,"repo_name":"typescript_e2e_test_repo"}}}' \
     | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
       KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" \
-      cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+      "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 MCP_FIRST_NAME=$(echo "$MCP_FIRST" | grep -o '## `[^`]*`' | head -1)
 MCP_SECOND_NAME=$(echo "$MCP_FIRST" | grep -o '## `[^`]*`' | head -2 | tail -1)
 
@@ -447,7 +444,7 @@ fi
 MCP_LITERAL=$(echo '{"jsonrpc":"2.0","id":901,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"useChangePassword","max_results":5,"repo_name":"typescript_e2e_test_repo"}}}' \
     | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
       KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" \
-      cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+      "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 MCP_LITERAL_NAME=$(echo "$MCP_LITERAL" | grep -o '## `[^`]*`' | head -1)
 
 if echo "$MCP_LITERAL_NAME" | grep -q 'useChangePassword'; then
@@ -469,7 +466,7 @@ echo "Test: tool definition beats its same-titled Markdown section..."
 MCP_TOOL=$(echo '{"jsonrpc":"2.0","id":902,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"tool that takes a screenshot of the visible page as an image","max_results":10,"repo_name":"typescript_e2e_test_repo"}}}' \
     | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
       KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" \
-      cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+      "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 MCP_ORDERS=$(echo "$MCP_TOOL" | grep -o '## `[^`]*`')
 MCP_TOOL_NAME=$(echo "$MCP_ORDERS" | head -1)
 MCP_DOC_POS=$(echo "$MCP_ORDERS" | grep -n "take screenshot" | head -1 | cut -d: -f1 || true)
@@ -500,7 +497,7 @@ fi
 MCP_DOC=$(echo '{"jsonrpc":"2.0","id":903,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"take screenshot","max_results":5,"repo_name":"typescript_e2e_test_repo","kinds":"markdown_section"}}}' \
     | env KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD" \
       KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION" KNOT_REPO_PATH="$TEST_FILES_DIR" \
-      cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+      "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 MCP_DOC_NAME=$(echo "$MCP_DOC" | grep -o '## `[^`]*`' | head -1)
 
 if echo "$MCP_DOC_NAME" | grep -q "take screenshot"; then
@@ -515,7 +512,7 @@ fi
 echo ""
 echo "Test 13: Verifying arrow const double extraction yields two distinct retrievable entities..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"arrowConstEntityTest\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 
 # Check Qdrant points for arrowConstEntityTest
 QDRANT_REST_URL="http://localhost:16333"
@@ -542,7 +539,7 @@ assert_overload_callers() {
     echo ""
     echo "Test $id: $description ($fqn callers exactly [$expected])..."
     local cli_actual
-    cli_actual=$(cargo run --release --bin knot -- callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
+    cli_actual=$("$KNOT_CLI_BIN" callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '.calls[] | "\(.target_start_line)<\(.name)"' | LC_ALL=C sort -u | paste -sd, -)
     if [ "$cli_actual" != "$expected" ]; then
         echo -e "${RED}✗ CLI: $fqn callers expected [$expected], got [$cli_actual]${NC}"
@@ -554,7 +551,7 @@ assert_overload_callers() {
     local mcp_expected
     local mcp_actual
     mcp_expected=$(echo "$expected" | tr ',' '\n' | sed 's/^[0-9]*<//' | LC_ALL=C sort -u | paste -sd, -)
-    mcp_actual=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    mcp_actual=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk '/^## /{ on = ($0 ~ /^## Calls/) } on && /^- \*\*`/' \
         | sed -E 's/^- \*\*`([^`]*)`.*/\1/' | LC_ALL=C sort -u | paste -sd, -)
@@ -589,10 +586,10 @@ assert_overload_callers 18 "Frame.url" "" \
 echo ""
 echo "Test 19: explore_file lists no method local as a constant..."
 LOCALS_FILE="this_inherited/CdpPage.ts"
-LOCALS_CLI=$(cargo run --release --bin knot -- explore "$LOCALS_FILE" -r "$REPO_NAME" -o json 2>/dev/null \
+LOCALS_CLI=$("$KNOT_CLI_BIN" explore "$LOCALS_FILE" -r "$REPO_NAME" -o json 2>/dev/null \
     | jq -r '[.entities | .. | objects | select(has("kind")) | "\(.kind):\(.name)"] | join(",")')
 LOCALS_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$LOCALS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
-LOCALS_MCP=$(echo "$LOCALS_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+LOCALS_MCP=$(echo "$LOCALS_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
     | jq -r '.result.content[0].text')
 if ! echo "$LOCALS_CLI" | grep -q "method:deleteCookie" || echo "$LOCALS_CLI" | grep -q "constant:"; then
     echo -e "${RED}✗ CLI: expected deleteCookie and no constant, got [$LOCALS_CLI]${NC}"
@@ -620,7 +617,7 @@ echo ""
 echo "Test 22: explore_file reports per-member decorators..."
 DECORATORS_FILE="decorators/cart.store.ts"
 DECORATORS_EXPECTED="helper:,plain:,reset:@action,total:@computed,update:"
-DECORATORS_CLI=$(cargo run --release --bin knot -- explore "$DECORATORS_FILE" -r "$REPO_NAME" -o json 2>/dev/null \
+DECORATORS_CLI=$("$KNOT_CLI_BIN" explore "$DECORATORS_FILE" -r "$REPO_NAME" -o json 2>/dev/null \
     | jq -r '[.entities | .. | objects | select(has("kind") and (.name | IN("helper","total","plain","reset","update")))
         | "\(.name):\((.decorators // []) | join("|"))"] | unique | join(",")')
 if [ "$DECORATORS_CLI" != "$DECORATORS_EXPECTED" ]; then
@@ -629,7 +626,7 @@ if [ "$DECORATORS_CLI" != "$DECORATORS_EXPECTED" ]; then
 fi
 echo -e "${GREEN}✓ CLI: decorators [$DECORATORS_CLI]${NC}"
 DECORATORS_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$DECORATORS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
-DECORATORS_MCP=$(echo "$DECORATORS_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+DECORATORS_MCP=$(echo "$DECORATORS_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
     | jq -r '.result.content[0].text')
 if [ "$(echo "$DECORATORS_MCP" | grep -c '@computed')" -ne 1 ] || [ "$(echo "$DECORATORS_MCP" | grep -c '@action')" -ne 1 ]; then
     echo -e "${RED}✗ MCP: expected exactly one @computed and one @action:${NC}"
@@ -650,7 +647,7 @@ assert_reference_callers() {
     echo ""
     echo "Test $id: $description ($fqn references exactly [$expected])..."
     local cli_actual
-    cli_actual=$(cargo run --release --bin knot -- callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
+    cli_actual=$("$KNOT_CLI_BIN" callers "$fqn" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '(.references // [])[] | .name' | LC_ALL=C sort -u | paste -sd, -)
     if [ "$cli_actual" != "$expected" ]; then
         echo -e "${RED}✗ CLI: $fqn references expected [$expected], got [$cli_actual]${NC}"
@@ -660,7 +657,7 @@ assert_reference_callers() {
 
     local request="{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$fqn\",\"repo_name\":\"$REPO_NAME\"}}}"
     local mcp_actual
-    mcp_actual=$(echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 \
+    mcp_actual=$(echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 \
         | jq -r '.result.content[0].text' \
         | awk '/^## /{ on = ($0 ~ /^## References/) } on && /^- \*\*`/' \
         | sed -E 's/^- \*\*`([^`]*)`.*/\1/' | LC_ALL=C sort -u | paste -sd, -)
@@ -689,7 +686,7 @@ search_mcp_text() {
     local id=$1
     local extra=$2
     echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"refresh the basket store\",\"max_results\":10,\"path\":\"this_access\",\"repo_name\":\"$REPO_NAME\"$extra}}}" \
-        | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
+        | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
 }
 
 echo ""
@@ -706,7 +703,7 @@ echo -e "${GREEN}✓ MCP: refresh is 'Called by: 1 location(s): reset (same file
 echo ""
 echo "Test 29: brief search answers render one line per result..."
 BRIEF_MCP=$(search_mcp_text 29 ",\"detail\":\"brief\"")
-BRIEF_CLI=$(cargo run --release --bin knot -- search "refresh the basket store" -m 10 -p this_access \
+BRIEF_CLI=$("$KNOT_CLI_BIN" search "refresh the basket store" -m 10 -p this_access \
     -r "$REPO_NAME" -o markdown --detail brief 2>/dev/null)
 for answer in "$BRIEF_MCP" "$BRIEF_CLI"; do
     if ! echo "$answer" | grep -q '^- `refresh` (method) — `this_access/basket.store.ts:13` .*— called by 1' \
@@ -718,7 +715,7 @@ for answer in "$BRIEF_MCP" "$BRIEF_CLI"; do
 done
 echo -e "${GREEN}✓ CLI & MCP: brief answer lists refresh on one line${NC}"
 BAD_DETAIL=$(echo "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"x\",\"detail\":\"verbose\",\"repo_name\":\"$REPO_NAME\"}}}" \
-    | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
+    | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if ! echo "$BAD_DETAIL" | grep -q "Invalid 'detail' value"; then
     echo -e "${RED}✗ MCP: an unknown detail value must be rejected, got: $BAD_DETAIL${NC}"
     exit 1

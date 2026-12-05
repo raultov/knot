@@ -22,6 +22,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/csharp"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_csharp_data"
@@ -128,19 +129,12 @@ fi
 echo -e "${YELLOW}[3/5] Indexing C# fixture files...${NC}"
 cd "$PROJECT_ROOT"
 
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    echo "Building knot-indexer..."
-    cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
+knot_build_bins
 
 echo "Running indexer for C# files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    INDEXER_OUTPUT=$(./target/release/knot-indexer "${INDEXER_FLAGS[@]}" 2>&1)
-else
-    INDEXER_OUTPUT=$(cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}" 2>&1)
-fi
+INDEXER_OUTPUT=$("$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}" 2>&1)
 echo "$INDEXER_OUTPUT"
 
 # Verify [Progress] log lines are emitted when files are actually parsed
@@ -162,18 +156,12 @@ fi
 
 echo -e "${GREEN}✓ C# files indexed${NC}"
 
-# ── Build binaries if needed ─────────────────────────────────────────────────
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-    cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
 
 # ── Cypher helper ─────────────────────────────────────────────────────────────
 run_neo4j_cypher() {
     echo "$1" | docker exec -i knot_neo4j_e2e cypher-shell -u "$NEO4J_USER" -p "$NEO4J_PASSWORD" \
         --format plain 2>/dev/null | tail -n +2
 }
-
 # ── Assertions ────────────────────────────────────────────────────────────────
 FAILURES=0
 echo -e "${YELLOW}[4/5] Running assertions...${NC}"
@@ -207,20 +195,12 @@ assert_cypher_exists() {
 # Helper for MCP invocation (returns last line of stdout)
 invoke_mcp() {
     local request="$1"
-    if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-        echo "$request" | ./target/release/knot-mcp 2>/dev/null | tail -n 1
-    else
-        echo "$request" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1
-    fi
+    echo "$request" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1
 }
 
 # Helper for CLI invocation
 invoke_cli() {
-    if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-        ./target/release/knot "$@" 2>/dev/null
-    else
-        cargo run --release --bin knot -- "$@" 2>/dev/null
-    fi
+    "$KNOT_CLI_BIN" "$@" 2>/dev/null
 }
 
 # Helper to retry search until Qdrant returns the expected token

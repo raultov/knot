@@ -24,6 +24,7 @@ NC='\033[0m' # No Color
 # Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/javascript"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_javascript_data"
@@ -40,7 +41,7 @@ REPO_NAME="javascript_e2e_test_repo"
 TIMEOUT_SECONDS=60
 HEALTH_CHECK_INTERVAL=2
 
-# Export common env for child cargo invocations
+# Export common env for the knot binaries
 export KNOT_NEO4J_URI="$NEO4J_URI"
 export KNOT_NEO4J_USER="$NEO4J_USER"
 export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
@@ -145,30 +146,26 @@ fi
 echo -e "${YELLOW}[3/5] Indexing JavaScript test files...${NC}"
 cd "$PROJECT_ROOT"
 
-echo "Building knot-indexer..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
+knot_build_bins
 
 echo "Running indexer for JavaScript files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ JavaScript files indexed${NC}"
 
 # Step 4: Validate results via MCP server and CLI
 echo -e "${YELLOW}[4/5] Validating JavaScript entities via knot-mcp and knot CLI...${NC}"
 
-echo "Building knot-mcp and knot..."
-cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
 
 # Test 1: JavaScript cross-file alias resolution (require)
 echo ""
 echo "Test 1: Verifying JavaScript cross-file alias resolution (MyJsAlias → MyJsTarget)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"MyJsTarget\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "MyJsTarget" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "MyJsTarget" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "callerJs" || echo "$CLI_RESPONSE" | grep -q "callerJs"; then
     echo -e "${GREEN}✓ Found cross-file alias resolution callerJs → MyJsTarget${NC}"
@@ -182,8 +179,8 @@ echo ""
 echo "Test 2: Verifying JS circular require alias resolution (CycleB ⇄ CycleA)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"search_hybrid_context\",\"arguments\":{\"query\":\"CycleA_target\",\"repo_name\":\"$REPO_NAME\",\"max_results\":5}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "CycleA_target" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "CycleA_target" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "CycleA_target" || echo "$CLI_RESPONSE" | grep -q "CycleA_target"; then
     echo -e "${GREEN}✓ Circular require aliases resolved without deadlock; CycleA_target found${NC}"
@@ -197,8 +194,8 @@ echo ""
 echo "Test 3: Verifying JS circular require preserves relationships (callerInB → CycleA_target)..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"CycleA_target\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "CycleA_target" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "CycleA_target" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "callerInB" || echo "$CLI_RESPONSE" | grep -q "callerInB"; then
     echo -e "${GREEN}✓ callerInB → CycleA_target relationship preserved across circular alias${NC}"
@@ -212,8 +209,8 @@ echo ""
 echo "Test 4: Verifying JavaScript import capture — find_callers for JsImportFoo..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"JsImportFoo\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "JsImportFoo" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "JsImportFoo" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "js_imports_uses.js" || echo "$CLI_RESPONSE" | grep -q "js_imports_uses.js"; then
     echo -e "${GREEN}✓ Found js_imports_uses.js as caller of JsImportFoo via import${NC}"
@@ -227,8 +224,8 @@ echo ""
 echo "Test 5: Verifying JavaScript require destructuring — find_callers for JsImportQux..."
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"JsImportQux\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- callers "JsImportQux" 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" callers "JsImportQux" 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "js_imports_uses.js" || echo "$CLI_RESPONSE" | grep -q "js_imports_uses.js"; then
     echo -e "${GREEN}✓ Found js_imports_uses.js as caller of JsImportQux via require destructuring${NC}"
@@ -243,8 +240,8 @@ echo "Test 6: Verifying explore_file on js_imports_uses.js shows Imports / Refer
 JS_IMPORTS_FILE="$TEST_FILES_DIR/js_imports_uses.js"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"$JS_IMPORTS_FILE\",\"repo_name\":\"$REPO_NAME\"}}}"
 
-MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-CLI_RESPONSE=$(cargo run --release --bin knot -- explore "$JS_IMPORTS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
+CLI_RESPONSE=$("$KNOT_CLI_BIN" explore "$JS_IMPORTS_FILE" -r "$REPO_NAME" -o markdown 2>/dev/null)
 
 if echo "$MCP_RESPONSE" | grep -q "## Imports / Referenced Types" && echo "$CLI_RESPONSE" | grep -q "## Imports / Referenced Types"; then
     echo -e "${GREEN}✓ explore_file shows Imports / Referenced Types section (MCP & CLI)${NC}"

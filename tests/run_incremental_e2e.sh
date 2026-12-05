@@ -28,6 +28,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURES_DIR="$SCRIPT_DIR/testing_files/incremental"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_incremental_data"
@@ -139,16 +140,13 @@ else
 fi
 
 cd "$PROJECT_ROOT"
-echo "Building knot-indexer, knot and knot-mcp..."
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    cargo build --release --bin knot-indexer --bin knot --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
+knot_build_bins
 
 LEDGER_FQN="com.example.knot.incr.Ledger"
 LEDGER_FILE="src/main/java/com/example/knot/incr/Ledger.java"
 
 index_work_tree() {
-    KNOT_REPO_PATH="$WORK_DIR" KNOT_REPO_NAME="$REPO_NAME" ./target/release/knot-indexer "$@" > /dev/null 2>&1
+    KNOT_REPO_PATH="$WORK_DIR" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1
 }
 
 echo -e "${YELLOW}[3/4] Indexing v1, then v2 incrementally...${NC}"
@@ -156,7 +154,7 @@ cp -r "$FIXTURES_DIR/v1/." "$WORK_DIR/"
 index_work_tree --clean
 echo -e "${GREEN}✓ v1 indexed${NC}"
 auditor_audit_refs() {
-    ./target/release/knot explore "src/main/java/com/example/knot/incr/Auditor.java" -r "$REPO_NAME" -o json 2>/dev/null \
+    "$KNOT_CLI_BIN" explore "src/main/java/com/example/knot/incr/Auditor.java" -r "$REPO_NAME" -o json 2>/dev/null \
         | jq -r '[.outgoing_references[]? | tostring | select(test("audit"))] | length'
 }
 V1_AUDIT_REFS=$(auditor_audit_refs)
@@ -187,7 +185,7 @@ echo -e "${YELLOW}[4/4] Validating the index after the incremental run...${NC}"
 
 echo ""
 echo "Test 1: explore_file lists each entity of the modified file once, and not the removed one..."
-EXPLORE=$(./target/release/knot explore "$LEDGER_FILE" -r "$REPO_NAME" -o json 2>/dev/null)
+EXPLORE=$("$KNOT_CLI_BIN" explore "$LEDGER_FILE" -r "$REPO_NAME" -o json 2>/dev/null)
 CLASS_LINES=$(start_lines "$EXPLORE" name "Ledger")
 POST_LINES=$(start_lines "$EXPLORE" name "post")
 AUDIT_LINES=$(start_lines "$EXPLORE" name "audit")
@@ -198,14 +196,14 @@ echo -e "${GREEN}✓ CLI: Ledger once (line 4), Ledger.post once (line 8), Ledge
 
 echo ""
 echo "Test 2: find_callers resolves the moved method to one target with one caller..."
-CALLERS=$(./target/release/knot callers "$LEDGER_FQN.post" -r "$REPO_NAME" -o json 2>/dev/null)
+CALLERS=$("$KNOT_CLI_BIN" callers "$LEDGER_FQN.post" -r "$REPO_NAME" -o json 2>/dev/null)
 TARGETS=$(echo "$CALLERS" | jq -r '[.resolution.targets[].start_line] | map(tostring) | join(",")')
 CALLS=$(echo "$CALLERS" | jq -r '[.calls[].name] | join(",")')
 [ "$TARGETS" = "8" ] || fail "callers: Ledger.post expected one target at line [8], got [$TARGETS]" "$CALLERS"
 [ "$CALLS" = "bill" ] || fail "callers: Ledger.post expected callers [bill], got [$CALLS]" "$CALLERS"
 echo -e "${GREEN}✓ CLI: one target (line 8), callers [bill]${NC}"
 MCP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"find_callers\",\"arguments\":{\"entity_name\":\"$LEDGER_FQN.post\",\"repo_name\":\"$REPO_NAME\"}}}"
-MCP_TEXT=$(echo "$MCP_REQUEST" | KNOT_REPO_PATH="$WORK_DIR" ./target/release/knot-mcp 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+MCP_TEXT=$(echo "$MCP_REQUEST" | KNOT_REPO_PATH="$WORK_DIR" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
 echo "$MCP_TEXT" | grep -q "^Resolved to 1 target" || fail "MCP: Ledger.post must resolve to one target" "$MCP_TEXT"
 MCP_ROWS=$(echo "$MCP_TEXT" | grep -c '^- \*\*`bill`' || true)
 [ "$MCP_ROWS" = "1" ] || fail "MCP: expected one bill row, got $MCP_ROWS" "$MCP_TEXT"
@@ -213,19 +211,19 @@ echo -e "${GREEN}✓ MCP: one target, one caller row${NC}"
 
 echo ""
 echo "Test 3: the removed method and the deleted file are gone..."
-AUDIT_TARGETS=$(./target/release/knot callers "$LEDGER_FQN.audit" -r "$REPO_NAME" -o json 2>/dev/null \
+AUDIT_TARGETS=$("$KNOT_CLI_BIN" callers "$LEDGER_FQN.audit" -r "$REPO_NAME" -o json 2>/dev/null \
     | jq -r '[.resolution.targets[]?] | length')
 [ "$AUDIT_TARGETS" = "0" ] || fail "callers: the removed Ledger.audit still resolves to $AUDIT_TARGETS target(s)"
 CHECK_CALLS=$(auditor_audit_refs)
 [ "$CHECK_CALLS" = "0" ] || fail "explore: the unchanged Auditor.check still points at the removed Ledger.audit"
-OBSOLETE=$(./target/release/knot explore "src/main/java/com/example/knot/incr/Obsolete.java" -r "$REPO_NAME" -o json 2>/dev/null)
+OBSOLETE=$("$KNOT_CLI_BIN" explore "src/main/java/com/example/knot/incr/Obsolete.java" -r "$REPO_NAME" -o json 2>/dev/null)
 OBSOLETE_LINES=$(start_lines "$OBSOLETE" name "retire")
 [ -z "$OBSOLETE_LINES" ] || fail "explore: Obsolete.retire of the deleted file is still indexed" "$OBSOLETE"
 echo -e "${GREEN}✓ CLI: Ledger.audit, its edge from the unchanged Auditor and Obsolete.java are gone${NC}"
 
 echo ""
 echo "Test 4: the vector index holds one copy of the moved method..."
-SEARCH=$(./target/release/knot search "ledger post records one entry" -r "$REPO_NAME" -m 20 -o json 2>/dev/null)
+SEARCH=$("$KNOT_CLI_BIN" search "ledger post records one entry" -r "$REPO_NAME" -m 20 -o json 2>/dev/null)
 SEARCH_LINES=$(start_lines "$SEARCH" fqn "$LEDGER_FQN.post")
 [ "$SEARCH_LINES" = "8" ] || fail "search: Ledger.post expected at line [8] only, got [$SEARCH_LINES]" "$SEARCH"
 SEARCH_AUDIT=$(start_lines "$SEARCH" fqn "$LEDGER_FQN.audit")

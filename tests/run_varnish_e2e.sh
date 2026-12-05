@@ -18,6 +18,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/varnish"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_varnish_data"
@@ -119,27 +120,14 @@ fi
 echo -e "${YELLOW}[3/5] Indexing Varnish fixture files...${NC}"
 cd "$PROJECT_ROOT"
 
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    echo "Building knot-indexer..."
-    cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
+knot_build_bins
 
 echo "Running indexer for Varnish files..."
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    ./target/release/knot-indexer "${INDEXER_FLAGS[@]}"
-else
-    cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
-fi
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 echo -e "${GREEN}✓ Varnish files indexed${NC}"
-
-# ── Build binaries if needed ─────────────────────────────────────────────────
-if [[ -z "${KNOT_SKIP_BUILD:-}" ]]; then
-    cargo build --release --bin knot-mcp 2>&1 | grep -E "(Compiling|Finished|error)" || true
-    cargo build --release --bin knot 2>&1 | grep -E "(Compiling|Finished|error)" || true
-fi
 
 # ── Cypher helper ─────────────────────────────────────────────────────────────
 run_neo4j_cypher() {
@@ -284,11 +272,7 @@ fi
 
 # [24] Unique tokens searchable via search_hybrid_context
 MCP_REQUEST='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_hybrid_context","arguments":{"query":"VARNISH_SPHINX_TOKEN_42","repo_name":"'"$REPO_NAME"'"}}}'
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    MCP_RESPONSE=$(echo "$MCP_REQUEST" | ./target/release/knot-mcp 2>/dev/null | tail -n 1)
-else
-    MCP_RESPONSE=$(echo "$MCP_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-fi
+MCP_RESPONSE=$(echo "$MCP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$MCP_RESPONSE" | grep -q "default.vcl"; then
     echo -e "${GREEN}✓ 24. Unique token VARNISH_SPHINX_TOKEN_42 found in default.vcl${NC}"
 else
@@ -298,11 +282,7 @@ fi
 
 # [25] explore_file on default.vcl
 EXPLORE_REQUEST='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explore_file","arguments":{"file_path":"default.vcl","repo_name":"'"$REPO_NAME"'"}}}'
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    EXPLORE_RESPONSE=$(echo "$EXPLORE_REQUEST" | ./target/release/knot-mcp 2>/dev/null | tail -n 1)
-else
-    EXPLORE_RESPONSE=$(echo "$EXPLORE_REQUEST" | cargo run --release --bin knot-mcp 2>/dev/null | tail -n 1)
-fi
+EXPLORE_RESPONSE=$(echo "$EXPLORE_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1)
 if echo "$EXPLORE_RESPONSE" | grep -q "vcl_recv\|backend_default\|pipe_if_local"; then
     echo -e "${GREEN}✓ 25. explore_file on default.vcl lists top-level entities${NC}"
 else

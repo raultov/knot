@@ -24,6 +24,7 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/lib/knot_bins.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURE_DIR="$SCRIPT_DIR/testing_files/autolink_scale"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_autolink_index_data"
@@ -215,15 +216,14 @@ export KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
 export KNOT_QDRANT_URL="$QDRANT_URL"
 export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 
-echo "Building knot-indexer (release)..."
-cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling|Finished|error|warning)" || true
+knot_build_bins
 
 echo "Running indexer..."
 START_TIME=$(date +%s)
 
 INDEXER_FLAGS=()
 [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]] && INDEXER_FLAGS+=("--clean")
-cargo run --release --bin knot-indexer -- "${INDEXER_FLAGS[@]}"
+"$KNOT_INDEXER_BIN" "${INDEXER_FLAGS[@]}"
 
 END_TIME=$(date +%s)
 INDEX_TIME=$((END_TIME - START_TIME))
