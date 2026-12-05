@@ -117,27 +117,28 @@ pub fn glob_match(pattern: &str, candidate: &str) -> bool {
     segments_match(&p_segs, &c_segs)
 }
 
-/// Segment-wise matcher with recursion only on `**` patterns (patterns
-/// chains are tiny; deterministic depth).
+/// Segment-wise matcher in one pass per pattern segment: `reachable[j]`
+/// tells whether the pattern segments seen so far match the first `j`
+/// candidate segments. O(pattern × candidate) whatever the number of `**`;
+/// backtracking over every skip of every `**` was exponential (issue #63).
 fn segments_match(p: &[&str], c: &[&str]) -> bool {
-    match p.first() {
-        None => c.is_empty(),
-        Some(&"**") => {
-            // Zero or more segments consumed.
-            for skip in 0..=c.len() {
-                if segments_match(&p[1..], &c[skip..]) {
-                    return true;
-                }
+    let mut reachable = vec![false; c.len() + 1];
+    reachable[0] = true;
+    for &seg in p {
+        if seg == "**" {
+            // Zero or more segments: every position from the first reachable one.
+            if let Some(first) = reachable.iter().position(|&r| r) {
+                reachable[first..].fill(true);
             }
-            false
-        }
-        Some(&first) => {
-            if c.is_empty() || !segment_match(first, c[0]) {
-                return false;
+        } else {
+            // Backwards, so `reachable[j - 1]` still holds the previous step.
+            for j in (1..=c.len()).rev() {
+                reachable[j] = reachable[j - 1] && segment_match(seg, c[j - 1]);
             }
-            segments_match(&p[1..], &c[1..])
+            reachable[0] = false;
         }
     }
+    reachable[c.len()]
 }
 
 /// One `/`-free segment: `*` wildcard runs and `?` single non-`/` chars.
@@ -429,6 +430,29 @@ mod tests {
     fn glob_question_mark_is_single_non_slash() {
         assert!(glob_match("a?.rs", "ab.rs"));
         assert!(!glob_match("a?.rs", "abc.rs"));
+    }
+
+    #[test]
+    fn glob_double_star_combinations() {
+        assert!(glob_match("**", ""));
+        assert!(glob_match("**/a.rs", "a.rs"));
+        assert!(glob_match("**/**/a.rs", "x/y/a.rs"));
+        assert!(glob_match("src/**/tests/**/*.rs", "src/a/tests/b/c.rs"));
+        assert!(glob_match("src/**/tests/**/*.rs", "src/tests/c.rs"));
+        assert!(!glob_match("src/**/tests/**/*.rs", "src/a/c.rs"));
+        assert!(!glob_match("**/a.rs", "a.rs/b"));
+        assert!(!glob_match("src/*", "src"));
+        assert!(!glob_match("a/b", "a"));
+    }
+
+    /// Issue #63: many `**` against a deep path answer at once (the
+    /// backtracking matcher took minutes from about ten `**` on).
+    #[test]
+    fn glob_many_double_stars_against_a_deep_path() {
+        let deep = format!("{}deep.py", "d/".repeat(30));
+        let many = format!("{}nomatch.py", "**/".repeat(24));
+        assert!(!glob_match(&many, &deep));
+        assert!(glob_match(&format!("{}deep.py", "**/".repeat(24)), &deep));
     }
 
     // --- format ---
