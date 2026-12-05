@@ -333,10 +333,11 @@ The `ort-load-dynamic` feature downloads and links nothing. The binaries load Mi
 ```bash
 cargo build --release --features ort-load-dynamic
 
-# ONNX Runtime 1.27 or newer; 1.28.0 is the version the bundled `ort` targets.
-curl -LO https://github.com/microsoft/onnxruntime/releases/download/v1.28.0/onnxruntime-linux-x64-1.28.0.tgz
-sudo tar xzf onnxruntime-linux-x64-1.28.0.tgz -C /opt
-export ORT_DYLIB_PATH=/opt/onnxruntime-linux-x64-1.28.0/lib/libonnxruntime.so
+# ONNX Runtime 1.31 or newer: the version the bundled `ort` targets.
+# Microsoft's official build, from its NuGet package (a zip archive).
+curl -L -o onnxruntime.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.0/microsoft.ml.onnxruntime.1.31.0.nupkg
+sudo unzip -j onnxruntime.nupkg 'runtimes/linux-x64/native/*' -d /opt/onnxruntime/lib
+export ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so
 ```
 
 - `ORT_DYLIB_PATH` names the library file. Without it, `libonnxruntime.so` (`libonnxruntime.dylib` on macOS, `onnxruntime.dll` on Windows) is looked up next to the executable, then by the system loader.

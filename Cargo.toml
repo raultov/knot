@@ -33,14 +33,14 @@ allow_attributes_without_reason = "warn"
 
 [features]
 default = ["indexer"]
-indexer = ["dep:fastembed", "dep:ort"]
+indexer = ["dep:fastembed", "dep:ort", "dep:tokenizers"]
 # Load ONNX Runtime at run time from a shared library (`ORT_DYLIB_PATH`)
 # instead of linking the prebuilt static one that `download-binaries`
 # fetches (issue #54). That prebuilt library needs AVX and glibc 2.38; the
 # official shared library does not. With this feature on, `ort-sys` skips the
 # download and the link, so the default-on `download-binaries` is inert.
-# Ship ONNX Runtime >= 1.27 (the `api-27` level of `ort`); 1.28 is the
-# version `ort-sys` 2.0.0-rc.13 targets.
+# Ship ONNX Runtime >= 1.31 (the `api-31` level of `ort`), the version
+# `ort-sys` 2.0.0-rc.15 targets.
 ort-load-dynamic = ["indexer", "fastembed/ort-load-dynamic", "ort/load-dynamic"]
 
 [[bin]]
@@ -78,8 +78,12 @@ tree-sitter-c-sharp = "0.23"
 tree-sitter-md = "0.5.3"
 
 # --- Local Embeddings ---
-fastembed = { version = "6", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "image-models"], optional = true }
-ort = { version = "2.0.0-rc.11", features = ["download-binaries", "copy-dylibs", "ndarray"], optional = true }
+# `fancy-regex`: the pure-Rust tokenizer regex backend instead of the
+# Oniguruma C library (same token IDs for both supported models, issue #65).
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "image-models", "fancy-regex"], optional = true }
+ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"], optional = true }
+# The tokenizer fastembed loads; knot re-registers special tokens on it.
+tokenizers = { version = "0.23", default-features = false, optional = true }
 
 # --- Vector Database ---
 qdrant-client = "1"

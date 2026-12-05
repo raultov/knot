@@ -19,9 +19,9 @@ pub const ORT_DYLIB_PATH_VAR: &str = "ORT_DYLIB_PATH";
 /// runtime is linked into the binary and this is a no-op.
 ///
 /// The first outcome is final for the process: later calls return it
-/// without asking `ort` again. `ort` 2.0.0-rc.13 marks its library slot as
-/// initialized even when the load fails, so a second `ort::init_from` after
-/// a failure would read an unloaded library instead of failing again.
+/// without asking `ort` again. `ort` 2.0.0-rc.13 marked its library slot
+/// as initialized even when the load failed, so a second `ort::init_from`
+/// after a failure read an unloaded library instead of failing again.
 ///
 /// Does not create the ONNX Runtime environment: applications keep the
 /// option of configuring it themselves with `ort::init()`.
@@ -85,7 +85,7 @@ fn load_error_message(cause: &str, min_minor: u32) -> String {
         "Could not load ONNX Runtime: {cause}\n\
          This build of knot uses the `ort-load-dynamic` feature: it loads ONNX Runtime \
          at run time instead of bundling it. Install ONNX Runtime 1.{min_minor} or newer \
-         (https://github.com/microsoft/onnxruntime/releases) and point {ORT_DYLIB_PATH_VAR} \
+         (https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime) and point {ORT_DYLIB_PATH_VAR} \
          at its library, e.g. {ORT_DYLIB_PATH_VAR}=/opt/onnxruntime/lib/{}",
         default_dylib_name()
     )
@@ -97,10 +97,10 @@ mod tests {
 
     #[test]
     fn dylib_path_prefers_the_env_var() {
-        let path = dylib_path(Some("/opt/ort/lib/libonnxruntime.so.1.28.0".into()));
+        let path = dylib_path(Some("/opt/ort/lib/libonnxruntime.so.1.31.0".into()));
         assert_eq!(
             path,
-            std::path::PathBuf::from("/opt/ort/lib/libonnxruntime.so.1.28.0")
+            std::path::PathBuf::from("/opt/ort/lib/libonnxruntime.so.1.31.0")
         );
     }
 
@@ -118,10 +118,10 @@ mod tests {
 
     #[test]
     fn load_error_message_names_the_env_var_and_version() {
-        let msg = load_error_message("failed to load from `/x`: not found", 27);
+        let msg = load_error_message("failed to load from `/x`: not found", 31);
         assert!(msg.contains("failed to load from `/x`"), "{msg}");
         assert!(msg.contains("ORT_DYLIB_PATH="), "{msg}");
-        assert!(msg.contains("1.27 or newer"), "{msg}");
+        assert!(msg.contains("1.31 or newer"), "{msg}");
         assert!(msg.contains("ort-load-dynamic"), "{msg}");
     }
 

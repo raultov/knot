@@ -9,8 +9,9 @@
 //!
 //! # Why knot owns the prefixes
 //!
-//! fastembed 6 removed the `query_embed` API that earlier versions had: the
-//! only public entry points are `try_new`/`transform`/`embed`, and
+//! fastembed 6 removed the `query_embed` API that earlier versions had, and
+//! fastembed 7 did not bring it back: the only public entry points are
+//! `try_new`/`transform`/`embed`, and
 //! [`TextEmbedding::embed`] passes texts to the tokenizer **verbatim**.
 //! For an instruction-aware model family — BGE v1.5 — the asymmetric
 //! query/passage prefixes are therefore knot's responsibility, applied in
@@ -67,7 +68,17 @@ pub struct EmbedModelChoice {
     /// different-dimension model cannot share the default collection: it
     /// derives a distinct one instead.
     pub collection_suffix: Option<&'static str>,
+    /// Special tokens to register again as normalized after loading, so they
+    /// also match their lower- and mixed-case forms (`[sep]`, `x[mask]`).
+    /// fastembed 6 did so for the tokens `special_tokens_map.json` lists as
+    /// plain strings; fastembed 7 keeps the stricter flags of
+    /// `tokenizer.json`. Re-registering them keeps the token IDs, hence the
+    /// vectors, of the indexes fastembed 6 built (issue #65).
+    pub legacy_normalized_special_tokens: &'static [&'static str],
 }
+
+/// The BERT special tokens.
+const BERT_SPECIAL_TOKENS: &[&str] = &["[CLS]", "[MASK]", "[PAD]", "[SEP]", "[UNK]"];
 
 impl EmbedModelChoice {
     /// The closed set of models knot supports, as `(wire_name, choice)`
@@ -89,6 +100,8 @@ impl EmbedModelChoice {
                     query_prefix: "",
                     passage_prefix: "",
                     collection_suffix: None,
+                    // Its special_tokens_map.json already says `normalized: false`.
+                    legacy_normalized_special_tokens: &[],
                 },
             ),
             (
@@ -99,6 +112,7 @@ impl EmbedModelChoice {
                     query_prefix: BGE_QUERY_PREFIX,
                     passage_prefix: "",
                     collection_suffix: Some("bge768"),
+                    legacy_normalized_special_tokens: BERT_SPECIAL_TOKENS,
                 },
             ),
         ]
@@ -178,6 +192,14 @@ mod tests {
         );
         // Case-insensitive near-matches still parse.
         assert!(EmbedModelChoice::from_str("BGEBaseENv15").is_ok());
+        // Issue #65: only BGE needs its special tokens registered again.
+        let minilm = EmbedModelChoice::from_str("AllMiniLML6V2").unwrap();
+        assert!(minilm.legacy_normalized_special_tokens.is_empty());
+        let bge = EmbedModelChoice::from_str("BGEBaseENV15").unwrap();
+        assert_eq!(
+            bge.legacy_normalized_special_tokens,
+            ["[CLS]", "[MASK]", "[PAD]", "[SEP]", "[UNK]"]
+        );
         assert!(EmbedModelChoice::from_str("allminilmL6v2").is_ok());
         // Genuinely unknown names are rejected — including the four models
         // removed from the supported set (an accepted, intentional break).

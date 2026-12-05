@@ -4,10 +4,11 @@
 //! `embed_text` of every [`ParsedEntity`] into a high-dimensional vector.
 //!
 //! The model is selectable via `KNOT_EMBED_MODEL` (see [`model`]); the
-//! default is `BGEBaseENV15` (768-dim, asymmetric — the query carries
-//! BAAI's instruction prefix, the passage does not). For instruction-aware
+//! default is `AllMiniLML6V2` (384-dim, symmetric), and `BGEBaseENV15`
+//! (768-dim) is asymmetric — the query carries BAAI's instruction prefix,
+//! the passage does not. For instruction-aware
 //! models, knot applies the asymmetric retrieval prefixes itself — see the
-//! `model` module doc for why (fastembed 6 embeds texts verbatim).
+//! `model` module doc for why (fastembed embeds texts verbatim).
 //!
 //! All entities are embedded in a single batched call to maximize throughput.
 
@@ -18,12 +19,42 @@ use crate::models::{EmbeddedEntity, ParsedEntity};
 
 use anyhow::Context;
 
-use fastembed::{InitOptions, TextEmbedding};
+use fastembed::{TextEmbedding, TextInitOptions};
+use tokenizers::AddedToken;
 
 pub mod model;
 pub mod runtime;
 
 pub use model::{DEFAULT_EMBED_MODEL, EmbedModelChoice};
+
+/// Load `choice` from `cache_dir` with the tokenization the existing indexes
+/// were built with: see [`EmbedModelChoice::legacy_normalized_special_tokens`].
+fn load_model(
+    choice: &EmbedModelChoice,
+    cache_dir: &std::path::Path,
+    show_download_progress: bool,
+) -> Result<TextEmbedding> {
+    let mut model = TextEmbedding::try_new(
+        TextInitOptions::new(choice.model.clone())
+            .with_cache_dir(cache_dir.to_path_buf())
+            .with_show_download_progress(show_download_progress),
+    )
+    .context("Failed to initialise fastembed TextEmbedding model")?;
+    let legacy = choice
+        .legacy_normalized_special_tokens
+        .iter()
+        .map(|content| AddedToken {
+            content: (*content).to_owned(),
+            special: true,
+            // The default flags, `normalized: true` among them.
+            ..AddedToken::default()
+        });
+    model
+        .tokenizer
+        .add_special_tokens(legacy)
+        .map_err(|e| anyhow::anyhow!("Failed to register the special tokens: {e}"))?;
+    Ok(model)
+}
 
 /// Wrapper around the fastembed [`TextEmbedding`] model.
 pub struct Embedder {
@@ -38,12 +69,8 @@ impl Embedder {
     }
 
     pub fn reinit(&mut self) -> Result<()> {
-        let fresh = TextEmbedding::try_new(
-            InitOptions::new(self.choice.model.clone())
-                .with_cache_dir(self.cache_dir.clone())
-                .with_show_download_progress(false),
-        )
-        .context("Failed to reinit fastembed TextEmbedding model")?;
+        let fresh = load_model(&self.choice, &self.cache_dir, false)
+            .context("Failed to reinit fastembed TextEmbedding model")?;
         self.model = fresh;
         Ok(())
     }
@@ -82,12 +109,7 @@ impl Embedder {
 
         std::fs::create_dir_all(&cache_dir).context("Failed to create fastembed cache dir")?;
 
-        let model = TextEmbedding::try_new(
-            InitOptions::new(choice.model.clone())
-                .with_cache_dir(cache_dir.clone())
-                .with_show_download_progress(true),
-        )
-        .context("Failed to initialise fastembed TextEmbedding model")?;
+        let model = load_model(&choice, &cache_dir, true)?;
 
         info!("Embedding model ready");
         Ok(Self {
@@ -176,7 +198,7 @@ impl Embedder {
     ///
     /// For asymmetric models the query carries the model's query prefix
     /// (`query: `, `Represent this sentence…`, `search_query: `). fastembed
-    /// 6 has no `query_embed` API — `TextEmbedding::embed` passes texts
+    /// has no `query_embed` API — `TextEmbedding::embed` passes texts
     /// through verbatim — so the prefix is applied here.
     pub fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
         let text = if self.choice.query_prefix.is_empty() {
@@ -250,11 +272,37 @@ mod tests {
     /// instruction prefix and the passage without it, so identical input
     /// text takes two different vectors. Pinned here (behind the ignore)
     /// because the prefix band is glued into `embed_query`/`embed`.
-    #[ignore = "Downloads the BGESmallENV15 ONNX model and requires network"]
+    /// Issue #65: fastembed 7 stopped matching `[sep]` as BGE's `[SEP]`
+    /// token; knot registers the special tokens again so the token IDs, and
+    /// so the vectors, stay those fastembed 6 produced. Set
+    /// `KNOT_FASTEMBED_CACHE_DIR` to reuse a downloaded model.
+    #[ignore = "Downloads the BGEBaseENV15 ONNX model and requires network"]
+    #[test]
+    fn bge_matches_special_tokens_in_any_case_like_fastembed_6() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache = std::env::var_os("KNOT_FASTEMBED_CACHE_DIR")
+            .map_or_else(|| temp_dir.path().to_path_buf(), Into::into);
+        let choice = EmbedModelChoice::from_str("BGEBaseENV15").expect("known model");
+        let mut embedder = Embedder::init_with_model(cache, choice).expect("BGE init");
+
+        for _ in 0..2 {
+            let tokenizer = &embedder.model.tokenizer;
+            let ids = |text: &str| tokenizer.encode(text, true).unwrap().get_ids().to_vec();
+            let sep = tokenizer.token_to_id("[SEP]").expect("[SEP] id");
+            let mask = tokenizer.token_to_id("[MASK]").expect("[MASK] id");
+            assert_eq!(ids("a [sep] b"), ids("a [SEP] b"));
+            assert_eq!(ids("a [sep] b").iter().filter(|&&id| id == sep).count(), 2);
+            assert!(ids("values[Mask]").contains(&mask));
+            // The re-initialised model keeps the same tokenization.
+            embedder.reinit().expect("reinit");
+        }
+    }
+
+    #[ignore = "Downloads the BGEBaseENV15 ONNX model and requires network"]
     #[test]
     fn bge_query_and_passage_vectors_differ_by_prefix() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let choice = EmbedModelChoice::from_str("BGESmallENV15").expect("known model");
+        let choice = EmbedModelChoice::from_str("BGEBaseENV15").expect("known model");
         assert_eq!(choice.passage_prefix, "", "BGE recipe: query-side only");
         let mut embedder =
             Embedder::init_with_model(temp_dir.path().to_path_buf(), choice).expect("BGE init");
@@ -280,7 +328,7 @@ mod tests {
         let passage_vec = &embedded[0].vector;
 
         let query_b = embedder.embed_query("acquire a connection").unwrap();
-        assert_eq!(query_a.len(), 384);
+        assert_eq!(query_a.len(), 768);
         assert_eq!(query_a, query_b, "query prefix must be deterministic");
         assert_ne!(
             query_a, *passage_vec,

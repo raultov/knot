@@ -138,7 +138,7 @@ jobs:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
-      # fastembed 6 stores models in the HF-hub layout under this dir.
+      # fastembed stores models in the HF-hub layout under this dir.
       # The key follows the lockfile so a fastembed bump re-primes instead
       # of restoring a cache the new version cannot read.
       - name: Cache fastembed models
@@ -207,7 +207,7 @@ jobs:
           path: ~/.cargo/git
           key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
-      # fastembed 6 stores models in the HF-hub layout under this dir.
+      # fastembed stores models in the HF-hub layout under this dir.
       # The key follows the lockfile so a fastembed bump re-primes instead
       # of restoring a cache the new version cannot read.
       - name: Cache fastembed models

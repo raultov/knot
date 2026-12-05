@@ -79,8 +79,8 @@ pub fn inject_custom_ca_certs(cert_path: &Option<String>) {
         // 3. Tokio runtime hasn't been entered yet
         #[expect(
             unsafe_code,
-            reason = "std::env::set_var is unsafe in Rust 2024. fastembed 5.13 and \
-                      hf-hub expose no API to supply a CA bundle (InitOptions has no \
+            reason = "std::env::set_var is unsafe in Rust 2024. fastembed and \
+                      hf-hub expose no API to supply a CA bundle (TextInitOptions has no \
                       TLS options; ApiBuilder is constructed internally), so \
                       SSL_CERT_FILE is the only mechanism. Called once from main() \
                       before the Tokio runtime starts, so no other thread can observe \
