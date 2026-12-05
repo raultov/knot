@@ -5,6 +5,18 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.17.0
+
+- **Changed(indexer)**: An incremental run no longer trusts a `.knot/index_state.json` that outlived the databases (#57). When the state file tracks files of a repository and Neo4j has no `:Repository` node for it (databases emptied or replaced, or the repository deleted from them), the run logs a warning and indexes every file, instead of classifying them all as unchanged and indexing nothing. Every completed run upserts that node before it saves the state, so a consistent index is never re-indexed. The check costs one Cypher query per non-`--clean` run, watch-mode runs included.
+- **Fixed(e2e)**: Every suite honours `KNOT_SKIP_BUILD=1` (#55). 18 of the 23 suites called `cargo build` and `cargo run` regardless, so the CI *E2E Integration Tests* job rebuilt knot (about 9.5 of its 28 minutes) and tested binaries other than the ones *Build Release Binaries* produced; binaries built with `--features ort-load-dynamic` were replaced by default ones. The suites now source `tests/lib/knot_bins.sh`, which builds the three binaries unless `KNOT_SKIP_BUILD=1` (or `KNOT_BIN_DIR` points at other binaries) and exports `KNOT_INDEXER_BIN`, `KNOT_CLI_BIN` and `KNOT_MCP_BIN`. The orchestrator builds once and the suites never call `cargo`.
+- **Changed(e2e)**: Graph assertions query Neo4j over its HTTP API with `curl` and `jq` (`tests/lib/neo4j_query.sh`) instead of `docker exec … cypher-shell` or a host `cypher-shell` (#56), in 10 suites and `tests/lib/assert_neo4j_relationships.sh`. A rejected query prints the query and Neo4j's error; failing assertions print their query. Relationship checks return `type(r)`, since HTTP returns a relationship as its property map.
+- **Added(e2e)**: `KNOT_E2E_EXTERNAL_DB=1 ./tests/run_all_e2e_fast.sh` runs against databases that are already up on the e2e ports (#57): no Docker command, ports probed with bash's `/dev/tcp` plus a Cypher `RETURN 1`, databases left running. Each suite that indexes a fixed fixture directory deletes its `.knot/index_state.json` first, so it passes again after the databases are emptied. The README documents addresses, credentials and variables.
+- **Added(ci)**: `tests/lint_e2e_scripts.sh` (`make e2e-lint`, part of `make check` and of the CI `test-unit` job) fails when a script does not parse, a suite calls `cargo`, or a script uses `docker exec`.
+- **Test**: New `run_incremental_e2e.sh` Test 5 wipes the repository from Neo4j and Qdrant and re-indexes without `--clean`; it failed before the indexer change. Unit tests cover dropping and keeping the state. Verified: all 23 suites pass with Docker-managed databases, and with `KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1` against empty databases with neither `docker`, `nc`, `cypher-shell` nor `cargo` on `PATH` (no `Compiling` line); suites run alone pass twice in a row with the databases emptied in between.
+- **Upgrade**: No re-index needed.
+
+---
+
 ## v1.16.2
 
 - **Changed(build)**: The project builds with Rust 1.100.0. The Docker build stage moves from `rust:1.99-slim-trixie` to `rust:1.100-slim-trixie`, and a new `rust-toolchain.toml` pins `channel = "1.100.0"` with the `rustfmt` and `clippy` components. Cargo resolves that file before the rustup default, so a local build, the workflows and the release pipeline all compile with the same compiler instead of following whatever stable the machine carries.
