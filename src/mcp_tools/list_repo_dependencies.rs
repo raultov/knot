@@ -120,27 +120,7 @@ impl ListRepoDependenciesTool {
                 CallToolError::from_message("Missing required 'repo_name' parameter".to_string())
             })?;
 
-        // Parse and enforce the advertised bound through the single shared
-        // resolver so the handler can never drift from the schema. A depth
-        // of 0 would also compile into invalid Cypher (`*1..0`).
-        let raw_depth: u64 = args
-            .get("max_depth")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(cli_tools::DEFAULT_MAX_DEPTH as u64);
-        let requested_depth: u32 = raw_depth.min(u32::MAX as u64) as u32;
-        let max_depth = cli_tools::resolve_max_depth(requested_depth);
-        let depth_notice = if max_depth != requested_depth {
-            if requested_depth == 0 {
-                Some("> Note: `max_depth` was floored from 0 to the minimum of 1.\n".to_string())
-            } else {
-                Some(format!(
-                    "> Note: `max_depth` was clamped from {requested_depth} to the advertised maximum of {}.\n",
-                    cli_tools::MAX_DEPTH_CEILING
-                ))
-            }
-        } else {
-            None
-        };
+        let (max_depth, depth_notice) = resolve_requested_depth(args.get("max_depth"));
 
         let reverse = args
             .get("reverse")
@@ -194,10 +174,90 @@ impl ListRepoDependenciesTool {
     }
 }
 
+/// The traversal depth for a `max_depth` argument, and the notice explaining
+/// any adjustment. An absent argument, or one that is not an integer, takes
+/// the default; any integer, negative ones included (issue #72), is enforced
+/// through the shared resolver, so the handler can never drift from the
+/// schema. A depth of 0 would also compile into invalid Cypher (`*1..0`).
+fn resolve_requested_depth(value: Option<&serde_json::Value>) -> (u32, Option<String>) {
+    use crate::cli_tools;
+
+    let Some(number) = value.filter(|v| v.is_i64() || v.is_u64()) else {
+        return (cli_tools::DEFAULT_MAX_DEPTH, None);
+    };
+    let requested = number.as_i64().unwrap_or(i64::MAX);
+    let max_depth =
+        cli_tools::resolve_max_depth(u32::try_from(requested.max(0)).unwrap_or(u32::MAX));
+    let notice = if i64::from(max_depth) == requested {
+        None
+    } else if requested < 1 {
+        Some(format!(
+            "> Note: `max_depth` was floored from {number} to the minimum of 1.\n"
+        ))
+    } else {
+        Some(format!(
+            "> Note: `max_depth` was clamped from {number} to the advertised maximum of {}.\n",
+            cli_tools::MAX_DEPTH_CEILING
+        ))
+    };
+    (max_depth, notice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli_tools::{DEFAULT_MAX_DEPTH, MAX_DEPTH_CEILING};
+    use serde_json::json;
+
+    #[test]
+    fn absent_or_non_integer_depth_takes_the_default() {
+        assert_eq!(resolve_requested_depth(None), (DEFAULT_MAX_DEPTH, None));
+        assert_eq!(
+            resolve_requested_depth(Some(&json!(null))),
+            (DEFAULT_MAX_DEPTH, None)
+        );
+        assert_eq!(
+            resolve_requested_depth(Some(&json!("2"))),
+            (DEFAULT_MAX_DEPTH, None)
+        );
+    }
+
+    #[test]
+    fn depth_within_bounds_is_kept_without_notice() {
+        assert_eq!(resolve_requested_depth(Some(&json!(1))), (1, None));
+        assert_eq!(
+            resolve_requested_depth(Some(&json!(MAX_DEPTH_CEILING))),
+            (MAX_DEPTH_CEILING, None)
+        );
+    }
+
+    /// Issue #72: a negative depth used to fall back to the default of 3.
+    #[test]
+    fn negative_and_zero_depths_are_floored_to_one() {
+        for raw in [-1_i64, -50, 0, i64::MIN] {
+            let (depth, notice) = resolve_requested_depth(Some(&json!(raw)));
+            assert_eq!(depth, 1, "max_depth {raw}");
+            let notice = notice.expect("a floor notice");
+            assert!(
+                notice.contains(&format!("floored from {raw} to the minimum of 1")),
+                "{notice}"
+            );
+        }
+    }
+
+    #[test]
+    fn depths_above_the_ceiling_are_clamped() {
+        let (depth, notice) = resolve_requested_depth(Some(&json!(11)));
+        assert_eq!(depth, MAX_DEPTH_CEILING);
+        assert!(notice.unwrap().contains("clamped from 11"));
+        let (depth, notice) = resolve_requested_depth(Some(&json!(u64::MAX)));
+        assert_eq!(depth, MAX_DEPTH_CEILING);
+        assert!(
+            notice
+                .unwrap()
+                .contains(&format!("clamped from {}", u64::MAX))
+        );
+    }
 
     #[test]
     fn schema_maximum_equals_enforced_ceiling() {
