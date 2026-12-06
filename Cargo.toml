@@ -58,7 +58,7 @@ rayon = "1"
 # --- Filesystem Traversal ---
 ignore = "0.4"
 walkdir = "2"
-notify-debouncer-mini = "0.7.0"
+notify = "8.2"
 
 # --- Tree-sitter Parsing ---
 tree-sitter = "0.27.0"
