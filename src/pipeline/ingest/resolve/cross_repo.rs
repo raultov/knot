@@ -4,7 +4,7 @@ use anyhow::Result;
 use tracing::info;
 
 use crate::config::Config;
-use crate::db::graph::{GraphDb, RepoIdentity, RepoQueryExt, UpsertExt};
+use crate::db::graph::{DeleteExt, GraphDb, RepoIdentity, RepoQueryExt, UpsertExt};
 use crate::models::{EntityKind, ResolutionEntity};
 
 pub async fn link_cross_repo_dependencies(
@@ -66,6 +66,7 @@ pub async fn link_cross_repo_dependencies(
     dep_names.sort();
     dep_names.dedup();
 
+    let mut linked: Vec<String> = Vec::new();
     for dep_name in &dep_names {
         if let Some(matched_repo) = match_dependency_to_repository(dep_name, graph_db).await?
             && matched_repo != cfg.repo_name
@@ -77,7 +78,22 @@ pub async fn link_cross_repo_dependencies(
                 "Cross-repo link: '{}' -> '{}' (via build dependency: {})",
                 cfg.repo_name, matched_repo, dep_name
             );
+            linked.push(matched_repo);
         }
+    }
+
+    // The declarations above are this repository's complete set (the batch
+    // plus the persisted ones), so an edge they no longer produce belongs to
+    // a dependency removed from its manifests (issue #68). The reverse sweep
+    // of a library only adds edges these same declarations resolve to.
+    for removed in graph_db
+        .delete_stale_repo_dependencies(&cfg.repo_name, &linked)
+        .await?
+    {
+        info!(
+            "Cross-repo link removed: '{}' -> '{}' (no longer declared)",
+            cfg.repo_name, removed
+        );
     }
 
     // Reverse sweep: indexing the *library* side creates DEPENDS_ON edges

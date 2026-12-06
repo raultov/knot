@@ -6,6 +6,20 @@ use tracing::info;
 
 use super::GraphDb;
 
+impl GraphDb {
+    /// Runs `q` and returns its `column` as strings; `context` describes a
+    /// failure to run it.
+    pub(super) async fn column_strings(
+        &self,
+        q: neo4rs::Query,
+        column: &str,
+        context: &'static str,
+    ) -> Result<Vec<String>> {
+        let mut rows = self.graph.execute(q).await.context(context)?;
+        Ok(collect_column_strings(&mut rows, column).await)
+    }
+}
+
 async fn collect_column_strings(rows: &mut DetachedRowStream, column: &str) -> Vec<String> {
     let mut result = Vec::new();
     while let Ok(Some(row)) = rows.next().await {
@@ -132,19 +146,17 @@ impl RepoQueryExt for GraphDb {
     /// not reparse. Used by cross-repo linking so a consumer whose manifest
     /// is unchanged still links newly indexed dependencies.
     async fn find_build_dependency_names(&self, repo_name: &str) -> Result<Vec<String>> {
-        let mut rows = self
-            .graph
-            .execute(
-                query(
-                    "MATCH (e:Entity {kind: 'build_dependency', repo_name: $repo_name})
-                     RETURN DISTINCT e.name AS dep_name
-                     ORDER BY dep_name",
-                )
-                .param("repo_name", repo_name),
+        self.column_strings(
+            query(
+                "MATCH (e:Entity {kind: 'build_dependency', repo_name: $repo_name})
+                 RETURN DISTINCT e.name AS dep_name
+                 ORDER BY dep_name",
             )
-            .await
-            .context("Failed to query persisted build dependencies")?;
-        Ok(collect_column_strings(&mut rows, "dep_name").await)
+            .param("repo_name", repo_name),
+            "dep_name",
+            "Failed to query persisted build dependencies",
+        )
+        .await
     }
 
     /// The build-system identity recorded on a `:Repository` node, or `None`

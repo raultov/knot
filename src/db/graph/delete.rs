@@ -13,6 +13,13 @@ pub trait DeleteExt {
     async fn delete_by_repo(&self, repo_name: &str) -> Result<()>;
     async fn delete_by_file_paths(&self, repo_name: &str, file_paths: &[String]) -> Result<()>;
     async fn delete_repository(&self, repo_name: &str) -> Result<()>;
+    /// Delete the `DEPENDS_ON` edges from `repo_name` to every repository
+    /// not in `keep`, and return the names of those repositories.
+    async fn delete_stale_repo_dependencies(
+        &self,
+        repo_name: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>>;
 }
 
 impl DeleteExt for GraphDb {
@@ -89,6 +96,30 @@ impl DeleteExt for GraphDb {
             .context("Failed to delete :Repository node")?;
 
         Ok(())
+    }
+
+    /// A repository's `DEPENDS_ON` edges follow its current build
+    /// declarations: the edges to repositories they no longer resolve to
+    /// are deleted (issue #68).
+    async fn delete_stale_repo_dependencies(
+        &self,
+        repo_name: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        self.column_strings(
+            query(
+                "MATCH (:Repository {name: $repo_name})-[d:DEPENDS_ON]->(to:Repository)
+                 WHERE NOT to.name IN $keep
+                 DELETE d
+                 RETURN to.name AS to_repo
+                 ORDER BY to_repo",
+            )
+            .param("repo_name", repo_name)
+            .param("keep", keep.to_vec()),
+            "to_repo",
+            "Failed to delete stale DEPENDS_ON relationships",
+        )
+        .await
     }
 }
 
