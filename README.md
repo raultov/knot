@@ -452,14 +452,14 @@ In the CLI table the Target column is labeled only for genuine cross-repo refere
 ```bash
 knot explore "src/services/auth.ts" --repo my-app
 ```
-List all classes, methods, functions in a file with signatures and documentation.
+List all classes, methods, functions in a file with signatures and documentation. An absolute path under the local checkout works too, also when `KNOT_REPO_PATH` or the path goes through a symlink; a path matching no indexed file lists the indexed files ending with it.
 
 #### `knot deps` — Repository Dependency Graph
 ```bash
 knot deps my-app --depth 2           # Show forward dependencies (transitive)
 knot deps my-app --reverse           # Show who depends on this repo
 ```
-Visualize auto-discovered dependencies between indexed repositories with transitive resolution up to 3 levels deep.
+Visualize auto-discovered dependencies between indexed repositories with transitive resolution up to 3 levels deep. The edges follow the build manifests: a dependency removed from a repository's manifest leaves `knot deps` at that repository's next indexing run, incremental or `--clean`. The MCP `list_repo_dependencies` tool clamps `max_depth` into 1–10, negative values included, and says so in its answer.
 
 #### `knot repos` — List Indexed Repositories
 ```bash
@@ -505,6 +505,9 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 - Deletes the state file before a run wipes the repository from the databases (`--clean`, or a full index): if that run fails, the next one indexes every file instead of trusting the old state
 - Records the repository name in the state file: a directory indexed under several `--repo-name` values keeps one state file, so a run under another name than the last one indexes every file (a state file written by an earlier version carries no name and is trusted)
 - Reads regular files only: symlinks are never followed, so a link to a file outside the repository is never indexed, and knot's own `.knot/` directories are always skipped, `--include-config-files` included
+- Records the hash of each file as the parser read it, without reading it again: a file edited during a run is re-indexed by the next one, and a file deleted during a run is removed by the next one instead of failing the run
+- Treats an unreadable state file (truncated, corrupt) like a missing one: the run logs a warning and indexes every file. The state file is written to a temporary file renamed over the old one, so an interrupted save leaves the previous state
+- Watch mode (`--watch`) also follows directories: one moved out of the repository, deleted or renamed leaves the index, and one moved in is indexed. File reads and directory listings never trigger a run, including those of the runs themselves, and a change saved during a run is handled after it
 - Processes entities in memory-efficient 512-entity chunks
 
 **Performance:**
@@ -628,7 +631,9 @@ To ensure indexer stability, run the E2E integration test suite:
 ./tests/run_varnish_e2e.sh
 
 # Run only the index lifecycle tests (symlinks, .knot/, failed --clean,
-# deleted files, two names on one directory, deep --path globs)
+# deleted files, two names on one directory, deep --path globs, files
+# changed during a run, corrupt state file, --watch over directories,
+# paths under a symlinked KNOT_REPO_PATH)
 ./tests/run_index_lifecycle_e2e.sh
 
 # Static checks on the E2E scripts (no database needed; part of `make check`)
@@ -896,7 +901,8 @@ classification — declared-but-unindexed dependencies are listed by name
 without an edge yet is reported as a stale graph with a re-index hint
 instead of being falsely called "not indexed"; the reverse direction names
 consumers that declare the repo without an edge — never a bare
-"No dependencies found."
+"No dependencies found." Re-indexing a consumer also removes the edges its
+manifests no longer declare.
 
 ---
 
