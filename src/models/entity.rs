@@ -291,6 +291,45 @@ impl EntityKind {
             .find(|(_, l)| *l == label)
             .map(|(kind, _)| kind.clone())
     }
+
+    /// Type-like kinds that may be the target of an inheritance or
+    /// type-usage reference. C# constructor entities share their class's
+    /// name (`BaseService` class + `BaseService` constructor), so name-only
+    /// resolution for `Extends` / `Implements` / `TypeReference` intents must
+    /// restrict candidates to types or the constructor wins the ambiguity
+    /// and the edge is dropped as ambiguous.
+    pub fn is_type_like(&self) -> bool {
+        matches!(
+            self,
+            Self::Class
+                | Self::Interface
+                | Self::Enum
+                | Self::KotlinClass
+                | Self::KotlinInterface
+                | Self::KotlinObject
+                | Self::KotlinCompanionObject
+                | Self::KotlinEnum
+                | Self::GroovyClass
+                | Self::GroovyInterface
+                | Self::GroovyTrait
+                | Self::GroovyEnum
+                | Self::CSharpClass
+                | Self::CSharpInterface
+                | Self::CSharpStruct
+                | Self::CSharpRecord
+                | Self::CSharpEnum
+                | Self::CSharpDelegate
+                | Self::CSharpNamespace
+                | Self::CppClass
+                | Self::CppNamespace
+                | Self::CStruct
+                | Self::PythonClass
+                | Self::RustStruct
+                | Self::RustEnum
+                | Self::RustUnion
+                | Self::RustTrait
+        )
+    }
 }
 
 /// A raw entity extracted from the AST before embedding.

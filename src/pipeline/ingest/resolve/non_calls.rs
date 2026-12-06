@@ -7,45 +7,6 @@ use super::calls::find_entity_in_same_file;
 use super::context::RunMetrics;
 use crate::models::EntityKind;
 
-/// Type-like kinds that may be the target of an inheritance or type-usage
-/// reference. C# constructor entities share their class's name
-/// (`BaseService` class + `BaseService` constructor), so name-only
-/// resolution for `Extends` / `Implements` / `TypeReference` intents must
-/// restrict candidates to types or the constructor wins the ambiguity and
-/// the edge is dropped as ambiguous.
-fn is_type_like(kind: &EntityKind) -> bool {
-    matches!(
-        kind,
-        EntityKind::Class
-            | EntityKind::Interface
-            | EntityKind::Enum
-            | EntityKind::KotlinClass
-            | EntityKind::KotlinInterface
-            | EntityKind::KotlinObject
-            | EntityKind::KotlinCompanionObject
-            | EntityKind::KotlinEnum
-            | EntityKind::GroovyClass
-            | EntityKind::GroovyInterface
-            | EntityKind::GroovyTrait
-            | EntityKind::GroovyEnum
-            | EntityKind::CSharpClass
-            | EntityKind::CSharpInterface
-            | EntityKind::CSharpStruct
-            | EntityKind::CSharpRecord
-            | EntityKind::CSharpEnum
-            | EntityKind::CSharpDelegate
-            | EntityKind::CSharpNamespace
-            | EntityKind::CppClass
-            | EntityKind::CppNamespace
-            | EntityKind::CStruct
-            | EntityKind::PythonClass
-            | EntityKind::RustStruct
-            | EntityKind::RustEnum
-            | EntityKind::RustUnion
-            | EntityKind::RustTrait
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "function is verbose but correct — extraction deferred"
@@ -152,7 +113,9 @@ pub(crate) fn resolve_web_reference(
 
 /// Type-aware variant of [`resolve_non_call_reference`]: when
 /// `type_targets_only` is set, candidates are first filtered to type-like
-/// kinds (see [`is_type_like`]) before the disambiguation ladder runs.
+/// kinds (see [`EntityKind::is_type_like`]) before the disambiguation ladder
+/// runs. `uuid_to_kind` holds the batch and the types read from the graph,
+/// so a type outside the batch stays a candidate (issue #67).
 #[expect(
     clippy::too_many_arguments,
     reason = "function is verbose but correct — extraction deferred"
@@ -193,7 +156,7 @@ pub(crate) fn resolve_non_call_reference_typed(
         // method sharing the name is never the right target.
         Some(kinds) => all_candidates
             .iter()
-            .filter(|u| kinds.get(*u).is_some_and(is_type_like))
+            .filter(|u| kinds.get(*u).is_some_and(EntityKind::is_type_like))
             .copied()
             .collect(),
         None => all_candidates.clone(),
@@ -603,6 +566,84 @@ mod tests {
             !caller_entity
                 .relationships
                 .contains(&(config_uuid, RelationshipType::References))
+        );
+    }
+
+    #[test]
+    fn test_inheritance_resolves_to_types_outside_the_batch() {
+        // Issue #67: a C# class re-indexed alone; its base class (with a
+        // same-named constructor) and its interface are read from the graph.
+        use crate::db::graph::EntityMappings;
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+        use uuid::Uuid;
+
+        let interface = Uuid::new_v4();
+        let base = Uuid::new_v4();
+        let base_ctor = Uuid::new_v4();
+        let unknown_kind = Uuid::new_v4();
+        let mut circle = mock_resolution_entity_with_kind(
+            "Circle",
+            "Qa.Cs.Circle",
+            None,
+            "Circle.cs",
+            EntityKind::CSharpClass,
+        );
+        circle.reference_intents = vec![
+            ReferenceIntent::Extends {
+                parent: "ShapeBase".to_string(),
+                line: 3,
+            },
+            ReferenceIntent::Implements {
+                interface: "IShape".to_string(),
+                line: 3,
+            },
+            ReferenceIntent::Implements {
+                interface: "IUnknownKind".to_string(),
+                line: 3,
+            },
+        ];
+        let mappings = EntityMappings {
+            fqn_to_uuid: [
+                ("Qa.Cs.IShape", interface),
+                ("Qa.Cs.ShapeBase", base),
+                ("Qa.Cs.ShapeBase.ShapeBase", base_ctor),
+                ("Qa.Cs.IUnknownKind", unknown_kind),
+            ]
+            .into_iter()
+            .map(|(fqn, uuid)| (fqn.to_string(), uuid))
+            .collect(),
+            name_to_uuids: [
+                ("IShape", vec![interface]),
+                ("ShapeBase", vec![base, base_ctor]),
+                ("IUnknownKind", vec![unknown_kind]),
+            ]
+            .into_iter()
+            .map(|(name, uuids)| (name.to_string(), uuids))
+            .collect(),
+            type_kinds: [
+                (interface, EntityKind::CSharpInterface),
+                (base, EntityKind::CSharpClass),
+            ]
+            .into_iter()
+            .collect(),
+            ..EntityMappings::default()
+        };
+
+        let mut entities = vec![circle];
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+
+        let relationships = &entities[0].relationships;
+        assert!(relationships.contains(&(base, RelationshipType::Extends)));
+        assert!(relationships.contains(&(interface, RelationshipType::Implements)));
+        assert!(
+            !relationships.iter().any(|(target, _)| *target == base_ctor),
+            "the constructor named like the base class is never a supertype: {relationships:?}"
+        );
+        assert!(
+            !relationships
+                .iter()
+                .any(|(target, _)| *target == unknown_kind),
+            "a candidate of unknown kind is not a type: {relationships:?}"
         );
     }
 

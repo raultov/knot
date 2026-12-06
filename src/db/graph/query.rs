@@ -130,7 +130,7 @@ pub fn target_resolution_tiers(name: &str) -> Vec<(MatchTier, &'static str)> {
 /// `root.kind` property, and `EntityKind`'s wire form is its `Display` impl,
 /// `src/models/entity.rs:148-265`). Lower ranks win.
 ///
-/// Seed list lifted from `is_type_like` (`non_calls.rs:10-47`) minus the
+/// Seed list lifted from `EntityKind::is_type_like` minus the
 /// namespaces: a `csharp_namespace` named like a type must not outrank the
 /// type. Namespaces are containers, ranked below callables.
 pub fn root_kind_rank(kind: Option<&str>) -> u8 {

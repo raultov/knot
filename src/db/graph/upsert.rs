@@ -1,5 +1,5 @@
 use super::{GraphDb, utils};
-use crate::models::{EmbeddedEntity, RelationshipType, ResolutionEntity};
+use crate::models::{EmbeddedEntity, EntityKind, RelationshipType, ResolutionEntity};
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +17,11 @@ pub struct EntityMappings {
     /// type with one of these names is the local type, so a dependency's
     /// same-named type can never be the target of a call on it (issue #34).
     pub local_type_names: HashSet<String>,
+    /// The kind of every type-like entity read
+    /// ([`EntityKind::is_type_like`]): an `Extends`, `Implements` or type
+    /// reference to a type outside the batch resolves only to a candidate of
+    /// known type kind (issue #67).
+    pub type_kinds: HashMap<Uuid, EntityKind>,
 }
 
 fn group_entities_by_kind(entities: &[EmbeddedEntity]) -> HashMap<String, Vec<&EmbeddedEntity>> {
@@ -158,6 +163,9 @@ impl UpsertExt for GraphDb {
                 mappings.dependency_uuids.insert(uuid);
             } else if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
                 mappings.local_type_names.insert(name.clone());
+            }
+            if let Some(kind) = EntityKind::from_wire(&kind).filter(EntityKind::is_type_like) {
+                mappings.type_kinds.insert(uuid, kind);
             }
             // Populate fqn -> uuid mapping
             mappings.fqn_to_uuid.insert(fqn, uuid);
