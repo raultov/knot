@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::pipeline::files::to_repo_relative;
 
@@ -82,6 +82,10 @@ pub enum FileStatus {
 
 /// Type alias for file classification result: (unchanged, modified, added, deleted)
 pub type FileClassification = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<String>);
+
+/// The SHA-256 (hex) of the content the parser read from each file, keyed by
+/// the path it was given (see `crate::pipeline::parser::FileReadCallback`).
+pub type ReadHashes = HashMap<PathBuf, String>;
 
 /// Persistent index state tracking file hashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +158,10 @@ impl IndexState {
     }
 
     /// Load the index state from disk, or return empty state if not found.
+    ///
+    /// A state file that is not valid JSON (truncated, corrupt) is treated
+    /// like a missing one: the run indexes every file, which wipes the
+    /// repository first, and saves a new state (issue #70).
     fn load(repo_path: &str) -> Result<Self> {
         let state_path = Self::state_file_path(repo_path);
 
@@ -162,11 +170,20 @@ impl IndexState {
             return Ok(Self::default());
         }
 
-        let content = fs::read_to_string(&state_path)
+        let content = fs::read(&state_path)
             .with_context(|| format!("Failed to read state file: {}", state_path.display()))?;
 
-        let state: IndexState =
-            serde_json::from_str(&content).context("Failed to deserialize index state JSON")?;
+        let state: IndexState = match serde_json::from_slice(&content) {
+            Ok(state) => state,
+            Err(e) => {
+                warn!(
+                    "The index state file {} is unreadable ({e}) — ignoring it and indexing \
+                     every file",
+                    state_path.display()
+                );
+                return Ok(Self::default());
+            }
+        };
 
         if state.version < MIN_COMPATIBLE_STATE_VERSION {
             anyhow::bail!(
@@ -218,8 +235,17 @@ impl IndexState {
         let content = serde_json::to_string_pretty(&to_persist)
             .context("Failed to serialize index state to JSON")?;
 
-        fs::write(&state_path, content)
-            .with_context(|| format!("Failed to write state file: {}", state_path.display()))?;
+        // Written next to the state file, then renamed over it: an
+        // interrupted save leaves the previous state, never a truncated one
+        // (issue #70).
+        let temp_path = state_dir.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+        fs::write(&temp_path, content)
+            .with_context(|| format!("Failed to write state file: {}", temp_path.display()))?;
+        if let Err(e) = fs::rename(&temp_path, &state_path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e)
+                .with_context(|| format!("Failed to write state file: {}", state_path.display()));
+        }
 
         info!(
             "Saved index state v{} with {} tracked files",
@@ -245,21 +271,21 @@ impl IndexState {
 
     /// Compute the SHA-256 hash of a file.
     pub fn compute_file_hash(file_path: &Path) -> Result<String> {
-        use std::fmt::Write as _;
-
         let content = fs::read(file_path)
             .with_context(|| format!("Failed to read file for hashing: {}", file_path.display()))?;
+        Ok(Self::hash_bytes(&content))
+    }
 
-        let mut hasher = Sha256::new();
-        hasher.update(&content);
-        let hash = hasher.finalize();
+    /// The SHA-256 (hex) of a file's content, as recorded in the state.
+    pub fn hash_bytes(content: &[u8]) -> String {
+        use std::fmt::Write as _;
 
+        let hash = Sha256::digest(content);
         let mut hex = String::with_capacity(hash.len() * 2);
         for byte in hash {
             let _ = write!(hex, "{byte:02x}");
         }
-
-        Ok(hex)
+        hex
     }
 
     /// Classify files based on state comparison.
@@ -320,19 +346,29 @@ impl IndexState {
         Ok((unchanged, modified, added, deleted))
     }
 
-    /// Update the state with new file hashes.
+    /// Update the state with the hashes of the files a run parsed.
     ///
     /// `files` are absolute paths (from discovery / parsing). Keys stored
     /// in `file_hashes` are canonical relative paths against `repo_root`
     /// (see `docs/specs/relative_file_paths.md` §3.2).
-    pub fn update_files(&mut self, files: &[PathBuf], repo_root: &Path) -> Result<()> {
+    ///
+    /// Each file gets the hash of the content the parser read
+    /// (`read_hashes`), not of its content now: the files are not read
+    /// again, so one edited since is re-parsed by the next run, and one
+    /// deleted since is classified as deleted by it. A file the parser could
+    /// not read is forgotten (issue #66).
+    pub fn update_files(&mut self, files: &[PathBuf], read_hashes: &ReadHashes, repo_root: &Path) {
         for file_path in files {
             let key = to_repo_relative(file_path, repo_root);
-            let hash = Self::compute_file_hash(file_path)?;
-            self.file_hashes.insert(key, hash);
+            match read_hashes.get(file_path) {
+                Some(hash) => {
+                    self.file_hashes.insert(key, hash.clone());
+                }
+                None => {
+                    self.file_hashes.remove(&key);
+                }
+            }
         }
-
-        Ok(())
     }
 
     /// Remove files from the state.
@@ -466,11 +502,13 @@ mod tests {
         fs::write(&file2, "content2").unwrap();
 
         let mut state = IndexState::default();
+        let read_hashes: ReadHashes = [&file1, &file2]
+            .into_iter()
+            .map(|f| (f.clone(), IndexState::compute_file_hash(f).unwrap()))
+            .collect();
 
         // Update files — keys are relative paths.
-        state
-            .update_files(&[file1.clone(), file2.clone()], repo_root)
-            .unwrap();
+        state.update_files(&[file1.clone(), file2.clone()], &read_hashes, repo_root);
         assert_eq!(state.file_hashes.len(), 2);
 
         let key1 = to_repo_relative(&file1, repo_root);
@@ -483,6 +521,106 @@ mod tests {
         assert_eq!(state.file_hashes.len(), 1);
         assert!(!state.file_hashes.contains_key(&key1));
         assert!(state.file_hashes.contains_key(&key2));
+    }
+
+    /// Issue #66: the state records what the parser read. A file edited or
+    /// deleted after it was read is not read again, and one the parser could
+    /// not read is forgotten.
+    #[test]
+    fn test_update_files_records_read_hashes_without_reading_again() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        let edited = repo_root.join("edited.py");
+        let deleted = repo_root.join("deleted.py");
+        let unread = repo_root.join("unread.py");
+        fs::write(&edited, "def late():\n    pass\n").unwrap();
+
+        let mut state = IndexState::default();
+        state
+            .file_hashes
+            .insert("unread.py".to_string(), "stale".to_string());
+        let read_hashes: ReadHashes = [
+            (
+                edited.clone(),
+                IndexState::hash_bytes(b"def early():\n    pass\n"),
+            ),
+            (
+                deleted.clone(),
+                IndexState::hash_bytes(b"def gone():\n    pass\n"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        state.update_files(&[edited.clone(), deleted, unread], &read_hashes, repo_root);
+
+        assert_eq!(state.file_hashes["edited.py"], read_hashes[&edited]);
+        assert_ne!(
+            state.file_hashes["edited.py"],
+            IndexState::compute_file_hash(&edited).unwrap(),
+            "the edit made after the read must be seen as a change by the next run"
+        );
+        assert!(state.file_hashes.contains_key("deleted.py"));
+        assert!(!state.file_hashes.contains_key("unread.py"));
+    }
+
+    #[test]
+    fn test_hash_bytes_matches_compute_file_hash() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("f.rs");
+        fs::write(&file, b"fn caf\xe9() {}").unwrap();
+        assert_eq!(
+            IndexState::hash_bytes(b"fn caf\xe9() {}"),
+            IndexState::compute_file_hash(&file).unwrap()
+        );
+    }
+
+    /// Issue #70: a truncated or corrupt state file is ignored, like a
+    /// missing one, instead of failing every run.
+    #[test]
+    fn test_load_unreadable_state_returns_empty_state() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let state_dir = dir.path().join(".knot");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state_file = state_dir.join("index_state.json");
+
+        for raw in [
+            &b"{\n  \"version\": 7,\n  \"fi"[..],
+            b"",
+            b"\xff\xfe not json",
+        ] {
+            fs::write(&state_file, raw).unwrap();
+            let loaded = IndexState::load_for_indexer(repo_path, "AllMiniLML6V2", false).unwrap();
+            assert!(loaded.file_hashes.is_empty());
+            assert_eq!(loaded.version, CURRENT_STATE_VERSION);
+        }
+    }
+
+    /// Issue #70: the state is written to a temporary file renamed over the
+    /// previous one, and no temporary file is left behind.
+    #[test]
+    fn test_save_replaces_the_state_file_and_leaves_no_temporary_file() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+
+        let mut state = IndexState::default();
+        state
+            .file_hashes
+            .insert("a.rs".to_string(), "h1".to_string());
+        state.save(repo_path).unwrap();
+        state
+            .file_hashes
+            .insert("b.rs".to_string(), "h2".to_string());
+        state.save(repo_path).unwrap();
+
+        let loaded = IndexState::load(repo_path).unwrap();
+        assert_eq!(loaded.file_hashes.len(), 2);
+        let entries: Vec<String> = fs::read_dir(dir.path().join(".knot"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["index_state.json".to_string()]);
     }
 
     #[test]
@@ -770,9 +908,10 @@ mod tests {
         fs::write(&f, "fn x() {}").unwrap();
 
         let mut state = IndexState::default();
-        state
-            .update_files(std::slice::from_ref(&f), repo_root)
-            .unwrap();
+        let read_hashes: ReadHashes = [(f.clone(), IndexState::hash_bytes(b"fn x() {}"))]
+            .into_iter()
+            .collect();
+        state.update_files(std::slice::from_ref(&f), &read_hashes, repo_root);
 
         let key = to_repo_relative(&f, repo_root);
         assert_eq!(key, "a/b.rs");

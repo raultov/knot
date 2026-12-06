@@ -10,7 +10,7 @@ use tracing::info;
 use crate::pipeline::input::{
     BUILD_SYSTEM_NAMES, SUPPORTED_EXTENSIONS, is_build_system_json, is_config_extension,
 };
-use crate::pipeline::state::IndexState;
+use crate::pipeline::state::{IndexState, ReadHashes};
 
 /// Type alias for file classification result: (unchanged, modified, added, deleted)
 pub type FileClassification = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<String>);
@@ -92,6 +92,14 @@ pub fn calculate_files_to_parse(added: Vec<PathBuf>, modified: Vec<PathBuf>) -> 
     files_to_parse
 }
 
+/// The files a run parsed, with the hash of the content the parser read
+/// from each (see [`IndexState::update_files`]).
+#[derive(Clone, Copy)]
+pub struct ParsedFiles<'a> {
+    pub paths: &'a [PathBuf],
+    pub read_hashes: &'a ReadHashes,
+}
+
 /// Update index state and log completion.
 ///
 /// `repo_root` is the canonicalized repo root used to compute relative keys
@@ -104,7 +112,7 @@ pub fn calculate_files_to_parse(added: Vec<PathBuf>, modified: Vec<PathBuf>) -> 
 )]
 pub fn update_index_state(
     index_state: &mut IndexState,
-    files_to_parse: &[PathBuf],
+    parsed: ParsedFiles<'_>,
     deleted_files: &[String],
     repo_path: &str,
     repo_root: &Path,
@@ -112,7 +120,7 @@ pub fn update_index_state(
     embed_model: &str,
 ) -> Result<()> {
     info!("Updating index state...");
-    index_state.update_files(files_to_parse, repo_root)?;
+    index_state.update_files(parsed.paths, parsed.read_hashes, repo_root);
     index_state.remove_files(deleted_files);
     // Record the model that produced this run's vectors (the Neo4j marker
     // is the authority; this is the belt-and-braces copy in index_state).
@@ -123,7 +131,7 @@ pub fn update_index_state(
         info!(
             "Incremental update complete! Processed {} entities from {} file(s).",
             embedded_count,
-            files_to_parse.len()
+            parsed.paths.len()
         );
     } else if !deleted_files.is_empty() {
         info!(
@@ -252,13 +260,17 @@ mod tests {
         let temp_repo = temp_dir.path().to_str().unwrap();
         let repo_root = temp_dir.path();
 
-        // Create a fake file to hash
         let fake_file = temp_dir.path().join("new.ts");
-        fs::write(&fake_file, "content").unwrap();
+        let read_hashes: ReadHashes = [(fake_file.clone(), IndexState::hash_bytes(b"content"))]
+            .into_iter()
+            .collect();
 
         let result = update_index_state(
             &mut index_state,
-            &[fake_file],
+            ParsedFiles {
+                paths: &[fake_file],
+                read_hashes: &read_hashes,
+            },
             &deleted_files,
             temp_repo,
             repo_root,

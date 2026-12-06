@@ -93,6 +93,12 @@ pub type FileParsedCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
 /// pushed into the channel.
 pub type EntitiesExtractedCallback = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
 
+/// Callback invoked once per input file the parser could read, with the
+/// file's path as given and the SHA-256 (hex) of the bytes it parsed. The
+/// index state records that hash rather than re-reading the file once the
+/// run ends, when it may have changed or disappeared (issue #66).
+pub type FileReadCallback = std::sync::Arc<dyn Fn(&Path, String) + Send + Sync>;
+
 /// Callbacks surfacing parser progress to an external observer.
 ///
 /// All fields are optional; `ParseCallbacks::default()` observes nothing.
@@ -108,6 +114,9 @@ pub struct ParseCallbacks {
     /// aggregation and *before* any entity is pushed to the bounded
     /// channel. See `EntitiesExtractedCallback` for the rationale.
     pub on_entities_extracted: Option<EntitiesExtractedCallback>,
+    /// Invoked once per file read, with the hash of the bytes parsed. See
+    /// `FileReadCallback`.
+    pub on_file_read: Option<FileReadCallback>,
 }
 
 /// Parse a collection of source files in parallel and send results through a channel.
@@ -157,9 +166,10 @@ pub fn parse_files_stream(
             }
 
             let on_file_parsed = callbacks.as_ref().and_then(|c| c.on_file_parsed.clone());
+            let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
 
             s.spawn(move || {
-                if let Ok(entities) = parse_single_file(&path, &parse_cfg) {
+                if let Ok(entities) = parse_single_file(&path, &parse_cfg, on_file_read.as_ref()) {
                     let mut buf = buffer.lock().unwrap();
                     buf.extend(entities);
                 }
@@ -266,9 +276,16 @@ struct FileCtx<'a> {
 }
 
 impl<'a> FileCtx<'a> {
-    fn new(path: &'a Path, parse_cfg: &'a ParseConfig) -> Result<Self> {
+    fn new(
+        path: &'a Path,
+        parse_cfg: &'a ParseConfig,
+        on_read: Option<&FileReadCallback>,
+    ) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("Cannot read file: {}", path.display()))?;
+        if let Some(on_read) = on_read {
+            on_read(path, crate::pipeline::state::IndexState::hash_bytes(&bytes));
+        }
         let source = String::from_utf8_lossy(&bytes).into_owned();
         let ext = path
             .extension()
@@ -310,8 +327,12 @@ impl<'a> FileCtx<'a> {
     }
 }
 
-fn parse_single_file(path: &Path, parse_cfg: &ParseConfig) -> Result<Vec<ParsedEntity>> {
-    let ctx = FileCtx::new(path, parse_cfg)?;
+fn parse_single_file(
+    path: &Path,
+    parse_cfg: &ParseConfig,
+    on_read: Option<&FileReadCallback>,
+) -> Result<Vec<ParsedEntity>> {
+    let ctx = FileCtx::new(path, parse_cfg, on_read)?;
 
     let mut entities = if let Some(entities) = dispatch_by_filename(&ctx) {
         entities
@@ -1333,6 +1354,7 @@ int bar(const char *s);
         let callbacks = ParseCallbacks {
             on_file_parsed: Some(cb),
             on_entities_extracted: None,
+            on_file_read: None,
         };
         parse_files_stream(&files, &cfg, sender, 4, Some(callbacks));
 
@@ -1377,6 +1399,7 @@ int bar(const char *s);
         let callbacks = ParseCallbacks {
             on_file_parsed: Some(cb),
             on_entities_extracted: None,
+            on_file_read: None,
         };
         parse_files_stream(&files, &cfg, sender, 4, Some(callbacks));
 
@@ -1470,6 +1493,7 @@ int bar(const char *s);
             on_entities_extracted: Some(std::sync::Arc::new(move |n: usize| {
                 *reported_clone.lock().unwrap() = Some(n);
             })),
+            on_file_read: None,
         };
 
         let (sender, mut receiver) = mpsc::channel::<ParsedEntity>(32);
@@ -1543,6 +1567,7 @@ int bar(const char *s);
                 // closure's captured environment. (n is informational here.)
                 let _ = n;
             })),
+            on_file_read: None,
         };
 
         // Channel capacity 1 → the producer will block on the second send.
@@ -1611,6 +1636,7 @@ int bar(const char *s);
                 counter_clone.fetch_add(1, Ordering::SeqCst);
             })),
             on_entities_extracted: None,
+            on_file_read: None,
         };
 
         let (sender, _receiver) = mpsc::channel::<ParsedEntity>(32);
@@ -1618,6 +1644,48 @@ int bar(const char *s);
 
         assert_eq!(counter.load(Ordering::SeqCst), 3);
     }
+
+    /// Issue #66: the parser reports the hash of the bytes it parsed, once
+    /// per file it could read, and nothing for a file gone before it.
+    #[test]
+    fn given_on_file_read_when_parsing_then_it_reports_the_hash_of_each_readable_file() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let present = dir.path().join("present.rs");
+        let invalid_utf8 = dir.path().join("latin1.rs");
+        let missing = dir.path().join("missing.rs");
+        fs::write(&present, "fn present() {}").unwrap();
+        fs::write(&invalid_utf8, b"fn caf\xe9() {}").unwrap();
+        let files = vec![present.clone(), invalid_utf8.clone(), missing.clone()];
+
+        let read: Arc<Mutex<HashMap<PathBuf, Vec<String>>>> = Arc::default();
+        let read_clone = Arc::clone(&read);
+        let callbacks = ParseCallbacks {
+            on_file_read: Some(Arc::new(move |path: &Path, hash: String| {
+                read_clone
+                    .lock()
+                    .unwrap()
+                    .entry(path.to_path_buf())
+                    .or_default()
+                    .push(hash);
+            })),
+            ..Default::default()
+        };
+        let (sender, _receiver) = mpsc::channel::<ParsedEntity>(32);
+        parse_files_stream(&files, &ParseConfig::default(), sender, 4, Some(callbacks));
+
+        let read = read.lock().unwrap();
+        assert_eq!(read.len(), 2, "{read:?}");
+        for file in [&present, &invalid_utf8] {
+            let expected = crate::pipeline::state::IndexState::compute_file_hash(file).unwrap();
+            assert_eq!(read.get(file), Some(&vec![expected]), "{}", file.display());
+        }
+        assert!(!read.contains_key(&missing));
+    }
+
     #[test]
     fn test_disambiguate_entity_uuids_different_kinds() {
         use crate::models::EntityKind;

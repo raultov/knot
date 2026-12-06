@@ -19,18 +19,20 @@ use crate::models::{EmbeddedEntity, ParsedEntity, ResolutionEntity};
 use crate::pipeline::{
     embed::{Embedder, needs_reset},
     files::{
-        calculate_files_to_delete, calculate_files_to_parse, classify_files_for_indexing,
-        to_repo_relative, update_index_state,
+        ParsedFiles, calculate_files_to_delete, calculate_files_to_parse,
+        classify_files_for_indexing, to_repo_relative, update_index_state,
     },
     ingest::{
         RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls, print_run_summary,
         resolve_and_save_relationships,
     },
     input::discover_files,
-    parser::{FileParsedCallback, ParseCallbacks, ParseConfig, parse_files_stream},
+    parser::{
+        FileParsedCallback, FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream,
+    },
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressTracker},
-    state::IndexState,
+    state::{IndexState, ReadHashes},
 };
 
 /// Existing entry point — unchanged signature. Creates a private throwaway
@@ -155,8 +157,12 @@ async fn run_pipeline_inner(
     let files_to_parse = calculate_files_to_parse(added_files, modified_files);
     progress.set_total_files(files_to_parse.len() as u64);
 
-    let (mut resolution_entities, total_entities) = if files_to_parse.is_empty() {
-        (Vec::new(), 0)
+    let StreamingOutput {
+        mut resolution_entities,
+        total_entities,
+        read_hashes,
+    } = if files_to_parse.is_empty() {
+        StreamingOutput::default()
     } else {
         info!(
             "Will parse and index {} file(s) (added/modified)",
@@ -208,37 +214,31 @@ async fn run_pipeline_inner(
     // indexed server links the clients indexed before it.
     link_http_calls(graph_db, cfg).await?;
 
-    if !files_to_parse.is_empty() {
-        let metrics =
-            resolve_and_save_relationships(&mut resolution_entities, graph_db, cfg).await?;
-
-        update_index_state(
-            index_state,
-            &files_to_parse,
-            &deleted_files,
-            &cfg.repo_path,
-            &repo_root,
-            total_entities,
-            &cfg.embed_model,
-        )?;
-
-        print_run_summary(&metrics);
-        Ok(metrics)
-    } else if !deleted_files.is_empty() {
-        // Only deletions occurred
-        update_index_state(
-            index_state,
-            &[],
-            &deleted_files,
-            &cfg.repo_path,
-            &repo_root,
-            0,
-            &cfg.embed_model,
-        )?;
-        Ok(RunMetrics::new(0))
-    } else {
-        Ok(RunMetrics::new(0))
+    if files_to_parse.is_empty() && deleted_files.is_empty() {
+        return Ok(RunMetrics::new(0));
     }
+    // With no file parsed, only deletions occurred.
+    let metrics = if files_to_parse.is_empty() {
+        RunMetrics::new(0)
+    } else {
+        resolve_and_save_relationships(&mut resolution_entities, graph_db, cfg).await?
+    };
+    update_index_state(
+        index_state,
+        ParsedFiles {
+            paths: &files_to_parse,
+            read_hashes: &read_hashes,
+        },
+        &deleted_files,
+        &cfg.repo_path,
+        &repo_root,
+        total_entities,
+        &cfg.embed_model,
+    )?;
+    if !files_to_parse.is_empty() {
+        print_run_summary(&metrics);
+    }
+    Ok(metrics)
 }
 
 /// Files to process for one indexing run, as classified against the
@@ -401,15 +401,25 @@ fn classify_pipeline_inputs(
     }))
 }
 
+/// What the streaming pipeline of one run produced.
+#[derive(Default)]
+struct StreamingOutput {
+    resolution_entities: Vec<ResolutionEntity>,
+    total_entities: usize,
+    /// The hash of the content the parser read from each file (issue #66).
+    read_hashes: ReadHashes,
+}
+
 /// Stages 2–6: the streaming parse → embed → ingest pipeline. Returns the
-/// collected resolution entities and the total number of ingested entities.
+/// collected resolution entities, the total number of ingested entities and
+/// the hash of each file as parsed.
 async fn run_streaming_ingest(
     cfg: &Config,
     vector_db: &Arc<VectorDb>,
     graph_db: &Arc<GraphDb>,
     progress: &Arc<ProgressTracker>,
     files_to_parse: &[PathBuf],
-) -> Result<(Vec<ResolutionEntity>, usize)> {
+) -> Result<StreamingOutput> {
     // --- STREAMING PIPELINE ---
     // Bounded channels provide backpressure: capacity = batch_size * 4
     // limits worst-case memory to ~1.3MB (256 entities * ~5KB each).
@@ -422,7 +432,14 @@ async fn run_streaming_ingest(
         "Stage 2: Starting parallel parsing of {} files...",
         files_to_parse.len()
     );
-    spawn_parse_stage(files_to_parse, cfg, progress, parse_tx);
+    let read_hashes: Arc<std::sync::Mutex<ReadHashes>> = Arc::default();
+    spawn_parse_stage(
+        files_to_parse,
+        cfg,
+        progress,
+        parse_tx,
+        Arc::clone(&read_hashes),
+    );
 
     // Stage 3 & 4: Batching & Embedding (CPU)
     let cache_dir = crate::pipeline::state::fastembed_cache_dir(&cfg.repo_path);
@@ -455,7 +472,18 @@ async fn run_streaming_ingest(
     progress.set_stage(IndexingStage::ResolvingReferences);
     let resolution_entities = res_handle.await?;
 
-    Ok((resolution_entities, total_entities))
+    // Every file was read before the parse stage closed its channel, which
+    // the embed and ingest tasks awaited above.
+    let read_hashes = std::mem::take(
+        &mut *read_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    Ok(StreamingOutput {
+        resolution_entities,
+        total_entities,
+        read_hashes,
+    })
 }
 
 /// Logs the final progress snapshot once parsing and ingestion are complete
@@ -474,12 +502,14 @@ fn log_parse_and_ingest_complete(progress: &Arc<ProgressTracker>) {
 }
 
 /// Spawns the OS-thread pool that parses `files_to_parse` and streams
-/// entities into `parse_tx`.
+/// entities into `parse_tx`, recording into `read_hashes` the hash of each
+/// file as read.
 fn spawn_parse_stage(
     files_to_parse: &[PathBuf],
     cfg: &Config,
     progress: &Arc<ProgressTracker>,
     parse_tx: mpsc::Sender<ParsedEntity>,
+    read_hashes: Arc<std::sync::Mutex<ReadHashes>>,
 ) {
     let parse_cfg = build_parse_config(
         cfg.custom_queries_path.clone(),
@@ -513,9 +543,16 @@ fn spawn_parse_stage(
     progress.set_stage(IndexingStage::Parsing);
 
     let parse_done_progress = Arc::clone(progress);
+    let on_file_read: FileReadCallback = Arc::new(move |path: &Path, hash: String| {
+        read_hashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf(), hash);
+    });
     let parse_callbacks = ParseCallbacks {
         on_file_parsed: Some(on_file_parsed),
         on_entities_extracted: Some(on_entities_extracted),
+        on_file_read: Some(on_file_read),
     };
     tokio::task::spawn_blocking(move || {
         parse_files_stream(
