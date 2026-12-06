@@ -10,6 +10,8 @@
 # 6. Tests list_repo_dependencies MCP tool
 # 7. Tests cross-repo find_callers
 # 8. Cleans up containers and data
+# Test 11: a dependency removed from a manifest loses its edge (issue #68)
+# Test 12: a negative list_repo_dependencies max_depth floors to 1 (issue #72)
 #
 # Usage: ./tests/run_cross_repo_dep_e2e.sh
 # Requirements: docker, docker-compose
@@ -1365,6 +1367,93 @@ fi
 rm -rf "$TMP_NPM_LIB_DIR" "$TMP_NPM_CLIENT_DIR" "$TMP_NPM_LATE_LIB_DIR" "$TMP_NPM_ORPHAN_DIR"
 
 echo -e "${GREEN}✓ All npm cross-repo dependency tests passed${NC}"
+
+# cargo_repo <dir> <name> [dependency]: a one-file Cargo crate, optionally
+# declaring one dependency.
+cargo_repo() {
+    mkdir -p "$1/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$2" > "$1/Cargo.toml"
+    if [ -n "${3:-}" ]; then
+        printf '\n[dependencies]\n%s = "0.1.0"\n' "$3" >> "$1/Cargo.toml"
+    fi
+    printf 'pub fn value() -> u32 {\n    1\n}\n' > "$1/src/lib.rs"
+}
+
+# index_cargo_repo <dir> <name> [indexer args...]
+index_cargo_repo() {
+    local dir=$1 name=$2
+    shift 2
+    KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" "$KNOT_INDEXER_BIN" "$@" >/dev/null 2>&1
+}
+
+deps_json() {
+    "$KNOT_CLI_BIN" deps "$1" --depth 1 -o json 2>/dev/null | jq -c '[.[]?.repo_name] | sort'
+}
+
+# Test 11: removing a dependency from the manifest removes its DEPENDS_ON
+# edge, on an incremental run and on a --clean run (issue #68).
+echo ""
+echo "Test 11: A dependency removed from Cargo.toml leaves 'knot deps' (#68)..."
+PRUNE_DIR=$(mktemp -d)
+PRUNE_LIB="dep-prune-lib"
+PRUNE_APP="dep-prune-app"
+cargo_repo "$PRUNE_DIR/lib" "$PRUNE_LIB"
+cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP" "$PRUNE_LIB"
+index_cargo_repo "$PRUNE_DIR/lib" "$PRUNE_LIB" --clean
+index_cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP" --clean
+PRUNE_BEFORE=$(deps_json "$PRUNE_APP")
+if [ "$PRUNE_BEFORE" != "[\"$PRUNE_LIB\"]" ]; then
+    echo -e "${RED}✗ Before the removal, expected [\"$PRUNE_LIB\"], got $PRUNE_BEFORE${NC}"
+    exit 1
+fi
+cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP"
+index_cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP"
+PRUNE_INCREMENTAL=$(deps_json "$PRUNE_APP")
+PRUNE_REVERSE=$("$KNOT_CLI_BIN" deps "$PRUNE_LIB" --reverse --depth 1 -o json 2>/dev/null | jq -c '[.[]?.repo_name]')
+if [ "$PRUNE_INCREMENTAL" != "[]" ] || [ "$PRUNE_REVERSE" != "[]" ]; then
+    echo -e "${RED}✗ After the incremental run, expected [] both ways, got forward $PRUNE_INCREMENTAL, reverse $PRUNE_REVERSE${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ Incremental run: the removed dependency is gone both ways${NC}"
+cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP" "$PRUNE_LIB"
+index_cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP"
+[ "$(deps_json "$PRUNE_APP")" = "[\"$PRUNE_LIB\"]" ] || { echo -e "${RED}✗ Declaring the dependency again did not restore the edge${NC}"; exit 1; }
+cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP"
+index_cargo_repo "$PRUNE_DIR/app" "$PRUNE_APP" --clean
+PRUNE_CLEAN=$(deps_json "$PRUNE_APP")
+if [ "$PRUNE_CLEAN" != "[]" ]; then
+    echo -e "${RED}✗ After the --clean run, expected [], got $PRUNE_CLEAN${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ --clean run: the removed dependency is gone${NC}"
+rm -rf "$PRUNE_DIR"
+
+# Test 12: list_repo_dependencies floors a negative max_depth to 1, as its
+# schema says, instead of falling back to the default depth (issue #72).
+echo ""
+echo "Test 12: list_repo_dependencies with a negative max_depth (#72)..."
+DEPTH_DIR=$(mktemp -d)
+cargo_repo "$DEPTH_DIR/c" "depth-neg-c"
+cargo_repo "$DEPTH_DIR/b" "depth-neg-b" "depth-neg-c"
+cargo_repo "$DEPTH_DIR/a" "depth-neg-a" "depth-neg-b"
+for repo in c b a; do
+    index_cargo_repo "$DEPTH_DIR/$repo" "depth-neg-$repo" --clean
+done
+mcp_deps_text() {
+    printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"list_repo_dependencies\",\"arguments\":{\"repo_name\":\"depth-neg-a\",\"max_depth\":$1}}}" \
+        | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text'
+}
+DEPTH_DEFAULT=$(mcp_deps_text 3)
+echo "$DEPTH_DEFAULT" | grep -q "depth-neg-c" || { echo -e "${RED}✗ max_depth 3 does not reach depth-neg-c:${NC}"; echo "$DEPTH_DEFAULT"; exit 1; }
+DEPTH_NEGATIVE=$(mcp_deps_text -1)
+if ! echo "$DEPTH_NEGATIVE" | grep -q "depth-neg-b" || echo "$DEPTH_NEGATIVE" | grep -q "depth-neg-c" \
+    || ! echo "$DEPTH_NEGATIVE" | grep -q "floored from -1"; then
+    echo -e "${RED}✗ max_depth -1 expected depth-neg-b only, with a floor notice. Output:${NC}"
+    echo "$DEPTH_NEGATIVE"
+    exit 1
+fi
+echo -e "${GREEN}✓ max_depth -1 returns direct dependencies only, with a notice${NC}"
+rm -rf "$DEPTH_DIR"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

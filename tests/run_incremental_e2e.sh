@@ -17,6 +17,9 @@
 #    the state file left on disk must not stop a full index (issue #57)
 # 6. Re-indexes a class alone: its OVERRIDES edge to the unchanged interface
 #    it implements must survive (issue #61)
+# 7. Same for a C# class: its EXTENDS, IMPLEMENTS and OVERRIDES edges to an
+#    unchanged base class (with a same-named constructor) and interface
+#    must survive (issue #67)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -275,6 +278,37 @@ echo "$OVR_CALLERS" | grep -q "Overrides" || fail "callers: Square.area lost its
 echo -e "${GREEN}✓ Square.area still overrides Shape.area after Square.java alone was re-indexed${NC}"
 
 echo ""
+echo "Test 7: re-indexing only a C# class keeps its edges to the unchanged base class and interface (#67)..."
+CS_DIR="$WORK_DIR/csharp_overrides"
+CS_REPO="incremental_csharp_overrides_e2e_repo"
+mkdir -p "$CS_DIR"
+printf 'namespace Qa.Cs\n{\n    public interface IShape\n    {\n        double Area();\n    }\n}\n' > "$CS_DIR/IShape.cs"
+printf 'namespace Qa.Cs\n{\n    public abstract class ShapeBase\n    {\n        protected ShapeBase() { }\n        public abstract string Label();\n    }\n}\n' > "$CS_DIR/ShapeBase.cs"
+printf 'namespace Qa.Cs\n{\n    public class Circle : ShapeBase, IShape\n    {\n        public double Area() { return 3.0; }\n        public override string Label() { return "circle"; }\n    }\n}\n' > "$CS_DIR/Circle.cs"
+# "<EXTENDS>,<IMPLEMENTS>,<OVERRIDES of Area>,<OVERRIDES of Label>" edge counts.
+cs_edges() {
+    neo4j_query_value "MATCH (c:Entity {repo_name: '$CS_REPO', fqn: 'Qa.Cs.Circle'})
+        WHERE c.kind = 'csharp_class'
+        OPTIONAL MATCH (c)-[x:EXTENDS]->(:Entity {fqn: 'Qa.Cs.ShapeBase', kind: 'csharp_class'})
+        WITH c, count(x) AS ext
+        OPTIONAL MATCH (c)-[i:IMPLEMENTS]->(:Entity {fqn: 'Qa.Cs.IShape'})
+        WITH ext, count(i) AS impl
+        OPTIONAL MATCH (:Entity {repo_name: '$CS_REPO', fqn: 'Qa.Cs.Circle.Area'})-[a:OVERRIDES]->(:Entity {fqn: 'Qa.Cs.IShape.Area'})
+        WITH ext, impl, count(a) AS area
+        OPTIONAL MATCH (:Entity {repo_name: '$CS_REPO', fqn: 'Qa.Cs.Circle.Label'})-[l:OVERRIDES]->(:Entity {fqn: 'Qa.Cs.ShapeBase.Label'})
+        WITH ext, impl, area, count(l) AS label
+        RETURN toString(ext) + ',' + toString(impl) + ',' + toString(area) + ',' + toString(label)"
+}
+KNOT_REPO_PATH="$CS_DIR" KNOT_REPO_NAME="$CS_REPO" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+[ "$(cs_edges)" = "1,1,1,1" ] || fail "full index: expected EXTENDS,IMPLEMENTS,OVERRIDES(Area),OVERRIDES(Label) = 1,1,1,1, got $(cs_edges)"
+printf '// edited\n' >> "$CS_DIR/Circle.cs"
+KNOT_REPO_PATH="$CS_DIR" KNOT_REPO_NAME="$CS_REPO" "$KNOT_INDEXER_BIN" > /dev/null 2>&1
+[ "$(cs_edges)" = "1,1,1,1" ] || fail "incremental: expected EXTENDS,IMPLEMENTS,OVERRIDES(Area),OVERRIDES(Label) = 1,1,1,1, got $(cs_edges)"
+CS_CALLERS=$("$KNOT_CLI_BIN" callers Qa.Cs.IShape.Area -r "$CS_REPO" -o markdown 2>/dev/null)
+echo "$CS_CALLERS" | grep -q "Overridden by" || fail "callers: IShape.Area lost its implementation" "$CS_CALLERS"
+echo -e "${GREEN}✓ Circle still extends ShapeBase, implements IShape and overrides both after Circle.cs alone was re-indexed${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -284,6 +318,7 @@ echo "  ✓ Entities of a modified file are replaced, not duplicated (graph and 
 echo "  ✓ Entities removed from a modified file and deleted files disappear"
 echo "  ✓ A repository wiped from the databases is indexed in full despite its state file"
 echo "  ✓ A class re-indexed alone keeps its OVERRIDES edge to an unchanged interface"
+echo "  ✓ A C# class re-indexed alone keeps its EXTENDS, IMPLEMENTS and OVERRIDES edges"
 echo ""
 
 exit 0

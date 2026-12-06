@@ -13,6 +13,14 @@
 #    indexed under the other (issue #64)
 # 6. `knot files --path` with many `**` against a deep path answers at once
 #    (issue #63)
+# 7. A file deleted or edited while the run embeds neither fails the run nor
+#    hides the change from the next one (issue #66)
+# 8. An unreadable state file leads to a full index with a warning (issue #70)
+# 9. --watch follows a directory moved out of the repository or renamed
+#    inside it (issue #69)
+# 10. explore/files resolve an absolute path under a symlinked KNOT_REPO_PATH
+#     from an ancestor directory, and a filename with an apostrophe gets its
+#     "did you mean" candidate (issue #71)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -51,12 +59,18 @@ export KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
 export KNOT_FASTEMBED_CACHE_DIR="${KNOT_FASTEMBED_CACHE_DIR:-$HOME/.cache/knot/fastembed_cache}"
 
 echo -e "${BLUE}========================================${NC}"
-echo -e "${BLUE}knot index lifecycle E2E Test (#58-#64)${NC}"
+echo -e "${BLUE}knot index lifecycle E2E Test (#58-#71)${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
 
+WATCH_PID=""
+
 cleanup() {
     local exit_code=$?
+    if [ -n "$WATCH_PID" ]; then
+        kill "$WATCH_PID" 2>/dev/null || true
+        wait "$WATCH_PID" 2>/dev/null || true
+    fi
     rm -rf "$WORK_ROOT"
 
     if [ $exit_code -ne 0 ]; then
@@ -304,6 +318,140 @@ NONE=$(within_seconds 30 indexed_files "$REPO_NAME" --path "$MANY") \
 [ -z "$NONE" ] || fail "the 12-** glob matched [$NONE]"
 echo -e "${GREEN}✓ 12 ** against a 30-deep path answers at once, with no match${NC}"
 
+# many_files <dir>: 600 small Python files, so a run spends several seconds
+# embedding after it has parsed everything.
+many_files() {
+    mkdir -p "$1/gen"
+    local i
+    for i in $(seq 1 600); do
+        printf 'def gen_a_%d(x):\n    return x + %d\n\n\ndef gen_b_%d(x):\n    return x * %d\n' "$i" "$i" "$i" "$i" > "$1/gen/m_$i.py"
+    done
+}
+
+# index_and_meanwhile <dir> <name> <command...>: indexes with --clean, runs
+# the command once the run has parsed every file and started ingesting, and
+# returns the indexer's exit code (2 when the run ended before that point).
+index_and_meanwhile() {
+    local dir=$1 name=$2
+    shift 2
+    RUST_LOG=info KNOT_BATCH_SIZE=32 KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" \
+        "$KNOT_INDEXER_BIN" --clean > "$INDEX_LOG" 2>&1 &
+    local pid=$! acted=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if grep -q "Updating index state" "$INDEX_LOG"; then
+            break
+        fi
+        if grep -q "Ingesting batch #1 " "$INDEX_LOG"; then
+            "$@"
+            acted=1
+            break
+        fi
+        sleep 0.05
+    done
+    local rc=0
+    wait "$pid" || rc=$?
+    if [ "$acted" = "0" ]; then
+        echo "the run reached its state update before the change could be made"
+        return 2
+    fi
+    return "$rc"
+}
+
+echo ""
+echo "Test 7: a file deleted or edited while the run embeds is handled on the next run (#66)..."
+REPO_NAME="lifecycle_mid_run_e2e"
+REPO=$(new_dir)
+many_files "$REPO"
+printf 'def doomed_fn():\n    return 3\n' > "$REPO/doomed.py"
+printf 'def edited_fn():\n    return 4\n' > "$REPO/edited.py"
+RC=0
+index_and_meanwhile "$REPO" "$REPO_NAME" rm "$REPO/doomed.py" || RC=$?
+[ "$RC" = "0" ] || fail "the run during which doomed.py was deleted exited $RC" "$(grep -E 'Error|Caused|ERROR' "$INDEX_LOG")"
+index "$REPO" "$REPO_NAME" || fail "the next incremental run failed" "$(cat "$INDEX_LOG")"
+[ "$(entity_count "$REPO_NAME" "e.name = 'doomed_fn'")" = "0" ] \
+    || fail "the next run left the deleted doomed.py's entities" "$(grep 'File classification' "$INDEX_LOG")"
+add_late_fn() { printf '\ndef late_fn():\n    return 5\n' >> "$REPO/edited.py"; }
+RC=0
+index_and_meanwhile "$REPO" "$REPO_NAME" add_late_fn || RC=$?
+[ "$RC" = "0" ] || fail "the run during which edited.py was edited exited $RC" "$(grep -E 'Error|Caused|ERROR' "$INDEX_LOG")"
+index "$REPO" "$REPO_NAME" || fail "the incremental run after the edit failed" "$(cat "$INDEX_LOG")"
+LATE=$(entity_count "$REPO_NAME" "e.name = 'late_fn'")
+[ "$LATE" = "1" ] || fail "late_fn, added while the run embedded, expected once after the next run, got $LATE" \
+    "$(grep 'File classification' "$INDEX_LOG")"
+echo -e "${GREEN}✓ The run exits 0; the next run removes the deleted file and indexes the edit${NC}"
+
+echo ""
+echo "Test 8: an unreadable state file leads to a full index, not an error (#70)..."
+REPO_NAME="lifecycle_corrupt_state_e2e"
+REPO=$(new_dir)
+printf 'def state_base():\n    return 1\n' > "$REPO/a.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+STATE="$REPO/.knot/index_state.json"
+head -c 20 "$STATE" > "$WORK_ROOT/truncated" && mv "$WORK_ROOT/truncated" "$STATE"
+index "$REPO" "$REPO_NAME" || fail "the run with a truncated state file failed" "$(cat "$INDEX_LOG")"
+grep -q "index_state.json" "$INDEX_LOG" || fail "the run did not report the unreadable state file" "$(cat "$INDEX_LOG")"
+[ "$(entity_count "$REPO_NAME" "e.name = 'state_base'")" = "1" ] || fail "state_base expected once after the full index"
+jq -e '.file_hashes["a.py"]' "$STATE" >/dev/null || fail "the run did not write a valid state file" "$(cat "$STATE")"
+echo -e "${GREEN}✓ The run warns, indexes every file and writes a valid state file${NC}"
+
+echo ""
+echo "Test 9: --watch follows directories moved out of the repository and renamed inside it (#69)..."
+REPO_NAME="lifecycle_watch_dirs_e2e"
+REPO=$(new_dir)
+mkdir -p "$REPO/src/pkg" "$REPO/src/lib"
+printf 'def watch_alpha():\n    return 1\n' > "$REPO/src/pkg/mod_a.py"
+printf 'def watch_beta():\n    return 2\n' > "$REPO/src/pkg/mod_b.py"
+printf 'def watch_util():\n    return 3\n' > "$REPO/src/lib/util.py"
+printf 'def watch_keep():\n    return 0\n' > "$REPO/src/keep.py"
+WATCH_LOG="$WORK_ROOT/watch.log"
+RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" --clean --watch > "$WATCH_LOG" 2>&1 &
+WATCH_PID=$!
+for _ in $(seq 1 600); do
+    grep -q "Recursive watch mode enabled" "$WATCH_LOG" && break
+    kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
+    sleep 0.5
+done
+grep -q "Recursive watch mode enabled" "$WATCH_LOG" || fail "the watcher did not start" "$(cat "$WATCH_LOG")"
+sleep 2
+# wait_for_files <expected>: waits up to 30 s for the indexed files.
+wait_for_files() {
+    local files=""
+    for _ in $(seq 1 60); do
+        files=$(indexed_files "$REPO_NAME")
+        [ "$files" = "$1" ] && return 0
+        sleep 0.5
+    done
+    fail "expected the indexed files [$1] within 30 s, got [$files]" "$(tail -n 20 "$WATCH_LOG")"
+}
+wait_for_files "src/keep.py,src/lib/util.py,src/pkg/mod_a.py,src/pkg/mod_b.py"
+mv "$REPO/src/pkg" "$WORK_ROOT/moved_out"
+wait_for_files "src/keep.py,src/lib/util.py"
+mv "$REPO/src/lib" "$REPO/src/lib2"
+wait_for_files "src/keep.py,src/lib2/util.py"
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+echo -e "${GREEN}✓ A directory moved out leaves the index; a renamed one is indexed under its new path${NC}"
+
+echo ""
+echo "Test 10: explore and files resolve paths under a symlinked KNOT_REPO_PATH, and odd filenames (#71)..."
+REPO_NAME="lifecycle_symlink_root_e2e"
+BASE=$(new_dir)
+mkdir -p "$BASE/real/src/pkg"
+ln -s real "$BASE/link"
+printf 'def path_probe_fn():\n    return 1\n' > "$BASE/real/src/pkg/mod.py"
+printf "def quote_probe_fn():\n    return 2\n" > "$BASE/real/src/pkg/it's_util.py"
+index "$BASE/real" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+EXPLORE=$(cd "$BASE" && KNOT_REPO_PATH="$BASE/link" "$KNOT_CLI_BIN" explore "$BASE/link/src/pkg/mod.py" -r "$REPO_NAME" -o json 2>/dev/null || true)
+echo "$EXPLORE" | grep -q path_probe_fn || fail "explore of an absolute path under the symlinked root found nothing" "$EXPLORE"
+FILES=$(cd "$BASE" && KNOT_REPO_PATH="$BASE/link" indexed_files "$REPO_NAME" --path "$BASE/link/src/pkg")
+[ "$FILES" = "src/pkg/it's_util.py,src/pkg/mod.py" ] \
+    || fail "files --path under the symlinked root expected [src/pkg/it's_util.py,src/pkg/mod.py], got [$FILES]"
+QUOTED=$(cd "$BASE" && "$KNOT_CLI_BIN" explore "it's_util.py" -r "$REPO_NAME" -o json 2>/dev/null || true)
+echo "$QUOTED" | jq -e '[.ambiguous_path_candidates[]?.file_path] | index("src/pkg/it'"'"'s_util.py")' >/dev/null \
+    || fail "explore of a filename with an apostrophe offered no candidate" "$QUOTED"
+echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -317,6 +465,10 @@ echo "  ✓ knot's own .knot/ directory is never indexed (#60)"
 echo "  ✓ Deleting the last file removes its entities (#62)"
 echo "  ✓ Two names on one directory each see the other's edits (#64)"
 echo "  ✓ Many ** in a --path glob answer at once (#63)"
+echo "  ✓ Files deleted or edited during a run are handled on the next one (#66)"
+echo "  ✓ An unreadable state file leads to a full index (#70)"
+echo "  ✓ --watch follows moved and renamed directories (#69)"
+echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
 echo ""
 
 exit 0
