@@ -58,39 +58,31 @@ pub fn normalize_explore_input(input: &str, repo_root: Option<&Path>) -> String 
 /// `cwd` and `repo_root` are passed in for testability. Pass
 /// `std::env::current_dir().ok()` and `std::env::var("KNOT_REPO_PATH").ok()`
 /// from production code.
+///
+/// An input written under `repo_root` keeps that textual strip. Otherwise
+/// both the input and the roots are canonicalized before comparing them, so
+/// a root reached through a symlink still matches the input's real path
+/// (issue #71).
 pub fn resolve_explore_input(input: &str, cwd: Option<&Path>, repo_root: Option<&Path>) -> String {
-    let mut candidate = normalize_explore_input(input, repo_root);
+    let candidate = normalize_explore_input(input, repo_root);
+    if candidate != normalize_explore_input(input, None) {
+        return candidate;
+    }
     let input_path = Path::new(input);
-
-    if input_path.exists()
-        && let Ok(canonical) = std::fs::canonicalize(input_path)
-    {
-        let roots: [Option<&Path>; 2] = [repo_root, cwd];
-        for root in roots.iter().flatten() {
-            if let Ok(rel) = canonical.strip_prefix(root) {
-                let s = rel.to_string_lossy().replace('\\', "/");
-                candidate = s.trim_start_matches("./").to_string();
-                break;
-            }
+    if !input_path.exists() {
+        return candidate;
+    }
+    let Ok(canonical) = std::fs::canonicalize(input_path) else {
+        return candidate;
+    };
+    for root in [repo_root, cwd].into_iter().flatten() {
+        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Ok(rel) = canonical.strip_prefix(&canonical_root) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return s.trim_start_matches("./").to_string();
         }
     }
     candidate
-}
-
-/// Build the suffix query fragment used by the SUFFIX fallback of
-/// `run_explore_file`. Exposed for unit tests in §10.1.
-///
-/// Returns a complete `e.file_path ...` predicate ready to be dropped into
-/// a parenthesized `WHERE` clause. For paths that do not begin with `/`
-/// (the common relative-path case), the predicate matches both the
-/// `/`-bounded form (`/src/index.ts`) and the bare form (`src/index.ts`),
-/// since the indexer persists repo-root files without a leading slash.
-pub fn ends_with_suffix_query(suffix: &str) -> String {
-    if suffix.starts_with('/') {
-        format!("e.file_path ENDS WITH '{suffix}'")
-    } else {
-        format!("(e.file_path ENDS WITH '/{suffix}' OR e.file_path = '{suffix}')")
-    }
 }
 
 /// Main explore_file function called by both CLI and MCP.
@@ -138,23 +130,23 @@ pub async fn run_explore_file(
     // of a bare-filename query like `src/lib.rs` from any CWD; the
     // multi-repo case is what enables issue #19's repo-scope selection.
     let entities_empty = entities.as_array().is_none_or(|a| a.is_empty());
-    if !normalized_path.is_empty() {
-        let suffix = ends_with_suffix_query(&normalized_path);
-        if let Ok(candidates) = graph_db.find_files_by_suffix(&suffix, &repo_names).await
-            && let Some(cand_arr) = candidates.as_array()
+    if !normalized_path.is_empty()
+        && let Ok(candidates) = graph_db
+            .find_files_by_suffix(&normalized_path, &repo_names)
+            .await
+        && let Some(cand_arr) = candidates.as_array()
+    {
+        let mut distinct_repos = std::collections::HashSet::new();
+        for cand in cand_arr {
+            if let Some(repo) = cand.get("repo_name").and_then(|v| v.as_str()) {
+                distinct_repos.insert(repo.to_string());
+            }
+        }
+        let is_ambiguous = distinct_repos.len() > 1;
+        if (entities_empty || is_ambiguous)
+            && let serde_json::Value::Object(map) = &mut result
         {
-            let mut distinct_repos = std::collections::HashSet::new();
-            for cand in cand_arr {
-                if let Some(repo) = cand.get("repo_name").and_then(|v| v.as_str()) {
-                    distinct_repos.insert(repo.to_string());
-                }
-            }
-            let is_ambiguous = distinct_repos.len() > 1;
-            if (entities_empty || is_ambiguous)
-                && let serde_json::Value::Object(map) = &mut result
-            {
-                map.insert("ambiguous_path_candidates".to_string(), candidates);
-            }
+            map.insert("ambiguous_path_candidates".to_string(), candidates);
         }
     }
 
@@ -1194,25 +1186,59 @@ mod tests {
         assert_eq!(result, "/elsewhere/src/lib.rs");
     }
 
+    /// A checkout `real/` with `src/pkg/mod.py`, and `link -> real`.
+    #[cfg(unix)]
+    fn symlinked_checkout() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let real = base.path().join("real");
+        std::fs::create_dir_all(real.join("src/pkg")).unwrap();
+        std::fs::write(real.join("src/pkg/mod.py"), "def f():\n    pass\n").unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        (base, real, link)
+    }
+
+    /// Issue #71: from an ancestor of the checkout, a path written under a
+    /// symlinked root resolved against the CWD instead.
+    #[cfg(unix)]
     #[test]
-    fn test_ends_with_suffix_query_uses_path_boundary() {
-        // Spec §4 step 5: the '/' guard prevents `bar/baz.rs` matching
-        // `foobar/baz.rs`. For relative paths we additionally OR the bare
-        // equality case so repo-root files stored without a leading slash
-        // are still discoverable (issue #19 fixtures use `src/index.ts`).
-        let fragment = ends_with_suffix_query("src/lib.rs");
-        assert_eq!(
-            fragment,
-            "(e.file_path ENDS WITH '/src/lib.rs' OR e.file_path = 'src/lib.rs')"
-        );
+    fn test_resolve_explore_input_under_symlinked_root_from_ancestor_cwd() {
+        let (base, _real, link) = symlinked_checkout();
+        let input = link.join("src/pkg/mod.py");
+        let resolved =
+            resolve_explore_input(input.to_str().unwrap(), Some(base.path()), Some(&link));
+        assert_eq!(resolved, "src/pkg/mod.py");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_explore_input_real_path_under_symlinked_root() {
+        let (base, real, link) = symlinked_checkout();
+        let input = real.join("src/pkg/mod.py");
+        let resolved =
+            resolve_explore_input(input.to_str().unwrap(), Some(base.path()), Some(&link));
+        assert_eq!(resolved, "src/pkg/mod.py");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_explore_input_falls_back_to_cwd() {
+        let (_base, real, link) = symlinked_checkout();
+        let input = link.join("src/pkg/mod.py");
+        let resolved = resolve_explore_input(input.to_str().unwrap(), Some(&link), None);
+        assert_eq!(resolved, "src/pkg/mod.py");
+        let outside = resolve_explore_input(input.to_str().unwrap(), Some(&real.join("src")), None);
+        assert_eq!(outside, "pkg/mod.py");
     }
 
     #[test]
-    fn test_ends_with_suffix_query_absolute_path_uses_ends_with() {
-        // An absolute path keeps the simple `ENDS WITH` form — the leading
-        // '/' is already there and there's no need to fall back to equality.
-        let fragment = ends_with_suffix_query("/repo/src/lib.rs");
-        assert_eq!(fragment, "e.file_path ENDS WITH '/repo/src/lib.rs'");
+    fn test_resolve_explore_input_keeps_missing_paths_normalized() {
+        let resolved = resolve_explore_input(
+            "./no/such/file.rs",
+            Some(Path::new("/nonexistent-cwd")),
+            Some(Path::new("/nonexistent-root")),
+        );
+        assert_eq!(resolved, "no/such/file.rs");
     }
 
     #[test]

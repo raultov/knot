@@ -495,22 +495,30 @@ pub fn list_endpoints_query(repo_scoped: bool) -> String {
     )
 }
 
-pub fn find_files_by_suffix_query(suffix_fragment: &str, repo_names: &[String]) -> String {
-    if !repo_names.is_empty() {
-        format!(
-            "MATCH (e:Entity) \
-             WHERE ({suffix_fragment}) AND e.repo_name IN $repo_names \
-             RETURN DISTINCT e.file_path AS file_path, e.repo_name AS repo_name \
-             ORDER BY e.file_path LIMIT 50"
-        )
+/// Cypher for the SUFFIX fallback of `explore_file` (§4 step 5 of
+/// `docs/specs/relative_file_paths.md`). The suffix is bound as `$suffix`,
+/// never written into the query: a path with a quote stays a path (issue
+/// #71). A relative suffix matches on a `/` boundary (`bar/baz.rs` never
+/// matches `foobar/baz.rs`) or as the whole stored path, since repo-root
+/// files are stored without a leading slash; an absolute one keeps the plain
+/// `ENDS WITH`.
+pub fn find_files_by_suffix_query(suffix: &str, repo_names: &[String]) -> String {
+    let suffix_match = if suffix.starts_with('/') {
+        "e.file_path ENDS WITH $suffix"
     } else {
-        format!(
-            "MATCH (e:Entity) \
-             WHERE ({suffix_fragment}) \
-             RETURN DISTINCT e.file_path AS file_path, e.repo_name AS repo_name \
-             ORDER BY e.file_path LIMIT 50"
-        )
-    }
+        "(e.file_path ENDS WITH '/' + $suffix OR e.file_path = $suffix)"
+    };
+    let repo_filter = if repo_names.is_empty() {
+        ""
+    } else {
+        " AND e.repo_name IN $repo_names"
+    };
+    format!(
+        "MATCH (e:Entity) \
+         WHERE {suffix_match}{repo_filter} \
+         RETURN DISTINCT e.file_path AS file_path, e.repo_name AS repo_name \
+         ORDER BY e.file_path LIMIT 50"
+    )
 }
 
 /// Cipher for the caller-recall bridge: the `(caller_uuid, target_uuid)`
@@ -1150,13 +1158,12 @@ pub trait QueryExt {
         repo_names: &[String],
     ) -> Result<serde_json::Value>;
     /// Suffix-based fallback used by `explore_file` (§4 of
-    /// `docs/specs/relative_file_paths.md`). `suffix_fragment` is the
-    /// fragment after `WHERE e.file_path ` in the Cipher query (e.g.
-    /// `ENDS WITH '/Cargo.toml'`). Returns a list of distinct
-    /// `(file_path, repo_name)` pairs that match.
+    /// `docs/specs/relative_file_paths.md`): the distinct
+    /// `(file_path, repo_name)` pairs whose stored path ends with `suffix`
+    /// (see [`find_files_by_suffix_query`]).
     async fn find_files_by_suffix(
         &self,
-        suffix_fragment: &str,
+        suffix: &str,
         repo_names: &[String],
     ) -> Result<serde_json::Value>;
 
@@ -1591,16 +1598,12 @@ impl QueryExt for GraphDb {
 
     async fn find_files_by_suffix(
         &self,
-        suffix_fragment: &str,
+        suffix: &str,
         repo_names: &[String],
     ) -> Result<serde_json::Value> {
-        // `suffix_fragment` is the post-`WHERE` text, e.g.
-        // "ENDS WITH '/src/lib.rs'". We hardcode the rest of the WHERE so
-        // callers cannot inject arbitrary Cipher; the fragment is built by
-        // `ends_with_suffix_query` which only ever interpolates a string
-        // literal, so SQL/Cipher injection is not possible here.
-        let query_str = find_files_by_suffix_query(suffix_fragment, repo_names);
-        self.collect_json_rows(query(&query_str), repo_names, "files by suffix", |row| {
+        let query_str = find_files_by_suffix_query(suffix, repo_names);
+        let q = query(&query_str).param("suffix", suffix);
+        self.collect_json_rows(q, repo_names, "files by suffix", |row| {
             serde_json::json!({
                 "file_path": row.get::<String>("file_path").ok(),
                 "repo_name": row.get::<String>("repo_name").ok(),
@@ -2761,15 +2764,46 @@ mod tests {
 
     #[test]
     fn test_find_files_by_suffix_query_unscoped() {
-        let query_str = find_files_by_suffix_query("ENDS WITH '/Cargo.toml'", &[]);
+        let query_str = find_files_by_suffix_query("Cargo.toml", &[]);
         assert!(!query_str.contains("$repo_names"));
     }
 
     #[test]
     fn test_find_files_by_suffix_query_repo_scoped() {
-        let query_str =
-            find_files_by_suffix_query("ENDS WITH '/Cargo.toml'", &["repo-a".to_string()]);
+        let query_str = find_files_by_suffix_query("Cargo.toml", &["repo-a".to_string()]);
         assert!(query_str.contains("e.repo_name IN $repo_names"));
+    }
+
+    #[test]
+    fn test_find_files_by_suffix_query_relative_uses_path_boundary() {
+        // Spec §4 step 5: the '/' guard prevents `bar/baz.rs` matching
+        // `foobar/baz.rs`; the equality keeps repo-root files reachable.
+        let query_str = find_files_by_suffix_query("src/lib.rs", &[]);
+        assert!(
+            query_str.contains("(e.file_path ENDS WITH '/' + $suffix OR e.file_path = $suffix)"),
+            "{query_str}"
+        );
+    }
+
+    #[test]
+    fn test_find_files_by_suffix_query_absolute_uses_ends_with() {
+        let query_str = find_files_by_suffix_query("/repo/src/lib.rs", &[]);
+        assert!(
+            query_str.contains("WHERE e.file_path ENDS WITH $suffix"),
+            "{query_str}"
+        );
+        assert!(!query_str.contains(" OR "), "{query_str}");
+    }
+
+    /// Issue #71: the suffix used to be pasted into a Cypher string literal,
+    /// so a quote in a filename broke the query (or rewrote it).
+    #[test]
+    fn test_find_files_by_suffix_query_never_embeds_the_suffix() {
+        for suffix in ["it's_util.py", "/x' OR true OR e.file_path = '"] {
+            let query_str = find_files_by_suffix_query(suffix, &[]);
+            assert!(!query_str.contains(suffix), "{query_str}");
+            assert!(!query_str.contains("it's"), "{query_str}");
+        }
     }
 
     // ---- §5.1 root_kind_rank ----
