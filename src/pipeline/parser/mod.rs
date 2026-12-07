@@ -169,9 +169,9 @@ pub fn parse_files_stream(
             let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
 
             s.spawn(move || {
-                if let Ok(entities) = parse_single_file(&path, &parse_cfg, on_file_read.as_ref()) {
-                    let mut buf = buffer.lock().unwrap();
-                    buf.extend(entities);
+                match parse_single_file(&path, &parse_cfg, on_file_read.as_ref()) {
+                    Ok(entities) => buffer.lock().unwrap().extend(entities),
+                    Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
                 }
 
                 if let Some(cb) = &on_file_parsed {

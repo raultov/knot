@@ -302,6 +302,11 @@ impl IndexState {
     /// - modified: files with different hashes
     /// - added: new files not in old state
     /// - deleted: files in old state but not on disk (relative keys)
+    ///
+    /// A file that cannot be read is classified as modified (or added) so
+    /// that the parser, which skips it with a warning, decides its fate:
+    /// its old entities are removed and the state forgets it, as a `--clean`
+    /// run would leave it (issue #73).
     pub fn classify_files(
         &self,
         current_files: &[PathBuf],
@@ -320,10 +325,10 @@ impl IndexState {
         // Classify current files
         for file_path in current_files {
             let key = to_repo_relative(file_path, repo_root);
-            let current_hash = Self::compute_file_hash(file_path)?;
+            let current_hash = Self::compute_file_hash(file_path).ok();
 
             match self.file_hashes.get(&key) {
-                Some(old_hash) if old_hash == &current_hash => {
+                Some(old_hash) if current_hash.as_ref() == Some(old_hash) => {
                     unchanged.push(file_path.clone());
                 }
                 Some(_old_hash) => {
@@ -490,6 +495,45 @@ mod tests {
 
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0], "deleted.java");
+    }
+
+    /// Issue #73: a file that cannot be read no longer fails the whole
+    /// classification. It goes to the parser like a changed file.
+    #[test]
+    fn test_classify_files_routes_unreadable_files_to_the_parser() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        // Reading a directory fails on every platform, even as root.
+        let tracked_unreadable = repo_root.join("tracked.py");
+        let new_unreadable = repo_root.join("new.py");
+        fs::create_dir(&tracked_unreadable).unwrap();
+        fs::create_dir(&new_unreadable).unwrap();
+        let readable = repo_root.join("readable.py");
+        fs::write(&readable, "def alpha():\n    pass\n").unwrap();
+
+        let mut state = IndexState::default();
+        state
+            .file_hashes
+            .insert("tracked.py".to_string(), "old_hash".to_string());
+        state
+            .file_hashes
+            .insert("readable.py".to_string(), "old_hash".to_string());
+
+        let (unchanged, modified, added, deleted) = state
+            .classify_files(
+                &[
+                    tracked_unreadable.clone(),
+                    new_unreadable.clone(),
+                    readable.clone(),
+                ],
+                repo_root,
+            )
+            .unwrap();
+
+        assert!(unchanged.is_empty());
+        assert_eq!(modified, vec![tracked_unreadable, readable]);
+        assert_eq!(added, vec![new_unreadable]);
+        assert!(deleted.is_empty());
     }
 
     #[test]
