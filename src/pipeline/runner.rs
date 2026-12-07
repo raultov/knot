@@ -173,10 +173,15 @@ async fn run_pipeline_inner(
 
     // Edges from unchanged files into the re-indexed ones (issue #53): their
     // targets were deleted and re-created, the files pointing at them were
-    // not re-parsed.
+    // not re-parsed. Edges into a deleted file follow an entity it moved to
+    // another file (issue #76).
     if !incoming_edges.is_empty() {
+        let reindexed: Vec<String> = files_to_parse
+            .iter()
+            .map(|path| to_repo_relative(path, &repo_root))
+            .collect();
         let restored = graph_db
-            .restore_incoming_edges(&cfg.repo_name, &incoming_edges)
+            .restore_incoming_edges(&cfg.repo_name, &incoming_edges, &reindexed)
             .await?;
         info!(
             "Restored {restored} of {} edge(s) into re-indexed files",
@@ -754,7 +759,8 @@ pub struct StaleFiles<'a> {
 /// disk), the entire repository is wiped in a single bulk operation, otherwise
 /// only the files that already exist in the database (deleted and modified)
 /// are removed incrementally. Returns the edges from other files into the
-/// modified ones, to restore once they are re-indexed (issue #53).
+/// modified and deleted ones, to restore once they are re-indexed (issue
+/// #53) or moved (issue #76).
 pub async fn clean_stale_data(
     vector_db: &VectorDb,
     graph_db: &GraphDb,
@@ -787,14 +793,10 @@ pub async fn clean_stale_data(
     if files_to_delete.is_empty() {
         return Ok(Vec::new());
     }
-    // Deleted files lose their edges for good; modified ones come back.
-    let modified_keys: Vec<String> = stale
-        .modified
-        .iter()
-        .map(|path| to_repo_relative(path, stale.repo_root))
-        .collect();
+    // Modified files come back; a deleted file's entities may come back in
+    // another file (a move). Edges with no target after the run are dropped.
     let incoming_edges = graph_db
-        .incoming_edges(&cfg.repo_name, &modified_keys)
+        .incoming_edges(&cfg.repo_name, &files_to_delete)
         .await?;
     info!(
         "Deleting {} stale file(s) from databases (incremental mode)",

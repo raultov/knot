@@ -6,6 +6,11 @@
 //! re-pointed afterwards at the re-indexed entity with the same file, FQN,
 //! kind and signature — the nearest one by line when an overload repeats
 //! them. An edge whose target no longer exists is dropped.
+//!
+//! A file moved to another path is deleted and added: the edges into a
+//! deleted file are captured too, and re-pointed at the entity with the
+//! same FQN, kind and signature in a file the same run re-indexed
+//! (issue #76).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -47,12 +52,15 @@ pub trait IncomingEdgeExt {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<Vec<IncomingEdge>>;
-    /// Re-create `edges` towards the re-indexed entities of `repo_name`;
-    /// returns how many were restored.
+    /// Re-create `edges` towards the re-indexed entities of `repo_name`:
+    /// in the same file, or for an edge into a file that is not among
+    /// `reindexed_files` (deleted), in one of them. Returns how many were
+    /// restored.
     async fn restore_incoming_edges(
         &self,
         repo_name: &str,
         edges: &[IncomingEdge],
+        reindexed_files: &[String],
     ) -> Result<usize>;
 }
 
@@ -118,6 +126,7 @@ impl IncomingEdgeExt for GraphDb {
         &self,
         repo_name: &str,
         edges: &[IncomingEdge],
+        reindexed_files: &[String],
     ) -> Result<usize> {
         let mut restored = 0;
         for (rel_type, edges) in edges_by_type(edges) {
@@ -129,6 +138,7 @@ impl IncomingEdgeExt for GraphDb {
                     .execute(
                         query(&restore_query(rel_type))
                             .param("repo_name", repo_name)
+                            .param("reindexed", reindexed_files)
                             .param("edges", params),
                     )
                     .await
@@ -174,13 +184,16 @@ fn edge_params(edge: &IncomingEdge) -> HashMap<String, BoltType> {
 }
 
 /// Re-point each edge of type `rel_type` at the re-indexed entity with the
-/// same identity, the nearest by line when several match.
+/// same identity, the nearest by line when several match. The target stays
+/// in its file, or moves to a re-indexed one when its file is gone.
 fn restore_query(rel_type: &str) -> String {
     format!(
         "UNWIND $edges AS e
          MATCH (src:Entity {{uuid: e.source}})
-         MATCH (t:Entity {{repo_name: $repo_name, file_path: e.file_path, fqn: e.fqn}})
+         MATCH (t:Entity {{repo_name: $repo_name, fqn: e.fqn}})
          WHERE t.kind = e.kind AND coalesce(t.signature, '') = e.signature
+           AND (t.file_path = e.file_path
+                OR (NOT e.file_path IN $reindexed AND t.file_path IN $reindexed))
          WITH e, src, t ORDER BY abs(t.start_line - e.start_line), t.uuid
          WITH e, src, collect(t)[0] AS target
          MERGE (src)-[:{rel_type}]->(target)
@@ -226,7 +239,11 @@ mod tests {
     fn restore_query_matches_identity_and_prefers_the_nearest_line() {
         let q = restore_query("CALLS");
         assert!(q.contains("MERGE (src)-[:CALLS]->(target)"));
-        assert!(q.contains("file_path: e.file_path, fqn: e.fqn"));
+        assert!(q.contains("{repo_name: $repo_name, fqn: e.fqn}"));
+        assert!(q.contains("t.file_path = e.file_path"));
+        // Issue #76: an edge into a deleted file follows its target to a
+        // re-indexed file.
+        assert!(q.contains("NOT e.file_path IN $reindexed AND t.file_path IN $reindexed"));
         assert!(q.contains("coalesce(t.signature, '') = e.signature"));
         assert!(q.contains("ORDER BY abs(t.start_line - e.start_line)"));
     }
