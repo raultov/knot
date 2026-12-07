@@ -261,6 +261,7 @@ pub(crate) fn extract_child_entity_nodes<'a>(node: Node<'a>, lang_name: &str) ->
             "method_declaration",
             "class_declaration",
             "interface_declaration",
+            "record_declaration",
         ]
     } else if lang_name == "csharp" {
         // C# child declarations whose comments belong to the child, not the

@@ -2278,6 +2278,28 @@ fn test_extract_entities_java_annotated_nested_class_fqn() {
     assert_eq!(fqn_of(&entities, "Inner"), "com.example.Outer.Inner");
 }
 
+/// Issue #75: a record is indexed as a class, with its `implements` clause,
+/// and its members keep the record as their enclosing type.
+#[test]
+fn test_extract_entities_java_record_is_a_class() {
+    let source = "package com.qa.rec;\n\n/** A point. */\npublic record Point(double w, double h) implements Shape, Comparable<Point> {\n    public double area() {\n        return w * h;\n    }\n}\n\nclass Holder {\n    record Pair(String k, String v) {}\n}\n";
+    let entities = extract_java(source);
+
+    let point = entities.iter().find(|e| e.name == "Point").unwrap();
+    assert_eq!(point.kind, EntityKind::Class);
+    assert_eq!(point.fqn, "com.qa.rec.Point");
+    assert_eq!(point.start_line, 4);
+    assert_eq!(point.end_line, 8);
+    assert_eq!(implements_interface_names(point), ["Shape", "Comparable"]);
+    assert_eq!(fqn_of(&entities, "area"), "com.qa.rec.Point.area");
+
+    let pair = entities.iter().find(|e| e.name == "Pair").unwrap();
+    assert_eq!(pair.kind, EntityKind::Class);
+    assert_eq!(pair.fqn, "com.qa.rec.Holder.Pair");
+    assert_eq!(pair.start_line, 11, "the record's own node, not Holder's");
+    assert_eq!(fqn_of(&entities, "Holder"), "com.qa.rec.Holder");
+}
+
 #[test]
 fn test_extract_entities_kotlin_annotated_class_fqn_not_doubled() {
     let source = "@Service\nclass KService {\n    fun run() {}\n}";

@@ -19,6 +19,12 @@
 (class_declaration
   name: (identifier) @class.name)
 
+; --- Record declarations (Java 16+) ---
+; Indexed as classes: their `implements` clause and members take part in
+; type linking like a class's.
+(record_declaration
+  name: (identifier) @class.name)
+
 ; --- Interface declarations ---
 (interface_declaration
   name: (identifier) @interface.name)

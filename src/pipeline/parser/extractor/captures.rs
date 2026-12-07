@@ -202,8 +202,16 @@ fn handle_class_captures<'a>(
             state.name = Some(text.to_string());
             state.kind = Some(EntityKind::Class);
             state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "class_declaration")
-                .or_else(|| find_parent_by_kind(ctx.node, "abstract_class_declaration"));
+            // The nearest declaration: a Java record nested in a class must
+            // not take the class's node.
+            state.entity_node = find_parent_by_kind_any(
+                ctx.node,
+                &[
+                    "class_declaration",
+                    "abstract_class_declaration",
+                    "record_declaration",
+                ],
+            );
         }
         "kotlin_class.name" => {
             state.name = Some(text.to_string());
