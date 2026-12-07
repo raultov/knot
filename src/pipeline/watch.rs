@@ -34,6 +34,9 @@ use crate::pipeline::{
 /// 5. Triggers incremental re-indexing once per batch
 /// 6. Leaves the events raised during a run to the next batch, so a change
 ///    saved while indexing is not lost
+///
+/// To keep the changes saved during an initial run as well, start a
+/// [`RepoWatcher`] before it and [`RepoWatcher::run`] it afterwards.
 pub async fn setup_watch_mode(
     cfg: &Config,
     vector_db: &Arc<VectorDb>,
@@ -57,89 +60,132 @@ pub async fn setup_watch_mode_with_progress(
     index_state: &mut IndexState,
     progress: Arc<ProgressTracker>,
 ) -> Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+    RepoWatcher::start(cfg)?
+        .with_progress(progress)
+        .run(cfg, vector_db, graph_db, index_state)
+        .await
+}
 
-    // Every path of a content event is forwarded: the event loop batches
-    // them and tells the relevant ones apart, with the index state at hand.
-    let include_cf = cfg.include_config_files;
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res
-            && is_content_event(&event.kind)
-            && !event.paths.is_empty()
-        {
-            let _ = tx.send(event.paths);
-        }
-    })?;
+/// A filesystem watcher over the repository that queues the content events
+/// it sees until [`RepoWatcher::run`] handles them. Started before the
+/// initial run of `--watch`, it keeps the changes saved during that run,
+/// which the run may not have read (issue #77).
+pub struct RepoWatcher {
+    /// Kept alive: dropping it stops the watch.
+    _watcher: notify::RecommendedWatcher,
+    events: mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    progress: Arc<ProgressTracker>,
+}
 
-    // Attempt to set up recursive watching
-    // If permission denied on a subdirectory (e.g., data/neo4j/import), fall back to non-recursive
-    let repo_path = Path::new(&cfg.repo_path);
-    match watcher.watch(repo_path, RecursiveMode::Recursive) {
-        Ok(()) => {
-            info!("Recursive watch mode enabled for {}", cfg.repo_path);
-        }
-        Err(e) => {
-            let err_msg = e.to_string();
-            if err_msg.contains("Permission denied") {
-                warn!(
-                    "Permission denied when watching subdirectory. \
-                     This can happen for system directories (e.g., data/neo4j/import). \
-                     Falling back to non-recursive watch mode for the repository root."
-                );
-                watcher.watch(repo_path, RecursiveMode::NonRecursive)?;
-                warn!("Watch mode is now monitoring only top-level directories.");
-            } else {
-                return Err(e.into());
+impl RepoWatcher {
+    /// Starts watching `cfg.repo_path`, recursively when permitted.
+    pub fn start(cfg: &Config) -> Result<Self> {
+        let (tx, events) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+
+        // Every path of a content event is forwarded: the event loop batches
+        // them and tells the relevant ones apart, with the index state at hand.
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(event) = res
+                    && is_content_event(&event.kind)
+                    && !event.paths.is_empty()
+                {
+                    let _ = tx.send(event.paths);
+                }
+            })?;
+
+        // Attempt to set up recursive watching
+        // If permission denied on a subdirectory (e.g., data/neo4j/import), fall back to non-recursive
+        let repo_path = Path::new(&cfg.repo_path);
+        match watcher.watch(repo_path, RecursiveMode::Recursive) {
+            Ok(()) => {
+                info!("Recursive watch mode enabled for {}", cfg.repo_path);
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                if err_msg.contains("Permission denied") {
+                    warn!(
+                        "Permission denied when watching subdirectory. \
+                         This can happen for system directories (e.g., data/neo4j/import). \
+                         Falling back to non-recursive watch mode for the repository root."
+                    );
+                    watcher.watch(repo_path, RecursiveMode::NonRecursive)?;
+                    warn!("Watch mode is now monitoring only top-level directories.");
+                } else {
+                    return Err(e.into());
+                }
             }
         }
+        Ok(Self {
+            _watcher: watcher,
+            events,
+            progress: Arc::new(ProgressTracker::new()),
+        })
     }
 
-    // Event loop for watch mode
-    while let Some(mut paths) = rx.recv().await {
-        // [PHASE 1] Let the burst this event starts settle, then drain every
-        // event that arrived meanwhile: one pipeline run for changes made in
-        // quick succession (an IDE save, a checkout).
-        tokio::time::sleep(DEBOUNCE).await;
-        while let Ok(mut more_paths) = rx.try_recv() {
-            paths.append(&mut more_paths);
-        }
-
-        // Deduplicate paths (IDEs may report the same file multiple times)
-        paths.sort();
-        paths.dedup();
-        paths.retain(|p| is_relevant_change(p, repo_path, index_state, include_cf));
-        if paths.is_empty() {
-            continue;
-        }
-
-        // Log the detected changes
-        if paths.len() == 1 {
-            info!("Change detected in: {}", paths[0].display());
-        } else {
-            info!(
-                "Changes detected in {} files, triggering update...",
-                paths.len()
-            );
-        }
-
-        // [PHASE 2] Execute the pipeline once for all accumulated changes
-        if let Err(e) = run_indexing_pipeline_with_progress(
-            cfg,
-            vector_db,
-            graph_db,
-            index_state,
-            Arc::clone(&progress),
-        )
-        .await
-        {
-            error!("Error during incremental update: {e:#}");
-        }
-        // Events raised during the run stay queued for the next batch: a
-        // change saved while indexing may postdate what the run read. The
-        // run's own reads raise access events only, which are not queued.
+    /// Reports the progress of the runs the watcher triggers to `progress`.
+    pub fn with_progress(mut self, progress: Arc<ProgressTracker>) -> Self {
+        self.progress = progress;
+        self
     }
 
-    Ok(())
+    /// The event loop: handles the queued events, then every later one,
+    /// until the watcher stops.
+    pub async fn run(
+        mut self,
+        cfg: &Config,
+        vector_db: &Arc<VectorDb>,
+        graph_db: &Arc<GraphDb>,
+        index_state: &mut IndexState,
+    ) -> Result<()> {
+        let repo_path = Path::new(&cfg.repo_path);
+        let include_cf = cfg.include_config_files;
+        while let Some(mut paths) = self.events.recv().await {
+            // [PHASE 1] Let the burst this event starts settle, then drain every
+            // event that arrived meanwhile: one pipeline run for changes made in
+            // quick succession (an IDE save, a checkout).
+            tokio::time::sleep(DEBOUNCE).await;
+            while let Ok(mut more_paths) = self.events.try_recv() {
+                paths.append(&mut more_paths);
+            }
+
+            // Deduplicate paths (IDEs may report the same file multiple times)
+            paths.sort();
+            paths.dedup();
+            paths.retain(|p| is_relevant_change(p, repo_path, index_state, include_cf));
+            if paths.is_empty() {
+                continue;
+            }
+
+            // Log the detected changes
+            if paths.len() == 1 {
+                info!("Change detected in: {}", paths[0].display());
+            } else {
+                info!(
+                    "Changes detected in {} files, triggering update...",
+                    paths.len()
+                );
+            }
+
+            // [PHASE 2] Execute the pipeline once for all accumulated changes
+            if let Err(e) = run_indexing_pipeline_with_progress(
+                cfg,
+                vector_db,
+                graph_db,
+                index_state,
+                Arc::clone(&self.progress),
+            )
+            .await
+            {
+                error!("Error during incremental update: {e:#}");
+            }
+            // Events raised during the run stay queued for the next batch: a
+            // change saved while indexing may postdate what the run read. The
+            // run's own reads raise access events only, which are not queued.
+        }
+
+        Ok(())
+    }
 }
 
 /// How long a burst of filesystem events is collected before it is handled.

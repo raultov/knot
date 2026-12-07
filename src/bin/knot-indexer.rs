@@ -10,7 +10,7 @@ use tracing::info;
 
 use knot::{
     config::Config, db, pipeline::runner::run_indexing_pipeline, pipeline::state::IndexState,
-    pipeline::watch::setup_watch_mode, utils,
+    pipeline::watch::RepoWatcher, utils,
 };
 
 #[tokio::main]
@@ -45,6 +45,14 @@ async fn main() -> Result<()> {
     let vector_db = Arc::new(vector_db);
     let graph_db = Arc::new(graph_db);
 
+    // Watch mode watches from before the initial run: a change saved during
+    // it is handled once it ends (issue #77).
+    let watcher = if cfg.watch {
+        Some(RepoWatcher::start(&cfg)?)
+    } else {
+        None
+    };
+
     // Initial indexing run
     info!("Performing initial indexing run...");
     let mut cfg = cfg; // Make config mutable for watch mode
@@ -57,12 +65,14 @@ async fn main() -> Result<()> {
     }
 
     // Watch mode: Monitor filesystem for real-time incremental updates
-    if cfg.watch {
+    if let Some(watcher) = watcher {
         info!(
             "Watch mode enabled. Monitoring {} for changes...",
             cfg.repo_path
         );
-        setup_watch_mode(&cfg, &vector_db, &graph_db, &mut index_state).await?;
+        watcher
+            .run(&cfg, &vector_db, &graph_db, &mut index_state)
+            .await?;
     }
 
     Ok(())
