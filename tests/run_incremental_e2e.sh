@@ -20,6 +20,13 @@
 # 7. Same for a C# class: its EXTENDS, IMPLEMENTS and OVERRIDES edges to an
 #    unchanged base class (with a same-named constructor) and interface
 #    must survive (issue #67)
+# 8. An endpoint path built from a constant of another file follows an edit,
+#    a deletion and a re-creation of that file alone (Java class constant,
+#    Kotlin object constant; issue #74)
+# 9. Moving a C file or a Kotlin file (same package) to another directory
+#    keeps the CALLS edges from unchanged callers (issue #76)
+# 10. Same as 8 for a Kotlin top-level const val of another file of the
+#     package (issues #74 and #79)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -309,6 +316,99 @@ echo "$CS_CALLERS" | grep -q "Overridden by" || fail "callers: IShape.Area lost 
 echo -e "${GREEN}✓ Circle still extends ShapeBase, implements IShape and overrides both after Circle.cs alone was re-indexed${NC}"
 
 echo ""
+echo "Test 8: an endpoint path built from another file's constant follows that file alone (#74)..."
+EP_DIR="$WORK_DIR/endpoint_constants"
+EP_REPO="incremental_endpoint_constants_e2e_repo"
+EP_JAVA="$EP_DIR/src/main/java/com/qa/epc"
+EP_KOTLIN="$EP_DIR/src/main/kotlin/com/qa/kepc"
+mkdir -p "$EP_JAVA/web" "$EP_KOTLIN"
+api_paths() {
+    printf 'package com.qa.epc;\n\npublic final class ApiPaths {\n    public static final String BASE = "/api/%s";\n}\n' "$1" > "$EP_JAVA/ApiPaths.java"
+}
+kotlin_routes() {
+    printf 'package com.qa.kepc\n\nobject Routes {\n    const val VERSION = "%s"\n}\n' "$1" > "$EP_KOTLIN/Routes.kt"
+}
+api_paths v1
+kotlin_routes k1
+printf 'package com.qa.epc.web;\n\nimport com.qa.epc.ApiPaths;\n\n@RestController\n@RequestMapping(ApiPaths.BASE + "/orders")\npublic class OrderController {\n    @GetMapping("/{id}")\n    public String read(@PathVariable long id) {\n        return "";\n    }\n}\n' > "$EP_JAVA/web/OrderController.java"
+printf 'package com.qa.kepc\n\n@RestController\n@RequestMapping("/meta")\nclass VersionController {\n    @GetMapping("/${Routes.VERSION}/info")\n    fun info(): String = ""\n}\n' > "$EP_KOTLIN/VersionController.kt"
+endpoint_paths() {
+    "$KNOT_CLI_BIN" endpoints -r "$EP_REPO" -o json 2>/dev/null | jq -r '[.endpoints[].path] | sort | join(",")'
+}
+index_endpoints() {
+    KNOT_REPO_PATH="$EP_DIR" KNOT_REPO_NAME="$EP_REPO" "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1 \
+        || fail "indexer failed on the endpoint repository"
+}
+expect_endpoints() {
+    local actual
+    actual=$(endpoint_paths)
+    [ "$actual" = "$1" ] || fail "$2: expected endpoints [$1], got [$actual]"
+}
+index_endpoints --clean
+expect_endpoints "/api/v1/orders/{id},/meta/k1/info" "full index"
+api_paths v2
+kotlin_routes k2
+index_endpoints
+expect_endpoints "/api/v2/orders/{id},/meta/k2/info" "after editing ApiPaths.java and Routes.kt alone"
+rm "$EP_JAVA/ApiPaths.java"
+index_endpoints
+expect_endpoints "/<ApiPaths.BASE>/orders/{id},/meta/k2/info" "after deleting ApiPaths.java"
+api_paths v3
+index_endpoints
+expect_endpoints "/api/v3/orders/{id},/meta/k2/info" "after creating ApiPaths.java again"
+echo -e "${GREEN}✓ The endpoints follow edits, the deletion and the re-creation of the constants files${NC}"
+
+echo ""
+echo "Test 9: moving a file to another directory keeps the edges from unchanged callers (#76)..."
+MV_DIR="$WORK_DIR/moved_files"
+MV_REPO="incremental_moved_files_e2e_repo"
+MV_KOTLIN="$MV_DIR/src/main/kotlin/com/qa/mv"
+mkdir -p "$MV_DIR/src" "$MV_DIR/lib" "$MV_KOTLIN/util"
+printf 'int util_add(int a, int b) {\n    return a + b;\n}\n' > "$MV_DIR/src/util.c"
+printf 'int util_add(int a, int b);\n\nint main(void) {\n    return util_add(1, 2);\n}\n' > "$MV_DIR/src/main.c"
+printf 'package com.qa.mv\n\nclass Fmt {\n    fun pad(text: String): String = " " + text\n}\n' > "$MV_KOTLIN/Fmt.kt"
+printf 'package com.qa.mv\n\nclass Caller {\n    fun run(fmt: Fmt): String = fmt.pad("x")\n}\n' > "$MV_KOTLIN/Caller.kt"
+# "<caller>-><callee file>" of the CALLS edges into util_add and Fmt.pad.
+moved_calls() {
+    neo4j_query_value "MATCH (s:Entity {repo_name: '$MV_REPO'})-[:CALLS]->(t:Entity {repo_name: '$MV_REPO'})
+        WHERE t.fqn IN ['util_add', 'com.qa.mv.Fmt.pad']
+        WITH s.name + '->' + t.file_path AS edge ORDER BY edge
+        RETURN reduce(acc = '', e IN collect(edge) | acc + e + ';')"
+}
+KNOT_REPO_PATH="$MV_DIR" KNOT_REPO_NAME="$MV_REPO" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1 || fail "indexer failed"
+BEFORE="main->src/util.c;run->src/main/kotlin/com/qa/mv/Fmt.kt;"
+[ "$(moved_calls)" = "$BEFORE" ] || fail "full index: expected CALLS [$BEFORE], got [$(moved_calls)]"
+mv "$MV_DIR/src/util.c" "$MV_DIR/lib/util.c"
+mv "$MV_KOTLIN/Fmt.kt" "$MV_KOTLIN/util/Fmt.kt"
+KNOT_REPO_PATH="$MV_DIR" KNOT_REPO_NAME="$MV_REPO" "$KNOT_INDEXER_BIN" > /dev/null 2>&1 || fail "indexer failed after the moves"
+AFTER="main->lib/util.c;run->src/main/kotlin/com/qa/mv/util/Fmt.kt;"
+[ "$(moved_calls)" = "$AFTER" ] || fail "after the moves: expected CALLS [$AFTER], got [$(moved_calls)]"
+MV_CALLERS=$("$KNOT_CLI_BIN" callers util_add -r "$MV_REPO" -o markdown 2>/dev/null)
+echo "$MV_CALLERS" | grep -q '`main`' || fail "callers: util_add lost its caller main" "$MV_CALLERS"
+echo -e "${GREEN}✓ main still calls util_add in lib/util.c, Caller.run still calls Fmt.pad in util/Fmt.kt${NC}"
+
+echo ""
+echo "Test 10: an endpoint path built from a Kotlin top-level const val of another file follows it (#74, #79)..."
+TL_DIR="$WORK_DIR/kotlin_top_level_constants"
+TL_REPO="incremental_kotlin_top_level_e2e_repo"
+TL_PKG="$TL_DIR/src/main/kotlin/com/qa/ktl"
+mkdir -p "$TL_PKG"
+top_level_routes() {
+    printf 'package com.qa.ktl\n\nconst val API_VERSION = "%s"\n' "$1" > "$TL_PKG/Routes.kt"
+}
+top_level_routes t1
+printf 'package com.qa.ktl\n\n@RestController\n@RequestMapping("/status")\nclass StatusController {\n    @GetMapping("/$API_VERSION/health")\n    fun health(): String = ""\n}\n' > "$TL_PKG/StatusController.kt"
+tl_paths() {
+    "$KNOT_CLI_BIN" endpoints -r "$TL_REPO" -o json 2>/dev/null | jq -r '[.endpoints[].path] | sort | join(",")'
+}
+KNOT_REPO_PATH="$TL_DIR" KNOT_REPO_NAME="$TL_REPO" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1 || fail "indexer failed"
+[ "$(tl_paths)" = "/status/t1/health" ] || fail "full index: expected [/status/t1/health], got [$(tl_paths)]"
+top_level_routes t2
+KNOT_REPO_PATH="$TL_DIR" KNOT_REPO_NAME="$TL_REPO" "$KNOT_INDEXER_BIN" > /dev/null 2>&1 || fail "indexer failed"
+[ "$(tl_paths)" = "/status/t2/health" ] || fail "after editing Routes.kt alone: expected [/status/t2/health], got [$(tl_paths)]"
+echo -e "${GREEN}✓ The endpoint follows an edit of the top-level constant's file${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -319,6 +419,9 @@ echo "  ✓ Entities removed from a modified file and deleted files disappear"
 echo "  ✓ A repository wiped from the databases is indexed in full despite its state file"
 echo "  ✓ A class re-indexed alone keeps its OVERRIDES edge to an unchanged interface"
 echo "  ✓ A C# class re-indexed alone keeps its EXTENDS, IMPLEMENTS and OVERRIDES edges"
+echo "  ✓ Endpoints built from another file's constants follow that file (#74)"
+echo "  ✓ A file moved to another directory keeps its callers (#76)"
+echo "  ✓ Endpoints built from a Kotlin top-level constant follow its file (#74, #79)"
 echo ""
 
 exit 0

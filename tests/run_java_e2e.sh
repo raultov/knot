@@ -25,6 +25,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/java"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_java_data"
@@ -1067,6 +1068,48 @@ if [ "$MODULE_ROWS" != "0" ] || [ "$CLASS_ROWS" -lt 2 ]; then
 fi
 echo -e "${GREEN}✓ MCP: Invoicer/Refunder listed once each, their import rows folded${NC}"
 
+# Tests 74-76: records are indexed as classes, with their IMPLEMENTS and
+# OVERRIDES edges (issue #75). Fixture: testing_files/java/records/.
+REC_PKG="com.example.knot.records"
+echo ""
+echo "Test 74: a record is a class entity of its file..."
+REC_TYPES=$("$KNOT_CLI_BIN" explore records/Point.java -r "$REPO_NAME" -o json 2>/dev/null \
+    | jq -r '[.entities[] | "\(.kind) \(.name)"] | sort | join(",")')
+if [ "$REC_TYPES" != "class Point,method area" ]; then
+    echo -e "${RED}✗ explore Point.java: expected [class Point,method area], got [$REC_TYPES]${NC}"
+    exit 1
+fi
+NESTED_KIND=$(neo4j_query_value "MATCH (e:Entity {repo_name: '$REPO_NAME', fqn: '$REC_PKG.Holder.Pair'}) RETURN e.kind")
+if [ "$NESTED_KIND" != "class" ]; then
+    echo -e "${RED}✗ The record nested in Holder expected as class $REC_PKG.Holder.Pair, got [$NESTED_KIND]${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ Point and the nested Holder.Pair are classes${NC}"
+
+echo ""
+echo "Test 75: a record IMPLEMENTS its interface and its method OVERRIDES the interface's..."
+REC_EDGES=$(neo4j_query_value "MATCH (p:Entity {repo_name: '$REPO_NAME', fqn: '$REC_PKG.Point', kind: 'class'})
+    OPTIONAL MATCH (p)-[i:IMPLEMENTS]->(:Entity {repo_name: '$REPO_NAME', fqn: '$REC_PKG.Shape'})
+    WITH p, count(i) AS impl
+    OPTIONAL MATCH (:Entity {repo_name: '$REPO_NAME', fqn: '$REC_PKG.Point.area'})-[o:OVERRIDES]->(:Entity {repo_name: '$REPO_NAME', fqn: '$REC_PKG.Shape.area'})
+    WITH impl, count(o) AS ovr
+    RETURN toString(impl) + ',' + toString(ovr)")
+if [ "$REC_EDGES" != "1,1" ]; then
+    echo -e "${RED}✗ Expected IMPLEMENTS,OVERRIDES = 1,1 for Point, got [$REC_EDGES]${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ Point IMPLEMENTS Shape, Point.area OVERRIDES Shape.area${NC}"
+
+echo ""
+echo "Test 76: find_callers lists the record's method as an implementation..."
+REC_CALLERS=$("$KNOT_CLI_BIN" callers "$REC_PKG.Shape.area" -r "$REPO_NAME" -o markdown 2>/dev/null)
+if ! echo "$REC_CALLERS" | grep -q "Overridden by" || ! echo "$REC_CALLERS" | grep -q "Point.java"; then
+    echo -e "${RED}✗ callers Shape.area: expected Point.area under Overridden by${NC}"
+    echo "$REC_CALLERS"
+    exit 1
+fi
+echo -e "${GREEN}✓ Shape.area is overridden by Point.area${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1079,6 +1122,7 @@ echo "  ✓ Java package FQN resolution (com.example.knot.test.*)"
 echo "  ✓ Java FQN field-access resolution (ChatMemory.add)"
 echo "  ✓ Java method signature search (registerUser(String...))"
 echo "  ✓ Java class IMPLEMENTS interface (LoggingHandler → MessageHandler)"
+echo "  ✓ Java records are classes with IMPLEMENTS and OVERRIDES edges (#75)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"

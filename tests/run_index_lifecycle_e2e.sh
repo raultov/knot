@@ -21,6 +21,9 @@
 # 10. explore/files resolve an absolute path under a symlinked KNOT_REPO_PATH
 #     from an ancestor directory, and a filename with an apostrophe gets its
 #     "did you mean" candidate (issue #71)
+# 11. An unreadable source file is skipped with a warning: the incremental
+#     run indexes the other changes and exits 0 (issue #73)
+# 12. --watch indexes a file saved during its initial run (issue #77)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -406,12 +409,17 @@ printf 'def watch_keep():\n    return 0\n' > "$REPO/src/keep.py"
 WATCH_LOG="$WORK_ROOT/watch.log"
 RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" --clean --watch > "$WATCH_LOG" 2>&1 &
 WATCH_PID=$!
-for _ in $(seq 1 600); do
-    grep -q "Recursive watch mode enabled" "$WATCH_LOG" && break
-    kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
-    sleep 0.5
-done
-grep -q "Recursive watch mode enabled" "$WATCH_LOG" || fail "the watcher did not start" "$(cat "$WATCH_LOG")"
+# wait_for_watch_loop: waits until the initial run is over and the watcher
+# handles events.
+wait_for_watch_loop() {
+    for _ in $(seq 1 600); do
+        grep -q "Watch mode enabled" "$WATCH_LOG" && return 0
+        kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
+        sleep 0.5
+    done
+    fail "the watcher did not start" "$(cat "$WATCH_LOG")"
+}
+wait_for_watch_loop
 sleep 2
 # wait_for_files <expected>: waits up to 30 s for the indexed files.
 wait_for_files() {
@@ -452,6 +460,69 @@ echo "$QUOTED" | jq -e '[.ambiguous_path_candidates[]?.file_path] | index("src/p
     || fail "explore of a filename with an apostrophe offered no candidate" "$QUOTED"
 echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate${NC}"
 
+echo ""
+echo "Test 11: an unreadable source file is skipped and the run indexes the other changes (#73)..."
+REPO_NAME="lifecycle_unreadable_file_e2e"
+REPO=$(new_dir)
+printf 'def alpha_kept():\n    return 1\n' > "$REPO/a.py"
+printf 'def unreadable_beta():\n    return 2\n' > "$REPO/b.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+chmod 000 "$REPO/b.py"
+if [ -r "$REPO/b.py" ]; then
+    chmod 644 "$REPO/b.py"
+    echo -e "${YELLOW}⚠ Skipped: this user can read a mode-000 file (root)${NC}"
+else
+    printf '\n\ndef alpha_two():\n    return 3\n' >> "$REPO/a.py"
+    RC=0
+    index "$REPO" "$REPO_NAME" || RC=$?
+    chmod 644 "$REPO/b.py"
+    [ "$RC" = "0" ] || fail "the incremental run with an unreadable b.py exited $RC" "$(grep -E 'Error|Caused|ERROR' "$INDEX_LOG")"
+    grep -q "Skipping .*b.py" "$INDEX_LOG" || fail "the run did not warn about the unreadable b.py" "$(cat "$INDEX_LOG")"
+    [ "$(entity_count "$REPO_NAME" "e.name = 'alpha_two'")" = "1" ] || fail "the edit of a.py was not indexed"
+    [ "$(entity_count "$REPO_NAME" "e.name = 'unreadable_beta'")" = "0" ] \
+        || fail "the unreadable b.py keeps its entities, unlike after a --clean run"
+    index "$REPO" "$REPO_NAME" || fail "the run after b.py became readable failed" "$(cat "$INDEX_LOG")"
+    [ "$(entity_count "$REPO_NAME" "e.name = 'unreadable_beta'")" = "1" ] \
+        || fail "b.py readable again: unreadable_beta expected once" "$(grep 'File classification' "$INDEX_LOG")"
+    echo -e "${GREEN}✓ The run warns, exits 0 and indexes a.py; b.py is indexed again once readable${NC}"
+fi
+
+echo ""
+echo "Test 12: --watch indexes a file saved during its initial run (#77)..."
+REPO_NAME="lifecycle_watch_initial_e2e"
+REPO=$(new_dir)
+many_files "$REPO"
+printf 'def early_fn():\n    return 1\n' > "$REPO/aaa_target.py"
+WATCH_LOG="$WORK_ROOT/watch_initial.log"
+RUST_LOG=info KNOT_BATCH_SIZE=32 KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+    "$KNOT_INDEXER_BIN" --clean --watch > "$WATCH_LOG" 2>&1 &
+WATCH_PID=$!
+EDITED=0
+for _ in $(seq 1 2400); do
+    grep -q "Watch mode enabled" "$WATCH_LOG" && break
+    if grep -q "Ingesting batch #1 " "$WATCH_LOG"; then
+        printf '\n\ndef late_initial_fn():\n    return 9\n' >> "$REPO/aaa_target.py"
+        EDITED=1
+        break
+    fi
+    kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
+    sleep 0.05
+done
+[ "$EDITED" = "1" ] || fail "the initial run ended before the edit could be made" "$(tail -n 20 "$WATCH_LOG")"
+LATE=0
+for _ in $(seq 1 240); do
+    LATE=$(entity_count "$REPO_NAME" "e.name = 'late_initial_fn'")
+    [ "$LATE" = "1" ] && break
+    kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
+    sleep 0.5
+done
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+[ "$LATE" = "1" ] || fail "late_initial_fn, saved during the initial run, expected once within 120 s, got $LATE" \
+    "$(grep -E 'Change|classification|Watch mode' "$WATCH_LOG")"
+echo -e "${GREEN}✓ The edit saved during the initial run is indexed once the run ends${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -469,6 +540,8 @@ echo "  ✓ Files deleted or edited during a run are handled on the next one (#6
 echo "  ✓ An unreadable state file leads to a full index (#70)"
 echo "  ✓ --watch follows moved and renamed directories (#69)"
 echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
+echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73)"
+echo "  ✓ --watch indexes a file saved during its initial run (#77)"
 echo ""
 
 exit 0

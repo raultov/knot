@@ -603,6 +603,35 @@ if ! echo "$KHTTP_MCP" | grep -qF "| GET | \`/api/article/{slug}\` | \`$KHTTP_PK
 fi
 echo -e "${GREEN}✓ MCP: /api/article/hello-kotlin → ArticleController.findOne${NC}"
 
+# Test 33: route constants that are top-level `const val`s of another file of
+# the package, in a template and in a concatenation (issue #79). Fixture:
+# testing_files/kotlin/http_endpoints/{Routes,VersionController}.kt.
+echo ""
+echo "Test 33: Kotlin endpoints built from top-level constants of another file..."
+KMETA_ACTUAL=$("$KNOT_CLI_BIN" endpoints --path /meta -r "$REPO_NAME" -o json 2>/dev/null \
+    | jq -r '[.endpoints[] | "\(.method) \(.path) \(.handler_fqn)"] | sort | join(",")')
+KMETA_EXPECTED="GET /meta/legacy/v2 $KHTTP_PKG.VersionController.legacy,GET /meta/v3/info $KHTTP_PKG.VersionController.info"
+if [ "$KMETA_ACTUAL" != "$KMETA_EXPECTED" ]; then
+    echo -e "${RED}✗ CLI: expected [$KMETA_EXPECTED], got [$KMETA_ACTUAL]${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ CLI: [$KMETA_ACTUAL]${NC}"
+
+# Tests 34-36: a Java class overriding the methods of a Kotlin interface,
+# whose parameters Java spells differently: `Int`/`int`, `IntArray`/`int[]`,
+# `Array<String>`/`String[]`, `List<Int>`/`List<Integer>` (issue #78).
+# Fixture: testing_files/kotlin/java_interop/.
+KINTEROP_PKG="com.example.kinterop"
+assert_override_pairs 34 "$KINTEROP_PKG.EmailNotifier.sendCount" \
+    "(String msg, int n) -> (msg: String, n: Int)" \
+    "Java int overrides Kotlin Int"
+assert_override_pairs 35 "$KINTEROP_PKG.EmailNotifier.sendAll" \
+    "(int[] ids, String[] names, List<Integer> tags) -> (ids: IntArray, names: Array<String>, tags: List<Int>)" \
+    "Java arrays and boxed generics override Kotlin arrays and Int"
+assert_override_pairs 36 "$KINTEROP_PKG.EmailNotifier.send" \
+    "(String msg) -> (msg: String)" \
+    "Identically named parameter types still link"
+
 # Step 5: Success
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -631,6 +660,8 @@ echo "  ✓ Overload calls bind by arity (trailing lambdas, defaults, supertypes
 echo "  ✓ Package-qualified FQNs keep same-named types apart (calls, OVERRIDES)"
 echo "  ✓ Calls from other packages follow imports and aliases"
 echo "  ✓ HTTP endpoint catalogue for Spring controllers"
+echo "  ✓ Endpoints built from top-level constants of another file (#79)"
+echo "  ✓ Java overrides of Kotlin methods with primitive and array parameters (#78)"
 echo ""
 echo "Entity types supported:"
 echo "  - KotlinClass"
