@@ -75,6 +75,10 @@ pub(super) struct ParamList {
     /// overload per omittable parameter; Java has no defaults and Kotlin/C#
     /// overrides must repeat the full parameter list.
     defaults_expand_arity: bool,
+    /// Whether the types are spelled the Kotlin way (`Int`, `IntArray`):
+    /// compared with a Java or Groovy signature, both are first spelled as
+    /// Java spells the JVM types ([`jvm_type`]).
+    kotlin_names: bool,
 }
 
 impl ParamList {
@@ -94,7 +98,14 @@ impl ParamList {
         Some(Self {
             params,
             defaults_expand_arity,
+            kotlin_names: false,
         })
+    }
+
+    /// Marks the types as spelled the Kotlin way (a `.kt`/`.kts` file).
+    pub(super) fn with_kotlin_names(mut self, kotlin_names: bool) -> Self {
+        self.kotlin_names = kotlin_names;
+        self
     }
 
     /// The `(min, max)` number of arguments the method accepts.
@@ -242,16 +253,24 @@ fn accepts_variable_arity(raw: &str) -> bool {
 /// names that matched exactly (type variables and untyped parameters match
 /// with no score), used to prefer `put(Map<String, T>)` over `put(T)` for an
 /// override declared as `put(Map<String, Setting>)`.
+///
+/// A Kotlin signature compared with a Java or Groovy one is compared as the
+/// JVM types both name (`Int` is `int`, `Array<String>` is `String[]`;
+/// issue #78).
 pub(super) fn match_params(sub: &ParamList, sup: &ParamList) -> Option<usize> {
     let (sub_min, sub_max) = sub.arity_range();
     let (sup_min, sup_max) = sup.arity_range();
     if sub_min.max(sup_min) > sub_max.min(sup_max) {
         return None;
     }
+    let across_languages = sub.kotlin_names != sup.kotlin_names;
     sub.params
         .iter()
         .zip(&sup.params)
         .try_fold(0, |score, (a, b)| match (&a.ty, &b.ty) {
+            (Some(a), Some(b)) if across_languages => {
+                match_type(&jvm_type(a), &jvm_type(b)).map(|s| score + s)
+            }
             (Some(a), Some(b)) => match_type(a, b).map(|s| score + s),
             _ => Some(score),
         })
@@ -272,6 +291,73 @@ fn match_type(sub: &TypeShape, sup: &TypeShape) -> Option<usize> {
         .iter()
         .zip(&sup.args)
         .try_fold(1, |score, (a, b)| match_type(a, b).map(|s| score + s))
+}
+
+/// Kotlin names of JVM types, with the name Java gives them. Java boxed
+/// types map to their primitive, since a nullable Kotlin `Int?` is Java's
+/// `Integer` and the `?` is dropped when parsing.
+const JVM_TYPE_ALIASES: &[(&str, &str)] = &[
+    ("Int", "int"),
+    ("Integer", "int"),
+    ("Long", "long"),
+    ("Short", "short"),
+    ("Byte", "byte"),
+    ("Char", "char"),
+    ("Character", "char"),
+    ("Boolean", "boolean"),
+    ("Float", "float"),
+    ("Double", "double"),
+    ("Any", "Object"),
+    ("MutableList", "List"),
+    ("MutableSet", "Set"),
+    ("MutableMap", "Map"),
+    ("MutableEntry", "Entry"),
+    ("MutableCollection", "Collection"),
+    ("MutableIterable", "Iterable"),
+    ("MutableIterator", "Iterator"),
+    ("MutableListIterator", "ListIterator"),
+];
+
+/// Kotlin primitive array types, with their Java element type.
+const JVM_PRIMITIVE_ARRAYS: &[(&str, &str)] = &[
+    ("IntArray", "int"),
+    ("LongArray", "long"),
+    ("ShortArray", "short"),
+    ("ByteArray", "byte"),
+    ("CharArray", "char"),
+    ("BooleanArray", "boolean"),
+    ("FloatArray", "float"),
+    ("DoubleArray", "double"),
+];
+
+/// `ty` spelled as Java spells the JVM type: `Int` → `int`, `IntArray` →
+/// `int[]`, `Array<String>` → `String[]`, `MutableList<Int>` → `List<int>`.
+fn jvm_type(ty: &TypeShape) -> TypeShape {
+    let lookup = |table: &[(&str, &'static str)]| {
+        table
+            .iter()
+            .find(|(name, _)| *name == ty.base)
+            .map(|(_, jvm)| *jvm)
+    };
+    if let Some(element) = lookup(JVM_PRIMITIVE_ARRAYS) {
+        return TypeShape {
+            base: element.to_string(),
+            args: Vec::new(),
+            array_dims: ty.array_dims + 1,
+        };
+    }
+    if ty.base == "Array"
+        && let [element] = ty.args.as_slice()
+    {
+        let mut array = jvm_type(element);
+        array.array_dims += ty.array_dims + 1;
+        return array;
+    }
+    TypeShape {
+        base: lookup(JVM_TYPE_ALIASES).map_or_else(|| ty.base.clone(), str::to_string),
+        args: ty.args.iter().map(jvm_type).collect(),
+        array_dims: ty.array_dims,
+    }
 }
 
 /// Heuristic for type variables and wildcards, which the signature alone
@@ -906,6 +992,61 @@ mod tests {
         assert_eq!(matches("(Setting entry)", "(Map<String, T> entries)"), None);
         assert_eq!(matches("(values: List<Int>)", "(values: List<T>)"), Some(1));
         assert_eq!(matches("(TKey key)", "(string key)"), Some(0));
+    }
+
+    fn kotlin(signature: &str) -> ParamList {
+        parse(signature, "m").with_kotlin_names(true)
+    }
+
+    /// Issue #78: a Kotlin signature and a Java one naming the same JVM
+    /// types match both ways, scoring like identical names.
+    #[test]
+    fn kotlin_and_java_names_of_a_jvm_type_match() {
+        for (java, kotlin_sig) in [
+            ("(String msg, int n)", "(msg: String, n: Int)"),
+            ("(Integer n)", "(n: Int?)"),
+            (
+                "(long a, boolean b, char c, double d)",
+                "(a: Long, b: Boolean, c: Char, d: Double)",
+            ),
+            ("(Object value)", "(value: Any)"),
+            ("(int[] values)", "(values: IntArray)"),
+            ("(int... values)", "(vararg values: Int)"),
+            ("(String[] names)", "(names: Array<String>)"),
+            ("(String[][] grid)", "(grid: Array<Array<String>>)"),
+            ("(List<Integer> ids)", "(ids: List<Int>)"),
+            ("(List<String> names)", "(names: MutableList<String>)"),
+            ("(Map<String, Object> m)", "(m: MutableMap<String, Any?>)"),
+        ] {
+            let (java, kotlin_list) = (parse(java, "m"), kotlin(kotlin_sig));
+            let identical = match_params(&java, &java);
+            assert!(identical.is_some());
+            assert_eq!(match_params(&java, &kotlin_list), identical, "{kotlin_sig}");
+            assert_eq!(match_params(&kotlin_list, &java), identical, "{kotlin_sig}");
+        }
+        for (java, kotlin_sig) in [
+            ("(int n)", "(n: Long)"),
+            ("(int[] values)", "(values: LongArray)"),
+            ("(String[] names)", "(names: Array<Int>)"),
+        ] {
+            assert_eq!(match_params(&parse(java, "m"), &kotlin(kotlin_sig)), None);
+        }
+    }
+
+    /// Within one language types compare as written: Java's `m(long)` does
+    /// not override `m(Long)`, nor Kotlin's `f(MutableList<String>)`
+    /// `f(List<String>)`.
+    #[test]
+    fn jvm_names_are_not_aliased_within_one_language() {
+        assert_eq!(matches("(long n)", "(Long n)"), None);
+        assert_eq!(matches("(Integer n)", "(int n)"), None);
+        assert_eq!(
+            match_params(
+                &kotlin("(xs: MutableList<String>)"),
+                &kotlin("(xs: List<String>)")
+            ),
+            None
+        );
     }
 
     #[test]

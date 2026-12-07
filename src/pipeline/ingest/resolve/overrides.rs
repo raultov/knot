@@ -63,6 +63,10 @@ const OVERRIDE_CAPABLE_EXTENSIONS: &[&str] =
 /// per omittable parameter, so a declaration answers for several arities.
 const DEFAULTS_EXPAND_ARITY_EXTENSIONS: &[&str] = &[".groovy", ".gvy", ".gradle"];
 
+/// Kotlin source extensions: their signatures name JVM types the Kotlin way
+/// (`Int`, `IntArray`), which Java and Groovy spell differently.
+const KOTLIN_EXTENSIONS: &[&str] = &[".kt", ".kts"];
+
 fn has_extension(file_path: &str, extensions: &[&str]) -> bool {
     extensions.iter().any(|ext| file_path.ends_with(ext))
 }
@@ -258,6 +262,7 @@ fn collect_hierarchy<'a>(
                     &e.name,
                     has_extension(&e.file_path, DEFAULTS_EXPAND_ARITY_EXTENSIONS),
                 )
+                .map(|list| list.with_kotlin_names(has_extension(&e.file_path, KOTLIN_EXTENSIONS)))
             });
             methods_by_type
                 .entry(type_uuid)
