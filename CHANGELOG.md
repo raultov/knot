@@ -5,6 +5,21 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.20.0
+
+- **Fixed(indexer)**: A supported file the indexer cannot read (permissions) no longer makes every incremental run exit 1 with "Failed to read file for hashing" before indexing anything (#73). It is classified as changed, and the parser skips it with a warning, as a `--clean` run does: the other changes are indexed, its entities are removed, and it is indexed again once readable. The parser used to skip unreadable files silently; it now logs a warning naming the file.
+- **Fixed(endpoints)**: An endpoint path built from a constant of another file follows an incremental edit of that file alone (#74). The state file now records, for each file whose endpoint paths use constants of other files, every file they were looked up in (`file_dependencies`), and an unchanged file is re-indexed when one of them is modified, added or deleted.
+- **Fixed(jvm)**: Java records are indexed as classes, with their `implements` clause, so `IMPLEMENTS` and `OVERRIDES` edges link them and `explore`/`search`/`callers` list them (#75). Only their methods were indexed.
+- **Fixed(indexer)**: Moving a file to another directory keeps the edges from unchanged callers (#76). A move is a deletion plus an addition, and edges into deleted files were dropped; they are now captured too and re-pointed at the entity with the same FQN, kind and signature in a file the run indexed. This covers files whose FQNs do not depend on their path (C, a Kotlin file moved within its package).
+- **Fixed(watch)**: `--watch` indexes a file saved during its initial run (#77). The watcher started only once the initial run had ended, so such a change stayed unindexed until another one; it now starts before.
+- **Fixed(jvm)**: A Java method overriding a Kotlin interface method links when their parameter types are the same JVM type spelled differently (#78): `Int`/`int`/`Integer`, `IntArray`/`int[]`, `Array<String>`/`String[]`, `MutableList`/`List`, `Any`/`Object`. Only a Kotlin signature compared with a Java or Groovy one is read this way; within one language, types still compare as written (Java's `m(long)` does not override `m(Long)`).
+- **Fixed(endpoints)**: A Kotlin endpoint path resolves a top-level `const val` declared in another file: of the controller's package, imported (alias included), imported from an object, or imported on demand (#79). It stayed `<NAME>`.
+- **Test**: `run_index_lifecycle_e2e.sh` Tests 11–12 (#73, #77), `run_incremental_e2e.sh` Tests 8–10 (#74, #76, #74 with #79), `run_java_e2e.sh` Tests 74–76 (#75) and `run_kotlin_e2e.sh` Tests 33–36 (#79, #78); each fails against 1.19.0 and passes now (Test 36 is a control), as does the reproduction script of each issue.
+- **Known**: follow-ups found while fixing these are filed as #80 (Java `import static` route constants), #81 (a Kotlin top-level constant declared in a file added later), #82 (a file that stays unreadable re-runs the pipeline on every run), #83 (the E2E Qdrant healthcheck) and #84 (yanked crates and unused dependencies).
+- **Upgrade**: No re-index needed. The constants files of #74 are recorded when a file is parsed, so an endpoint file indexed by an earlier version follows them after its next re-index (or a `--clean` run). Library consumers: `ParseCallbacks` gains `on_file_dependencies`, `IndexState` gains `file_dependencies` (struct literals need the field or `..Default::default()`), `IndexState::update_files` and `ParsedFiles` take the dependencies, `IncomingEdgeExt::restore_incoming_edges` takes the files the run re-indexed, and `watch::RepoWatcher` starts a watcher before a run (`setup_watch_mode` is unchanged).
+
+---
+
 ## v1.19.0
 
 - **Fixed(security)**: `explore_file` / `knot explore` bind the path of their "did you mean" lookup as a Cypher parameter (#71). The path was written into a string literal of the query, so a filename with an apostrophe (`it's_util.py`) got no candidates, and a crafted path could rewrite the query: one `explore` call deleted every entity of every repository. The MCP tool takes that path from the model, so indexed content could trigger it. Every version since v1.5.1 is affected; upgrading is recommended.
