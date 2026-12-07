@@ -40,8 +40,8 @@ cargo test
 ./tests/run_cross_repo_dep_e2e.sh    # Cross-repo dependency linking
 ./tests/run_repo_scope_e2e.sh        # Repository scope selection (all / multi-repo)
 ./tests/run_http_clients_e2e.sh      # HTTP client calls → endpoints (HTTP_CALLS)
-./tests/run_incremental_e2e.sh       # Incremental re-index: modified files replaced, edges re-pointed
-./tests/run_index_lifecycle_e2e.sh   # Discovery boundaries, state file across failed/renamed/emptied/corrupt runs, files changed mid-run, --watch over directories, deep globs, symlinked roots
+./tests/run_incremental_e2e.sh       # Incremental re-index: modified files replaced, edges re-pointed, moved files, endpoints following constants files
+./tests/run_index_lifecycle_e2e.sh   # Discovery boundaries, state file across failed/renamed/emptied/corrupt runs, files changed mid-run, unreadable files, --watch over directories and initial-run edits, deep globs, symlinked roots
 ```
 
 **Quick Commands:**
@@ -243,7 +243,9 @@ Database `file_path` values are repo-relative, while discovered paths live under
 
 The state file is per directory and records `repo_name`: the runner drops the tracked hashes when they belong to another repository name (issue #64) or when the graph has no `:Repository` node (issue #57), and deletes the file before any wipe (`--clean` or a full index) so a run failing after the wipe cannot leave a stale state behind (issue #59). Discovery reads regular files only (no symlinks, issue #58) and skips `.knot/` (issue #60). Method-level `OVERRIDES` linking runs on the batch plus the supertypes outside it read from the graph (`src/db/graph/supertypes.rs`, issue #61). Type-like entities read from the graph keep their kind in the resolver (`EntityMappings::type_kinds`), so `Extends`/`Implements`/type references resolve to types outside the batch (issue #67).
 
-The state records the hash of the bytes the parser read (`ParseCallbacks::on_file_read`, `IndexState::update_files`), never re-reading files at the end of a run (issue #66). An unparsable state file is treated as missing, and `IndexState::save` writes a temporary file renamed over the old one (issue #70). Watch mode ignores access events, since every run opens the files it hashes and lists the directories it walks, and reacts to directory paths through `is_relevant_change` (issue #69). Cross-repo linking deletes a repository's `DEPENDS_ON` edges its declarations no longer resolve to (issue #68).
+The state records the hash of the bytes the parser read (`ParseCallbacks::on_file_read`, `IndexState::update_files`), never re-reading files at the end of a run (issue #66). An unparsable state file is treated as missing, and `IndexState::save` writes a temporary file renamed over the old one (issue #70). Watch mode ignores access events, since every run opens the files it hashes and lists the directories it walks, and reacts to directory paths through `is_relevant_change` (issue #69). `knot-indexer --watch` starts its `RepoWatcher` before the initial run, so a change saved during that run is queued (issue #77). Cross-repo linking deletes a repository's `DEPENDS_ON` edges its declarations no longer resolve to (issue #68).
+
+A file that cannot be read is classified as modified or added, never an error: the parser skips it with a warning, so its entities go and the state forgets it (issue #73). The state records `file_dependencies`: for each file whose endpoint paths use constants of other files, every file `resolve_cross_file_constants` looked in, found or not; `classify_files` re-parses an unchanged file when one of them changed (issue #74). Edges into deleted files are captured too, and `restore_incoming_edges` re-points them at an entity with the same FQN, kind and signature in a file the run re-indexed, so a moved file keeps its callers (issue #76).
 
 ```bash
 ./target/release/knot-indexer          # Incremental (fast)
