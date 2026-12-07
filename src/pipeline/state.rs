@@ -11,7 +11,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -87,6 +87,11 @@ pub type FileClassification = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<Str
 /// the path it was given (see `crate::pipeline::parser::FileReadCallback`).
 pub type ReadHashes = HashMap<PathBuf, String>;
 
+/// For each file, the files whose content its entities were built from
+/// besides its own: the files its endpoints looked up route constants in
+/// (issue #74). All paths are repo-relative.
+pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
+
 /// Persistent index state tracking file hashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexState {
@@ -111,6 +116,11 @@ pub struct IndexState {
     /// earlier versions (deserialized to `None` — absent-tolerant).
     #[serde(default)]
     pub repo_name: Option<String>,
+    /// The files each tracked file depends on (see [`FileDependencies`]): a
+    /// change to one of them re-parses the dependent file (issue #74).
+    /// Absent in files written by earlier versions (absent-tolerant).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_dependencies: FileDependencies,
 }
 
 impl Default for IndexState {
@@ -120,6 +130,7 @@ impl Default for IndexState {
             file_hashes: HashMap::new(),
             embed_model: None,
             repo_name: None,
+            file_dependencies: FileDependencies::new(),
         }
     }
 }
@@ -230,6 +241,7 @@ impl IndexState {
             file_hashes: self.file_hashes.clone(),
             embed_model: self.embed_model.clone(),
             repo_name: self.repo_name.clone(),
+            file_dependencies: self.file_dependencies.clone(),
         };
 
         let content = serde_json::to_string_pretty(&to_persist)
@@ -307,6 +319,9 @@ impl IndexState {
     /// that the parser, which skips it with a warning, decides its fate:
     /// its old entities are removed and the state forgets it, as a `--clean`
     /// run would leave it (issue #73).
+    ///
+    /// An unchanged file that depends on a changed one (see
+    /// [`FileDependencies`]) is classified as modified (issue #74).
     pub fn classify_files(
         &self,
         current_files: &[PathBuf],
@@ -315,9 +330,10 @@ impl IndexState {
         let mut unchanged = Vec::new();
         let mut modified = Vec::new();
         let mut added = Vec::new();
+        let mut changed_keys: HashSet<String> = HashSet::new();
 
         // Build a set of current *relative* file paths for deletion detection
-        let current_rel_paths: std::collections::HashSet<String> = current_files
+        let current_rel_paths: HashSet<String> = current_files
             .iter()
             .map(|p| to_repo_relative(p, repo_root))
             .collect();
@@ -330,6 +346,7 @@ impl IndexState {
             match self.file_hashes.get(&key) {
                 Some(old_hash) if current_hash.as_ref() == Some(old_hash) => {
                     unchanged.push(file_path.clone());
+                    continue;
                 }
                 Some(_old_hash) => {
                     modified.push(file_path.clone());
@@ -338,6 +355,7 @@ impl IndexState {
                     added.push(file_path.clone());
                 }
             }
+            changed_keys.insert(key);
         }
 
         // Detect deleted files (in old state but not in current) — relative keys.
@@ -347,6 +365,21 @@ impl IndexState {
             .filter(|old_path| !current_rel_paths.contains(*old_path))
             .cloned()
             .collect();
+        changed_keys.extend(deleted.iter().cloned());
+
+        let (dependents, unchanged): (Vec<PathBuf>, Vec<PathBuf>) =
+            unchanged.into_iter().partition(|file_path| {
+                self.file_dependencies
+                    .get(&to_repo_relative(file_path, repo_root))
+                    .is_some_and(|deps| deps.iter().any(|dep| changed_keys.contains(dep)))
+            });
+        if !dependents.is_empty() {
+            info!(
+                "{} unchanged file(s) depend on a changed file and will be re-indexed",
+                dependents.len()
+            );
+            modified.extend(dependents);
+        }
 
         Ok((unchanged, modified, added, deleted))
     }
@@ -362,11 +395,24 @@ impl IndexState {
     /// again, so one edited since is re-parsed by the next run, and one
     /// deleted since is classified as deleted by it. A file the parser could
     /// not read is forgotten (issue #66).
-    pub fn update_files(&mut self, files: &[PathBuf], read_hashes: &ReadHashes, repo_root: &Path) {
+    ///
+    /// Each file's dependencies are replaced by those its parse reported
+    /// (`dependencies`, keyed by repo-relative path).
+    pub fn update_files(
+        &mut self,
+        files: &[PathBuf],
+        read_hashes: &ReadHashes,
+        dependencies: &FileDependencies,
+        repo_root: &Path,
+    ) {
         for file_path in files {
             let key = to_repo_relative(file_path, repo_root);
+            self.file_dependencies.remove(&key);
             match read_hashes.get(file_path) {
                 Some(hash) => {
+                    if let Some(deps) = dependencies.get(&key) {
+                        self.file_dependencies.insert(key.clone(), deps.clone());
+                    }
                     self.file_hashes.insert(key, hash.clone());
                 }
                 None => {
@@ -380,6 +426,7 @@ impl IndexState {
     pub fn remove_files(&mut self, file_paths: &[String]) {
         for path in file_paths {
             self.file_hashes.remove(path);
+            self.file_dependencies.remove(path);
         }
     }
 
@@ -536,6 +583,118 @@ mod tests {
         assert!(deleted.is_empty());
     }
 
+    /// Issue #74: an unchanged file is re-parsed when a file it depends on
+    /// was modified, added or deleted.
+    #[test]
+    fn test_classify_files_reparses_dependents_of_changed_files() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        let write = |name: &str| {
+            let path = repo_root.join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let paths = write("Paths.java");
+        let on_modified = write("OrderController.java");
+        let on_added = write("NewController.java");
+        let on_deleted = write("OldController.java");
+        let on_unchanged = write("StableController.java");
+        let independent = write("Util.java");
+        let added = write("Added.java");
+
+        let mut state = IndexState::default();
+        for file in [
+            &on_modified,
+            &on_added,
+            &on_deleted,
+            &on_unchanged,
+            &independent,
+        ] {
+            state.file_hashes.insert(
+                to_repo_relative(file, repo_root),
+                IndexState::compute_file_hash(file).unwrap(),
+            );
+        }
+        state
+            .file_hashes
+            .insert("Paths.java".to_string(), "old".to_string());
+        state
+            .file_hashes
+            .insert("Gone.java".to_string(), "gone".to_string());
+        let deps = |files: &[&str]| files.iter().map(|f| f.to_string()).collect();
+        state.file_dependencies = [
+            ("OrderController.java".to_string(), deps(&["Paths.java"])),
+            ("NewController.java".to_string(), deps(&["Added.java"])),
+            ("OldController.java".to_string(), deps(&["Gone.java"])),
+            ("StableController.java".to_string(), deps(&["Util.java"])),
+        ]
+        .into_iter()
+        .collect();
+
+        let current = [
+            paths.clone(),
+            on_modified.clone(),
+            on_added.clone(),
+            on_deleted.clone(),
+            on_unchanged.clone(),
+            independent.clone(),
+            added.clone(),
+        ];
+        let (unchanged, modified, added_files, deleted) =
+            state.classify_files(&current, repo_root).unwrap();
+
+        assert_eq!(unchanged, vec![on_unchanged, independent]);
+        assert_eq!(modified, vec![paths, on_modified, on_added, on_deleted]);
+        assert_eq!(added_files, vec![added]);
+        assert_eq!(deleted, vec!["Gone.java".to_string()]);
+    }
+
+    /// Issue #74: a parsed file's dependencies replace its old ones, and a
+    /// file removed from the state loses them.
+    #[test]
+    fn test_update_files_replaces_file_dependencies() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        let controller = repo_root.join("Controller.kt");
+        let plain = repo_root.join("Plain.kt");
+        let mut state = IndexState::default();
+        let deps =
+            |files: &[&str]| -> BTreeSet<String> { files.iter().map(|f| f.to_string()).collect() };
+        state.file_dependencies = [
+            ("Controller.kt".to_string(), deps(&["Old.kt"])),
+            ("Plain.kt".to_string(), deps(&["Old.kt"])),
+            ("Gone.kt".to_string(), deps(&["Old.kt"])),
+        ]
+        .into_iter()
+        .collect();
+        let read_hashes: ReadHashes = [
+            (controller.clone(), "h1".to_string()),
+            (plain.clone(), "h2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let reported: FileDependencies = [("Controller.kt".to_string(), deps(&["Routes.kt"]))]
+            .into_iter()
+            .collect();
+
+        state.update_files(&[controller, plain], &read_hashes, &reported, repo_root);
+        state.remove_files(&["Gone.kt".to_string()]);
+
+        assert_eq!(state.file_dependencies, reported);
+
+        // Persisted, and absent from the file when empty.
+        let repo_path = repo_root.to_str().unwrap();
+        state.save(repo_path).unwrap();
+        assert_eq!(
+            IndexState::load(repo_path).unwrap().file_dependencies,
+            reported
+        );
+        state.file_dependencies.clear();
+        state.save(repo_path).unwrap();
+        let raw = fs::read_to_string(repo_root.join(".knot/index_state.json")).unwrap();
+        assert!(!raw.contains("file_dependencies"), "{raw}");
+    }
+
     #[test]
     fn test_update_and_remove_files() {
         let dir = tempdir().unwrap();
@@ -552,7 +711,12 @@ mod tests {
             .collect();
 
         // Update files — keys are relative paths.
-        state.update_files(&[file1.clone(), file2.clone()], &read_hashes, repo_root);
+        state.update_files(
+            &[file1.clone(), file2.clone()],
+            &read_hashes,
+            &FileDependencies::new(),
+            repo_root,
+        );
         assert_eq!(state.file_hashes.len(), 2);
 
         let key1 = to_repo_relative(&file1, repo_root);
@@ -596,7 +760,12 @@ mod tests {
         .into_iter()
         .collect();
 
-        state.update_files(&[edited.clone(), deleted, unread], &read_hashes, repo_root);
+        state.update_files(
+            &[edited.clone(), deleted, unread],
+            &read_hashes,
+            &FileDependencies::new(),
+            repo_root,
+        );
 
         assert_eq!(state.file_hashes["edited.py"], read_hashes[&edited]);
         assert_ne!(
@@ -955,7 +1124,12 @@ mod tests {
         let read_hashes: ReadHashes = [(f.clone(), IndexState::hash_bytes(b"fn x() {}"))]
             .into_iter()
             .collect();
-        state.update_files(std::slice::from_ref(&f), &read_hashes, repo_root);
+        state.update_files(
+            std::slice::from_ref(&f),
+            &read_hashes,
+            &FileDependencies::new(),
+            repo_root,
+        );
 
         let key = to_repo_relative(&f, repo_root);
         assert_eq!(key, "a/b.rs");

@@ -28,11 +28,12 @@ use crate::pipeline::{
     },
     input::discover_files,
     parser::{
-        FileParsedCallback, FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream,
+        FileDependenciesCallback, FileParsedCallback, FileReadCallback, ParseCallbacks,
+        ParseConfig, parse_files_stream,
     },
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressTracker},
-    state::{IndexState, ReadHashes},
+    state::{FileDependencies, IndexState, ReadHashes},
 };
 
 /// Existing entry point — unchanged signature. Creates a private throwaway
@@ -161,6 +162,7 @@ async fn run_pipeline_inner(
         mut resolution_entities,
         total_entities,
         read_hashes,
+        file_dependencies,
     } = if files_to_parse.is_empty() {
         StreamingOutput::default()
     } else {
@@ -233,6 +235,7 @@ async fn run_pipeline_inner(
         ParsedFiles {
             paths: &files_to_parse,
             read_hashes: &read_hashes,
+            dependencies: &file_dependencies,
         },
         &deleted_files,
         &cfg.repo_path,
@@ -413,6 +416,8 @@ struct StreamingOutput {
     total_entities: usize,
     /// The hash of the content the parser read from each file (issue #66).
     read_hashes: ReadHashes,
+    /// The files each parsed file depends on (issue #74).
+    file_dependencies: FileDependencies,
 }
 
 /// Stages 2–6: the streaming parse → embed → ingest pipeline. Returns the
@@ -438,12 +443,16 @@ async fn run_streaming_ingest(
         files_to_parse.len()
     );
     let read_hashes: Arc<std::sync::Mutex<ReadHashes>> = Arc::default();
+    let file_dependencies: Arc<std::sync::Mutex<FileDependencies>> = Arc::default();
     spawn_parse_stage(
         files_to_parse,
         cfg,
         progress,
         parse_tx,
-        Arc::clone(&read_hashes),
+        ParseRecords {
+            read_hashes: Arc::clone(&read_hashes),
+            file_dependencies: Arc::clone(&file_dependencies),
+        },
     );
 
     // Stage 3 & 4: Batching & Embedding (CPU)
@@ -479,16 +488,29 @@ async fn run_streaming_ingest(
 
     // Every file was read before the parse stage closed its channel, which
     // the embed and ingest tasks awaited above.
-    let read_hashes = std::mem::take(
-        &mut *read_hashes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
     Ok(StreamingOutput {
         resolution_entities,
         total_entities,
-        read_hashes,
+        read_hashes: take_locked(&read_hashes),
+        file_dependencies: take_locked(&file_dependencies),
     })
+}
+
+/// The value behind `shared`, left empty.
+fn take_locked<T: Default>(shared: &std::sync::Mutex<T>) -> T {
+    std::mem::take(
+        &mut *shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// What the parse stage records about the files it parsed.
+struct ParseRecords {
+    /// The hash of each file as read.
+    read_hashes: Arc<std::sync::Mutex<ReadHashes>>,
+    /// The files each parsed file depends on.
+    file_dependencies: Arc<std::sync::Mutex<FileDependencies>>,
 }
 
 /// Logs the final progress snapshot once parsing and ingestion are complete
@@ -507,14 +529,14 @@ fn log_parse_and_ingest_complete(progress: &Arc<ProgressTracker>) {
 }
 
 /// Spawns the OS-thread pool that parses `files_to_parse` and streams
-/// entities into `parse_tx`, recording into `read_hashes` the hash of each
-/// file as read.
+/// entities into `parse_tx`, recording into `records` the hash of each file
+/// as read and the files each depends on.
 fn spawn_parse_stage(
     files_to_parse: &[PathBuf],
     cfg: &Config,
     progress: &Arc<ProgressTracker>,
     parse_tx: mpsc::Sender<ParsedEntity>,
-    read_hashes: Arc<std::sync::Mutex<ReadHashes>>,
+    records: ParseRecords,
 ) {
     let parse_cfg = build_parse_config(
         cfg.custom_queries_path.clone(),
@@ -548,16 +570,27 @@ fn spawn_parse_stage(
     progress.set_stage(IndexingStage::Parsing);
 
     let parse_done_progress = Arc::clone(progress);
+    let ParseRecords {
+        read_hashes,
+        file_dependencies,
+    } = records;
     let on_file_read: FileReadCallback = Arc::new(move |path: &Path, hash: String| {
         read_hashes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(path.to_path_buf(), hash);
     });
+    let on_file_dependencies: FileDependenciesCallback =
+        Arc::new(move |dependencies: FileDependencies| {
+            *file_dependencies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = dependencies;
+        });
     let parse_callbacks = ParseCallbacks {
         on_file_parsed: Some(on_file_parsed),
         on_entities_extracted: Some(on_entities_extracted),
         on_file_read: Some(on_file_read),
+        on_file_dependencies: Some(on_file_dependencies),
     };
     tokio::task::spawn_blocking(move || {
         parse_files_stream(

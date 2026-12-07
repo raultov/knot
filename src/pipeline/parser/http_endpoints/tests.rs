@@ -317,6 +317,134 @@ fn test_route_constants_from_other_files() {
     assert_eq!(parsed_endpoint_names(&files, &[RESOURCE_JAVA.0]), expected);
 }
 
+/// Write `files` under a temporary repository root, parse the ones listed
+/// in `parse`, and return the sorted endpoint names with the dependencies
+/// the parse reported.
+fn parse_with_dependencies(
+    files: &[(&str, &str)],
+    parse: &[&str],
+) -> (Vec<String>, crate::pipeline::state::FileDependencies) {
+    use std::sync::{Arc, Mutex};
+
+    let root = tempfile::tempdir().unwrap();
+    for (path, source) in files {
+        let full = root.path().join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, source).unwrap();
+    }
+    let cfg = crate::pipeline::parser::ParseConfig {
+        repo_root: root.path().to_path_buf(),
+        repo_name: "test-repo".to_string(),
+        ..Default::default()
+    };
+    let paths: Vec<std::path::PathBuf> = parse.iter().map(|p| root.path().join(p)).collect();
+    let reported = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&reported);
+    let callbacks = crate::pipeline::parser::ParseCallbacks {
+        on_file_dependencies: Some(Arc::new(move |deps| *sink.lock().unwrap() = Some(deps))),
+        ..Default::default()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    crate::pipeline::parser::parse_files_stream(&paths, &cfg, tx, 2, Some(callbacks));
+    let mut names = Vec::new();
+    while let Ok(entity) = rx.try_recv() {
+        if entity.kind == EntityKind::HttpEndpoint {
+            names.push(entity.name);
+        }
+    }
+    names.sort();
+    let dependencies = reported.lock().unwrap().take().unwrap();
+    (names, dependencies)
+}
+
+fn dependency_set(files: &[&str]) -> std::collections::BTreeSet<String> {
+    files.iter().map(|f| f.to_string()).collect()
+}
+
+/// Issue #74: each file's endpoints report the files they looked up route
+/// constants in — the one found and, for a constant found nowhere, the
+/// paths where its owner type would be — so that a change to one of them
+/// re-parses the endpoint's file.
+#[test]
+fn test_route_constants_report_their_files() {
+    let files = [PATHS_JAVA, RESOURCE_JAVA];
+    let expected = [(
+        RESOURCE_JAVA.0.to_string(),
+        dependency_set(&[
+            PATHS_JAVA.0,
+            "src/main/java/com/shop/web/Missing.java",
+            "src/main/java/com/shop/web/Missing.kt",
+        ]),
+    )]
+    .into_iter()
+    .collect();
+    for parse in [&[PATHS_JAVA.0, RESOURCE_JAVA.0][..], &[RESOURCE_JAVA.0][..]] {
+        let (_, dependencies) = parse_with_dependencies(&files, parse);
+        assert_eq!(dependencies, expected, "parsing {parse:?}");
+    }
+    // A file whose routes need no other file depends on none.
+    let (names, dependencies) = parse_with_dependencies(&[PATHS_JAVA], &[PATHS_JAVA.0]);
+    assert!(names.is_empty() && dependencies.is_empty());
+}
+
+const KOTLIN_ROUTES: (&str, &str) = (
+    "src/main/kotlin/com/qa/kep/Routes.kt",
+    "package com.qa.kep\n\nconst val VERSION = \"v3\"\nconst val V2 = \"v\" + \"2\"\n\nobject Routes {\n    const val HIDDEN = \"/hidden\"\n}\n",
+);
+
+const KOTLIN_SHARED: (&str, &str) = (
+    "src/main/kotlin/com/qa/shared/Shared.kt",
+    "package com.qa.shared\n\nconst val SHARED = \"shared\"\nconst val WILD = \"wild\"\n",
+);
+
+const KOTLIN_PATHS: (&str, &str) = (
+    "src/main/kotlin/com/qa/shared/Paths.kt",
+    "package com.qa.shared\n\nobject Paths {\n    const val MEMBER = \"member\"\n}\n",
+);
+
+const KOTLIN_CONTROLLER: (&str, &str) = (
+    "src/main/kotlin/com/qa/kep/VersionController.kt",
+    "package com.qa.kep\n\nimport com.qa.shared.SHARED\nimport com.qa.shared.SHARED as ALIAS\nimport com.qa.shared.Paths.MEMBER\nimport com.qa.other.*\nimport com.qa.shared.*\n\n@RestController\n@RequestMapping(\"/meta\")\nclass VersionController {\n    @GetMapping(\"/$VERSION/info\")\n    fun info(): String = \"\"\n\n    @GetMapping(\"/x/\" + V2)\n    fun legacy(): String = \"\"\n\n    @GetMapping(\"/$SHARED/$ALIAS/$MEMBER/$WILD\")\n    fun imported(): String = \"\"\n\n    @GetMapping(HIDDEN)\n    fun hidden(): String = \"\"\n}\n",
+);
+
+/// Issue #79: a bare Kotlin route constant resolves to a top-level
+/// `const val` of the controller's package or of an imported one (single
+/// import, alias, object member, on-demand import), whether its file is
+/// parsed in the same batch or only found on disk. An object's constant is
+/// not visible by its bare name.
+#[test]
+fn test_kotlin_top_level_route_constants_from_other_files() {
+    let files = [
+        KOTLIN_ROUTES,
+        KOTLIN_SHARED,
+        KOTLIN_PATHS,
+        KOTLIN_CONTROLLER,
+    ];
+    let expected = vec![
+        "GET /meta/<HIDDEN>",
+        "GET /meta/shared/shared/member/wild",
+        "GET /meta/v3/info",
+        "GET /meta/x/v2",
+    ];
+    for parse in [
+        &[
+            KOTLIN_ROUTES.0,
+            KOTLIN_SHARED.0,
+            KOTLIN_PATHS.0,
+            KOTLIN_CONTROLLER.0,
+        ][..],
+        &[KOTLIN_CONTROLLER.0][..],
+    ] {
+        let (names, dependencies) = parse_with_dependencies(&files, parse);
+        assert_eq!(names, expected, "parsing {parse:?}");
+        let deps = &dependencies[KOTLIN_CONTROLLER.0];
+        for file in [KOTLIN_ROUTES.0, KOTLIN_SHARED.0, KOTLIN_PATHS.0] {
+            assert!(deps.contains(file), "{file} missing from {deps:?}");
+        }
+        assert!(!deps.contains(KOTLIN_CONTROLLER.0), "{deps:?}");
+    }
+}
+
 /// A renamed endpoint keeps its route and gets the FQN and UUID of its new
 /// name.
 #[test]

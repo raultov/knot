@@ -1,33 +1,45 @@
 //! Route constants declared in another file (`@Path(Paths.ITEMS)` with
-//! `Paths` elsewhere in the repository), resolved after every file of the
-//! batch is parsed.
+//! `Paths` elsewhere in the repository, or a Kotlin top-level `const val`),
+//! resolved after every file of the batch is parsed.
 //!
 //! The owner type is found through the endpoint file's imports and package
 //! ([`ImportScope`]), then its file among the parsed entities or, when it
 //! was not re-parsed (incremental runs), by the JVM layout convention
-//! `<source root>/<package path>/<Type>.java|.kt`. Constants of that file
-//! are read from its source; a constant that still cannot be resolved keeps
-//! its `<expression>` placeholder.
+//! `<source root>/<package path>/<Type>.java|.kt`. A Kotlin top-level
+//! constant is looked up in its package: the parsed file declaring it, else
+//! the `.kt` files of the package directory (issue #79). Constants of that
+//! file are read from its source; a constant that still cannot be resolved
+//! keeps its `<expression>` placeholder.
+//!
+//! Every file looked at, found or not, is reported as a dependency of the
+//! endpoint's file, so that a change to one of them re-parses the
+//! endpoint's file on the next incremental run (issue #74).
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
-use super::annotation::StringConstants;
-use super::{extract_string_constants, normalize_path, rename_endpoint};
+use super::constants::{FileConstants, extract_file_constants};
+use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
+use crate::pipeline::state::FileDependencies;
 
-/// Constants of the files read so far, by path (`None`: unreadable).
-type ConstantsCache = HashMap<PathBuf, Option<StringConstants>>;
+/// Constants of the files read so far, by repo-relative path (`None`:
+/// missing or unreadable).
+type ConstantsCache = HashMap<String, Option<FileConstants>>;
 
-/// Replace `<Owner.NAME>` placeholders of endpoint names with constants
-/// declared in other files of the repository rooted at `repo_root`.
-pub(crate) fn resolve_cross_file_constants(entities: &mut [ParsedEntity], repo_root: &Path) {
-    let type_files: HashMap<String, String> = entities
-        .iter()
-        .filter(|e| is_jvm_type(&e.kind))
-        .map(|e| (e.fqn.clone(), e.file_path.clone()))
-        .collect();
+/// Replace the placeholders of endpoint names with constants declared in
+/// other files of the repository rooted at `repo_root`, and return the
+/// files each endpoint file looked them up in.
+pub(crate) fn resolve_cross_file_constants(
+    entities: &mut [ParsedEntity],
+    repo_root: &Path,
+) -> FileDependencies {
+    let declared = DeclaringFiles {
+        types: declaring_files(entities, |e| is_jvm_type(&e.kind)),
+        top_level_constants: declaring_files(entities, is_kotlin_top_level_property),
+    };
     let mut cache = ConstantsCache::new();
+    let mut dependencies = FileDependencies::new();
     for entity in entities.iter_mut() {
         if entity.kind != EntityKind::HttpEndpoint || !entity.name.contains('<') {
             continue;
@@ -35,18 +47,38 @@ pub(crate) fn resolve_cross_file_constants(entities: &mut [ParsedEntity], repo_r
         let Some((verb, path)) = entity.name.split_once(' ') else {
             continue;
         };
-        let lookup = OwnerLookup {
+        let mut lookup = OwnerLookup {
             endpoint: entity,
-            type_files: &type_files,
+            declared: &declared,
             repo_root,
+            cache: &mut cache,
+            consulted: BTreeSet::new(),
         };
-        let resolved = normalize_path(&substitute_placeholders(path, |expr| {
-            lookup.constant(expr, &mut cache)
-        }));
+        let resolved = normalize_path(&substitute_placeholders(path, |expr| lookup.constant(expr)));
+        let consulted = lookup.consulted;
+        if !consulted.is_empty() {
+            dependencies
+                .entry(entity.file_path.clone())
+                .or_default()
+                .extend(consulted);
+        }
         if resolved != path {
             *entity = rename_endpoint(entity, &format!("{verb} {resolved}"));
         }
     }
+    dependencies
+}
+
+/// FQN → file of the parsed entities `keep` selects.
+fn declaring_files(
+    entities: &[ParsedEntity],
+    keep: impl Fn(&ParsedEntity) -> bool,
+) -> HashMap<String, String> {
+    entities
+        .iter()
+        .filter(|e| keep(e))
+        .map(|e| (e.fqn.clone(), e.file_path.clone()))
+        .collect()
 }
 
 fn is_jvm_type(kind: &EntityKind) -> bool {
@@ -59,6 +91,10 @@ fn is_jvm_type(kind: &EntityKind) -> bool {
             | EntityKind::KotlinInterface
             | EntityKind::KotlinObject
     )
+}
+
+fn is_kotlin_top_level_property(entity: &ParsedEntity) -> bool {
+    entity.kind == EntityKind::KotlinProperty && entity.enclosing_class.is_none()
 }
 
 /// Rewrite every `<expr>` of `path` with `resolve(expr)` when it succeeds.
@@ -81,28 +117,47 @@ fn substitute_placeholders(path: &str, mut resolve: impl FnMut(&str) -> Option<S
     out
 }
 
-/// Where the owner types an endpoint's placeholders name can be found.
+/// The files of the batch declaring types and Kotlin top-level properties,
+/// by FQN.
+struct DeclaringFiles {
+    types: HashMap<String, String>,
+    top_level_constants: HashMap<String, String>,
+}
+
+/// Where the constants an endpoint's placeholders name can be found.
 struct OwnerLookup<'a> {
     endpoint: &'a ParsedEntity,
-    type_files: &'a HashMap<String, String>,
+    declared: &'a DeclaringFiles,
     repo_root: &'a Path,
+    cache: &'a mut ConstantsCache,
+    /// Repo-relative paths of the files looked at, found or not.
+    consulted: BTreeSet<String>,
 }
 
 impl OwnerLookup<'_> {
-    /// The value of `Owner.NAME` / `pkg.Owner.NAME`.
-    fn constant(&self, expr: &str, cache: &mut ConstantsCache) -> Option<String> {
-        let (owner, name) = expr.rsplit_once('.')?;
+    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, or of a Kotlin
+    /// top-level `NAME`.
+    fn constant(&mut self, expr: &str) -> Option<String> {
+        match expr.rsplit_once('.') {
+            Some((owner, name)) => self.member_constant(owner, name),
+            None if self.endpoint.language == "kotlin" => self.top_level_constant(expr),
+            None => None,
+        }
+    }
+
+    fn scope(&self) -> Option<&ImportScope> {
+        self.endpoint.import_scope.as_deref()
+    }
+
+    /// The value of the constant `name` of the type `owner`.
+    fn member_constant(&mut self, owner: &str, name: &str) -> Option<String> {
         let owner_simple = owner.rsplit('.').next()?;
-        self.owner_fqns(owner)
-            .into_iter()
-            .filter_map(|fqn| self.owner_file(&fqn))
-            .find_map(|file| {
-                let constants = cache
-                    .entry(file.clone())
-                    .or_insert_with(|| read_constants(&file))
-                    .as_ref()?;
-                constants.get(&format!("{owner_simple}.{name}")).cloned()
-            })
+        let key = format!("{owner_simple}.{name}");
+        self.owner_fqns(owner).into_iter().find_map(|fqn| {
+            self.owner_files(&fqn)
+                .into_iter()
+                .find_map(|file| self.value_in(&file, |c| c.values.get(&key)))
+        })
     }
 
     /// Candidate FQNs of `owner` in Java/Kotlin precedence order.
@@ -110,7 +165,7 @@ impl OwnerLookup<'_> {
         if owner.contains('.') {
             return vec![owner.to_string()];
         }
-        let Some(scope) = self.endpoint.import_scope.as_deref() else {
+        let Some(scope) = self.scope() else {
             return Vec::new();
         };
         match scope.imported(owner) {
@@ -119,35 +174,132 @@ impl OwnerLookup<'_> {
         }
     }
 
-    /// The file declaring `owner_fqn`: a parsed entity's, else the JVM
-    /// layout convention relative to the endpoint file's source root.
-    fn owner_file(&self, owner_fqn: &str) -> Option<PathBuf> {
-        if let Some(file) = self.type_files.get(owner_fqn) {
-            return Some(self.repo_root.join(file));
+    /// The file declaring `owner_fqn` when it was parsed, else its paths by
+    /// the JVM layout convention relative to the endpoint file's source
+    /// root.
+    fn owner_files(&self, owner_fqn: &str) -> Vec<String> {
+        if let Some(file) = self.declared.types.get(owner_fqn) {
+            return vec![file.clone()];
         }
-        let root = source_root(
-            &self.endpoint.file_path,
-            self.endpoint.import_scope.as_deref(),
-        )?;
+        let Some(root) = source_root(&self.endpoint.file_path, self.scope()) else {
+            return Vec::new();
+        };
         let relative = owner_fqn.replace('.', "/");
         ["java", "kt"]
             .iter()
-            .map(|ext| self.repo_root.join(&root).join(format!("{relative}.{ext}")))
-            .find(|candidate| candidate.is_file())
+            .map(|ext| join_relative(&root, &format!("{relative}.{ext}")))
+            .collect()
+    }
+
+    /// The value of the Kotlin top-level constant the bare `name` denotes:
+    /// the one imported under that name, else the one of the file's package,
+    /// else one of a package imported on demand.
+    fn top_level_constant(&mut self, name: &str) -> Option<String> {
+        let scope = self.endpoint.import_scope.clone()?;
+        if let Some(fqn) = scope.imported(name) {
+            // `import com.x.NAME` (top level) or `import com.x.Routes.NAME`
+            // (an object's constant); an alias renames the last segment.
+            let (container, declared_name) = fqn.rsplit_once('.').unwrap_or(("", fqn));
+            return self
+                .top_level_in_package(container, declared_name)
+                .or_else(|| self.member_constant(container, declared_name));
+        }
+        let own_package = scope.package.clone().unwrap_or_default();
+        std::iter::once(own_package)
+            .chain(scope.wildcards.iter().cloned())
+            .find_map(|package| self.top_level_in_package(&package, name))
+    }
+
+    /// The value of the top-level constant `name` of `package`: in the
+    /// parsed file declaring it, else in the `.kt` files of the package
+    /// directory.
+    fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<String> {
+        let fqn = if package.is_empty() {
+            name.to_string()
+        } else {
+            format!("{package}.{name}")
+        };
+        let files = match self.declared.top_level_constants.get(&fqn) {
+            Some(file) => vec![file.clone()],
+            None => self.package_files(package),
+        };
+        files
+            .into_iter()
+            .find_map(|file| self.value_in(&file, |c| c.top_level.get(name)))
+    }
+
+    /// The `.kt` files of `package`'s directory, the endpoint's own file
+    /// aside (its constants are already applied): the endpoint file's
+    /// directory for its package, else the package path under its source
+    /// root.
+    fn package_files(&self, package: &str) -> Vec<String> {
+        let scope = self.scope();
+        let dir = if scope.and_then(|s| s.package.as_deref()).unwrap_or("") == package {
+            Path::new(&self.endpoint.file_path)
+                .parent()
+                .and_then(Path::to_str)
+                .map(str::to_string)
+        } else {
+            source_root(&self.endpoint.file_path, scope)
+                .map(|root| join_relative(&root, &package.replace('.', "/")))
+        };
+        let Some(dir) = dir else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(self.repo_root.join(&dir)) else {
+            return Vec::new();
+        };
+        let mut files: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|name| name.ends_with(".kt"))
+            .map(|name| join_relative(&dir, &name))
+            .filter(|file| *file != self.endpoint.file_path)
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// `get` applied to the constants of the repo-relative `file`, which is
+    /// recorded as consulted.
+    fn value_in(
+        &mut self,
+        file: &str,
+        get: impl Fn(&FileConstants) -> Option<&String>,
+    ) -> Option<String> {
+        self.consulted.insert(file.to_string());
+        let repo_root = self.repo_root;
+        self.cache
+            .entry(file.to_string())
+            .or_insert_with(|| read_constants(&repo_root.join(file)))
+            .as_ref()
+            .and_then(get)
+            .cloned()
     }
 }
 
 /// `src/main/java` for `src/main/java/com/x/Api.java` in package `com.x`.
-fn source_root(file_path: &str, scope: Option<&ImportScope>) -> Option<PathBuf> {
+fn source_root(file_path: &str, scope: Option<&ImportScope>) -> Option<String> {
     let package_dir = scope?.package.as_deref()?.replace('.', "/");
     let dir = Path::new(file_path).parent()?;
     let dir = dir.to_str()?.replace('\\', "/");
     let root = dir.strip_suffix(&package_dir)?.trim_end_matches('/');
-    Some(PathBuf::from(root))
+    Some(root.to_string())
+}
+
+/// `dir/name` with POSIX separators, `name` alone when `dir` is the
+/// repository root.
+fn join_relative(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 /// String constants of a Java/Kotlin source file.
-fn read_constants(path: &Path) -> Option<StringConstants> {
+fn read_constants(path: &Path) -> Option<FileConstants> {
     let source = std::fs::read_to_string(path).ok()?;
     let (language, lang_name): (tree_sitter::Language, &str) =
         match path.extension().and_then(|e| e.to_str()) {
@@ -158,7 +310,7 @@ fn read_constants(path: &Path) -> Option<StringConstants> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
     let tree = parser.parse(&source, None)?;
-    Some(extract_string_constants(
+    Some(extract_file_constants(
         tree.root_node(),
         source.as_bytes(),
         lang_name,

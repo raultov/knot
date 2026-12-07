@@ -10,7 +10,7 @@ use tracing::info;
 use crate::pipeline::input::{
     BUILD_SYSTEM_NAMES, SUPPORTED_EXTENSIONS, is_build_system_json, is_config_extension,
 };
-use crate::pipeline::state::{IndexState, ReadHashes};
+use crate::pipeline::state::{FileDependencies, IndexState, ReadHashes};
 
 /// Type alias for file classification result: (unchanged, modified, added, deleted)
 pub type FileClassification = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<String>);
@@ -93,11 +93,13 @@ pub fn calculate_files_to_parse(added: Vec<PathBuf>, modified: Vec<PathBuf>) -> 
 }
 
 /// The files a run parsed, with the hash of the content the parser read
-/// from each (see [`IndexState::update_files`]).
+/// from each and the files each depends on (see
+/// [`IndexState::update_files`]).
 #[derive(Clone, Copy)]
 pub struct ParsedFiles<'a> {
     pub paths: &'a [PathBuf],
     pub read_hashes: &'a ReadHashes,
+    pub dependencies: &'a FileDependencies,
 }
 
 /// Update index state and log completion.
@@ -120,7 +122,12 @@ pub fn update_index_state(
     embed_model: &str,
 ) -> Result<()> {
     info!("Updating index state...");
-    index_state.update_files(parsed.paths, parsed.read_hashes, repo_root);
+    index_state.update_files(
+        parsed.paths,
+        parsed.read_hashes,
+        parsed.dependencies,
+        repo_root,
+    );
     index_state.remove_files(deleted_files);
     // Record the model that produced this run's vectors (the Neo4j marker
     // is the authority; this is the belt-and-braces copy in index_state).
@@ -270,6 +277,7 @@ mod tests {
             ParsedFiles {
                 paths: &[fake_file],
                 read_hashes: &read_hashes,
+                dependencies: &FileDependencies::new(),
             },
             &deleted_files,
             temp_repo,

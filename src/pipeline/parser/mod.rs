@@ -99,6 +99,11 @@ pub type EntitiesExtractedCallback = std::sync::Arc<dyn Fn(usize) + Send + Sync>
 /// run ends, when it may have changed or disappeared (issue #66).
 pub type FileReadCallback = std::sync::Arc<dyn Fn(&Path, String) + Send + Sync>;
 
+/// Callback invoked once, after every file is parsed, with the files each
+/// parsed file's entities were built from besides its own (issue #74).
+pub type FileDependenciesCallback =
+    std::sync::Arc<dyn Fn(crate::pipeline::state::FileDependencies) + Send + Sync>;
+
 /// Callbacks surfacing parser progress to an external observer.
 ///
 /// All fields are optional; `ParseCallbacks::default()` observes nothing.
@@ -117,6 +122,9 @@ pub struct ParseCallbacks {
     /// Invoked once per file read, with the hash of the bytes parsed. See
     /// `FileReadCallback`.
     pub on_file_read: Option<FileReadCallback>,
+    /// Invoked once with the files each parsed file depends on. See
+    /// `FileDependenciesCallback`.
+    pub on_file_dependencies: Option<FileDependenciesCallback>,
 }
 
 /// Parse a collection of source files in parallel and send results through a channel.
@@ -193,7 +201,14 @@ pub fn parse_files_stream(
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default();
     languages::varnish::aggregate_varnish_builtin_subs(&mut entities, &parse_cfg.repo_name);
-    http_endpoints::resolve_cross_file_constants(&mut entities, &parse_cfg.repo_root);
+    let dependencies =
+        http_endpoints::resolve_cross_file_constants(&mut entities, &parse_cfg.repo_root);
+    if let Some(cb) = callbacks
+        .as_ref()
+        .and_then(|c| c.on_file_dependencies.as_ref())
+    {
+        cb(dependencies);
+    }
     http_endpoints::resolve_http_client_calls(&mut entities, &parse_cfg.repo_root);
     disambiguate_entity_uuids(&mut entities);
 
@@ -1355,6 +1370,7 @@ int bar(const char *s);
             on_file_parsed: Some(cb),
             on_entities_extracted: None,
             on_file_read: None,
+            on_file_dependencies: None,
         };
         parse_files_stream(&files, &cfg, sender, 4, Some(callbacks));
 
@@ -1400,6 +1416,7 @@ int bar(const char *s);
             on_file_parsed: Some(cb),
             on_entities_extracted: None,
             on_file_read: None,
+            on_file_dependencies: None,
         };
         parse_files_stream(&files, &cfg, sender, 4, Some(callbacks));
 
@@ -1494,6 +1511,7 @@ int bar(const char *s);
                 *reported_clone.lock().unwrap() = Some(n);
             })),
             on_file_read: None,
+            on_file_dependencies: None,
         };
 
         let (sender, mut receiver) = mpsc::channel::<ParsedEntity>(32);
@@ -1568,6 +1586,7 @@ int bar(const char *s);
                 let _ = n;
             })),
             on_file_read: None,
+            on_file_dependencies: None,
         };
 
         // Channel capacity 1 → the producer will block on the second send.
@@ -1637,6 +1656,7 @@ int bar(const char *s);
             })),
             on_entities_extracted: None,
             on_file_read: None,
+            on_file_dependencies: None,
         };
 
         let (sender, _receiver) = mpsc::channel::<ParsedEntity>(32);

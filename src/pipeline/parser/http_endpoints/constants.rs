@@ -18,6 +18,14 @@ struct RawConstant {
 /// same file resolve whatever their declaration order.
 const MAX_ROUNDS: usize = 4;
 
+/// The string constants of one file (see [`extract_string_constants`]),
+/// with those declared outside any type apart: only these are visible by
+/// their bare name from other files (Kotlin top-level `const val`).
+pub(crate) struct FileConstants {
+    pub(crate) values: StringConstants,
+    pub(crate) top_level: StringConstants,
+}
+
 /// Every string constant of the file, keyed by `NAME` and `Owner.NAME`:
 /// Java `static final` fields and interface constants, Kotlin `const val`.
 /// Constants whose value depends on something outside the file are left
@@ -27,12 +35,34 @@ pub(crate) fn extract_string_constants(
     source: &[u8],
     lang_name: &str,
 ) -> StringConstants {
+    extract_file_constants(root, source, lang_name).values
+}
+
+/// [`extract_string_constants`], with the top-level constants apart.
+pub(crate) fn extract_file_constants(
+    root: Node<'_>,
+    source: &[u8],
+    lang_name: &str,
+) -> FileConstants {
     let mut raw = Vec::new();
     collect(root, source, lang_name, &mut raw);
+    let values = evaluate(&raw);
+    let top_level = raw
+        .iter()
+        .filter(|constant| constant.owner.is_none())
+        .filter_map(|constant| {
+            let value = eval_concatenation(&constant.initializer, &values);
+            (!value.contains('<')).then(|| (constant.name.clone(), value))
+        })
+        .collect();
+    FileConstants { values, top_level }
+}
+
+fn evaluate(raw: &[RawConstant]) -> StringConstants {
     let mut constants = StringConstants::new();
     for _ in 0..MAX_ROUNDS {
         let before = constants.len();
-        for constant in &raw {
+        for constant in raw {
             let value = eval_concatenation(&constant.initializer, &constants);
             if value.contains('<') {
                 continue;
