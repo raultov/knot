@@ -123,6 +123,13 @@ pub struct IndexState {
     /// Absent in files written by earlier versions (absent-tolerant).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_dependencies: FileDependencies,
+    /// The files the parser could not read, by repo-relative path. While a
+    /// file stays unreadable it is classified as unchanged, so a run with
+    /// nothing else to index has nothing to do; once it can be read, it is
+    /// added (issue #82). Absent in files written by earlier versions
+    /// (absent-tolerant).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unreadable_files: BTreeSet<String>,
 }
 
 impl Default for IndexState {
@@ -133,6 +140,7 @@ impl Default for IndexState {
             embed_model: None,
             repo_name: None,
             file_dependencies: FileDependencies::new(),
+            unreadable_files: BTreeSet::new(),
         }
     }
 }
@@ -244,6 +252,7 @@ impl IndexState {
             embed_model: self.embed_model.clone(),
             repo_name: self.repo_name.clone(),
             file_dependencies: self.file_dependencies.clone(),
+            unreadable_files: self.unreadable_files.clone(),
         };
 
         let content = serde_json::to_string_pretty(&to_persist)
@@ -320,7 +329,9 @@ impl IndexState {
     /// A file that cannot be read is classified as modified (or added) so
     /// that the parser, which skips it with a warning, decides its fate:
     /// its old entities are removed and the state forgets it, as a `--clean`
-    /// run would leave it (issue #73).
+    /// run would leave it (issue #73). The state then remembers it as
+    /// unreadable, and it is classified as unchanged while it stays so
+    /// (issue #82); an unreadable file gone from the disk is deleted.
     ///
     /// An unchanged file that depends on a changed one (see
     /// [`FileDependencies`]) is classified as modified (issue #74).
@@ -343,17 +354,22 @@ impl IndexState {
         // Classify current files
         for file_path in current_files {
             let key = to_repo_relative(file_path, repo_root);
-            let current_hash = Self::compute_file_hash(file_path).ok();
+            let current_hash = Self::compute_file_hash(file_path);
 
-            match self.file_hashes.get(&key) {
-                Some(old_hash) if current_hash.as_ref() == Some(old_hash) => {
+            match (self.file_hashes.get(&key), current_hash) {
+                (Some(old_hash), Ok(hash)) if *old_hash == hash => {
                     unchanged.push(file_path.clone());
                     continue;
                 }
-                Some(_old_hash) => {
+                (None, Err(e)) if self.unreadable_files.contains(&key) => {
+                    log_still_unreadable(&key, &e);
+                    unchanged.push(file_path.clone());
+                    continue;
+                }
+                (Some(_old_hash), _) => {
                     modified.push(file_path.clone());
                 }
-                None => {
+                (None, _) => {
                     added.push(file_path.clone());
                 }
             }
@@ -364,6 +380,7 @@ impl IndexState {
         let deleted: Vec<String> = self
             .file_hashes
             .keys()
+            .chain(&self.unreadable_files)
             .filter(|old_path| !current_rel_paths.contains(*old_path))
             .cloned()
             .collect();
@@ -396,7 +413,8 @@ impl IndexState {
     /// (`read_hashes`), not of its content now: the files are not read
     /// again, so one edited since is re-parsed by the next run, and one
     /// deleted since is classified as deleted by it. A file the parser could
-    /// not read is forgotten (issue #66).
+    /// not read is forgotten (issue #66), and remembered as unreadable while
+    /// it still exists (issue #82).
     ///
     /// Each file's dependencies are replaced by those its parse reported
     /// (`dependencies`, keyed by repo-relative path).
@@ -410,6 +428,7 @@ impl IndexState {
         for file_path in files {
             let key = to_repo_relative(file_path, repo_root);
             self.file_dependencies.remove(&key);
+            self.unreadable_files.remove(&key);
             match read_hashes.get(file_path) {
                 Some(hash) => {
                     if let Some(deps) = dependencies.get(&key) {
@@ -419,6 +438,9 @@ impl IndexState {
                 }
                 None => {
                     self.file_hashes.remove(&key);
+                    if file_path.exists() {
+                        self.unreadable_files.insert(key);
+                    }
                 }
             }
         }
@@ -429,6 +451,7 @@ impl IndexState {
         for path in file_paths {
             self.file_hashes.remove(path);
             self.file_dependencies.remove(path);
+            self.unreadable_files.remove(path);
         }
     }
 
@@ -455,6 +478,12 @@ fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
         let (key_dir, key_name) = key.rsplit_once('/').unwrap_or(("", key));
         key_dir == dir && key_name.ends_with(suffix)
     })
+}
+
+/// Tracing macros carry a large clippy cognitive-complexity cost, so the
+/// classification logs through this helper.
+fn log_still_unreadable(key: &str, error: &anyhow::Error) {
+    warn!("Skipping {key}: still unreadable ({})", error.root_cause());
 }
 
 #[cfg(test)]
@@ -730,6 +759,70 @@ mod tests {
         let (unchanged, modified, _, _) = state.classify_files(&current, repo_root).unwrap();
         assert_eq!(unchanged, vec![other]);
         assert_eq!(modified, vec![controller]);
+    }
+
+    /// Issue #82: a file the parser could not read is remembered while it
+    /// exists. It is then classified as unchanged until it can be read,
+    /// added once it can, and deleted once it is gone.
+    #[test]
+    fn test_unreadable_files_stay_unchanged_until_readable() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        // Reading a directory fails on every platform, even as root.
+        let unreadable = repo_root.join("b.py");
+        fs::create_dir(&unreadable).unwrap();
+        let readable = repo_root.join("a.py");
+        fs::write(&readable, "def alpha():\n    pass\n").unwrap();
+        let vanished = repo_root.join("gone.py");
+        let read_hashes: ReadHashes = [(
+            readable.clone(),
+            IndexState::compute_file_hash(&readable).unwrap(),
+        )]
+        .into_iter()
+        .collect();
+
+        let mut state = IndexState::default();
+        state.update_files(
+            &[readable.clone(), unreadable.clone(), vanished],
+            &read_hashes,
+            &FileDependencies::new(),
+            repo_root,
+        );
+        assert_eq!(
+            state.unreadable_files,
+            ["b.py".to_string()].into_iter().collect()
+        );
+        assert!(!state.file_hashes.contains_key("b.py"));
+
+        let current = [readable.clone(), unreadable.clone()];
+        let (unchanged, modified, added, deleted) =
+            state.classify_files(&current, repo_root).unwrap();
+        assert_eq!(unchanged, vec![readable.clone(), unreadable.clone()]);
+        assert!(modified.is_empty() && added.is_empty() && deleted.is_empty());
+
+        // Persisted, and absent from the file when empty.
+        let repo_path = repo_root.to_str().unwrap();
+        state.save(repo_path).unwrap();
+        let state = IndexState::load(repo_path).unwrap();
+        assert_eq!(
+            state.unreadable_files,
+            ["b.py".to_string()].into_iter().collect()
+        );
+
+        fs::remove_dir(&unreadable).unwrap();
+        fs::write(&unreadable, "def beta():\n    pass\n").unwrap();
+        let (_, _, added, _) = state.classify_files(&current, repo_root).unwrap();
+        assert_eq!(added, vec![unreadable.clone()]);
+
+        fs::remove_file(&unreadable).unwrap();
+        let (_, _, _, deleted) = state.classify_files(&[readable], repo_root).unwrap();
+        assert_eq!(deleted, vec!["b.py".to_string()]);
+        let mut state = state;
+        state.remove_files(&deleted);
+        assert!(state.unreadable_files.is_empty());
+        state.save(repo_path).unwrap();
+        let raw = fs::read_to_string(repo_root.join(".knot/index_state.json")).unwrap();
+        assert!(!raw.contains("unreadable_files"), "{raw}");
     }
 
     /// Issue #74: a parsed file's dependencies replace its old ones, and a
