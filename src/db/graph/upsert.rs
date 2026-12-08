@@ -17,11 +17,19 @@ pub struct EntityMappings {
     /// type with one of these names is the local type, so a dependency's
     /// same-named type can never be the target of a call on it (issue #34).
     pub local_type_names: HashSet<String>,
-    /// The kind of every type-like entity read
-    /// ([`EntityKind::is_type_like`]): an `Extends`, `Implements` or type
-    /// reference to a type outside the batch resolves only to a candidate of
-    /// known type kind (issue #67).
-    pub type_kinds: HashMap<Uuid, EntityKind>,
+    /// The kind of every entity read that a kind-restricted resolution may
+    /// target ([`is_kind_restricted_target`]): an `Extends`, `Implements` or
+    /// type reference to a type outside the batch resolves only to a
+    /// candidate of known type kind (issue #67), a DOM or CSS class
+    /// reference only to an HTML id or CSS class (issue #88).
+    pub target_kinds: HashMap<Uuid, EntityKind>,
+}
+
+/// Whether some resolution only accepts candidates of `kind`'s family:
+/// types ([`EntityKind::is_type_like`]), HTML ids (`REFERENCES_DOM`) and
+/// CSS classes (`USES_CSS_CLASS`).
+fn is_kind_restricted_target(kind: &EntityKind) -> bool {
+    kind.is_type_like() || matches!(kind, EntityKind::HtmlId | EntityKind::CssClass)
 }
 
 fn group_entities_by_kind(entities: &[EmbeddedEntity]) -> HashMap<String, Vec<&EmbeddedEntity>> {
@@ -164,8 +172,8 @@ impl UpsertExt for GraphDb {
             } else if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
                 mappings.local_type_names.insert(name.clone());
             }
-            if let Some(kind) = EntityKind::from_wire(&kind).filter(EntityKind::is_type_like) {
-                mappings.type_kinds.insert(uuid, kind);
+            if let Some(kind) = EntityKind::from_wire(&kind).filter(is_kind_restricted_target) {
+                mappings.target_kinds.insert(uuid, kind);
             }
             // Populate fqn -> uuid mapping
             mappings.fqn_to_uuid.insert(fqn, uuid);
@@ -502,6 +510,27 @@ async fn auto_link_contains(db: &GraphDb, entities: &[EmbeddedEntity]) -> Result
 }
 #[cfg(test)]
 mod tests {
+    /// Issue #88: HTML ids and CSS classes outside the batch keep their kind,
+    /// as types do (issue #67); other kinds are not read.
+    #[test]
+    fn test_kind_restricted_targets() {
+        for kind in [
+            EntityKind::Class,
+            EntityKind::RustStruct,
+            EntityKind::HtmlId,
+            EntityKind::CssClass,
+        ] {
+            assert!(super::is_kind_restricted_target(&kind), "{kind:?}");
+        }
+        for kind in [
+            EntityKind::Method,
+            EntityKind::Function,
+            EntityKind::HtmlElement,
+        ] {
+            assert!(!super::is_kind_restricted_target(&kind), "{kind:?}");
+        }
+    }
+
     #[test]
     fn test_contains_auto_link_uses_unwind_with_uuids() {
         let cipher = super::build_contains_auto_link_cipher();

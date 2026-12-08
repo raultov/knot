@@ -569,6 +569,63 @@ mod tests {
         );
     }
 
+    /// Issue #88: a JavaScript file re-indexed alone keeps its edges to the
+    /// HTML id and CSS class read from the graph, and a same-named entity
+    /// of another kind is still never their target.
+    #[test]
+    fn test_web_references_resolve_outside_the_batch() {
+        use crate::db::graph::EntityMappings;
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+        use uuid::Uuid;
+
+        let (html_id, css_class, decoy) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut hide_app = mock_resolution_entity_with_kind(
+            "hideApp",
+            "hideApp",
+            None,
+            "app.js",
+            EntityKind::Function,
+        );
+        hide_app.reference_intents = vec![
+            ReferenceIntent::DomElementReference {
+                element_id: "app-root".to_string(),
+                line: 2,
+            },
+            ReferenceIntent::CssClassUsage {
+                class_name: "is-hidden".to_string(),
+                line: 3,
+            },
+        ];
+        let mappings = EntityMappings {
+            name_to_uuids: [
+                ("app-root", vec![html_id, decoy]),
+                ("is-hidden", vec![css_class]),
+            ]
+            .into_iter()
+            .map(|(name, uuids)| (name.to_string(), uuids))
+            .collect(),
+            target_kinds: [
+                (html_id, EntityKind::HtmlId),
+                (css_class, EntityKind::CssClass),
+                (decoy, EntityKind::CssClass),
+            ]
+            .into_iter()
+            .collect(),
+            ..EntityMappings::default()
+        };
+
+        let mut entities = vec![hide_app];
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+
+        assert_eq!(
+            entities[0].relationships,
+            vec![
+                (html_id, RelationshipType::ReferencesDOM),
+                (css_class, RelationshipType::UsesCSSClass),
+            ]
+        );
+    }
+
     #[test]
     fn test_inheritance_resolves_to_types_outside_the_batch() {
         // Issue #67: a C# class re-indexed alone; its base class (with a
@@ -620,7 +677,7 @@ mod tests {
             .into_iter()
             .map(|(name, uuids)| (name.to_string(), uuids))
             .collect(),
-            type_kinds: [
+            target_kinds: [
                 (interface, EntityKind::CSharpInterface),
                 (base, EntityKind::CSharpClass),
             ]

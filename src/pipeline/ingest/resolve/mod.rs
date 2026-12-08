@@ -206,7 +206,7 @@ impl LookupMaps {
             mut name_to_uuids,
             dependency_uuids,
             mut local_type_names,
-            type_kinds,
+            target_kinds,
         } = mappings;
         // The batch is always the local repository.
         local_type_names.extend(
@@ -252,9 +252,10 @@ impl LookupMaps {
         let uuid_to_fqn: HashMap<Uuid, String> =
             entities.iter().map(|e| (e.uuid, e.fqn.clone())).collect();
 
-        // The types read from the graph, then the batch: a reference to a
-        // type outside the batch keeps its kind (issue #67).
-        let mut uuid_to_kind: HashMap<Uuid, EntityKind> = type_kinds;
+        // The kind-restricted targets read from the graph, then the batch: a
+        // reference to a type (issue #67), HTML id or CSS class (issue #88)
+        // outside the batch keeps its kind.
+        let mut uuid_to_kind: HashMap<Uuid, EntityKind> = target_kinds;
         uuid_to_kind.extend(entities.iter().map(|e| (e.uuid, e.kind.clone())));
 
         let uuid_to_name: HashMap<Uuid, String> =
