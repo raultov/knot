@@ -2367,6 +2367,64 @@ mod tests {
         );
     }
 
+    /// Issue #89: an incremental run re-parsing only the subclass still binds
+    /// `this.url()` to the grandparent's method. The parent and the
+    /// grandparent are read from the graph, the parent's supertype through
+    /// its stored `EXTENDS` edge, so the walk does not stop at the parent
+    /// and leave the call to the homonym `Frame.url`.
+    #[test]
+    fn test_this_call_walks_supertypes_outside_the_batch() {
+        use crate::db::graph::EntityMappings;
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+
+        let mut cdp_page = mock_resolution_entity_with_kind(
+            "CdpPage",
+            "CdpPage",
+            None,
+            "src/CdpPage.ts",
+            EntityKind::Class,
+        );
+        cdp_page.reference_intents.push(ReferenceIntent::Extends {
+            parent: "MidPage".to_string(),
+            line: 3,
+        });
+        let mut run =
+            mock_resolution_entity_at("run", "CdpPage.run", Some("CdpPage"), "src/CdpPage.ts");
+        run.reference_intents = vec![receiver_call("url", "this")];
+        let (mid_page, page, page_url, frame_url) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let stored = [
+            ("MidPage", "MidPage", mid_page),
+            ("Page", "Page", page),
+            ("url", "Page.url", page_url),
+            ("url", "Frame.url", frame_url),
+        ];
+        let mut mappings = EntityMappings::default();
+        for (name, fqn, uuid) in stored {
+            mappings.fqn_to_uuid.insert(fqn.to_string(), uuid);
+            mappings
+                .name_to_uuids
+                .entry(name.to_string())
+                .or_default()
+                .push(uuid);
+        }
+        mappings
+            .extends_map
+            .insert("MidPage".to_string(), vec!["Page".to_string()]);
+
+        let mut entities = vec![run, cdp_page];
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+
+        assert_eq!(
+            entities[0].relationships,
+            vec![(page_url, RelationshipType::Calls)]
+        );
+    }
+
     /// Overloads span the class hierarchy only in Java, Kotlin, Groovy and C#.
     /// In TypeScript a subclass method replaces the inherited one whatever
     /// its arity, so the receiver's own method is kept (issue #38).

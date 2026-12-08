@@ -23,6 +23,36 @@ pub struct EntityMappings {
     /// candidate of known type kind (issue #67), a DOM or CSS class
     /// reference only to an HTML id or CSS class (issue #88).
     pub target_kinds: HashMap<Uuid, EntityKind>,
+    /// The `EXTENDS` parents (FQNs) of the types read, keyed by the type's
+    /// name and FQN as the batch's own are: a call walking a hierarchy
+    /// reaches the ancestors of a type outside the batch (issue #89).
+    pub extends_map: HashMap<String, Vec<String>>,
+}
+
+/// Every `EXTENDS` edge leaving an entity of `$repo_names`.
+const EXTENDS_QUERY: &str = "MATCH (c:Entity)-[:EXTENDS]->(p:Entity)
+     WHERE c.repo_name IN $repo_names
+     RETURN c.name AS name, COALESCE(c.fqn, c.name) AS fqn,
+            COALESCE(p.fqn, p.name) AS parent";
+
+/// Record that the type `name` / `fqn` extends `parent`.
+fn add_extends_edge(
+    extends_map: &mut HashMap<String, Vec<String>>,
+    name: String,
+    fqn: String,
+    parent: &str,
+) {
+    let keys = if fqn == name {
+        vec![name]
+    } else {
+        vec![name, fqn]
+    };
+    for key in keys {
+        let parents = extends_map.entry(key).or_default();
+        if !parents.iter().any(|p| p == parent) {
+            parents.push(parent.to_string());
+        }
+    }
 }
 
 /// Whether some resolution only accepts candidates of `kind`'s family:
@@ -179,6 +209,21 @@ impl UpsertExt for GraphDb {
             mappings.fqn_to_uuid.insert(fqn, uuid);
             // Populate name -> uuids mapping (multiple entities can have the same name)
             mappings.name_to_uuids.entry(name).or_default().push(uuid);
+        }
+        let mut stream = self
+            .graph
+            .execute(query(EXTENDS_QUERY).param("repo_names", repo_names.to_vec()))
+            .await
+            .context("Failed to query EXTENDS edges from Neo4j")?;
+        while let Some(row) = stream
+            .next()
+            .await
+            .context("Failed to fetch row from Neo4j")?
+        {
+            let name: String = row.get("name").context("Missing 'name' field")?;
+            let fqn: String = row.get("fqn").context("Missing 'fqn' field")?;
+            let parent: String = row.get("parent").context("Missing 'parent' field")?;
+            add_extends_edge(&mut mappings.extends_map, name, fqn, &parent);
         }
         info!(
             "Loaded {} FQN mappings and {} name mappings from {} repo(s)",
@@ -510,6 +555,23 @@ async fn auto_link_contains(db: &GraphDb, entities: &[EmbeddedEntity]) -> Result
 }
 #[cfg(test)]
 mod tests {
+    /// Issue #89: an edge is keyed by the child's name and FQN, each parent
+    /// listed once.
+    #[test]
+    fn test_add_extends_edge() {
+        let mut map = HashMap::new();
+        super::add_extends_edge(&mut map, "MidPage".into(), "MidPage".into(), "Page");
+        super::add_extends_edge(&mut map, "Base".into(), "com.x.Base".into(), "com.y.Root");
+        super::add_extends_edge(&mut map, "Base".into(), "com.x.Base".into(), "com.y.Root");
+        super::add_extends_edge(&mut map, "Base".into(), "com.z.Base".into(), "com.z.Other");
+        assert_eq!(map["MidPage"], vec!["Page"]);
+        assert_eq!(map["com.x.Base"], vec!["com.y.Root"]);
+        assert_eq!(map["com.z.Base"], vec!["com.z.Other"]);
+        assert_eq!(map["Base"], vec!["com.y.Root", "com.z.Other"]);
+        assert!(super::EXTENDS_QUERY.contains("-[:EXTENDS]->"));
+        assert!(super::EXTENDS_QUERY.contains("c.repo_name IN $repo_names"));
+    }
+
     /// Issue #88: HTML ids and CSS classes outside the batch keep their kind,
     /// as types do (issue #67); other kinds are not read.
     #[test]

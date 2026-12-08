@@ -207,6 +207,7 @@ impl LookupMaps {
             dependency_uuids,
             mut local_type_names,
             target_kinds,
+            extends_map: stored_extends,
         } = mappings;
         // The batch is always the local repository.
         local_type_names.extend(
@@ -261,7 +262,11 @@ impl LookupMaps {
         let uuid_to_name: HashMap<Uuid, String> =
             entities.iter().map(|e| (e.uuid, e.name.clone())).collect();
 
-        let extends_map = build_extends_map(entities);
+        // The supertypes stored in the graph, then the batch's, which
+        // replace those of a type it re-parsed: a hierarchy walk goes on
+        // past a type outside the batch (issue #89).
+        let mut extends_map = stored_extends;
+        extends_map.extend(build_extends_map(entities));
 
         let import_scopes: HashMap<String, Arc<ImportScope>> = entities
             .iter()
