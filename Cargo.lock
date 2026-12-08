@@ -1727,7 +1727,6 @@ dependencies = [
  "tree-sitter-scss",
  "tree-sitter-typescript",
  "uuid",
- "walkdir",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ mod config;
 mod constants;
 mod cross_file;
 mod imperative;
+mod repo_files;
 #[cfg(test)]
 mod tests;
 

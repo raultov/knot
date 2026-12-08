@@ -10,7 +10,9 @@
 //! constant is looked up in its package: the parsed file declaring it, else
 //! the `.kt` files of the package directory (issue #79). Constants of that
 //! file are read from its source; a constant that still cannot be resolved
-//! keeps its `<expression>` placeholder.
+//! keeps its `<expression>` placeholder. Only the files of the batch and
+//! those file discovery returns are ever read ([`RepoFiles`], issues #85,
+//! #86).
 //!
 //! Every file looked at, found or not, is reported as a dependency of the
 //! endpoint's file, so that a change to one of them re-parses the
@@ -22,6 +24,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::constants::{FileConstants, extract_file_constants};
+use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
 use crate::pipeline::state::FileDependencies;
@@ -45,6 +48,10 @@ pub(crate) fn resolve_cross_file_constants(
         types: declaring_files(entities, |e| is_jvm_type(&e.kind)),
         top_level_constants: declaring_files(entities, is_kotlin_top_level_property),
     };
+    let files = RepoFiles::new(
+        repo_root,
+        entities.iter().map(|e| e.file_path.clone()).collect(),
+    );
     let mut cache = ConstantsCache::new();
     let mut dependencies = FileDependencies::new();
     for entity in entities.iter_mut() {
@@ -57,7 +64,7 @@ pub(crate) fn resolve_cross_file_constants(
         let mut lookup = OwnerLookup {
             endpoint: entity,
             declared: &declared,
-            repo_root,
+            files: &files,
             cache: &mut cache,
             consulted: BTreeSet::new(),
         };
@@ -135,7 +142,7 @@ struct DeclaringFiles {
 struct OwnerLookup<'a> {
     endpoint: &'a ParsedEntity,
     declared: &'a DeclaringFiles,
-    repo_root: &'a Path,
+    files: &'a RepoFiles<'a>,
     cache: &'a mut ConstantsCache,
     /// Repo-relative paths of the files looked at, found or not.
     consulted: BTreeSet<String>,
@@ -272,33 +279,31 @@ impl OwnerLookup<'_> {
     /// The `.kt` files of the repo-relative `dir`, the endpoint's own file
     /// aside (its constants are already applied).
     fn kotlin_files_in(&self, dir: &str) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.repo_root.join(dir)) else {
-            return Vec::new();
-        };
-        let mut files: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-            .filter(|name| name.ends_with(".kt"))
-            .map(|name| join_relative(dir, &name))
+        self.files
+            .files_in(dir, ".kt")
+            .into_iter()
             .filter(|file| *file != self.endpoint.file_path)
-            .collect();
-        files.sort();
-        files
+            .collect()
     }
 
     /// `get` applied to the constants of the repo-relative `file`, which is
-    /// recorded as consulted.
+    /// recorded as consulted. A file [`RepoFiles`] does not list is never
+    /// read (issues #85, #86).
     fn value_in(
         &mut self,
         file: &str,
         get: impl Fn(&FileConstants) -> Option<&String>,
     ) -> Option<String> {
         self.consulted.insert(file.to_string());
-        let repo_root = self.repo_root;
+        let files = self.files;
         self.cache
             .entry(file.to_string())
-            .or_insert_with(|| read_constants(&repo_root.join(file)))
+            .or_insert_with(|| {
+                files
+                    .readable(file)
+                    .then(|| read_constants(&files.path(file)))
+                    .flatten()
+            })
             .as_ref()
             .and_then(get)
             .cloned()

@@ -127,6 +127,23 @@ fn is_knot_state_dir(entry: &ignore::DirEntry) -> bool {
 ///
 /// Returns absolute [`PathBuf`]s sorted for deterministic processing order.
 pub fn discover_files(repo_path: &str, include_config_files: bool) -> Result<Vec<PathBuf>> {
+    let files = list_indexable_files(repo_path, include_config_files)?;
+    info!(
+        "Discovered {} source files under '{}'",
+        files.len(),
+        repo_path
+    );
+    Ok(files)
+}
+
+/// [`discover_files`] without its log line: the files the parser may read
+/// besides those it parses (route constants, application configuration)
+/// must be among them, so nothing from an ignored file or through a symlink
+/// reaches the index (issues #85, #86).
+pub(crate) fn list_indexable_files(
+    repo_path: &str,
+    include_config_files: bool,
+) -> Result<Vec<PathBuf>> {
     use std::collections::HashSet;
 
     let mut files: Vec<PathBuf> = WalkBuilder::new(repo_path)
@@ -208,12 +225,6 @@ pub fn discover_files(repo_path: &str, include_config_files: bool) -> Result<Vec
     files.retain(|p| seen.insert(p.clone()));
 
     files.sort();
-
-    info!(
-        "Discovered {} source files under '{}'",
-        files.len(),
-        repo_path
-    );
 
     Ok(files)
 }

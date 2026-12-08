@@ -324,20 +324,33 @@ fn parse_with_dependencies(
     files: &[(&str, &str)],
     parse: &[&str],
 ) -> (Vec<String>, crate::pipeline::state::FileDependencies) {
-    use std::sync::{Arc, Mutex};
-
     let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), files);
+    parse_in(root.path(), parse)
+}
+
+fn write_files(root: &std::path::Path, files: &[(&str, &str)]) {
     for (path, source) in files {
-        let full = root.path().join(path);
+        let full = root.join(path);
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(full, source).unwrap();
     }
+}
+
+/// Parse the files of `root` listed in `parse`, and return the sorted
+/// endpoint names with the dependencies the parse reported.
+fn parse_in(
+    root: &std::path::Path,
+    parse: &[&str],
+) -> (Vec<String>, crate::pipeline::state::FileDependencies) {
+    use std::sync::{Arc, Mutex};
+
     let cfg = crate::pipeline::parser::ParseConfig {
-        repo_root: root.path().to_path_buf(),
+        repo_root: root.to_path_buf(),
         repo_name: "test-repo".to_string(),
         ..Default::default()
     };
-    let paths: Vec<std::path::PathBuf> = parse.iter().map(|p| root.path().join(p)).collect();
+    let paths: Vec<std::path::PathBuf> = parse.iter().map(|p| root.join(p)).collect();
     let reported = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&reported);
     let callbacks = crate::pipeline::parser::ParseCallbacks {
@@ -549,6 +562,86 @@ fn test_java_route_constants_from_static_imports() {
             assert!(items.contains(file), "{file} missing from {items:?}");
         }
     }
+}
+
+const SECRET_PATHS_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/ign/ApiPaths.java",
+    "package com.qa.ign;\n\npublic final class ApiPaths {\n    public static final String BASE = \"/secret\";\n}\n",
+);
+
+const SECRET_ORDERS_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/ign/web/OrderController.java",
+    "package com.qa.ign.web;\n\nimport com.qa.ign.ApiPaths;\n\n@RestController\n@RequestMapping(ApiPaths.BASE)\npublic class OrderController {\n    @GetMapping(\"/x\")\n    public String read() { return \"\"; }\n}\n",
+);
+
+const SECRET_ROUTES_KT: (&str, &str) = (
+    "src/main/kotlin/com/qa/ign/Routes.kt",
+    "package com.qa.ign\n\nconst val VERSION = \"secret-v\"\n",
+);
+
+const SECRET_STATUS_KT: (&str, &str) = (
+    "src/main/kotlin/com/qa/ign/StatusController.kt",
+    "package com.qa.ign\n\n@RestController\nclass StatusController {\n    @GetMapping(\"/k/$VERSION\")\n    fun status(): String = \"\"\n}\n",
+);
+
+/// Issue #85: a gitignored constants file is never read, whether found by
+/// the JVM layout or in the package directory, though discovery skipping
+/// it means only the controller is parsed: its routes keep their
+/// placeholders, as they would if the file did not exist.
+#[test]
+fn test_route_constants_skip_gitignored_files() {
+    let files = [
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        (".gitignore", "ApiPaths.java\nRoutes.kt\n"),
+        SECRET_PATHS_JAVA,
+        SECRET_ORDERS_JAVA,
+        SECRET_ROUTES_KT,
+        SECRET_STATUS_KT,
+    ];
+    let (names, dependencies) =
+        parse_with_dependencies(&files, &[SECRET_ORDERS_JAVA.0, SECRET_STATUS_KT.0]);
+    assert_eq!(names, vec!["GET /<ApiPaths.BASE>/x", "GET /k/<VERSION>"]);
+    // The file would be read if it were not ignored: a change making it
+    // indexable re-parses the controller.
+    assert!(dependencies[SECRET_ORDERS_JAVA.0].contains(SECRET_PATHS_JAVA.0));
+}
+
+/// Issue #86: a constants file linked from outside the repository is never
+/// read, nor a package directory linked from outside it.
+#[cfg(unix)]
+#[test]
+fn test_route_constants_skip_symlinks() {
+    let outside = tempfile::tempdir().unwrap();
+    write_files(
+        outside.path(),
+        &[
+            ("ApiPaths.java", SECRET_PATHS_JAVA.1),
+            (
+                "shared/Shared.kt",
+                "package com.qa.shared\n\nconst val SHARED = \"outside\"\n",
+            ),
+        ],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let controller = (
+        "src/main/kotlin/com/qa/api/SharedController.kt",
+        "package com.qa.api\n\nimport com.qa.shared.SHARED\n\n@RestController\nclass SharedController {\n    @GetMapping(\"/k/$SHARED\")\n    fun shared(): String = \"\"\n}\n",
+    );
+    write_files(root.path(), &[SECRET_ORDERS_JAVA, controller]);
+    std::os::unix::fs::symlink(
+        outside.path().join("ApiPaths.java"),
+        root.path().join(SECRET_PATHS_JAVA.0),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("shared"),
+        root.path().join("src/main/kotlin/com/qa/shared"),
+    )
+    .unwrap();
+
+    let (names, _) = parse_in(root.path(), &[SECRET_ORDERS_JAVA.0, controller.0]);
+
+    assert_eq!(names, vec!["GET /<ApiPaths.BASE>/x", "GET /k/<SHARED>"]);
 }
 
 /// A renamed endpoint keeps its route and gets the FQN and UUID of its new

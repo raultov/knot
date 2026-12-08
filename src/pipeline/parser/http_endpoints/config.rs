@@ -11,9 +11,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use walkdir::WalkDir;
-
 use super::annotation::unmatched;
+use crate::pipeline::input::list_indexable_files;
 
 /// Directories never holding the application's own configuration.
 const SKIPPED_DIRS: &[&str] = &["target", "build", "node_modules", "out", "bin"];
@@ -29,19 +28,24 @@ pub(crate) struct AppConfig {
 }
 
 impl AppConfig {
-    /// The configuration files under `repo_root`, test sources excluded.
+    /// The configuration files under `repo_root`, test sources excluded,
+    /// among those file discovery returns: an ignored file or a symlink is
+    /// never read (issues #85, #86).
     pub(crate) fn load(repo_root: &Path) -> Self {
-        let mut files: Vec<(u8, String, std::path::PathBuf)> = WalkDir::new(repo_root)
+        let listed = repo_root
+            .to_str()
+            .and_then(|root| list_indexable_files(root, true).ok())
+            .unwrap_or_default();
+        let mut files: Vec<(u8, String, std::path::PathBuf)> = listed
             .into_iter()
-            .filter_entry(|entry| entry.depth() == 0 || !is_skipped_dir(entry))
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .filter_map(|entry| {
-                let name = entry.file_name().to_str()?.to_string();
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?.to_string();
                 let rank = file_rank(&name)?;
-                let relative = entry.path().strip_prefix(repo_root).ok()?;
+                let relative = path.strip_prefix(repo_root).ok()?;
                 let relative = relative.to_str()?.replace('\\', "/");
-                (!relative.contains("src/test/")).then(|| (rank, relative, entry.into_path()))
+                let in_skipped_dir = relative.split('/').rev().skip(1).any(is_skipped_dir);
+                (!in_skipped_dir && !relative.contains("src/test/"))
+                    .then_some((rank, relative, path))
             })
             .collect();
         files.sort();
@@ -122,12 +126,8 @@ impl AppConfig {
     }
 }
 
-fn is_skipped_dir(entry: &walkdir::DirEntry) -> bool {
-    entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with('.') || SKIPPED_DIRS.contains(&name))
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || SKIPPED_DIRS.contains(&name)
 }
 
 /// Priority of a configuration file by name; `None` for other files.
@@ -335,6 +335,38 @@ mod tests {
         write("src/test/resources/application.yml", "a: test\nb: test\n");
         write("target/classes/application.yml", "c: build\n");
         let c = AppConfig::load(root.path());
+        assert_eq!(c.all("a"), vec!["main"]);
+        assert_eq!(c.get("b"), None);
+        assert_eq!(c.get("c"), None);
+    }
+
+    /// Like route constants (issues #85, #86), configuration comes only from
+    /// the files discovery returns: not from a gitignored file, nor through
+    /// a symlink to a file outside the repository.
+    #[cfg(unix)]
+    #[test]
+    fn load_skips_ignored_files_and_symlinks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let resources = root.path().join("src/main/resources");
+        std::fs::create_dir_all(root.path().join(".git")).expect("mkdir");
+        std::fs::create_dir_all(&resources).expect("mkdir");
+        std::fs::write(
+            root.path().join(".gitignore"),
+            "src/main/resources/application-local.yml\n",
+        )
+        .expect("write");
+        std::fs::write(resources.join("application.yml"), "a: main\n").expect("write");
+        std::fs::write(resources.join("application-local.yml"), "b: ignored\n").expect("write");
+        std::fs::write(outside.path().join("bootstrap.yml"), "c: outside\n").expect("write");
+        std::os::unix::fs::symlink(
+            outside.path().join("bootstrap.yml"),
+            resources.join("bootstrap.yml"),
+        )
+        .expect("symlink");
+
+        let c = AppConfig::load(root.path());
+
         assert_eq!(c.all("a"), vec!["main"]);
         assert_eq!(c.get("b"), None);
         assert_eq!(c.get("c"), None);
