@@ -173,17 +173,7 @@ impl Embedder {
             .embed(texts, Some(batch_size))
             .context("fastembed embedding failed")?;
 
-        debug_assert_eq!(
-            vectors.len(),
-            entities.len(),
-            "Mismatch between entity count and vector count"
-        );
-
-        let embedded: Vec<EmbeddedEntity> = entities
-            .into_iter()
-            .zip(vectors)
-            .map(|(entity, vector)| EmbeddedEntity { entity, vector })
-            .collect();
+        let embedded = pair_vectors(entities, vectors, &repo_name)?;
 
         info!(
             "[{repo_name}] Embedding complete — {} vectors produced",
@@ -219,11 +209,85 @@ impl Embedder {
     }
 }
 
+/// Each entity with its vector, in order. A count mismatch is an error, in
+/// release builds too: zipping would silently drop the entities left without
+/// a vector, from both stores, while the index state still records their
+/// files as indexed (issue #93).
+fn pair_vectors(
+    entities: Vec<ParsedEntity>,
+    vectors: Vec<Vec<f32>>,
+    repo_name: &str,
+) -> Result<Vec<EmbeddedEntity>> {
+    anyhow::ensure!(
+        vectors.len() == entities.len(),
+        "[{repo_name}] the embedding model returned {} vector(s) for {} entities",
+        vectors.len(),
+        entities.len()
+    );
+    Ok(entities
+        .into_iter()
+        .zip(vectors)
+        .map(|(entity, vector)| EmbeddedEntity { entity, vector })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{EntityKind, ParsedEntity};
     use std::str::FromStr;
+
+    fn entities(names: &[&str]) -> Vec<ParsedEntity> {
+        names
+            .iter()
+            .map(|&name| {
+                ParsedEntity::new(
+                    name,
+                    EntityKind::Function,
+                    name,
+                    None,
+                    None,
+                    "python",
+                    "app.py",
+                    1,
+                    2,
+                    None,
+                    "demo-repo",
+                )
+            })
+            .collect()
+    }
+
+    /// Issue #93: a vector count other than the entity count is an error
+    /// naming the repository and both counts.
+    #[test]
+    fn pair_vectors_rejects_a_count_mismatch() {
+        for vectors in [0, 1, 3] {
+            let error = pair_vectors(entities(&["a", "b"]), vec![vec![0.0]; vectors], "demo-repo")
+                .expect_err("count mismatch");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "[demo-repo] the embedding model returned {vectors} vector(s) for 2 entities"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn pair_vectors_keeps_the_order() {
+        let embedded = pair_vectors(
+            entities(&["a", "b"]),
+            vec![vec![1.0], vec![2.0]],
+            "demo-repo",
+        )
+        .expect("equal counts");
+        let pairs: Vec<(&str, f32)> = embedded
+            .iter()
+            .map(|e| (e.entity.name.as_str(), e.vector[0]))
+            .collect();
+        assert_eq!(pairs, vec![("a", 1.0), ("b", 2.0)]);
+    }
 
     #[ignore = "Downloads ONNX model (~23MB) and requires significant memory/CPU"]
     #[test]
