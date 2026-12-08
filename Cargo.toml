@@ -71,7 +71,6 @@ tree-sitter-css = "0.25.0"
 tree-sitter-scss = "1.0"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25.0"
-tree-sitter-groovy = "0.1.2"
 tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23"
 tree-sitter-c-sharp = "0.23"
@@ -80,7 +79,9 @@ tree-sitter-md = "0.5.3"
 # --- Local Embeddings ---
 # `fancy-regex`: the pure-Rust tokenizer regex backend instead of the
 # Oniguruma C library (same token IDs for both supported models, issue #65).
-fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "image-models", "fancy-regex"], optional = true }
+# No `image-models`: knot embeds text only, and that feature's AVIF encoder
+# pulls the yanked `core2` crate (issue #84).
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"], optional = true }
 ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"], optional = true }
 # The tokenizer fastembed loads; knot re-registers special tokens on it.
 tokenizers = { version = "0.23", default-features = false, optional = true }
@@ -103,7 +104,6 @@ dotenvy = "0.15"
 
 # --- Output Formatting ---
 comfy-table = "7.1"
-colored = "2.1"
 
 # --- Serialization ---
 serde = { version = "1", features = ["derive"] }
@@ -139,6 +139,9 @@ async-trait = "0.1"
 tempfile = "3.10"
 criterion = "0.8.2"
 temp-env = "0.3"
+# Groovy extraction is lexical; only the `queries/groovy.scm` contract tests
+# compile against this grammar (issue #84).
+tree-sitter-groovy = "0.1.2"
 
 [[bench]]
 name = "token_tree_bench"
