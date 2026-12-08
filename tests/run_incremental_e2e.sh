@@ -27,6 +27,10 @@
 #    keeps the CALLS edges from unchanged callers (issue #76)
 # 10. Same as 8 for a Kotlin top-level const val of another file of the
 #     package (issues #74 and #79)
+# 11. Same for Java constants taken from `import static`, single and on
+#     demand (issue #80)
+# 12. A Kotlin top-level const val that resolved nowhere is picked up once a
+#     file added to the package declares it (issue #81)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -408,6 +412,55 @@ KNOT_REPO_PATH="$TL_DIR" KNOT_REPO_NAME="$TL_REPO" "$KNOT_INDEXER_BIN" > /dev/nu
 [ "$(tl_paths)" = "/status/t2/health" ] || fail "after editing Routes.kt alone: expected [/status/t2/health], got [$(tl_paths)]"
 echo -e "${GREEN}✓ The endpoint follows an edit of the top-level constant's file${NC}"
 
+# Index directory $1 as repository $2 (extra arguments go to the indexer).
+index_repo() {
+    local dir=$1 name=$2
+    shift 2
+    KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1 \
+        || fail "indexer failed on $name"
+}
+# Sorted endpoint paths of repository $1.
+repo_paths() {
+    "$KNOT_CLI_BIN" endpoints -r "$1" -o json 2>/dev/null | jq -r '[.endpoints[].path] | sort | join(",")'
+}
+
+echo ""
+echo "Test 11: endpoint paths built from statically imported Java constants follow their file (#80)..."
+ST_DIR="$WORK_DIR/java_static_imports"
+ST_REPO="incremental_java_static_imports_e2e_repo"
+ST_PKG="$ST_DIR/src/main/java/com/qa/st"
+mkdir -p "$ST_PKG/web"
+static_paths() {
+    printf 'package com.qa.st;\n\npublic final class ApiPaths {\n    public static final String BASE = "/api/%s";\n    public static final String ITEMS = "/items/%s";\n}\n' "$1" "$1" > "$ST_PKG/ApiPaths.java"
+}
+static_paths v1
+printf 'package com.qa.st.web;\n\nimport static com.qa.st.ApiPaths.BASE;\n\n@RestController\n@RequestMapping(BASE + "/orders")\npublic class OrderController {\n    @GetMapping("/{id}")\n    public String read(@PathVariable long id) {\n        return "";\n    }\n}\n' > "$ST_PKG/web/OrderController.java"
+printf 'package com.qa.st.web;\n\nimport static com.qa.st.ApiPaths.*;\n\n@RestController\n@RequestMapping(ITEMS)\npublic class ItemController {\n    @GetMapping\n    public String list() {\n        return "";\n    }\n}\n' > "$ST_PKG/web/ItemController.java"
+index_repo "$ST_DIR" "$ST_REPO" --clean
+[ "$(repo_paths "$ST_REPO")" = "/api/v1/orders/{id},/items/v1" ] \
+    || fail "full index: expected [/api/v1/orders/{id},/items/v1], got [$(repo_paths "$ST_REPO")]"
+static_paths v2
+index_repo "$ST_DIR" "$ST_REPO"
+[ "$(repo_paths "$ST_REPO")" = "/api/v2/orders/{id},/items/v2" ] \
+    || fail "after editing ApiPaths.java alone: expected [/api/v2/orders/{id},/items/v2], got [$(repo_paths "$ST_REPO")]"
+echo -e "${GREEN}✓ Single and on-demand static imports resolve, and follow an edit of ApiPaths.java${NC}"
+
+echo ""
+echo "Test 12: a Kotlin top-level const val declared in a file added later is picked up (#81)..."
+LA_DIR="$WORK_DIR/kotlin_const_added_later"
+LA_REPO="incremental_kotlin_const_added_e2e_repo"
+LA_PKG="$LA_DIR/src/main/kotlin/com/qa/kadd"
+mkdir -p "$LA_PKG"
+printf 'package com.qa.kadd\n\n@RestController\n@RequestMapping("/meta")\nclass VersionController {\n    @GetMapping("/$VERSION/info")\n    fun info(): String = ""\n}\n' > "$LA_PKG/VersionController.kt"
+index_repo "$LA_DIR" "$LA_REPO" --clean
+[ "$(repo_paths "$LA_REPO")" = "/meta/<VERSION>/info" ] \
+    || fail "full index: expected [/meta/<VERSION>/info], got [$(repo_paths "$LA_REPO")]"
+printf 'package com.qa.kadd\n\nconst val VERSION = "v3"\n' > "$LA_PKG/Routes.kt"
+index_repo "$LA_DIR" "$LA_REPO"
+[ "$(repo_paths "$LA_REPO")" = "/meta/v3/info" ] \
+    || fail "after adding Routes.kt: expected [/meta/v3/info], got [$(repo_paths "$LA_REPO")]"
+echo -e "${GREEN}✓ The endpoint resolves once a file of its package declares the constant${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
@@ -422,6 +475,8 @@ echo "  ✓ A C# class re-indexed alone keeps its EXTENDS, IMPLEMENTS and OVERRI
 echo "  ✓ Endpoints built from another file's constants follow that file (#74)"
 echo "  ✓ A file moved to another directory keeps its callers (#76)"
 echo "  ✓ Endpoints built from a Kotlin top-level constant follow its file (#74, #79)"
+echo "  ✓ Endpoints built from statically imported Java constants follow their file (#80)"
+echo "  ✓ A Kotlin top-level constant declared in a file added later is picked up (#81)"
 echo ""
 
 exit 0

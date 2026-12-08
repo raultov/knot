@@ -1110,6 +1110,12 @@ if ! echo "$REC_CALLERS" | grep -q "Overridden by" || ! echo "$REC_CALLERS" | gr
 fi
 echo -e "${GREEN}✓ Shape.area is overridden by Point.area${NC}"
 
+# Test 77: route constants taken from `import static`, single and on demand
+# (issue #80). Fixture: testing_files/java/static_imports/.
+STATIC_PKG="com.example.knot.statics.web"
+assert_endpoints 77 "GET /statics/api/v1/orders/{id} $STATIC_PKG.OrderController.read,GET /statics/items $STATIC_PKG.ItemController.list" \
+    "Statically imported route constants resolve" --path /statics
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1123,6 +1129,7 @@ echo "  ✓ Java FQN field-access resolution (ChatMemory.add)"
 echo "  ✓ Java method signature search (registerUser(String...))"
 echo "  ✓ Java class IMPLEMENTS interface (LoggingHandler → MessageHandler)"
 echo "  ✓ Java records are classes with IMPLEMENTS and OVERRIDES edges (#75)"
+echo "  ✓ Route constants from Java static imports resolve (#80)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"

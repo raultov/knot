@@ -22,7 +22,8 @@
 #     from an ancestor directory, and a filename with an apostrophe gets its
 #     "did you mean" candidate (issue #71)
 # 11. An unreadable source file is skipped with a warning: the incremental
-#     run indexes the other changes and exits 0 (issue #73)
+#     run indexes the other changes and exits 0 (issue #73), and the next
+#     run, with nothing else changed, has nothing to do (issue #82)
 # 12. --watch indexes a file saved during its initial run (issue #77)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
@@ -461,7 +462,7 @@ echo "$QUOTED" | jq -e '[.ambiguous_path_candidates[]?.file_path] | index("src/p
 echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate${NC}"
 
 echo ""
-echo "Test 11: an unreadable source file is skipped and the run indexes the other changes (#73)..."
+echo "Test 11: an unreadable source file is skipped, the run indexes the other changes (#73) and the next has nothing to do (#82)..."
 REPO_NAME="lifecycle_unreadable_file_e2e"
 REPO=$(new_dir)
 printf 'def alpha_kept():\n    return 1\n' > "$REPO/a.py"
@@ -475,16 +476,23 @@ else
     printf '\n\ndef alpha_two():\n    return 3\n' >> "$REPO/a.py"
     RC=0
     index "$REPO" "$REPO_NAME" || RC=$?
-    chmod 644 "$REPO/b.py"
     [ "$RC" = "0" ] || fail "the incremental run with an unreadable b.py exited $RC" "$(grep -E 'Error|Caused|ERROR' "$INDEX_LOG")"
     grep -q "Skipping .*b.py" "$INDEX_LOG" || fail "the run did not warn about the unreadable b.py" "$(cat "$INDEX_LOG")"
+    # Issue #82: while b.py stays unreadable, nothing else changed.
+    RC=0
+    index "$REPO" "$REPO_NAME" || RC=$?
+    chmod 644 "$REPO/b.py"
+    [ "$RC" = "0" ] || fail "the second run with an unreadable b.py exited $RC" "$(grep -E 'Error|Caused|ERROR' "$INDEX_LOG")"
+    grep -q "No files changed" "$INDEX_LOG" \
+        || fail "the second run with b.py still unreadable expected \"No files changed\" (#82)" "$(grep -E 'File classification|Skipping' "$INDEX_LOG")"
+    grep -q "Skipping .*b.py" "$INDEX_LOG" || fail "the second run did not warn about the unreadable b.py" "$(cat "$INDEX_LOG")"
     [ "$(entity_count "$REPO_NAME" "e.name = 'alpha_two'")" = "1" ] || fail "the edit of a.py was not indexed"
     [ "$(entity_count "$REPO_NAME" "e.name = 'unreadable_beta'")" = "0" ] \
         || fail "the unreadable b.py keeps its entities, unlike after a --clean run"
     index "$REPO" "$REPO_NAME" || fail "the run after b.py became readable failed" "$(cat "$INDEX_LOG")"
     [ "$(entity_count "$REPO_NAME" "e.name = 'unreadable_beta'")" = "1" ] \
         || fail "b.py readable again: unreadable_beta expected once" "$(grep 'File classification' "$INDEX_LOG")"
-    echo -e "${GREEN}✓ The run warns, exits 0 and indexes a.py; b.py is indexed again once readable${NC}"
+    echo -e "${GREEN}✓ The run warns, exits 0 and indexes a.py; the next run has nothing to do; b.py is indexed again once readable${NC}"
 fi
 
 echo ""
@@ -540,7 +548,7 @@ echo "  ✓ Files deleted or edited during a run are handled on the next one (#6
 echo "  ✓ An unreadable state file leads to a full index (#70)"
 echo "  ✓ --watch follows moved and renamed directories (#69)"
 echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
-echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73)"
+echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73), and not re-run while unreadable (#82)"
 echo "  ✓ --watch indexes a file saved during its initial run (#77)"
 echo ""
 
