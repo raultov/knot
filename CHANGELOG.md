@@ -5,6 +5,18 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.20.1
+
+- **Fixed(endpoints)**: A Java endpoint path built from a constant brought in by `import static`, single (`import static com.x.ApiPaths.BASE`) or on demand (`import static com.x.ApiPaths.*`), resolves (#80). It stayed `<BASE>`. Static imports are kept apart from type imports (`ImportScope::static_imports`, `static_wildcards`), so call resolution is unchanged, and the constants file is a dependency of the controller, so its route follows an edit of that file (#74).
+- **Fixed(endpoints)**: A Kotlin route whose top-level `const val` resolved nowhere picks it up once a file added to the package declares it, on an incremental run or under `--watch` (#81). It kept `<NAME>` until the controller changed or `--clean` ran. A package directory listed without finding the constant is now recorded as a dependency (`<dir>/*.kt`), so a `.kt` file added to it re-indexes the controller.
+- **Fixed(indexer)**: A file that stays unreadable no longer makes every incremental run do a full run's work (#82). The state remembers the files the parser could not read (`unreadable_files`); such a file counts as unchanged, with a warning, until it can be read, so a run with nothing else to index reports "No files changed" again.
+- **Fixed(test)**: The E2E Qdrant container turns healthy: its healthcheck ran `wget`, which the image does not ship, and now probes the port with bash's `/dev/tcp`, as `docker-compose.yml` does (#83).
+- **Chore(deps)**: No yanked crate is left in `Cargo.lock` (#84): `der` 0.8.3 and `pin-project-lite` 0.2.19, and `fastembed` is built without `image-models`, whose AVIF encoder pulled `core2` (every version yanked); knot embeds text only, and 56 crates leave the build. The unused `colored` is removed, and `tree-sitter-groovy` is a dev-dependency (only the `groovy.scm` tests use it), so builds no longer warn about unused dependencies.
+- **Test**: `run_java_e2e.sh` Test 77 (#80), `run_incremental_e2e.sh` Tests 11–12 (#80, #81) and the extended `run_index_lifecycle_e2e.sh` Test 11 (#82); each fails against 1.20.0 and passes now, as does the reproduction script of each issue.
+- **Upgrade**: No re-index needed. A Kotlin controller indexed by 1.20.0 records the directories it listed after its next re-index (or a `--clean` run). Library consumers: `ImportScope` gains `static_imports` and `static_wildcards`, and `IndexState` gains `unreadable_files`; struct literals need the new fields or `..Default::default()`.
+
+---
+
 ## v1.20.0
 
 - **Fixed(indexer)**: A supported file the indexer cannot read (permissions) no longer makes every incremental run exit 1 with "Failed to read file for hashing" before indexing anything (#73). It is classified as changed, and the parser skips it with a warning, as a `--clean` run does: the other changes are indexed, its entities are removed, and it is indexed again once readable. The parser used to skip unreadable files silently; it now logs a warning naming the file.
