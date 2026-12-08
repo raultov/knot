@@ -644,6 +644,63 @@ fn test_route_constants_skip_symlinks() {
     assert_eq!(names, vec!["GET /<ApiPaths.BASE>/x", "GET /k/<SHARED>"]);
 }
 
+const FLAT_ROUTES_KT: (&str, &str) = (
+    "src/main/kotlin/Routes.kt",
+    "package com.qa.flat\n\nconst val VERSION = \"v3\"\n\nobject Paths {\n    const val BASE = \"/base\"\n}\n",
+);
+
+const FLAT_STATUS_KT: (&str, &str) = (
+    "src/main/kotlin/api/StatusController.kt",
+    "package com.qa.flat\n\n@RestController\n@RequestMapping(\"/status\")\nclass StatusController {\n    @GetMapping(\"/$VERSION\")\n    fun status(): String = \"\"\n}\n",
+);
+
+const FLAT_DETAILS_KT: (&str, &str) = (
+    "src/main/kotlin/web/DetailsController.kt",
+    "package com.qa.web\n\nimport com.qa.flat.VERSION\nimport com.qa.flat.Paths\n\n@RestController\n@RequestMapping(Paths.BASE)\nclass DetailsController {\n    @GetMapping(\"/$VERSION/details\")\n    fun details(): String = \"\"\n}\n",
+);
+
+const FLAT_PATHS_JAVA: (&str, &str) = (
+    "src/main/java/ApiPaths.java",
+    "package com.qa.flatj;\n\npublic final class ApiPaths {\n    public static final String BASE = \"/flat-java\";\n}\n",
+);
+
+const FLAT_ORDERS_JAVA: (&str, &str) = (
+    "src/main/java/web/OrderController.java",
+    "package com.qa.flatj.web;\n\nimport com.qa.flatj.ApiPaths;\n\n@RestController\n@RequestMapping(ApiPaths.BASE)\npublic class OrderController {\n    @GetMapping(\"/x\")\n    public String read() { return \"\"; }\n}\n",
+);
+
+/// Issue #90: in a source tree whose directories do not follow the
+/// packages, a constant of a file outside the batch is found among the
+/// files declaring its package, as it is when that file is parsed too, and
+/// that file is a dependency of the controller.
+#[test]
+fn test_route_constants_in_files_outside_their_package_directory() {
+    let files = [
+        FLAT_ROUTES_KT,
+        FLAT_STATUS_KT,
+        FLAT_DETAILS_KT,
+        FLAT_PATHS_JAVA,
+        FLAT_ORDERS_JAVA,
+    ];
+    let expected = vec!["GET /base/v3/details", "GET /flat-java/x", "GET /status/v3"];
+    let controllers = [FLAT_STATUS_KT.0, FLAT_DETAILS_KT.0, FLAT_ORDERS_JAVA.0];
+    for parse in [&files.map(|(path, _)| path)[..], &controllers[..]] {
+        let (names, dependencies) = parse_with_dependencies(&files, parse);
+        assert_eq!(names, expected, "parsing {parse:?}");
+        for (controller, constants) in [
+            (FLAT_STATUS_KT.0, FLAT_ROUTES_KT.0),
+            (FLAT_DETAILS_KT.0, FLAT_ROUTES_KT.0),
+            (FLAT_ORDERS_JAVA.0, FLAT_PATHS_JAVA.0),
+        ] {
+            let deps = &dependencies[controller];
+            assert!(
+                deps.contains(constants),
+                "{constants} missing from {deps:?}"
+            );
+        }
+    }
+}
+
 /// A renamed endpoint keeps its route and gets the FQN and UUID of its new
 /// name.
 #[test]

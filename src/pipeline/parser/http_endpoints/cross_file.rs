@@ -6,13 +6,14 @@
 //! ([`ImportScope`]), or for a bare Java name through its static imports
 //! (issue #80), then its file among the parsed entities or, when it was not
 //! re-parsed (incremental runs), by the JVM layout convention
-//! `<source root>/<package path>/<Type>.java|.kt`. A Kotlin top-level
+//! `<source root>/<package path>/<Type>.java|.kt`, else among the files
+//! declaring its package wherever they are (issue #90). A Kotlin top-level
 //! constant is looked up in its package: the parsed file declaring it, else
-//! the `.kt` files of the package directory (issue #79). Constants of that
-//! file are read from its source; a constant that still cannot be resolved
-//! keeps its `<expression>` placeholder. Only the files of the batch and
-//! those file discovery returns are ever read ([`RepoFiles`], issues #85,
-//! #86).
+//! the `.kt` files of the package directory (issue #79), else the other
+//! files declaring the package. Constants of that file are read from its
+//! source; a constant that still cannot be resolved keeps its
+//! `<expression>` placeholder. Only the files of the batch and those file
+//! discovery returns are ever read ([`RepoFiles`], issues #85, #86).
 //!
 //! Every file looked at, found or not, is reported as a dependency of the
 //! endpoint's file, so that a change to one of them re-parses the
@@ -175,14 +176,22 @@ impl OwnerLookup<'_> {
         self.endpoint.import_scope.as_deref()
     }
 
-    /// The value of the constant `name` of the type `owner`.
+    /// The value of the constant `name` of the type `owner`: in the file
+    /// declaring it when it was parsed, else at its layout paths, else in
+    /// the other files declaring its package.
     fn member_constant(&mut self, owner: &str, name: &str) -> Option<String> {
         let owner_simple = owner.rsplit('.').next()?;
         let key = format!("{owner_simple}.{name}");
         self.owner_fqns(owner).into_iter().find_map(|fqn| {
-            self.owner_files(&fqn)
-                .into_iter()
-                .find_map(|file| self.value_in(&file, |c| c.values.get(&key)))
+            let owner_files = self.owner_files(&fqn);
+            owner_files
+                .iter()
+                .find_map(|file| self.value_in(file, |c| c.values.get(&key)))
+                .or_else(|| {
+                    self.package_files(&fqn, &owner_files)
+                        .iter()
+                        .find_map(|file| self.value_in(file, |c| c.values.get(&key)))
+                })
         })
     }
 
@@ -217,6 +226,22 @@ impl OwnerLookup<'_> {
             .collect()
     }
 
+    /// The files outside the batch declaring the package of `owner_fqn` and
+    /// naming its type, wherever they are, `tried` aside: a source tree
+    /// whose directories do not follow the packages (issue #90). None when
+    /// the batch declares the type.
+    fn package_files(&self, owner_fqn: &str, tried: &[String]) -> Vec<String> {
+        if self.declared.types.contains_key(owner_fqn) {
+            return Vec::new();
+        }
+        let (package, owner) = owner_fqn.rsplit_once('.').unwrap_or(("", owner_fqn));
+        self.files
+            .declaring_package(package, &[".java", ".kt"], owner)
+            .into_iter()
+            .filter(|file| !tried.contains(file))
+            .collect()
+    }
+
     /// The value of the Kotlin top-level constant the bare `name` denotes:
     /// the one imported under that name, else the one of the file's package,
     /// else one of a package imported on demand.
@@ -238,7 +263,8 @@ impl OwnerLookup<'_> {
 
     /// The value of the top-level constant `name` of `package`: in the
     /// parsed file declaring it, else in the `.kt` files of the package
-    /// directory. A directory where no file declares it is recorded as
+    /// directory, else in the other `.kt` files declaring the package
+    /// (issue #90). A directory where no file declares it is recorded as
     /// consulted too, as `<dir>/*.kt` (issue #81).
     fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<String> {
         let fqn = if package.is_empty() {
@@ -249,12 +275,28 @@ impl OwnerLookup<'_> {
         if let Some(file) = self.declared.top_level_constants.get(&fqn).cloned() {
             return self.value_in(&file, |c| c.top_level.get(name));
         }
-        let dir = self.package_dir(package)?;
-        let value = self
-            .kotlin_files_in(&dir)
-            .into_iter()
-            .find_map(|file| self.value_in(&file, |c| c.top_level.get(name)));
-        if value.is_none() {
+        let dir = self.package_dir(package);
+        let in_dir = dir
+            .as_deref()
+            .map(|dir| self.kotlin_files_in(dir))
+            .unwrap_or_default();
+        let value = in_dir
+            .iter()
+            .find_map(|file| self.value_in(file, |c| c.top_level.get(name)))
+            .or_else(|| {
+                let elsewhere: Vec<String> = self
+                    .files
+                    .declaring_package(package, &[".kt"], name)
+                    .into_iter()
+                    .filter(|file| !in_dir.contains(file))
+                    .collect();
+                elsewhere
+                    .iter()
+                    .find_map(|file| self.value_in(file, |c| c.top_level.get(name)))
+            });
+        if value.is_none()
+            && let Some(dir) = dir
+        {
             self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
         }
         value
