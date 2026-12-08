@@ -168,9 +168,8 @@ wait_for_port() {
             fi
         else
             # For Qdrant (and any non-Neo4j service), probe the actual port
-            # instead of the container's Health.Status. Qdrant 1.16+ removed
-            # the /health endpoint (returns 404), so the compose healthcheck
-            # never reports healthy and the container stays in "starting".
+            # instead of the container's Health.Status: the port answers as
+            # soon as Qdrant listens, before the first healthcheck runs.
             if port_open "$port"; then
                 echo ""
                 echo -e "${GREEN}✓ $service is ready on port $port${NC}"
