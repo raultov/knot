@@ -25,7 +25,9 @@ pub struct CrateDiscovery {
 impl CrateDiscovery {
     /// Walk `repo_path` recursively, registering one [`CrateRoot`] per
     /// `Cargo.toml` found. Hidden directories, `target/`, and `node_modules/`
-    /// are skipped.
+    /// are skipped, and symlinks are never followed, as in file discovery: a
+    /// link back to an ancestor would make the walk branch at every level
+    /// (issue #87).
     pub fn discover(repo_path: &Path) -> Self {
         let mut crates = BTreeMap::new();
         Self::walk_for_cargo_toml(repo_path, &mut crates);
@@ -37,14 +39,20 @@ impl CrateDiscovery {
             return;
         };
         for entry in entries.flatten() {
+            // The entry's own type: a symlink is neither a directory nor a
+            // file, whatever it points at.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            if file_type.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if name.starts_with('.') || name == "target" || name == "node_modules" {
                     continue;
                 }
                 Self::walk_for_cargo_toml(&path, crates);
-            } else if path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
+            } else if file_type.is_file()
+                && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
                 && let Some(crate_root) = Self::parse_cargo_toml(&path)
                 && let Some(parent) = path.parent()
             {
@@ -222,6 +230,38 @@ mod tests {
             .crate_for_file(&root.join("nested/src/foo.rs"))
             .expect("expected to find nested crate");
         assert_eq!(crate_root.crate_name, "inner");
+    }
+
+    /// Issue #87: directory links back to the root are not walked (two of
+    /// them used to make the walk branch twice per level until `ELOOP`),
+    /// and a linked `Cargo.toml` is not read.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_are_not_followed() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        write_cargo_toml(root, "loopy");
+        std::os::unix::fs::symlink(".", root.join("linka")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("linkb")).unwrap();
+        let outside = tempdir().unwrap();
+        write_cargo_toml(outside.path(), "outside_crate");
+        fs::create_dir_all(root.join("member")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("Cargo.toml"),
+            root.join("member/Cargo.toml"),
+        )
+        .unwrap();
+
+        let discovery = CrateDiscovery::discover(root);
+
+        assert_eq!(
+            discovery.crates.keys().collect::<Vec<_>>(),
+            vec![&root.to_path_buf()]
+        );
+        let member = discovery
+            .crate_for_file(&root.join("member/src/lib.rs"))
+            .expect("the root crate");
+        assert_eq!(member.crate_name, "loopy");
     }
 
     #[test]
