@@ -18,6 +18,7 @@ mod fqn;
 mod impls;
 mod macros;
 mod types;
+mod uses;
 mod utils;
 
 pub(crate) use calls::collect_rust_call_references;

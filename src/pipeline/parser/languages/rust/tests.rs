@@ -1894,6 +1894,102 @@ fn test_qualify_rust_fqns_sets_enclosing_class_fqn_for_methods() {
     );
 }
 
+/// Issue #91: a method of an impl block in a child module file, for a type
+/// imported with `use super::Model`, is anchored at the type's module, not
+/// at the impl file's; a type the file declares keeps the file's module.
+#[test]
+fn test_qualify_rust_fqns_method_of_imported_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "splitimpl");
+    let file = repo.join("src/model/ops.rs").to_string_lossy().into_owned();
+    let source = "\
+use super::Model;
+use super::Other as Renamed;
+
+pub struct Local;
+
+impl Model {
+    pub fn run(&self) -> u32 {
+        self.helper()
+    }
+}
+
+impl Renamed {
+    pub fn go(&self) {}
+}
+
+impl Local {
+    pub fn stay(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::decoy::Model;
+
+    impl Model {
+        fn probe(&self) {}
+    }
+}
+";
+    let method = |name: &str, class: &str, line: usize| {
+        let mut e = make_rust_entity(
+            name,
+            EntityKind::RustMethod,
+            &format!("{class}::{name}"),
+            &file,
+            Some(class),
+        );
+        e.start_line = line;
+        e.end_line = line + 2;
+        e
+    };
+    let mut entities = vec![
+        method("run", "Model", 7),
+        method("go", "Renamed", 13),
+        method("stay", "Local", 17),
+        method("probe", "Model", 25),
+    ];
+
+    qualify_rust_fqns(&mut entities, &file, repo.to_str(), Some(source));
+
+    let qualified: Vec<(&str, Option<&str>, bool)> = entities
+        .iter()
+        .map(|e| {
+            (
+                e.fqn.as_str(),
+                e.enclosing_class_fqn.as_deref(),
+                e.is_test_context,
+            )
+        })
+        .collect();
+    assert_eq!(
+        qualified,
+        [
+            (
+                "splitimpl::model::Model::run",
+                Some("splitimpl::model::Model"),
+                false
+            ),
+            (
+                "splitimpl::model::Other::go",
+                Some("splitimpl::model::Other"),
+                false
+            ),
+            (
+                "splitimpl::model::ops::Local::stay",
+                Some("splitimpl::model::ops::Local"),
+                false
+            ),
+            (
+                "splitimpl::decoy::Model::probe",
+                Some("splitimpl::decoy::Model"),
+                true
+            ),
+        ]
+    );
+}
+
 /// Parse `body` as the body of `impl Foo { fn caller(&self) { <body> } }`
 /// and return the `(method, receiver)` of every Call intent attached to
 /// `caller`, in source order.

@@ -7,7 +7,9 @@
 //! the bare name, and lets consumers tell `#[cfg(test)]`-gated code apart from
 //! production code.
 
+use super::uses::{UseBinding, collect_use_bindings, crate_relative_path};
 use crate::models::{EntityKind, ParsedEntity};
+use crate::pipeline::parser::context::RustFileKind;
 use crate::pipeline::parser::utils::node_text;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
 use tree_sitter::Node;
@@ -88,11 +90,10 @@ pub(crate) fn qualify_rust_fqns(
         .map(|cr| cr.crate_name.as_str())
         .unwrap_or("__loose");
 
-    // Inline `mod foo { ... }` blocks: when available, the source is reparsed
-    // to gather their ranges. When `source` is `None` (e.g. legacy unit tests),
-    // the inline pass becomes a no-op.
-    let module_contexts: Vec<RustModuleContext> =
-        source.map(extract_rust_module_contexts).unwrap_or_default();
+    // Inline `mod foo { ... }` blocks and `use` bindings: when available, the
+    // source is reparsed to gather them. When `source` is `None` (e.g. legacy
+    // unit tests), both passes become no-ops.
+    let (module_contexts, use_bindings) = source.map(extract_rust_scopes).unwrap_or_default();
 
     for entity in entities.iter_mut() {
         if entity.language != "rust" {
@@ -103,6 +104,23 @@ pub(crate) fn qualify_rust_fqns(
         }
         let (inline_path, is_test) =
             inline_module_path_for_entity(&module_contexts, entity.start_line);
+
+        // A method of a type imported from another module is anchored at
+        // that type, as its own module's methods are (issue #91).
+        if entity.kind == EntityKind::RustMethod
+            && let Some(type_fqn) = imported_self_type(
+                entity.enclosing_class.as_deref(),
+                &inline_path,
+                &file_kind,
+                crate_name,
+                &use_bindings,
+            )
+        {
+            entity.fqn = format!("{type_fqn}::{}", entity.name);
+            entity.enclosing_class_fqn = Some(type_fqn);
+            entity.is_test_context = is_test;
+            continue;
+        }
 
         let new_fqn =
             crate::pipeline::parser::context::compute_rust_qualified_fqn_with_inline_modules(
@@ -151,7 +169,7 @@ fn inline_module_path_for_entity(contexts: &[RustModuleContext], line: usize) ->
         .collect();
 
     // Outermost first → predictable `outer::inner` ordering regardless of
-    // walk order in `extract_rust_module_contexts`.
+    // walk order in `extract_rust_scopes`.
     containing.sort_by_key(|m| m.start_line);
 
     let path = containing
@@ -163,28 +181,67 @@ fn inline_module_path_for_entity(contexts: &[RustModuleContext], line: usize) ->
     (path, is_test)
 }
 
+/// The FQN of `class`, the self type of an impl block in the inline module
+/// `inline_path` of a crate source file, when a `use` of that module
+/// imports it from a module of the crate: `use super::Model; impl Model`
+/// in `src/model/ops.rs` implements `<crate>::model::Model`, not a
+/// `<crate>::model::ops::Model` (issue #91). `None` when the type is not
+/// imported that way: it is then declared in the module itself.
+fn imported_self_type(
+    class: Option<&str>,
+    inline_path: &str,
+    file_kind: &RustFileKind,
+    crate_name: &str,
+    bindings: &[UseBinding],
+) -> Option<String> {
+    let class = class?;
+    let RustFileKind::CrateSrc { module_path } = file_kind else {
+        return None;
+    };
+    let binding = bindings
+        .iter()
+        .find(|b| b.module == inline_path && b.name == class)?;
+    let current: Vec<String> = module_path
+        .split("::")
+        .chain(inline_path.split("::"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let path = crate_relative_path(&binding.path, &current)?;
+    Some(
+        std::iter::once(crate_name)
+            .chain(path.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("::"),
+    )
+}
+
 /// Reparse `source` and walk the tree to enumerate every inline
 /// `mod foo { ... }` block, including its line range and whether it is
-/// `#[cfg(test)]`-gated.
+/// `#[cfg(test)]`-gated, and every name the module-level `use`
+/// declarations bind.
 ///
 /// External declarations (`mod foo;` with no body) are intentionally ignored
 /// because they don't introduce a textual scope in the current file.
-fn extract_rust_module_contexts(source: &str) -> Vec<RustModuleContext> {
+fn extract_rust_scopes(source: &str) -> (Vec<RustModuleContext>, Vec<UseBinding>) {
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return Vec::new();
+        return Default::default();
     }
     let Some(tree) = parser.parse(source, None) else {
-        return Vec::new();
+        return Default::default();
     };
 
     let source_bytes = source.as_bytes();
     let mut contexts = Vec::new();
     collect_inline_mod_items(&tree.root_node(), source_bytes, &mut contexts);
-    contexts
+    (
+        contexts,
+        collect_use_bindings(tree.root_node(), source_bytes),
+    )
 }
 
 /// Walk the AST recursively, pushing every inline `mod_item` (one whose body
