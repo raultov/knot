@@ -445,6 +445,68 @@ fn test_kotlin_top_level_route_constants_from_other_files() {
     }
 }
 
+const STATIC_PATHS_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/st/ApiPaths.java",
+    "package com.qa.st;\n\npublic final class ApiPaths {\n    public static final String BASE = \"/api/v1\";\n    public static final String ITEMS = \"/items\";\n}\n",
+);
+
+const STATIC_MORE_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/st/More.java",
+    "package com.qa.st;\n\npublic interface More {\n    String EXTRA = \"/extra\";\n}\n",
+);
+
+const STATIC_ORDERS_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/st/web/OrderController.java",
+    "package com.qa.st.web;\n\nimport static com.qa.st.ApiPaths.BASE;\n\n@RestController\n@RequestMapping(BASE + \"/orders\")\npublic class OrderController {\n    @GetMapping(\"/{id}\")\n    public String read(@PathVariable long id) { return \"\"; }\n}\n",
+);
+
+const STATIC_ITEMS_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/st/web/ItemController.java",
+    "package com.qa.st.web;\n\nimport static com.qa.st.More.*;\nimport static com.qa.st.ApiPaths.*;\n\n@RestController\n@RequestMapping(ITEMS)\npublic class ItemController {\n    @GetMapping\n    public String list() { return \"\"; }\n\n    @GetMapping(EXTRA)\n    public String extra() { return \"\"; }\n\n    @GetMapping(NONE)\n    public String none() { return \"\"; }\n}\n",
+);
+
+/// Issue #80: a bare Java route constant resolves through a single static
+/// import or a static import on demand, whether the constants file is
+/// parsed in the same batch or only found on disk, and that file is a
+/// dependency of the controller. A name no import brings in keeps its
+/// placeholder.
+#[test]
+fn test_java_route_constants_from_static_imports() {
+    let files = [
+        STATIC_PATHS_JAVA,
+        STATIC_MORE_JAVA,
+        STATIC_ORDERS_JAVA,
+        STATIC_ITEMS_JAVA,
+    ];
+    let expected = vec![
+        "GET /api/v1/orders/{id}",
+        "GET /items",
+        "GET /items/<NONE>",
+        "GET /items/extra",
+    ];
+    for parse in [
+        &[
+            STATIC_PATHS_JAVA.0,
+            STATIC_MORE_JAVA.0,
+            STATIC_ORDERS_JAVA.0,
+            STATIC_ITEMS_JAVA.0,
+        ][..],
+        &[STATIC_ORDERS_JAVA.0, STATIC_ITEMS_JAVA.0][..],
+    ] {
+        let (names, dependencies) = parse_with_dependencies(&files, parse);
+        assert_eq!(names, expected, "parsing {parse:?}");
+        assert_eq!(
+            dependencies[STATIC_ORDERS_JAVA.0],
+            dependency_set(&[STATIC_PATHS_JAVA.0]),
+            "parsing {parse:?}"
+        );
+        let items = &dependencies[STATIC_ITEMS_JAVA.0];
+        for file in [STATIC_PATHS_JAVA.0, STATIC_MORE_JAVA.0] {
+            assert!(items.contains(file), "{file} missing from {items:?}");
+        }
+    }
+}
+
 /// A renamed endpoint keeps its route and gets the FQN and UUID of its new
 /// name.
 #[test]

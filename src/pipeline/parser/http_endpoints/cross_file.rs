@@ -1,10 +1,11 @@
 //! Route constants declared in another file (`@Path(Paths.ITEMS)` with
-//! `Paths` elsewhere in the repository, or a Kotlin top-level `const val`),
-//! resolved after every file of the batch is parsed.
+//! `Paths` elsewhere in the repository, a Java `import static` or a Kotlin
+//! top-level `const val`), resolved after every file of the batch is parsed.
 //!
 //! The owner type is found through the endpoint file's imports and package
-//! ([`ImportScope`]), then its file among the parsed entities or, when it
-//! was not re-parsed (incremental runs), by the JVM layout convention
+//! ([`ImportScope`]), or for a bare Java name through its static imports
+//! (issue #80), then its file among the parsed entities or, when it was not
+//! re-parsed (incremental runs), by the JVM layout convention
 //! `<source root>/<package path>/<Type>.java|.kt`. A Kotlin top-level
 //! constant is looked up in its package: the parsed file declaring it, else
 //! the `.kt` files of the package directory (issue #79). Constants of that
@@ -135,14 +136,26 @@ struct OwnerLookup<'a> {
 }
 
 impl OwnerLookup<'_> {
-    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, or of a Kotlin
-    /// top-level `NAME`.
+    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, of a Kotlin top-level
+    /// `NAME`, or of a Java `NAME` brought in by a static import.
     fn constant(&mut self, expr: &str) -> Option<String> {
         match expr.rsplit_once('.') {
             Some((owner, name)) => self.member_constant(owner, name),
             None if self.endpoint.language == "kotlin" => self.top_level_constant(expr),
+            None if self.endpoint.language == "java" => self.statically_imported_constant(expr),
             None => None,
         }
+    }
+
+    /// The value of the Java constant the bare `name` denotes through a
+    /// static import: its single static import, else each type imported on
+    /// demand (issue #80).
+    fn statically_imported_constant(&mut self, name: &str) -> Option<String> {
+        let scope = self.endpoint.import_scope.clone()?;
+        scope
+            .static_owners(name)
+            .into_iter()
+            .find_map(|owner| self.member_constant(owner, name))
     }
 
     fn scope(&self) -> Option<&ImportScope> {

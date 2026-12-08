@@ -2749,12 +2749,12 @@ app.get("/", function (req, res) {
 }
 
 /// Issue #45: every Java/Kotlin entity carries its file's package and
-/// imports. Static imports name members, not types, and are left out; a
-/// Kotlin `as` alias becomes the local name.
+/// imports. Static imports name members, not types, and are kept apart
+/// (issue #80); a Kotlin `as` alias becomes the local name.
 #[test]
 fn test_extract_entities_jvm_import_scope() {
     let java = extract_java(
-        "package com.app;\n\nimport com.b.Config;\nimport com.c.*;\nimport static com.d.Util.helper;\n\nclass App {\n    void run() {}\n}\n",
+        "package com.app;\n\nimport com.b.Config;\nimport com.c.*;\nimport static com.d.Util.helper;\nimport static com.e.Paths.*;\n\nclass App {\n    void run() {}\n}\n",
     );
     let scope = java
         .iter()
@@ -2767,7 +2767,9 @@ fn test_extract_entities_jvm_import_scope() {
             package: Some("com.app".to_string()),
             imports: vec![("Config".to_string(), "com.b.Config".to_string())],
             wildcards: vec!["com.c".to_string()],
-            module_bindings: Vec::new(),
+            static_imports: vec![("helper".to_string(), "com.d.Util.helper".to_string())],
+            static_wildcards: vec!["com.e.Paths".to_string()],
+            ..Default::default()
         }
     );
 
@@ -2788,7 +2790,7 @@ fn test_extract_entities_jvm_import_scope() {
                 ("BSource".to_string(), "com.b.Source".to_string()),
             ],
             wildcards: vec!["com.c".to_string()],
-            module_bindings: Vec::new(),
+            ..Default::default()
         }
     );
 }

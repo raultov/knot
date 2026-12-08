@@ -14,6 +14,13 @@ pub struct ImportScope {
     /// Local names imported by a JavaScript/TypeScript module, including
     /// CommonJS `require` aliases. Empty for JVM files.
     pub module_bindings: Vec<String>,
+    /// Java single static imports: member name → member FQN
+    /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which
+    /// name types.
+    pub static_imports: Vec<(String, String)>,
+    /// Types whose static members a Java file imports on demand
+    /// (`import static com.x.Paths.*`).
+    pub static_wildcards: Vec<String>,
 }
 
 impl ImportScope {
@@ -35,6 +42,22 @@ impl ImportScope {
         };
         std::iter::once(package).chain(self.wildcards.iter().map(move |w| format!("{w}.{name}")))
     }
+
+    /// The types a Java static member `name` may come from, in precedence
+    /// order: the type of its single static import, else each type imported
+    /// on demand.
+    pub fn static_owners<'a>(&'a self, name: &str) -> Vec<&'a str> {
+        let single = self
+            .static_imports
+            .iter()
+            .find(|(member, _)| member == name)
+            .and_then(|(_, fqn)| fqn.rsplit_once('.'))
+            .map(|(owner, _)| owner);
+        match single {
+            Some(owner) => vec![owner],
+            None => self.static_wildcards.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -47,7 +70,7 @@ mod tests {
             package: Some("com.app".to_string()),
             imports: vec![("BConfig".to_string(), "com.b.Config".to_string())],
             wildcards: vec!["com.c".to_string()],
-            module_bindings: Vec::new(),
+            ..ImportScope::default()
         };
         assert_eq!(scope.imported("BConfig"), Some("com.b.Config"));
         assert_eq!(scope.imported("Config"), None);
@@ -55,5 +78,22 @@ mod tests {
             scope.implicit_candidates("Config").collect::<Vec<_>>(),
             vec!["com.app.Config", "com.c.Config"]
         );
+    }
+
+    /// Issue #80: a single static import names the type of its member; any
+    /// other name may come from each type imported on demand.
+    #[test]
+    fn test_static_owners() {
+        let scope = ImportScope {
+            static_imports: vec![("BASE".to_string(), "com.x.Paths.BASE".to_string())],
+            static_wildcards: vec!["com.y.Routes".to_string(), "com.z.More".to_string()],
+            ..ImportScope::default()
+        };
+        assert_eq!(scope.static_owners("BASE"), vec!["com.x.Paths"]);
+        assert_eq!(
+            scope.static_owners("ITEMS"),
+            vec!["com.y.Routes", "com.z.More"]
+        );
+        assert!(ImportScope::default().static_owners("BASE").is_empty());
     }
 }

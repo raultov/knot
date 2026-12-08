@@ -383,7 +383,8 @@ pub(crate) fn extract_package_name(root: Node<'_>, source: &[u8]) -> Option<Stri
 }
 
 /// The file's package, single-type imports and on-demand imports. Static
-/// imports name members, not types, and are left out.
+/// imports name members, not types: they are kept apart, for the route
+/// constants they bring in (issue #80).
 pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope {
     let mut scope = ImportScope {
         package: extract_package_name(root, source),
@@ -394,9 +395,6 @@ pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope
         .filter(|c| c.kind() == "import_declaration")
     {
         let parts: Vec<Node<'_>> = import.children(&mut import.walk()).collect();
-        if parts.iter().any(|p| p.kind() == "static") {
-            continue;
-        }
         let Some(path) = parts
             .iter()
             .find(|p| matches!(p.kind(), "scoped_identifier" | "identifier"))
@@ -404,11 +402,17 @@ pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope
         else {
             continue;
         };
+        let is_static = parts.iter().any(|p| p.kind() == "static");
+        let (singles, on_demand) = if is_static {
+            (&mut scope.static_imports, &mut scope.static_wildcards)
+        } else {
+            (&mut scope.imports, &mut scope.wildcards)
+        };
         if parts.iter().any(|p| p.kind() == "asterisk") {
-            scope.wildcards.push(path);
+            on_demand.push(path);
         } else {
             let simple = path.rsplit('.').next().unwrap_or(&path).to_string();
-            scope.imports.push((simple, path));
+            singles.push((simple, path));
         }
     }
     scope

@@ -2110,7 +2110,7 @@ mod tests {
                 .map(|(local, fqn)| (local.to_string(), fqn.to_string()))
                 .collect(),
             wildcards: wildcards.iter().map(|w| w.to_string()).collect(),
-            module_bindings: Vec::new(),
+            ..ImportScope::default()
         }
     }
 
