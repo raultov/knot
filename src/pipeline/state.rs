@@ -89,7 +89,9 @@ pub type ReadHashes = HashMap<PathBuf, String>;
 
 /// For each file, the files whose content its entities were built from
 /// besides its own: the files its endpoints looked up route constants in
-/// (issue #74). All paths are repo-relative.
+/// (issue #74). All paths are repo-relative. A dependency `dir/*.ext`
+/// stands for the files of `dir` (not of its subdirectories) whose name ends
+/// with `.ext`, those added later included (issue #81).
 pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
 
 /// Persistent index state tracking file hashes.
@@ -371,7 +373,7 @@ impl IndexState {
             unchanged.into_iter().partition(|file_path| {
                 self.file_dependencies
                     .get(&to_repo_relative(file_path, repo_root))
-                    .is_some_and(|deps| deps.iter().any(|dep| changed_keys.contains(dep)))
+                    .is_some_and(|deps| deps.iter().any(|dep| names_changed(dep, &changed_keys)))
             });
         if !dependents.is_empty() {
             info!(
@@ -439,6 +441,20 @@ impl IndexState {
     fn state_file_path(repo_path: &str) -> PathBuf {
         Self::state_dir_path(repo_path).join(STATE_FILE)
     }
+}
+
+/// Whether the dependency `dep` (see [`FileDependencies`]) names one of the
+/// `changed` files: that file itself or, for a `dir/*.ext` pattern, a file of
+/// `dir` whose name ends with `.ext` (issue #81).
+fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
+    let (dir, name) = dep.rsplit_once('/').unwrap_or(("", dep));
+    let Some(suffix) = name.strip_prefix('*') else {
+        return changed.contains(dep);
+    };
+    changed.iter().any(|key| {
+        let (key_dir, key_name) = key.rsplit_once('/').unwrap_or(("", key));
+        key_dir == dir && key_name.ends_with(suffix)
+    })
 }
 
 #[cfg(test)]
@@ -647,6 +663,73 @@ mod tests {
         assert_eq!(modified, vec![paths, on_modified, on_added, on_deleted]);
         assert_eq!(added_files, vec![added]);
         assert_eq!(deleted, vec!["Gone.java".to_string()]);
+    }
+
+    /// Issue #81: a `dir/*.kt` dependency names the `.kt` files of `dir`,
+    /// those added since included, but not those of its subdirectories or
+    /// with another extension.
+    #[test]
+    fn test_names_changed_matches_directory_patterns() {
+        let changed =
+            |keys: &[&str]| -> HashSet<String> { keys.iter().map(|k| k.to_string()).collect() };
+        let pattern = "src/com/x/*.kt";
+        assert!(names_changed(pattern, &changed(&["src/com/x/Routes.kt"])));
+        assert!(!names_changed(
+            pattern,
+            &changed(&["src/com/x/y/Routes.kt"])
+        ));
+        assert!(!names_changed(
+            pattern,
+            &changed(&["src/com/x/Routes.java"])
+        ));
+        assert!(!names_changed(pattern, &changed(&["src/com/xy/Routes.kt"])));
+        assert!(names_changed("*.kt", &changed(&["Routes.kt"])));
+        assert!(!names_changed("*.kt", &changed(&["src/Routes.kt"])));
+        assert!(names_changed("src/A.kt", &changed(&["src/A.kt"])));
+        assert!(!names_changed("src/A.kt", &changed(&["src/B.kt"])));
+    }
+
+    /// Issue #81: an unchanged controller whose lookup listed a package
+    /// directory is re-parsed when a `.kt` file is added to it.
+    #[test]
+    fn test_classify_files_reparses_dependents_of_listed_directories() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        let package = repo_root.join("src/com/x");
+        fs::create_dir_all(package.join("sub")).unwrap();
+        let write = |name: &str| {
+            let path = package.join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let controller = write("Controller.kt");
+        let other = write("Other.kt");
+        let mut state = IndexState::default();
+        for file in [&controller, &other] {
+            state.file_hashes.insert(
+                to_repo_relative(file, repo_root),
+                IndexState::compute_file_hash(file).unwrap(),
+            );
+        }
+        state.file_dependencies = [(
+            "src/com/x/Controller.kt".to_string(),
+            ["src/com/x/*.kt".to_string()].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+
+        let in_subdirectory = write("sub/Nested.kt");
+        let current = [controller.clone(), other.clone(), in_subdirectory.clone()];
+        let (unchanged, modified, added, _) = state.classify_files(&current, repo_root).unwrap();
+        assert_eq!(unchanged, vec![controller.clone(), other.clone()]);
+        assert!(modified.is_empty());
+        assert_eq!(added, vec![in_subdirectory.clone()]);
+
+        let routes = write("Routes.kt");
+        let current = [controller.clone(), other.clone(), in_subdirectory, routes];
+        let (unchanged, modified, _, _) = state.classify_files(&current, repo_root).unwrap();
+        assert_eq!(unchanged, vec![other]);
+        assert_eq!(modified, vec![controller]);
     }
 
     /// Issue #74: a parsed file's dependencies replace its old ones, and a

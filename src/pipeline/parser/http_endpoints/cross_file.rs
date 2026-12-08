@@ -14,7 +14,9 @@
 //!
 //! Every file looked at, found or not, is reported as a dependency of the
 //! endpoint's file, so that a change to one of them re-parses the
-//! endpoint's file on the next incremental run (issue #74).
+//! endpoint's file on the next incremental run (issue #74). So is a package
+//! directory listed without finding the constant, as `<dir>/*.kt`: a file
+//! added to it later may declare it (issue #81).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -27,6 +29,10 @@ use crate::pipeline::state::FileDependencies;
 /// Constants of the files read so far, by repo-relative path (`None`:
 /// missing or unreadable).
 type ConstantsCache = HashMap<String, Option<FileConstants>>;
+
+/// The dependency pattern naming the `.kt` files of a directory (see
+/// [`FileDependencies`]).
+const KOTLIN_FILES: &str = "*.kt";
 
 /// Replace the placeholders of endpoint names with constants declared in
 /// other files of the repository rooted at `repo_root`, and return the
@@ -225,29 +231,34 @@ impl OwnerLookup<'_> {
 
     /// The value of the top-level constant `name` of `package`: in the
     /// parsed file declaring it, else in the `.kt` files of the package
-    /// directory.
+    /// directory. A directory where no file declares it is recorded as
+    /// consulted too, as `<dir>/*.kt` (issue #81).
     fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<String> {
         let fqn = if package.is_empty() {
             name.to_string()
         } else {
             format!("{package}.{name}")
         };
-        let files = match self.declared.top_level_constants.get(&fqn) {
-            Some(file) => vec![file.clone()],
-            None => self.package_files(package),
-        };
-        files
+        if let Some(file) = self.declared.top_level_constants.get(&fqn).cloned() {
+            return self.value_in(&file, |c| c.top_level.get(name));
+        }
+        let dir = self.package_dir(package)?;
+        let value = self
+            .kotlin_files_in(&dir)
             .into_iter()
-            .find_map(|file| self.value_in(&file, |c| c.top_level.get(name)))
+            .find_map(|file| self.value_in(&file, |c| c.top_level.get(name)));
+        if value.is_none() {
+            self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
+        }
+        value
     }
 
-    /// The `.kt` files of `package`'s directory, the endpoint's own file
-    /// aside (its constants are already applied): the endpoint file's
+    /// The repo-relative directory of `package`: the endpoint file's
     /// directory for its package, else the package path under its source
     /// root.
-    fn package_files(&self, package: &str) -> Vec<String> {
+    fn package_dir(&self, package: &str) -> Option<String> {
         let scope = self.scope();
-        let dir = if scope.and_then(|s| s.package.as_deref()).unwrap_or("") == package {
+        if scope.and_then(|s| s.package.as_deref()).unwrap_or("") == package {
             Path::new(&self.endpoint.file_path)
                 .parent()
                 .and_then(Path::to_str)
@@ -255,11 +266,13 @@ impl OwnerLookup<'_> {
         } else {
             source_root(&self.endpoint.file_path, scope)
                 .map(|root| join_relative(&root, &package.replace('.', "/")))
-        };
-        let Some(dir) = dir else {
-            return Vec::new();
-        };
-        let Ok(entries) = std::fs::read_dir(self.repo_root.join(&dir)) else {
+        }
+    }
+
+    /// The `.kt` files of the repo-relative `dir`, the endpoint's own file
+    /// aside (its constants are already applied).
+    fn kotlin_files_in(&self, dir: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.repo_root.join(dir)) else {
             return Vec::new();
         };
         let mut files: Vec<String> = entries
@@ -267,7 +280,7 @@ impl OwnerLookup<'_> {
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
             .filter_map(|e| e.file_name().to_str().map(str::to_string))
             .filter(|name| name.ends_with(".kt"))
-            .map(|name| join_relative(&dir, &name))
+            .map(|name| join_relative(dir, &name))
             .filter(|file| *file != self.endpoint.file_path)
             .collect();
         files.sort();

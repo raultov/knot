@@ -445,6 +445,50 @@ fn test_kotlin_top_level_route_constants_from_other_files() {
     }
 }
 
+/// Issue #81: a package directory listed without finding a bare Kotlin
+/// constant is a dependency (`<dir>/*.kt`), so a file added to it later
+/// re-parses the controller. A directory where the constant was found is
+/// not: its declaring file is.
+#[test]
+fn test_kotlin_top_level_lookup_reports_the_directories_it_listed() {
+    let (names, dependencies) = parse_with_dependencies(
+        &[
+            KOTLIN_ROUTES,
+            KOTLIN_SHARED,
+            KOTLIN_PATHS,
+            KOTLIN_CONTROLLER,
+        ],
+        &[KOTLIN_CONTROLLER.0],
+    );
+    assert!(
+        names.contains(&"GET /meta/<HIDDEN>".to_string()),
+        "{names:?}"
+    );
+    let deps = &dependencies[KOTLIN_CONTROLLER.0];
+    // HIDDEN is declared nowhere at top level: every directory its lookup
+    // listed, the missing one of the `com.qa.other.*` import included.
+    for dir in [
+        "src/main/kotlin/com/qa/kep/*.kt",
+        "src/main/kotlin/com/qa/other/*.kt",
+        "src/main/kotlin/com/qa/shared/*.kt",
+    ] {
+        assert!(deps.contains(dir), "{dir} missing from {deps:?}");
+    }
+
+    // A constant found in its package's directory depends on its file only.
+    let controller = (
+        "src/main/kotlin/com/qa/kep/VersionController.kt",
+        "package com.qa.kep\n\n@RestController\nclass VersionController {\n    @GetMapping(\"/$VERSION/info\")\n    fun info(): String = \"\"\n}\n",
+    );
+    let (names, dependencies) =
+        parse_with_dependencies(&[KOTLIN_ROUTES, controller], &[controller.0]);
+    assert_eq!(names, vec!["GET /v3/info"]);
+    assert_eq!(
+        dependencies[controller.0],
+        dependency_set(&[KOTLIN_ROUTES.0])
+    );
+}
+
 const STATIC_PATHS_JAVA: (&str, &str) = (
     "src/main/java/com/qa/st/ApiPaths.java",
     "package com.qa.st;\n\npublic final class ApiPaths {\n    public static final String BASE = \"/api/v1\";\n    public static final String ITEMS = \"/items\";\n}\n",
