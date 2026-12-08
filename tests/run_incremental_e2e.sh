@@ -31,6 +31,12 @@
 #     demand (issue #80)
 # 12. A Kotlin top-level const val that resolved nowhere is picked up once a
 #     file added to the package declares it (issue #81)
+# 13. A JavaScript file re-indexed alone keeps its edges to the HTML id and
+#     CSS class of unchanged files (issue #88)
+# 14. A TypeScript subclass re-indexed alone keeps this.m() bound to the
+#     method of its grandparent, not to a homonym (issue #89)
+# 15. Kotlin routes keep the constants of a file outside their package
+#     directory when only the controllers are re-indexed (issue #90)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -462,6 +468,82 @@ index_repo "$LA_DIR" "$LA_REPO"
 echo -e "${GREEN}✓ The endpoint resolves once a file of its package declares the constant${NC}"
 
 echo ""
+echo "Test 13: re-indexing only a JavaScript file keeps its HTML id and CSS class edges (#88)..."
+WEB_DIR="$WORK_DIR/web_dom_css"
+WEB_REPO="incremental_web_dom_css_e2e_repo"
+mkdir -p "$WEB_DIR"
+printf '<div id="app-root"></div>\n' > "$WEB_DIR/index.html"
+printf '.is-hidden { display: none; }\n' > "$WEB_DIR/style.css"
+printf 'function hideApp() {\n  const el = document.getElementById("app-root");\n  el.classList.add("is-hidden");\n}\n' > "$WEB_DIR/app.js"
+# "<relationship>:<caller>@<file>" of every caller of $1.
+web_callers() {
+    "$KNOT_CLI_BIN" callers "$1" -r "$WEB_REPO" -o json 2>/dev/null \
+        | jq -r '[to_entries[] | select(.key != "resolution" and (.value | type) == "array")
+                  | .key as $k | .value[] | "\($k):\(.name)@\(.file_path)"] | join(",")'
+}
+expect_web_callers() {
+    [ "$(web_callers app-root)" = "references_dom:hideApp@app.js" ] \
+        || fail "$1: app-root expected [references_dom:hideApp@app.js], got [$(web_callers app-root)]"
+    [ "$(web_callers is-hidden)" = "uses_css_class:hideApp@app.js" ] \
+        || fail "$1: is-hidden expected [uses_css_class:hideApp@app.js], got [$(web_callers is-hidden)]"
+}
+index_repo "$WEB_DIR" "$WEB_REPO" --clean
+expect_web_callers "full index"
+printf '// edit\n' >> "$WEB_DIR/app.js"
+index_repo "$WEB_DIR" "$WEB_REPO"
+expect_web_callers "after editing app.js alone"
+echo -e "${GREEN}✓ hideApp still references #app-root and uses .is-hidden after app.js alone was re-indexed${NC}"
+
+echo ""
+echo "Test 14: re-indexing only a TypeScript subclass keeps this.m() bound to its grandparent (#89)..."
+TS_DIR="$WORK_DIR/ts_grandparent"
+TS_REPO="incremental_ts_grandparent_e2e_repo"
+mkdir -p "$TS_DIR/src"
+printf 'export class Page {\n  url(): string {\n    return "about:blank";\n  }\n}\n' > "$TS_DIR/src/Page.ts"
+printf 'import { Page } from "./Page";\n\nexport class MidPage extends Page {\n}\n' > "$TS_DIR/src/MidPage.ts"
+printf 'import { MidPage } from "./MidPage";\n\nexport class CdpPage extends MidPage {\n  run(): string {\n    return this.url();\n  }\n}\n' > "$TS_DIR/src/CdpPage.ts"
+printf 'export class Frame {\n  url(): string {\n    return "about:frame";\n  }\n}\n' > "$TS_DIR/src/Frame.ts"
+# "<callers of Page.url>|<callers of Frame.url>".
+ts_callers() {
+    local page frame
+    page=$("$KNOT_CLI_BIN" callers Page.url -r "$TS_REPO" -o json 2>/dev/null | jq -r '[.calls[]?.name] | join(",")')
+    frame=$("$KNOT_CLI_BIN" callers Frame.url -r "$TS_REPO" -o json 2>/dev/null | jq -r '[.calls[]?.name] | join(",")')
+    echo "$page|$frame"
+}
+index_repo "$TS_DIR" "$TS_REPO" --clean
+[ "$(ts_callers)" = "run|" ] || fail "full index: expected Page.url callers [run] and none for Frame.url, got [$(ts_callers)]"
+printf '\n// touched\n' >> "$TS_DIR/src/CdpPage.ts"
+index_repo "$TS_DIR" "$TS_REPO"
+[ "$(ts_callers)" = "run|" ] || fail "after editing CdpPage.ts alone: expected Page.url callers [run] and none for Frame.url, got [$(ts_callers)]"
+echo -e "${GREEN}✓ CdpPage.run still calls Page.url, through the unchanged MidPage, not Frame.url${NC}"
+
+echo ""
+echo "Test 15: Kotlin routes keep constants of files outside their package directory (#90)..."
+FL_DIR="$WORK_DIR/kotlin_flat_layout"
+FL_REPO="incremental_kotlin_flat_layout_e2e_repo"
+FL_SRC="$FL_DIR/src/main/kotlin"
+mkdir -p "$FL_SRC/api" "$FL_SRC/web"
+flat_routes() {
+    printf 'package com.qa.flat\n\nconst val VERSION = "%s"\n\nobject Paths {\n    const val BASE = "/base"\n}\n' "$1" > "$FL_SRC/Routes.kt"
+}
+flat_routes v3
+printf 'package com.qa.flat\n\n@RestController\n@RequestMapping("/status")\nclass StatusController {\n    @GetMapping("/$VERSION")\n    fun status(): String = ""\n}\n' > "$FL_SRC/api/StatusController.kt"
+printf 'package com.qa.web\n\nimport com.qa.flat.VERSION\nimport com.qa.flat.Paths\n\n@RestController\n@RequestMapping(Paths.BASE)\nclass DetailsController {\n    @GetMapping("/$VERSION/details")\n    fun details(): String = ""\n}\n' > "$FL_SRC/web/DetailsController.kt"
+index_repo "$FL_DIR" "$FL_REPO" --clean
+[ "$(repo_paths "$FL_REPO")" = "/base/v3/details,/status/v3" ] \
+    || fail "full index: expected [/base/v3/details,/status/v3], got [$(repo_paths "$FL_REPO")]"
+printf '// edit\n' >> "$FL_SRC/api/StatusController.kt"
+printf '// edit\n' >> "$FL_SRC/web/DetailsController.kt"
+index_repo "$FL_DIR" "$FL_REPO"
+[ "$(repo_paths "$FL_REPO")" = "/base/v3/details,/status/v3" ] \
+    || fail "after editing the controllers alone: expected [/base/v3/details,/status/v3], got [$(repo_paths "$FL_REPO")]"
+flat_routes v4
+index_repo "$FL_DIR" "$FL_REPO"
+[ "$(repo_paths "$FL_REPO")" = "/base/v4/details,/status/v4" ] \
+    || fail "after editing Routes.kt alone: expected [/base/v4/details,/status/v4], got [$(repo_paths "$FL_REPO")]"
+echo -e "${GREEN}✓ Same-package and imported constants of src/main/kotlin/Routes.kt resolve after an incremental run, and follow its edits${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -477,6 +559,9 @@ echo "  ✓ A file moved to another directory keeps its callers (#76)"
 echo "  ✓ Endpoints built from a Kotlin top-level constant follow its file (#74, #79)"
 echo "  ✓ Endpoints built from statically imported Java constants follow their file (#80)"
 echo "  ✓ A Kotlin top-level constant declared in a file added later is picked up (#81)"
+echo "  ✓ A JavaScript file re-indexed alone keeps its HTML id and CSS class edges (#88)"
+echo "  ✓ A TypeScript subclass re-indexed alone keeps this.m() bound to its grandparent (#89)"
+echo "  ✓ Kotlin constants of files outside their package directory resolve incrementally (#90)"
 echo ""
 
 exit 0

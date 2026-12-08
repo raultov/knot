@@ -866,6 +866,13 @@ assert_exact_callers 41 "self_calls::Builder::finish" "rebuild"
 assert_exact_callers 42 "self_calls::Pool::collect" ""
 assert_exact_callers 43 "self_calls::Tier::as_str" ""
 
+# Tests 44-45: `self.reading()` in an impl block of `src/gauge/ops.rs`, for
+# the type imported with `use super::Gauge`, calls `gauge::Gauge::reading`,
+# not the homonym of `decoy::Gauge` (issue #91). Fixture:
+# testing_files/rust/split_impl/.
+assert_exact_callers 44 "split_impl::gauge::Gauge::reading" "sample_twice"
+assert_exact_callers 45 "split_impl::decoy::Gauge::reading" ""
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
@@ -897,6 +904,7 @@ echo "  - Kind-aware ranking (definition outranks prose/tests/helpers) + kinds f
   echo "  - list_files (directory prefix + glob) and the search --path filter"
 echo "  - Search caller summary matches find_callers (homonym private helpers)"
 echo "  - self.method(), self.field.method() and call-chain receivers produce CALLS edges"
+echo "  - self.method() in an impl block of a child module binds to the imported type (#91)"
 echo ""
 
 # Step 5: Summarize

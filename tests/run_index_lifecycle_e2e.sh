@@ -25,6 +25,13 @@
 #     run indexes the other changes and exits 0 (issue #73), and the next
 #     run, with nothing else changed, has nothing to do (issue #82)
 # 12. --watch indexes a file saved during its initial run (issue #77)
+# 13. Nothing from a gitignored file reaches the index: neither a route
+#     constant (Java layout path, Kotlin package directory) nor application
+#     configuration (issue #85)
+# 14. Nothing read through a symlink reaches the index: neither a linked
+#     constants file nor a linked Kotlin package directory (issue #86)
+# 15. A Rust crate with two directory links to itself is indexed in
+#     seconds (issue #87)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -531,6 +538,86 @@ WATCH_PID=""
     "$(grep -E 'Change|classification|Watch mode' "$WATCH_LOG")"
 echo -e "${GREEN}✓ The edit saved during the initial run is indexed once the run ends${NC}"
 
+# Sorted endpoint paths of repository $1.
+endpoint_paths() {
+    "$KNOT_CLI_BIN" endpoints -r "$1" -o json 2>/dev/null | jq -r '[.endpoints[].path] | sort | join(",")'
+}
+# Number of entities of repository $1 whose text holds $2.
+entities_holding() {
+    entity_count "$1" "(e.name + coalesce(e.fqn, '') + coalesce(e.signature, '') + coalesce(e.docstring, '') + coalesce(e.embed_text, '')) CONTAINS '$2'"
+}
+
+echo ""
+echo "Test 13: nothing from a gitignored file reaches the index: route constants, configuration (#85)..."
+REPO_NAME="lifecycle_gitignored_reads_e2e"
+REPO=$(new_dir)
+git -C "$REPO" init -q
+IGN_JAVA="$REPO/src/main/java/com/qa/ign"
+IGN_KOTLIN="$REPO/src/main/kotlin/com/qa/ign"
+mkdir -p "$IGN_JAVA/web" "$IGN_KOTLIN" "$REPO/src/main/resources"
+printf 'src/main/java/com/qa/ign/ApiPaths.java\nsrc/main/kotlin/com/qa/ign/Routes.kt\nsrc/main/resources/application-local.yml\n' > "$REPO/.gitignore"
+printf 'package com.qa.ign;\n\npublic final class ApiPaths {\n    public static final String BASE = "/ignored-java-marker";\n}\n' > "$IGN_JAVA/ApiPaths.java"
+printf 'package com.qa.ign.web;\n\nimport com.qa.ign.ApiPaths;\n\n@RestController\n@RequestMapping(ApiPaths.BASE)\npublic class OrderController {\n    @GetMapping("/x")\n    public String read() {\n        return "";\n    }\n}\n' > "$IGN_JAVA/web/OrderController.java"
+printf 'package com.qa.ign;\n\n@FeignClient(name = "billing", url = "${billing.url}")\npublic interface BillingClient {\n    @GetMapping("/invoices")\n    String invoices();\n}\n' > "$IGN_JAVA/BillingClient.java"
+printf 'package com.qa.ign\n\nconst val VERSION = "ignored-kotlin-marker"\n' > "$IGN_KOTLIN/Routes.kt"
+printf 'package com.qa.ign\n\n@RestController\nclass StatusController {\n    @GetMapping("/k/$VERSION")\n    fun status(): String = ""\n}\n' > "$IGN_KOTLIN/StatusController.kt"
+printf 'billing:\n  url: https://ignored-config-marker.internal/v9\n' > "$REPO/src/main/resources/application-local.yml"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+FILES=$(indexed_files "$REPO_NAME")
+EXPECTED_FILES="src/main/java/com/qa/ign/BillingClient.java,src/main/java/com/qa/ign/web/OrderController.java,src/main/kotlin/com/qa/ign/StatusController.kt"
+[ "$FILES" = "$EXPECTED_FILES" ] || fail "files: expected [$EXPECTED_FILES], got [$FILES]"
+PATHS=$(endpoint_paths "$REPO_NAME")
+[ "$PATHS" = "/<ApiPaths.BASE>/x,/k/<VERSION>" ] || fail "endpoints: expected [/<ApiPaths.BASE>/x,/k/<VERSION>], got [$PATHS]"
+LEAKED=$(entities_holding "$REPO_NAME" "-marker")
+[ "$LEAKED" = "0" ] || fail "graph: $LEAKED entities hold text of the gitignored files"
+echo -e "${GREEN}✓ The routes keep their placeholders and no entity holds the ignored constants or configuration${NC}"
+
+echo ""
+echo "Test 14: nothing read through a symlink reaches the index: route constants, package directory (#86)..."
+REPO_NAME="lifecycle_symlinked_reads_e2e"
+OUTSIDE=$(new_dir)
+REPO=$(new_dir)
+SYM_JAVA="$REPO/src/main/java/com/qa/sym"
+SYM_KOTLIN="$REPO/src/main/kotlin/com/qa"
+mkdir -p "$SYM_JAVA/web" "$SYM_KOTLIN/api" "$OUTSIDE/shared"
+printf 'package com.qa.sym;\n\npublic final class ApiPaths {\n    public static final String BASE = "/outside-java-marker";\n}\n' > "$OUTSIDE/ApiPaths.java"
+ln -s "$OUTSIDE/ApiPaths.java" "$SYM_JAVA/ApiPaths.java"
+printf 'package com.qa.sym.web;\n\nimport com.qa.sym.ApiPaths;\n\n@RestController\n@RequestMapping(ApiPaths.BASE)\npublic class OrderController {\n    @GetMapping("/x")\n    public String read() {\n        return "";\n    }\n}\n' > "$SYM_JAVA/web/OrderController.java"
+printf 'package com.qa.shared\n\nconst val SHARED = "outside-kotlin-marker"\n' > "$OUTSIDE/shared/Shared.kt"
+ln -s "$OUTSIDE/shared" "$SYM_KOTLIN/shared"
+printf 'package com.qa.api\n\nimport com.qa.shared.SHARED\n\n@RestController\nclass SharedController {\n    @GetMapping("/k/$SHARED")\n    fun shared(): String = ""\n}\n' > "$SYM_KOTLIN/api/SharedController.kt"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+PATHS=$(endpoint_paths "$REPO_NAME")
+[ "$PATHS" = "/<ApiPaths.BASE>/x,/k/<SHARED>" ] || fail "endpoints: expected [/<ApiPaths.BASE>/x,/k/<SHARED>], got [$PATHS]"
+LEAKED=$(entities_holding "$REPO_NAME" "-marker")
+[ "$LEAKED" = "0" ] || fail "graph: $LEAKED entities hold text of the files outside the repository"
+echo -e "${GREEN}✓ The routes keep their placeholders and no entity holds the outside constants${NC}"
+
+echo ""
+echo "Test 15: a Rust crate with two directory links to itself is indexed in seconds (#87)..."
+REPO_NAME="lifecycle_rust_self_links_e2e"
+REPO=$(new_dir)
+mkdir -p "$REPO/src"
+printf '[package]\nname = "loopy"\nversion = "0.1.0"\nedition = "2021"\n' > "$REPO/Cargo.toml"
+printf 'pub fn probe() -> u32 {\n    1\n}\n' > "$REPO/src/lib.rs"
+ln -s . "$REPO/linka"
+ln -s . "$REPO/linkb"
+RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" --clean > "$INDEX_LOG" 2>&1 &
+LOOP_PID=$!
+for _ in $(seq 1 600); do
+    kill -0 "$LOOP_PID" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$LOOP_PID" 2>/dev/null; then
+    kill -9 "$LOOP_PID" 2>/dev/null || true
+    wait "$LOOP_PID" 2>/dev/null || true
+    fail "the indexer was still running after 60 s" "$(tail -n 5 "$INDEX_LOG")"
+fi
+wait "$LOOP_PID" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+PROBE=$(entity_count "$REPO_NAME" "e.fqn = 'loopy::probe'")
+[ "$PROBE" = "1" ] || fail "loopy::probe expected once, got $PROBE"
+echo -e "${GREEN}✓ The links are not walked: src/lib.rs is indexed as loopy::probe${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -550,6 +637,9 @@ echo "  ✓ --watch follows moved and renamed directories (#69)"
 echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
 echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73), and not re-run while unreadable (#82)"
 echo "  ✓ --watch indexes a file saved during its initial run (#77)"
+echo "  ✓ Nothing from a gitignored file reaches the index (#85)"
+echo "  ✓ Nothing read through a symlink reaches the index (#86)"
+echo "  ✓ Directory links to the root do not stall a Rust repository (#87)"
 echo ""
 
 exit 0
