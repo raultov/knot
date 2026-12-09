@@ -342,7 +342,7 @@ export ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so
 
 - `ORT_DYLIB_PATH` names the library file. Without it, `libonnxruntime.so` (`libonnxruntime.dylib` on macOS, `onnxruntime.dll` on Windows) is looked up next to the executable, then by the system loader.
 - All three binaries load the embedding model at startup, so all three need the library. A missing or too old one stops them there, before any model download, with an error that names `ORT_DYLIB_PATH` and the minimum version.
-- Library consumers forward the feature: `ort-load-dynamic = ["knot/ort-load-dynamic"]`.
+- Library consumers forward the feature: `ort-load-dynamic = ["knot/ort-load-dynamic"]`. The embedding stack (fastembed, ONNX Runtime) is always part of the library, since `knot` and `knot-mcp` embed queries too; the default `indexer` feature only builds the `knot-indexer` binary, so a consumer may set `default-features = false`.
 - `--all-features` turns this feature on. Build release binaries without it unless a shared library is available where they run.
 
 ---
@@ -502,16 +502,16 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 - Only re-parses and re-embeds changed files; a modified file's previous entities are deleted first, so an entity that moved or was removed never lingers as a duplicate
 - Preserves graph relationships to unchanged files: edges from unchanged files (or other repositories) into a modified file are re-pointed at its re-indexed entities (same file, FQN, kind and signature); edges into entities that no longer exist are dropped
 - Follows a file moved to another path (a deletion plus an addition): edges from unchanged files into it are re-pointed at the entity with the same FQN, kind and signature in a file the run indexed, as for a C file moved to another directory or a Kotlin file moved within its package
-- Re-indexes an unchanged file when a file it was built from changed: the state file records, for each file whose endpoint paths use constants of other files, the files they were looked up in (found or not), so a route follows an edit, deletion or re-creation of its constants file. A Kotlin package directory listed without finding a top-level constant is recorded too, so a file added to it later re-indexes the route
+- Re-indexes an unchanged file when a file it was built from changed: the state file records, for each file whose endpoint paths use constants of other files, the files they were looked up in (found or not), so a route follows an edit, deletion or re-creation of its constants file. A Kotlin package directory listed without finding a top-level constant is recorded too, so a file added to it later re-indexes the route. A `.csproj` likewise records the `Directory.Packages.props` paths its Central Package Management lookup looked at, so its versions follow an edit, addition or deletion of any of them
 - Skips a supported file it cannot read (permissions) with a warning, as a `--clean` run does: the other changes are indexed, the file's entities are removed, and it is indexed again once readable. While it stays unreadable, the state file remembers it, so a run with nothing else to index reports "No files changed"
 - Indexes every file again when Neo4j has no `:Repository` node for the repository, even with a state file on disk: databases emptied or replaced since the last run no longer leave an incremental run with nothing to index
 - Deletes the state file before a run wipes the repository from the databases (`--clean`, or a full index): if that run fails, the next one indexes every file instead of trusting the old state
 - Records the repository name in the state file: a directory indexed under several `--repo-name` values keeps one state file, so a run under another name than the last one indexes every file (a state file written by an earlier version carries no name and is trusted)
-- Reads regular files only: symlinks are never followed, so a link to a file outside the repository is never indexed, and knot's own `.knot/` directories are always skipped, `--include-config-files` included. The files read besides those indexed — route constants of other files, application configuration for HTTP clients — are taken from the same discovery, so nothing from a gitignored file or through a symlink reaches the index; the `Cargo.toml` walk of Rust crate discovery does not follow symlinks either, so links back to an ancestor directory cannot stall it
-- Resolves the edges of a re-indexed file into unchanged ones as a full run does: JavaScript references to HTML ids and CSS classes, and `this.m()` calls bound to a method inherited through ancestors the run did not re-index (their `EXTENDS` edges are read from the graph)
+- Reads regular files only: symlinks are never followed, so a link to a file outside the repository is never indexed, and knot's own `.knot/` directories are always skipped, `--include-config-files` included. The files read besides those indexed — route constants of other files, application configuration for HTTP clients, the `Directory.Packages.props` of a `.csproj`, the `Cargo.toml` files of Rust crate discovery — are taken from the same discovery, so nothing from a gitignored file or through a symlink reaches the index (a linked or gitignored props file counts as absent), and links back to an ancestor directory cannot stall a run. Crate discovery lists the repository once per run, not once per Rust file
+- Resolves the edges of a re-indexed file into unchanged ones as a full run does: JavaScript references to HTML ids and CSS classes, `this.m()` calls bound to a method inherited through ancestors the run did not re-index (their `EXTENDS` edges are read from the graph), and method references (`app.use(this.handler)`) and bare calls to imported names, whose targets keep the kind read from the graph
 - Records the hash of each file as the parser read it, without reading it again: a file edited during a run is re-indexed by the next one, and a file deleted during a run is removed by the next one instead of failing the run
 - Treats an unreadable state file (truncated, corrupt) like a missing one: the run logs a warning and indexes every file. The state file is written to a temporary file renamed over the old one, so an interrupted save leaves the previous state
-- Watch mode (`--watch`) also follows directories: one moved out of the repository, deleted or renamed leaves the index, and one moved in is indexed. File reads and directory listings never trigger a run, including those of the runs themselves, and a change saved during a run is handled after it — the initial run included, since the watcher starts before it
+- Watch mode (`--watch`) also follows directories: one moved out of the repository, deleted or renamed leaves the index, and one moved in is indexed. File reads and directory listings never trigger a run, including those of the runs themselves, and a change saved during a run is handled after it — the initial run included, since the watcher starts before it. Each run reads the `Directory.Packages.props` files anew: nothing read by an earlier run of the process is reused
 - Processes entities in memory-efficient 512-entity chunks
 
 **Performance:**
@@ -638,7 +638,9 @@ To ensure indexer stability, run the E2E integration test suite:
 # deleted files, two names on one directory, deep --path globs, files
 # changed during a run, corrupt state file, --watch over directories,
 # paths under a symlinked KNOT_REPO_PATH, unreadable source files, edits
-# saved during the initial --watch run)
+# saved during the initial --watch run, no read of gitignored or linked
+# files beyond discovery, one Rust crate discovery per run; with `strace`
+# installed, Test 17 also counts the run's directory reads)
 ./tests/run_index_lifecycle_e2e.sh
 
 # Static checks on the E2E scripts (no database needed; part of `make check`)
