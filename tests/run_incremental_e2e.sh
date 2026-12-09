@@ -543,6 +543,81 @@ index_repo "$FL_DIR" "$FL_REPO"
     || fail "after editing Routes.kt alone: expected [/base/v4/details,/status/v4], got [$(repo_paths "$FL_REPO")]"
 echo -e "${GREEN}✓ Same-package and imported constants of src/main/kotlin/Routes.kt resolve after an incremental run, and follow its edits${NC}"
 
+# "<relationship>:<caller>" of every caller of $1 in repository $2.
+caller_edges() {
+    "$KNOT_CLI_BIN" callers "$1" -r "$2" -o json 2>/dev/null \
+        | jq -r '[to_entries[] | select(.key != "resolution" and (.value | type) == "array")
+                  | .key as $k | .value[] | "\($k):\(.name)"] | join(",")'
+}
+
+echo ""
+echo "Test 16: re-indexing only a TypeScript file keeps its method reference to an inherited method a call (#96)..."
+MR_DIR="$WORK_DIR/ts_method_reference"
+MR_REPO="incremental_ts_method_reference_e2e_repo"
+mkdir -p "$MR_DIR/src"
+printf 'export class Base {\n  handler(): void {\n  }\n}\n' > "$MR_DIR/src/Base.ts"
+printf 'import { Base } from "./Base";\n\nexport class App extends Base {\n  register(app: any): void {\n    app.use(this.handler);\n  }\n}\n' > "$MR_DIR/src/App.ts"
+index_repo "$MR_DIR" "$MR_REPO" --clean
+[ "$(caller_edges Base.handler "$MR_REPO")" = "calls:register" ] \
+    || fail "full index: expected [calls:register], got [$(caller_edges Base.handler "$MR_REPO")]"
+printf '\n// touched\n' >> "$MR_DIR/src/App.ts"
+index_repo "$MR_DIR" "$MR_REPO"
+[ "$(caller_edges Base.handler "$MR_REPO")" = "calls:register" ] \
+    || fail "after editing App.ts alone: expected [calls:register], got [$(caller_edges Base.handler "$MR_REPO")]"
+echo -e "${GREEN}✓ app.use(this.handler) still calls Base.handler after App.ts alone was re-indexed${NC}"
+
+echo ""
+echo "Test 17: re-indexing only a TypeScript caller binds its bare calls to imported names as a full index does (#96)..."
+BC_DIR="$WORK_DIR/ts_bare_calls"
+BC_REPO="incremental_ts_bare_calls_e2e_repo"
+mkdir -p "$BC_DIR/src"
+printf 'declare function debounce(f: any): any;\nexport const debounced = debounce(1);\nexport const arrow = (x: number) => x;\n' > "$BC_DIR/src/lib.ts"
+printf 'import { debounced, arrow } from "./lib";\n\nexport function run(): void {\n  debounced();\n  arrow(1);\n}\n' > "$BC_DIR/src/app.ts"
+# "<callers of debounced>|<callers of arrow>".
+bare_call_edges() {
+    echo "$(caller_edges debounced "$BC_REPO")|$(caller_edges arrow "$BC_REPO")"
+}
+index_repo "$BC_DIR" "$BC_REPO" --clean
+[ "$(bare_call_edges)" = "|calls:run" ] \
+    || fail "full index: expected [|calls:run], got [$(bare_call_edges)]"
+printf '\n// touched\n' >> "$BC_DIR/src/app.ts"
+index_repo "$BC_DIR" "$BC_REPO"
+[ "$(bare_call_edges)" = "|calls:run" ] \
+    || fail "after editing app.ts alone: expected [|calls:run], got [$(bare_call_edges)]"
+echo -e "${GREEN}✓ run() calls the arrow function, never the constants, after app.ts alone was re-indexed${NC}"
+
+echo ""
+echo "Test 18: a .csproj follows its Directory.Packages.props: edited, added nearer, deleted (#98)..."
+CPM_DIR="$WORK_DIR/csharp_cpm"
+CPM_REPO="incremental_csharp_cpm_e2e_repo"
+mkdir -p "$CPM_DIR/src/App"
+# write_props <file> <version>: a props file pinning Newtonsoft.Json.
+write_props() {
+    printf '<Project>\n  <ItemGroup>\n    <PackageVersion Include="Newtonsoft.Json" Version="%s" />\n  </ItemGroup>\n</Project>\n' "$2" > "$1"
+}
+write_props "$CPM_DIR/Directory.Packages.props" "1.0.0"
+printf '<Project Sdk="Microsoft.NET.Sdk">\n  <ItemGroup>\n    <PackageReference Include="Newtonsoft.Json" />\n  </ItemGroup>\n</Project>\n' > "$CPM_DIR/src/App/App.csproj"
+cpm_dependencies() {
+    neo4j_query_rows "MATCH (e:Entity {repo_name: '$CPM_REPO', kind: 'build_dependency'}) RETURN e.name ORDER BY e.name" | paste -sd, -
+}
+# expect_cpm <version> <step>
+expect_cpm() {
+    [ "$(cpm_dependencies)" = "nuget:Newtonsoft.Json:$1" ] \
+        || fail "$2: expected [nuget:Newtonsoft.Json:$1], got [$(cpm_dependencies)]"
+}
+index_repo "$CPM_DIR" "$CPM_REPO" --clean
+expect_cpm "1.0.0" "full index"
+write_props "$CPM_DIR/Directory.Packages.props" "2.0.0"
+index_repo "$CPM_DIR" "$CPM_REPO"
+expect_cpm "2.0.0" "after editing the root props alone"
+write_props "$CPM_DIR/src/App/Directory.Packages.props" "3.0.0"
+index_repo "$CPM_DIR" "$CPM_REPO"
+expect_cpm "3.0.0" "after adding a props next to the project"
+rm "$CPM_DIR/src/App/Directory.Packages.props"
+index_repo "$CPM_DIR" "$CPM_REPO"
+expect_cpm "2.0.0" "after deleting the props next to the project"
+echo -e "${GREEN}✓ The project's version follows the edit, addition and deletion of its props files${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
@@ -562,6 +637,8 @@ echo "  ✓ A Kotlin top-level constant declared in a file added later is picked
 echo "  ✓ A JavaScript file re-indexed alone keeps its HTML id and CSS class edges (#88)"
 echo "  ✓ A TypeScript subclass re-indexed alone keeps this.m() bound to its grandparent (#89)"
 echo "  ✓ Kotlin constants of files outside their package directory resolve incrementally (#90)"
+echo "  ✓ Method references and bare calls into unchanged files keep their full-index edges (#96)"
+echo "  ✓ A .csproj follows the edit, addition and deletion of its Directory.Packages.props (#98)"
 echo ""
 
 exit 0

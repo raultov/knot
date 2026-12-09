@@ -618,6 +618,122 @@ PROBE=$(entity_count "$REPO_NAME" "e.fqn = 'loopy::probe'")
 [ "$PROBE" = "1" ] || fail "loopy::probe expected once, got $PROBE"
 echo -e "${GREEN}✓ The links are not walked: src/lib.rs is indexed as loopy::probe${NC}"
 
+# The NuGet dependencies of repository $1, sorted, comma-separated.
+nuget_dependencies() {
+    neo4j_query_rows "MATCH (e:Entity {repo_name: '$1', kind: 'build_dependency'}) RETURN e.name ORDER BY e.name" | paste -sd, -
+}
+# write_props <file> <version>: a Directory.Packages.props pinning Newtonsoft.Json.
+write_props() {
+    printf '<Project>\n  <ItemGroup>\n    <PackageVersion Include="Newtonsoft.Json" Version="%s" />\n  </ItemGroup>\n</Project>\n' "$2" > "$1"
+}
+# A C# project at src/App of repository directory $1 with a versionless reference.
+write_cpm_project() {
+    mkdir -p "$1/src/App"
+    printf '<Project Sdk="Microsoft.NET.Sdk">\n  <ItemGroup>\n    <PackageReference Include="Newtonsoft.Json" />\n  </ItemGroup>\n</Project>\n' > "$1/src/App/App.csproj"
+    printf 'class Program { static void Main() {} }\n' > "$1/src/App/Program.cs"
+}
+
+echo ""
+echo "Test 16: Directory.Packages.props is read neither through a symlink nor when gitignored (#94)..."
+REPO_NAME="lifecycle_props_symlink_e2e"
+OUTSIDE=$(new_dir)
+REPO=$(new_dir)
+git -C "$REPO" init -q
+write_cpm_project "$REPO"
+write_props "$OUTSIDE/Directory.Packages.props" "9.9.9-outside-marker"
+ln -s "$OUTSIDE/Directory.Packages.props" "$REPO/Directory.Packages.props"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+DEPS=$(nuget_dependencies "$REPO_NAME")
+[ "$DEPS" = "nuget:Newtonsoft.Json:unknown" ] || fail "symlinked props: expected [nuget:Newtonsoft.Json:unknown], got [$DEPS]"
+REPO_NAME="lifecycle_props_gitignored_e2e"
+REPO=$(new_dir)
+git -C "$REPO" init -q
+write_cpm_project "$REPO"
+write_props "$REPO/Directory.Packages.props" "1.0.0"
+write_props "$REPO/src/App/Directory.Packages.props" "9.9.9-ignored-marker"
+printf 'src/App/Directory.Packages.props\n' > "$REPO/.gitignore"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+DEPS=$(nuget_dependencies "$REPO_NAME")
+[ "$DEPS" = "nuget:Newtonsoft.Json:1.0.0" ] || fail "gitignored props: expected the root props' [nuget:Newtonsoft.Json:1.0.0], got [$DEPS]"
+for NAME in lifecycle_props_symlink_e2e lifecycle_props_gitignored_e2e; do
+    LEAKED=$(entities_holding "$NAME" "-marker")
+    [ "$LEAKED" = "0" ] || fail "graph: $LEAKED entities of $NAME hold a version of the unlisted props"
+done
+echo -e "${GREEN}✓ A linked props file leaves the version unknown; a gitignored one gives way to the root props${NC}"
+
+echo ""
+echo "Test 17: Rust crates are discovered once per run, from the manifests discovery lists (#95)..."
+REPO_NAME="lifecycle_rust_crate_walk_e2e"
+REPO=$(new_dir)
+git -C "$REPO" init -q
+mkdir -p "$REPO/src" "$REPO/tools/gen/src"
+printf '[package]\nname = "walky"\nversion = "0.1.0"\nedition = "2021"\n' > "$REPO/Cargo.toml"
+printf '[package]\nname = "ignored_gen"\nversion = "0.1.0"\nedition = "2021"\n' > "$REPO/tools/gen/Cargo.toml"
+printf 'tools/gen/Cargo.toml\n' > "$REPO/.gitignore"
+printf 'pub fn generate() -> u32 {\n    7\n}\n' > "$REPO/tools/gen/src/lib.rs"
+RUST_FILES=40
+EXTRA_DIRS=400
+: > "$REPO/src/lib.rs"
+for i in $(seq 1 "$RUST_FILES"); do
+    printf 'pub mod m%s;\n' "$i" >> "$REPO/src/lib.rs"
+    printf 'pub fn f%s() -> u32 {\n    %s\n}\n' "$i" "$i" > "$REPO/src/m$i.rs"
+done
+for i in $(seq 1 "$EXTRA_DIRS"); do
+    mkdir -p "$REPO/assets/d$i"
+    : > "$REPO/assets/d$i/note.txt"
+done
+if command -v strace > /dev/null 2>&1; then
+    STRACE_OUT="$WORK_ROOT/strace_getdents.txt"
+    RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+        strace -f -e trace=getdents64 -c -o "$STRACE_OUT" "$KNOT_INDEXER_BIN" --clean > "$INDEX_LOG" 2>&1 \
+        || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    GETDENTS=$(awk '/getdents64/ {print $4}' "$STRACE_OUT")
+    # A walk per Rust file reads every directory once per file (about
+    # RUST_FILES * EXTRA_DIRS * 2 calls); a few walks per run stay far below.
+    LIMIT=$((EXTRA_DIRS * 10))
+    [ -n "$GETDENTS" ] && [ "$GETDENTS" -le "$LIMIT" ] \
+        || fail "expected at most $LIMIT directory reads for $EXTRA_DIRS directories, got [$GETDENTS]" "$(cat "$STRACE_OUT")"
+    echo -e "${GREEN}✓ $GETDENTS directory reads for $EXTRA_DIRS directories and $((RUST_FILES + 2)) Rust files${NC}"
+else
+    echo -e "${YELLOW}! strace is not installed: directory reads not counted${NC}"
+    index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+fi
+F1=$(entity_count "$REPO_NAME" "e.fqn = 'walky::m1::f1'")
+[ "$F1" = "1" ] || fail "walky::m1::f1 expected once, got $F1"
+GENERATE=$(entity_count "$REPO_NAME" "e.name = 'generate'")
+[ "$GENERATE" = "1" ] || fail "generate expected once, got $GENERATE"
+LEAKED=$(entities_holding "$REPO_NAME" "ignored_gen")
+[ "$LEAKED" = "0" ] || fail "graph: $LEAKED entities are qualified by the crate of the gitignored manifest"
+echo -e "${GREEN}✓ Rust FQNs anchor at walky; the gitignored manifest's crate name reaches no entity${NC}"
+
+echo ""
+echo "Test 18: --watch reads an edited Directory.Packages.props anew (#99)..."
+REPO_NAME="lifecycle_watch_props_e2e"
+REPO=$(new_dir)
+write_cpm_project "$REPO"
+write_props "$REPO/Directory.Packages.props" "1.0.0"
+WATCH_LOG="$WORK_ROOT/watch_props.log"
+RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" --clean --watch > "$WATCH_LOG" 2>&1 &
+WATCH_PID=$!
+wait_for_watch_loop
+DEPS=$(nuget_dependencies "$REPO_NAME")
+[ "$DEPS" = "nuget:Newtonsoft.Json:1.0.0" ] || fail "initial run: expected [nuget:Newtonsoft.Json:1.0.0], got [$DEPS]"
+sleep 2
+write_props "$REPO/Directory.Packages.props" "2.0.0"
+for _ in $(seq 1 120); do
+    DEPS=$(nuget_dependencies "$REPO_NAME")
+    [ "$DEPS" = "nuget:Newtonsoft.Json:2.0.0" ] && break
+    kill -0 "$WATCH_PID" 2>/dev/null || fail "the watcher exited" "$(cat "$WATCH_LOG")"
+    sleep 0.5
+done
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+[ "$DEPS" = "nuget:Newtonsoft.Json:2.0.0" ] \
+    || fail "after editing the props: expected [nuget:Newtonsoft.Json:2.0.0] within 60 s, got [$DEPS]" \
+        "$(grep -E 'Change|classification|Saved index state' "$WATCH_LOG")"
+echo -e "${GREEN}✓ The watch run re-parses the project and reads the edited props, not the copy of the initial run${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -640,6 +756,9 @@ echo "  ✓ --watch indexes a file saved during its initial run (#77)"
 echo "  ✓ Nothing from a gitignored file reaches the index (#85)"
 echo "  ✓ Nothing read through a symlink reaches the index (#86)"
 echo "  ✓ Directory links to the root do not stall a Rust repository (#87)"
+echo "  ✓ Directory.Packages.props is read neither through a symlink nor when gitignored (#94)"
+echo "  ✓ Rust crates are discovered once per run, from discovered manifests (#95)"
+echo "  ✓ --watch reads an edited Directory.Packages.props anew (#99)"
 echo ""
 
 exit 0
