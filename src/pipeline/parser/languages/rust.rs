@@ -23,7 +23,7 @@ mod utils;
 
 pub(crate) use calls::collect_rust_call_references;
 pub(crate) use capture::handle_rust_capture;
-pub(crate) use fqn::qualify_rust_fqns;
+pub(crate) use fqn::{RustRepo, qualify_rust_fqns};
 pub(crate) use impls::{
     collect_rust_trait_implementations, extract_impl_self_type, reclassify_methods_in_impl_blocks,
 };

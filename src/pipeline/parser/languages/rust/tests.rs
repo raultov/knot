@@ -5,13 +5,14 @@
 
 use super::calls::{collect_call_nodes, collect_rust_call_references};
 use super::capture::handle_rust_capture;
-use super::fqn::qualify_rust_fqns;
+use super::fqn::{RustRepo, qualify_rust_fqns};
 use super::impls::collect_rust_trait_implementations;
 use super::macros::collect_rust_macro_references;
 use super::types::{collect_rust_type_references, collect_type_nodes};
 use super::utils::find_nearest_entity_by_line;
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::rust_crate_discovery::CrateDiscovery;
 use tree_sitter::Node;
 
 fn type_ref_names(entity: &ParsedEntity) -> Vec<&str> {
@@ -1541,6 +1542,21 @@ fn write_min_cargo_toml(dir: &std::path::Path, name: &str) {
     std::fs::write(dir.join("Cargo.toml"), content).unwrap();
 }
 
+/// [`qualify_rust_fqns`] against the crates discovered under `repo`.
+fn qualify_in_repo(
+    entities: &mut [ParsedEntity],
+    file: &str,
+    repo: &std::path::Path,
+    source: Option<&str>,
+) {
+    let crates = CrateDiscovery::discover(repo);
+    let repo = RustRepo {
+        root: repo,
+        crates: &crates,
+    };
+    qualify_rust_fqns(entities, file, Some(&repo), source);
+}
+
 /// Secondary diagnostic — dumps the tree-sitter AST around a macro
 /// invocation `assert!(is_supported("rs"))` to confirm whether the
 /// inner `call_expression` survives inside the `token_tree`.
@@ -1750,7 +1766,7 @@ fn test_qualify_rust_fqns_struct_in_nested_module() {
         None,
     )];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
     assert_eq!(entities[0].fqn, "my_crate::config::Config");
 }
 
@@ -1769,7 +1785,7 @@ fn test_qualify_rust_fqns_method_uses_enclosing_class() {
         Some("Config"),
     )];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
     assert_eq!(entities[0].fqn, "my_crate::config::Config::load");
 }
 
@@ -1788,7 +1804,7 @@ fn test_qualify_rust_fqns_function_in_crate_root() {
         None,
     )];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
     assert_eq!(entities[0].fqn, "my_crate::helper");
 }
 
@@ -1821,7 +1837,7 @@ fn test_qualify_rust_fqns_no_cargo_toml_uses_loose_prefix() {
         None,
     )];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
     assert_eq!(
         entities[0].fqn, "__loose::src::config::Config",
         "files without Cargo.toml should get __loose:: prefix"
@@ -1849,7 +1865,7 @@ fn test_qualify_rust_fqns_skips_non_rust_entities() {
         "test_repo",
     )];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
     assert_eq!(
         entities[0].fqn, "Config",
         "non-Rust entities must be left untouched"
@@ -1878,7 +1894,7 @@ fn test_qualify_rust_fqns_sets_enclosing_class_fqn_for_methods() {
         ),
     ];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), None);
+    qualify_in_repo(&mut entities, &file, repo, None);
 
     // Struct should NOT have enclosing_class_fqn
     assert!(
@@ -1951,7 +1967,7 @@ mod tests {
         method("probe", "Model", 25),
     ];
 
-    qualify_rust_fqns(&mut entities, &file, repo.to_str(), Some(source));
+    qualify_in_repo(&mut entities, &file, repo, Some(source));
 
     let qualified: Vec<(&str, Option<&str>, bool)> = entities
         .iter()

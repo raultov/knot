@@ -15,10 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 
-use tracing::warn;
-
-use crate::pipeline::files::to_repo_relative;
-use crate::pipeline::input::list_indexable_files;
+use crate::pipeline::input::list_repo_relative;
 
 /// How much of a file is read to find its `package` declaration.
 const PACKAGE_HEADER_BYTES: u64 = 16 * 1024;
@@ -126,22 +123,9 @@ impl<'a> RepoFiles<'a> {
 
 /// The Java/Kotlin files discovery returns under `root`, repo-relative.
 fn discovered_jvm_files(root: &Path) -> Vec<String> {
-    let listed = match root.to_str().map(|r| list_indexable_files(r, false)) {
-        Some(Ok(listed)) => listed,
-        Some(Err(e)) => {
-            warn!(
-                "Cannot list the files of {} for route constants: {e}",
-                root.display()
-            );
-            return Vec::new();
-        }
-        None => return Vec::new(),
-    };
-    listed
-        .iter()
-        .map(|path| to_repo_relative(path, root))
-        .filter(|file| JVM_EXTENSIONS.iter().any(|ext| file.ends_with(ext)))
-        .collect()
+    let mut files = list_repo_relative(root);
+    files.retain(|file| JVM_EXTENSIONS.iter().any(|ext| file.ends_with(ext)));
+    files
 }
 
 /// Whether `text` holds `word` delimited by non-identifier characters.

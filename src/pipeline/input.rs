@@ -5,9 +5,10 @@
 
 use anyhow::Result;
 use ignore::WalkBuilder;
-use std::path::PathBuf;
-use tracing::{debug, info};
+use std::path::{Path, PathBuf};
+use tracing::{debug, info, warn};
 
+use crate::pipeline::files::to_repo_relative;
 use crate::pipeline::state::STATE_DIR;
 
 /// Source-code file extensions — always indexed.
@@ -227,6 +228,23 @@ pub(crate) fn list_indexable_files(
     files.sort();
 
     Ok(files)
+}
+
+/// The files [`list_indexable_files`] returns under `root`, configuration
+/// files aside, as repo-relative paths; none, with a warning, when `root`
+/// cannot be listed.
+pub(crate) fn list_repo_relative(root: &Path) -> Vec<String> {
+    match root.to_str().map(|r| list_indexable_files(r, false)) {
+        Some(Ok(listed)) => listed
+            .iter()
+            .map(|path| to_repo_relative(path, root))
+            .collect(),
+        Some(Err(e)) => {
+            warn!("Cannot list the files of {}: {e}", root.display());
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
 }
 
 #[cfg(test)]

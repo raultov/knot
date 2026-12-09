@@ -26,7 +26,10 @@ pub(crate) mod extractor;
 pub(crate) mod http_endpoints;
 pub mod languages;
 mod orphans;
+mod run_files;
 mod utils;
+
+use run_files::RunFiles;
 
 #[cfg(test)]
 mod test_utils;
@@ -155,11 +158,13 @@ pub fn parse_files_stream(
     // aggregation step (e.g. Varnish built-in sub aggregators) before sending
     // them down the pipeline.
     let buffer: Arc<Mutex<Vec<ParsedEntity>>> = Arc::new(Mutex::new(Vec::new()));
+    let run_files = RunFiles::new(parse_cfg);
 
     std::thread::scope(|s| {
         for path in files {
             let path = path.clone();
             let parse_cfg = parse_cfg.clone();
+            let run_files = &run_files;
             let sem = Arc::clone(&sem);
             let buffer = Arc::clone(&buffer);
 
@@ -177,7 +182,7 @@ pub fn parse_files_stream(
             let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
 
             s.spawn(move || {
-                match parse_single_file(&path, &parse_cfg, on_file_read.as_ref()) {
+                match parse_single_file(&path, &parse_cfg, run_files, on_file_read.as_ref()) {
                     Ok(entities) => buffer.lock().unwrap().extend(entities),
                     Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
                 }
@@ -288,12 +293,14 @@ struct FileCtx<'a> {
     filename: &'a str,
     file_path: String,
     parse_cfg: &'a ParseConfig,
+    run_files: &'a RunFiles,
 }
 
 impl<'a> FileCtx<'a> {
     fn new(
         path: &'a Path,
         parse_cfg: &'a ParseConfig,
+        run_files: &'a RunFiles,
         on_read: Option<&FileReadCallback>,
     ) -> Result<Self> {
         let bytes =
@@ -319,6 +326,7 @@ impl<'a> FileCtx<'a> {
             filename,
             file_path,
             parse_cfg,
+            run_files,
         })
     }
 
@@ -345,9 +353,10 @@ impl<'a> FileCtx<'a> {
 fn parse_single_file(
     path: &Path,
     parse_cfg: &ParseConfig,
+    run_files: &RunFiles,
     on_read: Option<&FileReadCallback>,
 ) -> Result<Vec<ParsedEntity>> {
-    let ctx = FileCtx::new(path, parse_cfg, on_read)?;
+    let ctx = FileCtx::new(path, parse_cfg, run_files, on_read)?;
 
     let mut entities = if let Some(entities) = dispatch_by_filename(&ctx) {
         entities
@@ -532,7 +541,7 @@ fn dispatch_rust(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
     languages::rust::qualify_rust_fqns(
         &mut rust_entities,
         &ctx.file_path,
-        ctx.parse_cfg.repo_path.as_deref(),
+        ctx.run_files.rust_repo().as_ref(),
         Some(&ctx.source),
     );
     Ok(rust_entities)

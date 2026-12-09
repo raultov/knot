@@ -12,7 +12,16 @@ use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::context::RustFileKind;
 use crate::pipeline::parser::utils::node_text;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
+use std::path::Path;
 use tree_sitter::Node;
+
+/// The repository Rust files are qualified against: its root (the
+/// `ParseConfig::repo_path`) and its crates, discovered once per parse run
+/// (issue #95).
+pub(crate) struct RustRepo<'a> {
+    pub root: &'a Path,
+    pub crates: &'a CrateDiscovery,
+}
 
 /// An inline Rust `mod foo { ... }` block (NOT external `mod foo;`).
 ///
@@ -53,22 +62,22 @@ struct RustModuleContext {
 /// repository by absolute paths — only the **persisted** entity path is
 /// relative. Existing callers passing absolute paths continue to work.
 ///
-/// A `None` `repo_path`, a missing `Cargo.toml`, or a file outside any
-/// known crate `src/` directory is treated as a no-op for that file.
+/// A `None` `repo`, a missing `Cargo.toml`, or a file outside any known
+/// crate `src/` directory is treated as a no-op for that file.
 pub(crate) fn qualify_rust_fqns(
     entities: &mut [ParsedEntity],
     file_path: &str,
-    repo_path: Option<&str>,
+    repo: Option<&RustRepo<'_>>,
     source: Option<&str>,
 ) {
-    let Some(repo_path) = repo_path else {
+    let Some(repo) = repo else {
         return;
     };
+    let repo_root = repo.root;
     if entities.is_empty() {
         return;
     }
 
-    let repo_root = std::path::Path::new(repo_path);
     let relative_path = std::path::Path::new(file_path);
     // §3.1 ordering constraint: crate discovery must use absolute paths.
     let absolute_path: std::path::PathBuf = if relative_path.is_absolute() {
@@ -77,8 +86,7 @@ pub(crate) fn qualify_rust_fqns(
         repo_root.join(relative_path)
     };
 
-    let discovery = CrateDiscovery::discover(repo_root);
-    let crate_root = discovery.crate_for_file(&absolute_path);
+    let crate_root = repo.crates.crate_for_file(&absolute_path);
 
     let file_kind = crate::pipeline::parser::context::compute_rust_file_kind(
         &absolute_path.to_string_lossy(),

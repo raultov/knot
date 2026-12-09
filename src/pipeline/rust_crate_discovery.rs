@@ -1,13 +1,15 @@
 //! Crate discovery for Rust repositories.
 //!
-//! Walks a repository tree looking for `Cargo.toml` files and records the
-//! directory in which each one lives plus the parsed crate name. The result
-//! is used by the parser to prefix Rust entity FQNs with their owning crate
-//! (e.g. `crate_a::config::Config`) so that the same type defined in two
+//! Finds the `Cargo.toml` files of a repository and records the directory
+//! in which each one lives plus the parsed crate name. The result is used by
+//! the parser to prefix Rust entity FQNs with their owning crate (e.g.
+//! `crate_a::config::Config`) so that the same type defined in two
 //! different crates does not collide on the bare name.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use crate::pipeline::input::list_repo_relative;
 
 /// A single Rust crate discovered in the repository.
 #[derive(Debug, Clone)]
@@ -16,49 +18,35 @@ pub struct CrateRoot {
     pub root_dir: PathBuf,
 }
 
-/// Result of walking a repository for `Cargo.toml` files.
+/// The crates of a repository, by the directory of their `Cargo.toml`.
 #[derive(Debug, Clone, Default)]
 pub struct CrateDiscovery {
     crates: BTreeMap<PathBuf, CrateRoot>,
 }
 
 impl CrateDiscovery {
-    /// Walk `repo_path` recursively, registering one [`CrateRoot`] per
-    /// `Cargo.toml` found. Hidden directories, `target/`, and `node_modules/`
-    /// are skipped, and symlinks are never followed, as in file discovery: a
-    /// link back to an ancestor would make the walk branch at every level
-    /// (issue #87).
+    /// The crates of the repository at `repo_path`: one [`CrateRoot`] per
+    /// `Cargo.toml` file discovery lists, outside hidden, `target/` and
+    /// `node_modules/` directories. Discovery returns regular files only,
+    /// ignore rules applied: a linked manifest anchors no crate and a link
+    /// to a directory is not walked (issue #87), nor is a gitignored
+    /// manifest read.
     pub fn discover(repo_path: &Path) -> Self {
-        let mut crates = BTreeMap::new();
-        Self::walk_for_cargo_toml(repo_path, &mut crates);
-        Self { crates }
+        let files = list_repo_relative(repo_path);
+        Self::from_listed(repo_path, files.iter().map(String::as_str))
     }
 
-    fn walk_for_cargo_toml(dir: &Path, crates: &mut BTreeMap<PathBuf, CrateRoot>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            // The entry's own type: a symlink is neither a directory nor a
-            // file, whatever it points at.
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if file_type.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
-                    continue;
-                }
-                Self::walk_for_cargo_toml(&path, crates);
-            } else if file_type.is_file()
-                && path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
-                && let Some(crate_root) = Self::parse_cargo_toml(&path)
-                && let Some(parent) = path.parent()
-            {
-                crates.insert(parent.to_path_buf(), crate_root);
-            }
-        }
+    /// The crates of the repository at `repo_path` whose `Cargo.toml` is
+    /// among `files`, the repo-relative paths discovery lists, so that a
+    /// parse run lists the repository once rather than once per Rust file
+    /// (issue #95).
+    pub(crate) fn from_listed<'a>(repo_path: &Path, files: impl Iterator<Item = &'a str>) -> Self {
+        let crates = files
+            .filter(|file| is_crate_manifest(file))
+            .filter_map(|file| Self::parse_cargo_toml(&repo_path.join(file)))
+            .map(|root| (root.root_dir.clone(), root))
+            .collect();
+        Self { crates }
     }
 
     fn parse_cargo_toml(path: &Path) -> Option<CrateRoot> {
@@ -123,6 +111,14 @@ impl CrateDiscovery {
             .find(|(crate_dir, _)| file_path.starts_with(crate_dir))
             .map(|(_, root)| root)
     }
+}
+
+/// Whether the repo-relative `file` is a `Cargo.toml` outside hidden,
+/// `target/` and `node_modules/` directories.
+fn is_crate_manifest(file: &str) -> bool {
+    let mut parts = file.split('/').rev();
+    parts.next() == Some("Cargo.toml")
+        && parts.all(|dir| !dir.starts_with('.') && dir != "target" && dir != "node_modules")
 }
 
 #[cfg(test)]
@@ -262,6 +258,35 @@ mod tests {
             .crate_for_file(&root.join("member/src/lib.rs"))
             .expect("the root crate");
         assert_eq!(member.crate_name, "loopy");
+    }
+
+    /// A gitignored manifest is not read: discovery does not list it.
+    #[test]
+    fn test_gitignored_manifest_is_not_read() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        write_cargo_toml(root, "outer");
+        write_cargo_toml(&root.join("vendored"), "ignored_crate");
+        fs::write(root.join(".gitignore"), "vendored/Cargo.toml\n").unwrap();
+
+        let discovery = CrateDiscovery::discover(root);
+
+        let crate_root = discovery
+            .crate_for_file(&root.join("vendored/src/lib.rs"))
+            .expect("the root crate");
+        assert_eq!(crate_root.crate_name, "outer");
+    }
+
+    #[test]
+    fn test_is_crate_manifest() {
+        assert!(is_crate_manifest("Cargo.toml"));
+        assert!(is_crate_manifest("crates/a/Cargo.toml"));
+        assert!(!is_crate_manifest("target/package/a/Cargo.toml"));
+        assert!(!is_crate_manifest("web/node_modules/x/Cargo.toml"));
+        assert!(!is_crate_manifest(".cargo/registry/x/Cargo.toml"));
+        assert!(!is_crate_manifest("docs/NotCargo.toml"));
+        assert!(!is_crate_manifest("src/lib.rs"));
     }
 
     #[test]
