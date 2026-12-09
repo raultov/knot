@@ -88,6 +88,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run Unit Tests
         run: cargo test --lib --all-features
+      - name: Build without default features
+        run: cargo check --no-default-features --all-targets
       - name: Cache cargo-dupes
         uses: actions/cache@v4
         with:

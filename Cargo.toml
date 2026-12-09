@@ -33,7 +33,11 @@ allow_attributes_without_reason = "warn"
 
 [features]
 default = ["indexer"]
-indexer = ["dep:fastembed", "dep:ort", "dep:tokenizers"]
+# Builds the `knot-indexer` binary. The embedding stack (fastembed, ort,
+# tokenizers) is not optional: `knot` and `knot-mcp` embed queries too, and
+# the configuration, search and pipeline modules use it, so the crate builds
+# without default features (issue #97).
+indexer = []
 # Load ONNX Runtime at run time from a shared library (`ORT_DYLIB_PATH`)
 # instead of linking the prebuilt static one that `download-binaries`
 # fetches (issue #54). That prebuilt library needs AVX and glibc 2.38; the
@@ -80,10 +84,10 @@ tree-sitter-md = "0.5.3"
 # Oniguruma C library (same token IDs for both supported models, issue #65).
 # No `image-models`: knot embeds text only, and that feature's AVIF encoder
 # pulls the yanked `core2` crate (issue #84).
-fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"], optional = true }
-ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"], optional = true }
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
+ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"] }
 # The tokenizer fastembed loads; knot re-registers special tokens on it.
-tokenizers = { version = "0.23", default-features = false, optional = true }
+tokenizers = { version = "0.23", default-features = false }
 
 # --- Vector Database ---
 qdrant-client = "1"
