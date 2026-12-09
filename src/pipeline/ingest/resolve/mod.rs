@@ -253,9 +253,10 @@ impl LookupMaps {
         let uuid_to_fqn: HashMap<Uuid, String> =
             entities.iter().map(|e| (e.uuid, e.fqn.clone())).collect();
 
-        // The kind-restricted targets read from the graph, then the batch: a
-        // reference to a type (issue #67), HTML id or CSS class (issue #88)
-        // outside the batch keeps its kind.
+        // The kinds read from the graph, then the batch's: a target outside
+        // the batch keeps its kind, so a type (issue #67), HTML id or CSS
+        // class (issue #88), method or constant (issue #96) resolves as it
+        // does when the batch holds it.
         let mut uuid_to_kind: HashMap<Uuid, EntityKind> = target_kinds;
         uuid_to_kind.extend(entities.iter().map(|e| (e.uuid, e.kind.clone())));
 
@@ -553,8 +554,10 @@ fn resolve_call(
 /// A member access resolves like a call on its receiver (issue #49), but the
 /// edge depends on the target: reading a getter (or taking a method
 /// reference) runs code, so it is a call; reading or writing a field or
-/// constant is a reference. A target whose kind is unknown (outside the
-/// batch) is treated as a field.
+/// constant is a reference. The kinds of the targets outside the batch are
+/// read from the graph, so the edge is the same on an incremental run as on
+/// a `--clean` one (issue #96); a target of unknown kind is treated as a
+/// field.
 fn resolve_member_access(
     member: &str,
     receiver: &str,

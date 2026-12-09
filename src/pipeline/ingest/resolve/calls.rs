@@ -886,8 +886,10 @@ fn resolve_receiver_call(
 /// Cross-file targets require an import binding, and fields/constants are
 /// never callable targets. Same-file import aliases stay eligible so the
 /// alias pass can redirect them to their imported function (issue #48).
-/// A target outside the batch (an unchanged file in an incremental run) has
-/// no known kind; its import binding is enough to keep it.
+/// The kind of a target outside the batch (an unchanged file in an
+/// incremental run) is read from the graph, so the same targets are kept as
+/// in a `--clean` run (issue #96); one of unknown kind is kept on its import
+/// binding.
 fn javascript_bare_call_candidate(
     uuid: &Uuid,
     caller_file_path: &str,
@@ -1094,9 +1096,8 @@ mod tests {
         );
     }
 
-    /// Incremental runs resolve only the changed files, so an imported
-    /// function declared in an unchanged file has no known kind. The import
-    /// binding is enough evidence; only a known field/constant is rejected.
+    /// An imported target of unknown kind (none in the mappings) is kept on
+    /// its import binding; only a known field/constant is rejected.
     #[test]
     fn test_js_bare_call_binds_imported_target_outside_the_batch() {
         let mut caller = mock_resolution_entity_with_kind(
@@ -1172,6 +1173,106 @@ mod tests {
                 (field_uuid, RelationshipType::References),
                 (getter_uuid, RelationshipType::Calls),
             ]
+        );
+    }
+
+    /// Mappings holding the entities `(name, fqn, kind)` read from the
+    /// graph, outside the batch.
+    fn stored_mappings(
+        stored: &[(&str, &str, EntityKind)],
+    ) -> (crate::db::graph::EntityMappings, Vec<Uuid>) {
+        let mut mappings = crate::db::graph::EntityMappings::default();
+        let uuids = stored
+            .iter()
+            .map(|(name, fqn, kind)| {
+                let uuid = Uuid::new_v4();
+                mappings.fqn_to_uuid.insert(fqn.to_string(), uuid);
+                mappings
+                    .name_to_uuids
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(uuid);
+                mappings.target_kinds.insert(uuid, kind.clone());
+                uuid
+            })
+            .collect();
+        (mappings, uuids)
+    }
+
+    /// Issue #96: `app.use(this.handler)` re-indexed alone, the inherited
+    /// method read from the graph, is a call, as in a `--clean` run.
+    #[test]
+    fn test_member_access_to_a_method_outside_the_batch_is_a_call() {
+        let mut app =
+            mock_resolution_entity_with_kind("App", "App", None, "src/App.ts", EntityKind::Class);
+        app.reference_intents.push(ReferenceIntent::Extends {
+            parent: "Base".to_string(),
+            line: 3,
+        });
+        let mut register =
+            mock_resolution_entity_at("register", "App.register", Some("App"), "src/App.ts");
+        register.reference_intents = vec![ReferenceIntent::MemberAccess {
+            member: "handler".to_string(),
+            receiver: "this".to_string(),
+            line: 5,
+        }];
+        let (mappings, uuids) = stored_mappings(&[
+            ("Base", "Base", EntityKind::Class),
+            ("handler", "Base.handler", EntityKind::Method),
+        ]);
+
+        let mut entities = vec![register, app];
+        crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings(
+            &mut entities,
+            mappings,
+        );
+
+        assert_eq!(
+            entities[0].relationships,
+            vec![(uuids[1], RelationshipType::Calls)]
+        );
+    }
+
+    /// Issue #96: a bare call to imported names read from the graph binds
+    /// as in a `--clean` run: never to a constant, to the function of a
+    /// name declared both ways.
+    #[test]
+    fn test_js_bare_call_skips_constants_outside_the_batch() {
+        let mut run = mock_resolution_entity_with_kind(
+            "run",
+            "run",
+            None,
+            "src/app.ts",
+            EntityKind::Function,
+        );
+        run.import_scope = Some(std::sync::Arc::new(ImportScope {
+            module_bindings: vec!["debounced".to_string(), "arrow".to_string()],
+            ..ImportScope::default()
+        }));
+        run.reference_intents = ["debounced", "arrow"]
+            .into_iter()
+            .map(|method| ReferenceIntent::Call {
+                method: method.to_string(),
+                receiver: None,
+                line: 4,
+                arg_count: None,
+            })
+            .collect();
+        let (mappings, uuids) = stored_mappings(&[
+            ("debounced", "debounced", EntityKind::Constant),
+            ("arrow", "arrow", EntityKind::Constant),
+            ("arrow", "arrow", EntityKind::Function),
+        ]);
+
+        let mut entities = vec![run];
+        crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings(
+            &mut entities,
+            mappings,
+        );
+
+        assert_eq!(
+            entities[0].relationships,
+            vec![(uuids[2], RelationshipType::Calls)]
         );
     }
 

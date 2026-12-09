@@ -114,8 +114,9 @@ pub(crate) fn resolve_web_reference(
 /// Type-aware variant of [`resolve_non_call_reference`]: when
 /// `type_targets_only` is set, candidates are first filtered to type-like
 /// kinds (see [`EntityKind::is_type_like`]) before the disambiguation ladder
-/// runs. `uuid_to_kind` holds the batch and the types read from the graph,
-/// so a type outside the batch stays a candidate (issue #67).
+/// runs. `uuid_to_kind` holds the kinds of the batch and of the entities
+/// read from the graph, so a type outside the batch stays a candidate
+/// (issue #67).
 #[expect(
     clippy::too_many_arguments,
     reason = "function is verbose but correct — extraction deferred"
