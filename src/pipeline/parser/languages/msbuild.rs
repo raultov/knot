@@ -11,9 +11,10 @@
 //!   element's `Version` attribute; if absent, falls back to the
 //!   Central Package Management map built from
 //!   [`extract_entities_props`], then to `"unknown"`.
-//! - [`extract_entities_props`] — emits no entities in v1, but parses the
-//!   file so the process-local CPM cache can be populated. Exists so the
-//!   dispatcher is total and the `props` filename branch has a target.
+//! - [`extract_entities_props`] — emits no entities in v1; the props file
+//!   is parsed into the parse run's CPM cache on its first lookup by a
+//!   project. Exists so the dispatcher is total and the `props` filename
+//!   branch has a target.
 //!
 //! Identity fallback chain for the project FQN:
 //!
@@ -27,7 +28,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, PoisonError};
 
 use crate::models::{EntityKind, ParsedEntity};
 
@@ -79,20 +80,29 @@ fn strip_bom_bytes(bytes: &[u8]) -> &[u8] {
 
 // ─── Central Package Management (CPM) cache ────────────────────────────
 //
-// `parse_single_file` runs under Rayon, so N csproj files in a repo must
-// not each re-read the props file. A process-local cache keyed by the
-// resolved absolute path of the props file is the cheapest correct option
-// (see §11.4).
+// `parse_single_file` runs on parallel threads, so N csproj files in a repo
+// must not each re-read the props file. A cache keyed by the resolved
+// absolute path of the props file is the cheapest correct option (see
+// §11.4).
 //
-// Lifetime is process; build files do not change mid-run.
+// Lifetime is one parse run (`RunFiles` owns the cache): build files do not
+// change mid-run, but a later run of the same process (`--watch`, a library
+// consumer) must read them anew (issue #99).
 
 type CpmMap = HashMap<String, String>;
 
-/// Process-wide cache: resolved props path → parsed CPM map.
-static CPM_CACHE: OnceLock<Mutex<HashMap<PathBuf, CpmMap>>> = OnceLock::new();
+/// The CPM maps of the props files a parse run read, by resolved path.
+#[derive(Default)]
+pub(crate) struct CpmCache(Mutex<HashMap<PathBuf, CpmMap>>);
 
-fn cpm_cache() -> &'static Mutex<HashMap<PathBuf, CpmMap>> {
-    CPM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl CpmCache {
+    /// The CPM map of the props file at `path`, parsed on its first lookup.
+    fn map(&self, path: &Path) -> CpmMap {
+        let mut maps = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        maps.entry(path.to_path_buf())
+            .or_insert_with(|| parse_props_file(path))
+            .clone()
+    }
 }
 
 /// Find the nearest ancestor `Directory.Packages.props`, starting from
@@ -153,23 +163,13 @@ fn parse_props_file(path: &Path) -> CpmMap {
     map
 }
 
-/// Get (and lazily populate) the CPM map for the props file nearest to
-/// `start_dir`. The cache key is the resolved absolute path of the props
-/// file; same props file shared across N csproj projects → 1 read.
-fn cpm_map_for(start_dir: &Path, repo_root: &Path, readable: &dyn Fn(&Path) -> bool) -> CpmMap {
-    let Some(props_path) = find_nearest_props(start_dir, repo_root, readable) else {
-        return HashMap::new();
-    };
-    let cache = cpm_cache();
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(map) = guard.get(&props_path) {
-        return map.clone();
-    }
-    let map = parse_props_file(&props_path);
-    guard.insert(props_path, map.clone());
-    map
+/// The CPM map of the props file nearest to the project's directory, from
+/// the run's cache (same props file shared across N csproj projects → 1
+/// read per run).
+fn cpm_map_for(ctx: &MsbuildContext<'_>) -> CpmMap {
+    find_nearest_props(ctx.csproj_abs_dir, ctx.repo_root, ctx.readable)
+        .map(|props_path| ctx.cpm_cache.map(&props_path))
+        .unwrap_or_default()
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────
@@ -193,7 +193,7 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEnt
     let root = doc.root_element();
 
     // Build the CPM map once per csproj (cached by props path).
-    let cpm = cpm_map_for(ctx.csproj_abs_dir, ctx.repo_root, ctx.readable);
+    let cpm = cpm_map_for(ctx);
 
     // Identity resolution: PackageId → AssemblyName → file stem.
     let stem = Path::new(ctx.file_path)
@@ -277,11 +277,11 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEnt
 
 /// Aggregated inputs to the MSBuild parser.
 ///
-/// The csproj parsing needs six distinct inputs (file contents + path + repo
-/// name + csproj directory + repo root and readable-file gate for CPM).
-/// Bundling them into one struct keeps the function signature under
-/// `clippy::too_many_arguments`'s threshold without sacrificing the explicit
-/// call site at the dispatcher.
+/// The csproj parsing needs seven distinct inputs (file contents + path +
+/// repo name + csproj directory + repo root, readable-file gate and cache
+/// for CPM). Bundling them into one struct keeps the function signature
+/// under `clippy::too_many_arguments`'s threshold without sacrificing the
+/// explicit call site at the dispatcher.
 pub(crate) struct MsbuildContext<'a> {
     pub source: &'a str,
     pub file_path: &'a str,
@@ -291,6 +291,8 @@ pub(crate) struct MsbuildContext<'a> {
     /// Whether the parser may read a `Directory.Packages.props` at this
     /// absolute path: only when file discovery lists it (issue #94).
     pub readable: &'a dyn Fn(&Path) -> bool,
+    /// The props files the parse run read (issue #99).
+    pub cpm_cache: &'a CpmCache,
 }
 
 /// Placeholder entry for `Directory.Packages.props`. Emits no entities —
@@ -322,6 +324,18 @@ mod tests {
         abs_dir: &str,
         abs_root: &str,
     ) -> Vec<ParsedEntity> {
+        parse_in_run(source, file_path, abs_dir, abs_root, &CpmCache::default())
+    }
+
+    /// [`extract_entities_csproj`] in the parse run whose CPM cache is
+    /// `cache`.
+    fn parse_in_run(
+        source: &str,
+        file_path: &str,
+        abs_dir: &str,
+        abs_root: &str,
+        cache: &CpmCache,
+    ) -> Vec<ParsedEntity> {
         // The files discovery lists under the root, as in a parse run.
         let listed =
             crate::pipeline::input::list_indexable_files(abs_root, false).unwrap_or_default();
@@ -333,6 +347,7 @@ mod tests {
             csproj_abs_dir: Path::new(abs_dir),
             repo_root: Path::new(abs_root),
             readable: &readable,
+            cpm_cache: cache,
         };
         extract_entities_csproj(&ctx)
     }
@@ -787,68 +802,39 @@ mod tests {
         );
     }
 
+    /// Two csproj projects of one run sharing a props file → one parse:
+    /// the second project sees the map the first one read, though the file
+    /// changed in between. A later run reads the file anew (issue #99).
     #[test]
-    fn test_cpm_cache_parses_props_once() {
-        // Two csproj projects sharing the same props file → only one
-        // parse (verified indirectly: after both calls, the cache key for
-        // this props path exists and resolves the right version). The
-        // process-wide cache may accumulate entries from sibling tests
-        // running concurrently — that's expected; we only assert on the
-        // path under test.
-        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
-  <ItemGroup>
-    <PackageReference Include="Shared" />
-  </ItemGroup>
-</Project>"#;
-
+    fn test_cpm_cache_parses_props_once_per_run() {
         let dir = tempfile::tempdir().unwrap();
         let repo_root = dir.path();
-        let a_dir = repo_root.join("src").join("A");
-        let b_dir = repo_root.join("src").join("B");
-        std::fs::create_dir_all(&a_dir).unwrap();
-        std::fs::create_dir_all(&b_dir).unwrap();
-        std::fs::write(a_dir.join("A.csproj"), csproj).unwrap();
-        std::fs::write(b_dir.join("B.csproj"), csproj).unwrap();
-
-        let props_source = r#"<Project>
-  <ItemGroup>
-    <PackageVersion Include="Shared" Version="9.9.9" />
-  </ItemGroup>
-</Project>"#;
         let props_path = repo_root.join("Directory.Packages.props");
-        std::fs::write(&props_path, props_source).unwrap();
-
-        // First call populates the cache for this props path.
-        let entities_a = call_extract(
-            csproj,
-            "src/A/A.csproj",
-            a_dir.to_str().unwrap(),
-            repo_root.to_str().unwrap(),
-        );
-        // Second call must hit the cache (no second read) and produce the
-        // same resolution.
-        let entities_b = call_extract(
-            csproj,
-            "src/B/B.csproj",
-            b_dir.to_str().unwrap(),
-            repo_root.to_str().unwrap(),
-        );
-
-        for entities in [&entities_a, &entities_b] {
-            let dep = entities
-                .iter()
+        std::fs::write(&props_path, props_declaring("9.9.9")).unwrap();
+        let version_in = |project: &str, cache: &CpmCache| {
+            let project_dir = repo_root.join("src").join(project);
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let parsed = parse_in_run(
+                VERSIONLESS_FOO,
+                &format!("src/{project}/{project}.csproj"),
+                project_dir.to_str().unwrap(),
+                repo_root.to_str().unwrap(),
+                cache,
+            );
+            parsed
+                .into_iter()
                 .find(|e| e.kind == EntityKind::BuildDependency)
-                .unwrap();
-            assert_eq!(dep.name, "nuget:Shared:9.9.9");
-        }
+                .map(|e| e.name)
+                .unwrap()
+        };
 
-        // The cache must contain this exact props path (independently of
-        // any other tests that may be populating it concurrently).
-        let cache = cpm_cache().lock().unwrap();
-        let entry = cache
-            .get(&props_path)
-            .expect("props path must be cached after at least one csproj lookup");
-        assert_eq!(entry.get("Shared").map(String::as_str), Some("9.9.9"));
+        let run = CpmCache::default();
+        assert_eq!(version_in("A", &run), "nuget:Foo:9.9.9");
+        std::fs::write(&props_path, props_declaring("10.0.0")).unwrap();
+        assert_eq!(version_in("B", &run), "nuget:Foo:9.9.9");
+
+        let next_run = CpmCache::default();
+        assert_eq!(version_in("A", &next_run), "nuget:Foo:10.0.0");
     }
 
     // ---- B-1 fallback / no-props ----

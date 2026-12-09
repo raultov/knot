@@ -677,6 +677,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
                 csproj_abs_dir,
                 repo_root: &ctx.parse_cfg.repo_root,
                 readable: &readable,
+                cpm_cache: ctx.run_files.cpm_cache(),
             };
             Some(languages::msbuild::extract_entities_csproj(&msbuild_ctx))
         }

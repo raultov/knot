@@ -6,13 +6,16 @@
 //!   through a symlink reaches the index (`Directory.Packages.props`,
 //!   issue #94);
 //! - the crates of the repository, which anchor Rust FQNs, discovered once
-//!   per run rather than once per Rust file (issue #95).
+//!   per run rather than once per Rust file (issue #95);
+//! - the `Directory.Packages.props` files read, each parsed once per run
+//!   and never reused by a later run of the same process (issue #99).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::ParseConfig;
+use super::languages::msbuild::CpmCache;
 use super::languages::rust::RustRepo;
 use crate::pipeline::input::list_repo_relative;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
@@ -26,6 +29,7 @@ pub(crate) struct RunFiles {
     /// The files discovery lists under `repo_root`, repo-relative.
     listed: OnceLock<BTreeSet<String>>,
     crates: OnceLock<CrateDiscovery>,
+    cpm_cache: CpmCache,
 }
 
 impl RunFiles {
@@ -35,6 +39,7 @@ impl RunFiles {
             repo_path: cfg.repo_path.as_ref().map(PathBuf::from),
             listed: OnceLock::new(),
             crates: OnceLock::new(),
+            cpm_cache: CpmCache::default(),
         }
     }
 
@@ -55,6 +60,11 @@ impl RunFiles {
     pub(crate) fn is_listed(&self, path: &Path) -> bool {
         self.relative(path)
             .is_some_and(|file| self.listed().contains(&file))
+    }
+
+    /// The `Directory.Packages.props` files the run read.
+    pub(crate) fn cpm_cache(&self) -> &CpmCache {
+        &self.cpm_cache
     }
 
     /// The repository Rust files are qualified against, `None` without a
