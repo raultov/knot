@@ -669,12 +669,14 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             // MSBuild: requires the csproj's directory + repo_root so the
             // CPM lookup can walk up to `Directory.Packages.props`.
             let csproj_abs_dir = ctx.path.parent().unwrap_or(ctx.path);
+            let readable = |path: &Path| ctx.run_files.is_listed(path);
             let msbuild_ctx = languages::msbuild::MsbuildContext {
                 source: &ctx.source,
                 file_path: &ctx.file_path,
                 repo_name: &ctx.parse_cfg.repo_name,
                 csproj_abs_dir,
                 repo_root: &ctx.parse_cfg.repo_root,
+                readable: &readable,
             };
             Some(languages::msbuild::extract_entities_csproj(&msbuild_ctx))
         }

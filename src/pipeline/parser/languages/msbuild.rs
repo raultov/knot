@@ -100,14 +100,22 @@ fn cpm_cache() -> &'static Mutex<HashMap<PathBuf, CpmMap>> {
 /// (which may not exist if no props file was found) or `None` when the
 /// walk exhausts the repo root.
 ///
+/// A candidate `readable` rejects (not listed by discovery: a symlink or
+/// an ignored file) is treated as absent, so nothing it declares reaches
+/// the index (issue #94).
+///
 /// `start_dir` and `repo_root` are absolute paths; canonicalization is the
 /// caller's responsibility (the dispatcher already canonicals
 /// `repo_root` once per run, §10.1).
-fn find_nearest_props(start_dir: &Path, repo_root: &Path) -> Option<PathBuf> {
+fn find_nearest_props(
+    start_dir: &Path,
+    repo_root: &Path,
+    readable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let mut current: Option<&Path> = Some(start_dir);
     while let Some(dir) = current {
         let candidate = dir.join("Directory.Packages.props");
-        if candidate.is_file() {
+        if readable(&candidate) {
             return Some(candidate);
         }
         // Stop at the repo root — beyond that, CPM inheritance does not
@@ -148,8 +156,8 @@ fn parse_props_file(path: &Path) -> CpmMap {
 /// Get (and lazily populate) the CPM map for the props file nearest to
 /// `start_dir`. The cache key is the resolved absolute path of the props
 /// file; same props file shared across N csproj projects → 1 read.
-fn cpm_map_for(start_dir: &Path, repo_root: &Path) -> CpmMap {
-    let Some(props_path) = find_nearest_props(start_dir, repo_root) else {
+fn cpm_map_for(start_dir: &Path, repo_root: &Path, readable: &dyn Fn(&Path) -> bool) -> CpmMap {
+    let Some(props_path) = find_nearest_props(start_dir, repo_root, readable) else {
         return HashMap::new();
     };
     let cache = cpm_cache();
@@ -185,7 +193,7 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEnt
     let root = doc.root_element();
 
     // Build the CPM map once per csproj (cached by props path).
-    let cpm = cpm_map_for(ctx.csproj_abs_dir, ctx.repo_root);
+    let cpm = cpm_map_for(ctx.csproj_abs_dir, ctx.repo_root, ctx.readable);
 
     // Identity resolution: PackageId → AssemblyName → file stem.
     let stem = Path::new(ctx.file_path)
@@ -269,16 +277,20 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEnt
 
 /// Aggregated inputs to the MSBuild parser.
 ///
-/// The csproj parsing needs five distinct inputs (file contents + path + repo
-/// name + csproj directory + repo root for CPM). Bundling them into one
-/// struct keeps the function signature under `clippy::too_many_arguments`'s
-/// threshold without sacrificing the explicit call site at the dispatcher.
+/// The csproj parsing needs six distinct inputs (file contents + path + repo
+/// name + csproj directory + repo root and readable-file gate for CPM).
+/// Bundling them into one struct keeps the function signature under
+/// `clippy::too_many_arguments`'s threshold without sacrificing the explicit
+/// call site at the dispatcher.
 pub(crate) struct MsbuildContext<'a> {
     pub source: &'a str,
     pub file_path: &'a str,
     pub repo_name: &'a str,
     pub csproj_abs_dir: &'a Path,
     pub repo_root: &'a Path,
+    /// Whether the parser may read a `Directory.Packages.props` at this
+    /// absolute path: only when file discovery lists it (issue #94).
+    pub readable: &'a dyn Fn(&Path) -> bool,
 }
 
 /// Placeholder entry for `Directory.Packages.props`. Emits no entities —
@@ -310,14 +322,96 @@ mod tests {
         abs_dir: &str,
         abs_root: &str,
     ) -> Vec<ParsedEntity> {
+        // The files discovery lists under the root, as in a parse run.
+        let listed =
+            crate::pipeline::input::list_indexable_files(abs_root, false).unwrap_or_default();
+        let readable = |path: &Path| listed.iter().any(|file| file == path);
         let ctx = MsbuildContext {
             source,
             file_path,
             repo_name: "test-repo",
             csproj_abs_dir: Path::new(abs_dir),
             repo_root: Path::new(abs_root),
+            readable: &readable,
         };
         extract_entities_csproj(&ctx)
+    }
+
+    /// The single dependency `csproj` (at `src/App/App.csproj` of the
+    /// repository at `root`) declares.
+    fn only_dependency(root: &Path, csproj: &str) -> String {
+        let app_dir = root.join("src").join("App");
+        let entities = call_extract(
+            csproj,
+            "src/App/App.csproj",
+            app_dir.to_str().unwrap(),
+            root.to_str().unwrap(),
+        );
+        let deps: Vec<_> = entities
+            .iter()
+            .filter(|e| e.kind == EntityKind::BuildDependency)
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(deps.len(), 1, "{deps:?}");
+        deps[0].clone()
+    }
+
+    fn props_declaring(version: &str) -> String {
+        format!(
+            "<Project>\n  <ItemGroup>\n    <PackageVersion Include=\"Foo\" Version=\"{version}\" />\n  </ItemGroup>\n</Project>"
+        )
+    }
+
+    const VERSIONLESS_FOO: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Foo" />
+  </ItemGroup>
+</Project>"#;
+
+    /// Issue #94: a gitignored props file is not read; the walk goes on to
+    /// the nearest one discovery lists, or the version stays unknown.
+    #[test]
+    fn test_cpm_skips_gitignored_props() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_dir = root.join("src").join("App");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "Directory.Packages.props\n").unwrap();
+        std::fs::write(
+            app_dir.join("Directory.Packages.props"),
+            props_declaring("9.9.9-ignored"),
+        )
+        .unwrap();
+        assert_eq!(only_dependency(root, VERSIONLESS_FOO), "nuget:Foo:unknown");
+
+        std::fs::write(
+            root.join(".gitignore"),
+            "src/App/Directory.Packages.props\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Directory.Packages.props"),
+            props_declaring("1.0.0"),
+        )
+        .unwrap();
+        assert_eq!(only_dependency(root, VERSIONLESS_FOO), "nuget:Foo:1.0.0");
+    }
+
+    /// Issue #94: a props file that links to a file outside the repository
+    /// is not read.
+    #[cfg(unix)]
+    #[test]
+    fn test_cpm_skips_symlinked_props() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src").join("App")).unwrap();
+        let target = outside.path().join("Directory.Packages.props");
+        std::fs::write(&target, props_declaring("9.9.9-outside")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("Directory.Packages.props")).unwrap();
+
+        assert_eq!(only_dependency(root, VERSIONLESS_FOO), "nuget:Foo:unknown");
     }
 
     // ---- B-2 .csproj parser core ----
