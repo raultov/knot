@@ -5,6 +5,19 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.22.0
+
+- **Fixed(security)**: A `Directory.Packages.props` reached through a symlink, or gitignored, no longer supplies the package versions of a `.csproj` (#94). The Central Package Management lookup accepted the nearest props file `Path::is_file()` found, following symlinks and ignoring the ignore rules; it now accepts only a file discovery lists, an unlisted one counting as absent (the lookup goes on up the tree, or the version stays `unknown`).
+- **Fixed(csharp)**: A `.csproj` follows its `Directory.Packages.props` on incremental runs (#98). Editing only the props file left the project's versions stale until `--clean`; each project now records the props paths its lookup looked at as dependencies (`file_dependencies`), so an edit, addition or deletion of any of them re-indexes it.
+- **Fixed(csharp)**: The parsed props files are cached per parse run, no longer per process (#99): `--watch` runs, and library consumers indexing in-process, kept the versions read first until restarted.
+- **Fixed(rust)**: Crate discovery lists the repository once per run instead of walking it once per Rust file (#95): with 200 Rust files and 3,000 unrelated directories, directory reads drop from 1.2 million to 18,000. It now takes the `Cargo.toml` files discovery lists, so a gitignored manifest no longer names a crate.
+- **Fixed(callers)**: An incremental run gives the edges a `--clean` run gives for member accesses and JavaScript bare calls into unchanged files (#96): `app.use(this.handler)` to an inherited method stays a `CALLS` edge instead of becoming `REFERENCES`, and a bare call to an imported name never binds to a constant. Every entity read from the graph now keeps its kind (`EntityMappings::target_kinds`).
+- **Fixed(build)**: `cargo check --no-default-features` compiles (#97). `fastembed`, `ort` and `tokenizers` are regular dependencies, since `knot` and `knot-mcp` embed queries too, and the `indexer` feature gates only the `knot-indexer` binary. CI and `make check` now build without default features.
+- **Test**: `run_index_lifecycle_e2e.sh` Tests 16–18 (#94; #95, which counts `getdents64` calls with `strace`, now installed in the CI E2E job; #99) and `run_incremental_e2e.sh` Tests 16–18 (#96, #98); each fails against 1.21.0 and passes now, as does the reproduction script of each issue.
+- **Upgrade**: A Rust file under a gitignored `Cargo.toml` takes the FQNs of its enclosing listed crate once re-indexed (`--clean`). Library consumers: `default-features = false` now builds (without the `knot-indexer` binary), and `EntityMappings::target_kinds` holds the kind of every entity read.
+
+---
+
 ## v1.21.0
 
 - **Fixed(security)**: Nothing from a gitignored file (#85) or read through a symlink (#86) reaches the index any more. The lookup of route constants declared in other files read the JVM layout path (`<source root>/<package>/ApiPaths.java`) and listed Kotlin package directories straight from disk, so a gitignored or symlinked constants file, or a symlinked package directory, put its values into endpoint names, FQNs, docstrings and embedded text although `knot files` did not list it. The lookup now reads only the files of the batch and those file discovery lists (`http_endpoints/repo_files.rs`); such a route keeps its `<expression>` placeholder. The application configuration read for HTTP client linking had the same gap (a gitignored `application-local.yml` supplied base URL hosts) and is now listed through discovery too.
