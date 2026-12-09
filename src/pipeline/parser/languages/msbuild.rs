@@ -106,9 +106,10 @@ impl CpmCache {
 }
 
 /// Find the nearest ancestor `Directory.Packages.props`, starting from
-/// `start_dir` and walking up to `repo_root`. Returns the resolved path
-/// (which may not exist if no props file was found) or `None` when the
-/// walk exhausts the repo root.
+/// `start_dir` and walking up to `repo_root`. Returns its path (`None` when
+/// the walk exhausts the repo root) and every candidate looked at, nearest
+/// first, the one found last: the project's versions depend on all of them
+/// (issue #98).
 ///
 /// A candidate `readable` rejects (not listed by discovery: a symlink or
 /// an ignored file) is treated as absent, so nothing it declares reaches
@@ -121,21 +122,24 @@ fn find_nearest_props(
     start_dir: &Path,
     repo_root: &Path,
     readable: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut looked_at = Vec::new();
     let mut current: Option<&Path> = Some(start_dir);
     while let Some(dir) = current {
         let candidate = dir.join("Directory.Packages.props");
-        if readable(&candidate) {
-            return Some(candidate);
+        let found = readable(&candidate);
+        looked_at.push(candidate);
+        if found {
+            return (looked_at.last().cloned(), looked_at);
         }
         // Stop at the repo root — beyond that, CPM inheritance does not
         // exist by definition.
         if dir == repo_root {
-            return None;
+            break;
         }
         current = dir.parent();
     }
-    None
+    (None, looked_at)
 }
 
 /// Read the props file at `path` and parse the `<PackageVersion>` entries
@@ -165,11 +169,13 @@ fn parse_props_file(path: &Path) -> CpmMap {
 
 /// The CPM map of the props file nearest to the project's directory, from
 /// the run's cache (same props file shared across N csproj projects → 1
-/// read per run).
-fn cpm_map_for(ctx: &MsbuildContext<'_>) -> CpmMap {
-    find_nearest_props(ctx.csproj_abs_dir, ctx.repo_root, ctx.readable)
+/// read per run), and the candidates looked at (see [`find_nearest_props`]).
+fn cpm_map_for(ctx: &MsbuildContext<'_>) -> (CpmMap, Vec<PathBuf>) {
+    let (found, looked_at) = find_nearest_props(ctx.csproj_abs_dir, ctx.repo_root, ctx.readable);
+    let map = found
         .map(|props_path| ctx.cpm_cache.map(&props_path))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (map, looked_at)
 }
 
 // ─── Public API ─────────────────────────────────────────────────────────
@@ -183,17 +189,17 @@ fn cpm_map_for(ctx: &MsbuildContext<'_>) -> CpmMap {
 /// directory of the csproj (used to locate `Directory.Packages.props`);
 /// `repo_root` is the canonical repo root (used as the CPM walk
 /// boundary).
-pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEntity> {
+pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
     let mut entities = Vec::new();
 
     let doc = match roxmltree::Document::parse(strip_utf8_bom(ctx.source)) {
         Ok(d) => d,
-        Err(_) => return entities,
+        Err(_) => return CsprojParse::default(),
     };
     let root = doc.root_element();
 
     // Build the CPM map once per csproj (cached by props path).
-    let cpm = cpm_map_for(ctx);
+    let (cpm, props_looked_at) = cpm_map_for(ctx);
 
     // Identity resolution: PackageId → AssemblyName → file stem.
     let stem = Path::new(ctx.file_path)
@@ -272,7 +278,20 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> Vec<ParsedEnt
         ));
     }
 
-    entities
+    CsprojParse {
+        entities,
+        props_looked_at,
+    }
+}
+
+/// What [`extract_entities_csproj`] built from a project.
+#[derive(Default)]
+pub(crate) struct CsprojParse {
+    pub entities: Vec<ParsedEntity>,
+    /// The absolute `Directory.Packages.props` paths its CPM lookup looked
+    /// at, nearest first, the one it read last: the project's versions
+    /// follow an edit, addition or deletion of any of them (issue #98).
+    pub props_looked_at: Vec<PathBuf>,
 }
 
 /// Aggregated inputs to the MSBuild parser.
@@ -324,7 +343,7 @@ mod tests {
         abs_dir: &str,
         abs_root: &str,
     ) -> Vec<ParsedEntity> {
-        parse_in_run(source, file_path, abs_dir, abs_root, &CpmCache::default())
+        parse_in_run(source, file_path, abs_dir, abs_root, &CpmCache::default()).entities
     }
 
     /// [`extract_entities_csproj`] in the parse run whose CPM cache is
@@ -335,7 +354,7 @@ mod tests {
         abs_dir: &str,
         abs_root: &str,
         cache: &CpmCache,
-    ) -> Vec<ParsedEntity> {
+    ) -> CsprojParse {
         // The files discovery lists under the root, as in a parse run.
         let listed =
             crate::pipeline::input::list_indexable_files(abs_root, false).unwrap_or_default();
@@ -822,6 +841,7 @@ mod tests {
                 cache,
             );
             parsed
+                .entities
                 .into_iter()
                 .find(|e| e.kind == EntityKind::BuildDependency)
                 .map(|e| e.name)
@@ -835,6 +855,44 @@ mod tests {
 
         let next_run = CpmCache::default();
         assert_eq!(version_in("A", &next_run), "nuget:Foo:10.0.0");
+    }
+
+    /// Issue #98: the props candidates the lookup looked at, nearest first,
+    /// up to the one it read, or to the repository root without one. A
+    /// gitignored candidate is looked at, though not read.
+    #[test]
+    fn test_cpm_lookup_reports_the_candidates_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_dir = root.join("src").join("App");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let looked_at = || {
+            parse_in_run(
+                VERSIONLESS_FOO,
+                "src/App/App.csproj",
+                app_dir.to_str().unwrap(),
+                root.to_str().unwrap(),
+                &CpmCache::default(),
+            )
+            .props_looked_at
+        };
+        let all = vec![
+            app_dir.join("Directory.Packages.props"),
+            root.join("src").join("Directory.Packages.props"),
+            root.join("Directory.Packages.props"),
+        ];
+        assert_eq!(looked_at(), all);
+
+        std::fs::write(
+            root.join("src").join("Directory.Packages.props"),
+            props_declaring("1.0.0"),
+        )
+        .unwrap();
+        assert_eq!(looked_at(), all[..2]);
+
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "src/Directory.Packages.props\n").unwrap();
+        assert_eq!(looked_at(), all);
     }
 
     // ---- B-1 fallback / no-props ----

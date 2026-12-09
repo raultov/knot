@@ -8,17 +8,20 @@
 //! - the crates of the repository, which anchor Rust FQNs, discovered once
 //!   per run rather than once per Rust file (issue #95);
 //! - the `Directory.Packages.props` files read, each parsed once per run
-//!   and never reused by a later run of the same process (issue #99).
+//!   and never reused by a later run of the same process (issue #99);
+//! - for each parsed file, the files besides its own its entities were
+//!   built from, so that it follows their edits (issue #98).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::ParseConfig;
 use super::languages::msbuild::CpmCache;
 use super::languages::rust::RustRepo;
 use crate::pipeline::input::list_repo_relative;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
+use crate::pipeline::state::FileDependencies;
 
 pub(crate) struct RunFiles {
     /// [`ParseConfig::repo_root`].
@@ -30,6 +33,7 @@ pub(crate) struct RunFiles {
     listed: OnceLock<BTreeSet<String>>,
     crates: OnceLock<CrateDiscovery>,
     cpm_cache: CpmCache,
+    dependencies: Mutex<FileDependencies>,
 }
 
 impl RunFiles {
@@ -40,6 +44,7 @@ impl RunFiles {
             listed: OnceLock::new(),
             crates: OnceLock::new(),
             cpm_cache: CpmCache::default(),
+            dependencies: Mutex::default(),
         }
     }
 
@@ -65,6 +70,28 @@ impl RunFiles {
     /// The `Directory.Packages.props` files the run read.
     pub(crate) fn cpm_cache(&self) -> &CpmCache {
         &self.cpm_cache
+    }
+
+    /// Record that the entities of `file` (repo-relative) were built from
+    /// `paths` too (absolute; those outside the repository are dropped).
+    pub(crate) fn record_dependencies(&self, file: &str, paths: &[PathBuf]) {
+        let paths: BTreeSet<String> = paths.iter().filter_map(|p| self.relative(p)).collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.dependencies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(file.to_string())
+            .or_default()
+            .extend(paths);
+    }
+
+    /// The dependencies the run's files recorded.
+    pub(crate) fn into_dependencies(self) -> FileDependencies {
+        self.dependencies
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The repository Rust files are qualified against, `None` without a
@@ -160,6 +187,89 @@ mod tests {
             let files = RunFiles::new(&cfg);
             assert!(!files.is_listed(&root.path().join("src/Linked/Directory.Packages.props")));
         }
+    }
+
+    /// Issue #98: the recorded dependencies are repo-relative, merged per
+    /// file; a path outside the repository is dropped.
+    #[test]
+    fn dependencies_are_recorded_per_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("tempdir");
+        let cfg = ParseConfig {
+            repo_root: root.path().to_path_buf(),
+            ..ParseConfig::default()
+        };
+        let files = RunFiles::new(&cfg);
+        let props = |dir: &Path| dir.join("Directory.Packages.props");
+
+        files.record_dependencies(
+            "src/App/App.csproj",
+            &[props(&root.path().join("src/App")), props(outside.path())],
+        );
+        files.record_dependencies("src/App/App.csproj", &[props(root.path())]);
+        files.record_dependencies("src/Other/Other.csproj", &[props(outside.path())]);
+
+        let dependencies = files.into_dependencies();
+        assert_eq!(
+            dependencies,
+            FileDependencies::from([(
+                "src/App/App.csproj".to_string(),
+                BTreeSet::from([
+                    "Directory.Packages.props".to_string(),
+                    "src/App/Directory.Packages.props".to_string(),
+                ]),
+            )])
+        );
+    }
+
+    /// Issue #98: a parse run reports, for a project using Central Package
+    /// Management, every props candidate its lookup looked at.
+    #[test]
+    fn a_parse_run_reports_the_props_files_of_a_project() {
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let root_path = root.path().canonicalize().expect("canonical root");
+        std::fs::create_dir_all(root_path.join("src/App")).expect("mkdir");
+        std::fs::write(
+            root_path.join("Directory.Packages.props"),
+            "<Project><ItemGroup><PackageVersion Include=\"Foo\" Version=\"1.0.0\" /></ItemGroup></Project>",
+        )
+        .expect("write");
+        let csproj = root_path.join("src/App/App.csproj");
+        std::fs::write(
+            &csproj,
+            "<Project><ItemGroup><PackageReference Include=\"Foo\" /></ItemGroup></Project>",
+        )
+        .expect("write");
+        let cfg = ParseConfig {
+            repo_root: root_path.clone(),
+            ..ParseConfig::default()
+        };
+        let reported: Arc<Mutex<FileDependencies>> = Arc::default();
+        let sink = Arc::clone(&reported);
+        let callbacks = super::super::ParseCallbacks {
+            on_file_dependencies: Some(Arc::new(move |deps| *sink.lock().expect("lock") = deps)),
+            ..super::super::ParseCallbacks::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+
+        super::super::parse_files_stream(&[csproj], &cfg, tx, 2, Some(callbacks));
+
+        let mut names = Vec::new();
+        while let Ok(entity) = rx.try_recv() {
+            names.push(entity.name);
+        }
+        assert!(names.contains(&"nuget:Foo:1.0.0".to_string()), "{names:?}");
+        let reported = reported.lock().expect("lock").clone();
+        assert_eq!(
+            reported.get("src/App/App.csproj"),
+            Some(&BTreeSet::from([
+                "Directory.Packages.props".to_string(),
+                "src/App/Directory.Packages.props".to_string(),
+                "src/Directory.Packages.props".to_string(),
+            ]))
+        );
     }
 
     #[test]

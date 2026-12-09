@@ -206,8 +206,11 @@ pub fn parse_files_stream(
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default();
     languages::varnish::aggregate_varnish_builtin_subs(&mut entities, &parse_cfg.repo_name);
-    let dependencies =
+    let mut dependencies =
         http_endpoints::resolve_cross_file_constants(&mut entities, &parse_cfg.repo_root);
+    for (file, files) in run_files.into_dependencies() {
+        dependencies.entry(file).or_default().extend(files);
+    }
     if let Some(cb) = callbacks
         .as_ref()
         .and_then(|c| c.on_file_dependencies.as_ref())
@@ -665,22 +668,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             &ctx.file_path,
             &ctx.parse_cfg.repo_name,
         )),
-        "csproj" => {
-            // MSBuild: requires the csproj's directory + repo_root so the
-            // CPM lookup can walk up to `Directory.Packages.props`.
-            let csproj_abs_dir = ctx.path.parent().unwrap_or(ctx.path);
-            let readable = |path: &Path| ctx.run_files.is_listed(path);
-            let msbuild_ctx = languages::msbuild::MsbuildContext {
-                source: &ctx.source,
-                file_path: &ctx.file_path,
-                repo_name: &ctx.parse_cfg.repo_name,
-                csproj_abs_dir,
-                repo_root: &ctx.parse_cfg.repo_root,
-                readable: &readable,
-                cpm_cache: ctx.run_files.cpm_cache(),
-            };
-            Some(languages::msbuild::extract_entities_csproj(&msbuild_ctx))
-        }
+        "csproj" => Some(dispatch_csproj(ctx)),
         "toml" => Some(languages::toml::extract_entities_toml(
             &ctx.source,
             &ctx.file_path,
@@ -703,6 +691,28 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
         )),
         _ => None,
     }
+}
+
+/// MSBuild: requires the csproj's directory + repo_root so the CPM lookup
+/// can walk up to `Directory.Packages.props`, read only when discovery
+/// lists it (issue #94), parsed once per run (issue #99) and recorded as a
+/// dependency of the project with the other candidates (issue #98).
+fn dispatch_csproj(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+    let csproj_abs_dir = ctx.path.parent().unwrap_or(ctx.path);
+    let readable = |path: &Path| ctx.run_files.is_listed(path);
+    let msbuild_ctx = languages::msbuild::MsbuildContext {
+        source: &ctx.source,
+        file_path: &ctx.file_path,
+        repo_name: &ctx.parse_cfg.repo_name,
+        csproj_abs_dir,
+        repo_root: &ctx.parse_cfg.repo_root,
+        readable: &readable,
+        cpm_cache: ctx.run_files.cpm_cache(),
+    };
+    let parsed = languages::msbuild::extract_entities_csproj(&msbuild_ctx);
+    ctx.run_files
+        .record_dependencies(&ctx.file_path, &parsed.props_looked_at);
+    parsed.entities
 }
 
 /// Dispatch YAML files to the appropriate parser based on content.
