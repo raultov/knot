@@ -69,6 +69,62 @@
   declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @cpp_method.name)))
 )
 
+; --- Function definitions: nested scope (ns::Class::method, a::b::Class::method) ---
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name)))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name)))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name)))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name)))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (identifier) @cpp_method.name)))))
+)
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name)))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (field_identifier) @cpp_method.name)))))
+)
+(function_definition
+  declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+(function_definition
+  declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name)))))
+)
+(function_definition
+  declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (operator_name) @cpp_method.name)))))
+)
+
 ; --- Declarations (no body): direct ---
 (declaration
   declarator: (function_declarator declarator: (identifier) @cpp_method.name)
@@ -179,5 +235,73 @@
   declarator: (pointer_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @cpp_method.name)))
 )
 
+; --- Function definitions: pointer-to-pointer return (char **) ---
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (identifier) @cpp_method.name)))
+)
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (field_identifier) @cpp_method.name)))
+)
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (operator_name) @cpp_method.name)))
+)
+
+; --- Function definitions: pointer-to-pointer return + scoped (char ** Type::method) ---
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(function_definition
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+
+; --- Declarations (no body): pointer-to-pointer return (char **) ---
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (identifier) @cpp_method.name)))
+)
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (field_identifier) @cpp_method.name)))
+)
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (operator_name) @cpp_method.name)))
+)
+
+; --- Declarations (no body): pointer-to-pointer return + scoped (char ** Type::method) ---
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+
+; --- Field declarations: pointer-to-pointer return (char **) ---
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (identifier) @cpp_method.name)))
+)
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (field_identifier) @cpp_method.name)))
+)
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (operator_name) @cpp_method.name)))
+)
+
+; --- Field declarations: pointer-to-pointer return + scoped (char ** Type::method) ---
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (identifier) @cpp_method.name))))
+)
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (field_identifier) @cpp_method.name))))
+)
+(field_declaration
+  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (qualified_identifier name: (operator_name) @cpp_method.name))))
+)
+
 (preproc_include path: (_) @preproc.include)
 (preproc_def name: (identifier) @preproc.macro)
+; --- Function-like macros: #define SQUARE(x) ((x) * (x)) ---
+(preproc_function_def name: (identifier) @preproc.macro)

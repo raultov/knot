@@ -8,10 +8,14 @@ fn node_name(node: Node<'_>, source: &[u8]) -> Option<String> {
     Some(name.trim().to_string())
 }
 
-/// Recursively builds the FQN for a C++ node by traversing its parents.
-/// If it's inside a `class_specifier`, it prepends `ClassName::`.
-/// If it's inside a `namespace_definition`, it prepends `NamespaceName::`.
-/// If inside a `qualified_identifier`, extracts the scope (ClassName::method).
+/// The scope a C++ entity's FQN is qualified with: the namespaces and
+/// classes enclosing `node`, outermost first, then for a function the scope
+/// its own name is written with (`Motor` for `void Motor::start() {}`).
+///
+/// Only the function's own declarator is read. A qualified name in its
+/// return type (`std::string Gauge::label()`), parameters or body
+/// (`eng::Motor m;`) says nothing about where the function belongs
+/// (issue #111).
 pub(crate) fn build_cpp_fqn(node: Node<'_>, source: &[u8]) -> Option<String> {
     let mut parts = Vec::new();
 
@@ -28,42 +32,53 @@ pub(crate) fn build_cpp_fqn(node: Node<'_>, source: &[u8]) -> Option<String> {
         }
         current = parent.parent();
     }
+    parts.reverse();
+    parts.extend(declarator_scope(node, source));
 
     if parts.is_empty() {
-        if let Some(qi_fqn) = find_qualified_identifier_in_descendants(node, source) {
-            return Some(qi_fqn);
-        }
         None
     } else {
-        parts.reverse();
         Some(parts.join("::"))
     }
 }
 
-fn find_qualified_identifier_in_descendants(node: Node<'_>, source: &[u8]) -> Option<String> {
-    fn walk(node: Node<'_>, source: &[u8], parts: &mut Vec<String>) -> bool {
-        if node.kind() == "qualified_identifier"
-            && let Some(scope_node) = node.child_by_field_name("scope")
-            && let Ok(scope) = std::str::from_utf8(&source[scope_node.byte_range()])
-        {
-            parts.push(scope.trim().to_string());
-            return true;
-        }
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i)
-                && walk(child, source, parts)
-            {
-                return true;
+/// The scope segments the name of the function `node` declares or defines
+/// is qualified with: `["eng", "Motor"]` for `int eng::Motor::stop() {}`,
+/// none for an unqualified name or another kind of node.
+fn declarator_scope(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut scope = Vec::new();
+    if !matches!(
+        node.kind(),
+        "function_definition" | "declaration" | "field_declaration"
+    ) {
+        return scope;
+    }
+    // Through the pointer and reference declarators of the return type
+    // down to the function declarator, then to the declared name.
+    let mut declarator = node.child_by_field_name("declarator");
+    while let Some(d) = declarator
+        && d.kind() != "function_declarator"
+    {
+        declarator = match d.kind() {
+            "pointer_declarator" | "reference_declarator" => d
+                .child_by_field_name("declarator")
+                .or_else(|| d.named_children(&mut d.walk()).last()),
+            _ => None,
+        };
+    }
+    let mut name = declarator.and_then(|d| d.child_by_field_name("declarator"));
+    while let Some(qualified) = name.filter(|n| n.kind() == "qualified_identifier") {
+        if let Some(segment) = qualified.child_by_field_name("scope") {
+            // `Stack<T>::push` belongs to `Stack`.
+            let text = node_text(segment, source);
+            let segment = text.split('<').next().unwrap_or(&text).trim();
+            if !segment.is_empty() {
+                scope.push(segment.to_string());
             }
         }
-        false
+        name = qualified.child_by_field_name("name");
     }
-    let mut parts = Vec::new();
-    if walk(node, source, &mut parts) && !parts.is_empty() {
-        Some(parts.join("::"))
-    } else {
-        None
-    }
+    scope
 }
 
 pub(crate) fn extract_reference_intents_cpp(
@@ -288,6 +303,142 @@ mod tests {
         assert!(
             arities.contains(&("reset".to_string(), Some(0))),
             "{arities:?}"
+        );
+    }
+
+    /// `(name, fqn)` of the entities of `kind` a C or C++ snippet gives.
+    fn extracted(
+        source: &str,
+        cpp: bool,
+        kind: crate::models::EntityKind,
+    ) -> Vec<(String, String)> {
+        use crate::pipeline::parser::extractor::extract_entities;
+        let (language, query, lang_name, file) = if cpp {
+            (
+                tree_sitter_cpp::LANGUAGE.into(),
+                include_str!("../../../../queries/cpp.scm"),
+                "cpp",
+                "src/a.cpp",
+            )
+        } else {
+            (
+                tree_sitter_c::LANGUAGE.into(),
+                include_str!("../../../../queries/c.scm"),
+                "c",
+                "src/a.c",
+            )
+        };
+        let mut found: Vec<(String, String)> =
+            extract_entities(source, language, query, lang_name, file, "test_repo")
+                .expect("extraction")
+                .into_iter()
+                .filter(|e| e.kind == kind)
+                .map(|e| (e.name, e.fqn))
+                .collect();
+        found.sort();
+        found
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(name, fqn)| (name.to_string(), fqn.to_string()))
+            .collect()
+    }
+
+    /// Issue #110: a function-like macro is a macro definition like an
+    /// object-like one, and a function returning a pointer to a pointer is
+    /// a function, in C and in C++.
+    #[test]
+    fn test_function_like_macros_and_double_pointer_returns() {
+        use crate::models::EntityKind;
+        let source = "\
+#define LIMIT 10
+#define SQUARE(x) ((x) * (x))
+
+char **split_words(const char *s) { return 0; }
+char ***deeper(void) { return 0; }
+int area(int w) { return SQUARE(w) + LIMIT; }
+";
+        for cpp in [false, true] {
+            assert_eq!(
+                extracted(source, cpp, EntityKind::MacroDefinition),
+                pairs(&[("LIMIT", "LIMIT"), ("SQUARE", "SQUARE")]),
+                "cpp={cpp}"
+            );
+        }
+        assert_eq!(
+            extracted(source, false, EntityKind::CFunction),
+            pairs(&[
+                ("area", "area"),
+                ("deeper", "deeper"),
+                ("split_words", "split_words")
+            ])
+        );
+        let cpp_source = "\
+struct Text { char **lines(); };
+char **Text::lines() { return 0; }
+char **split_words(const char *s) { return 0; }
+";
+        assert_eq!(
+            extracted(cpp_source, true, EntityKind::CppMethod),
+            pairs(&[
+                ("lines", "Text::lines"),
+                ("lines", "Text::lines"),
+                ("split_words", "split_words")
+            ])
+        );
+    }
+
+    /// Issue #111: a function's FQN comes from the namespaces and classes
+    /// around it and from the scope its own name is written with — never
+    /// from a qualified name of its return type or body. A definition
+    /// qualified by several scopes is indexed too.
+    #[test]
+    fn test_cpp_function_fqn_reads_its_own_declarator_only() {
+        use crate::models::EntityKind;
+        let source = "\
+namespace eng {
+struct Motor { void start(); int stop(); std::string label() const; };
+void Motor::start() {}
+}
+int eng::Motor::stop() { return 1; }
+std::string eng::Motor::label() const { return \"m\"; }
+int run_motor() {
+    eng::Motor m;
+    return 0;
+}
+struct Gauge { std::string name; int label() const; };
+std::string Gauge::label() const { return \"g\"; }
+template <typename T> struct Stack { void push(T); };
+template <typename T> void Stack<T>::push(T value) {}
+std::vector<int> *eng::Motor::parts() { return nullptr; }
+";
+        assert_eq!(
+            extracted(source, true, EntityKind::CppMethod),
+            pairs(&[
+                ("label", "Gauge::label"),
+                ("label", "Gauge::label"),
+                ("label", "eng::Motor::label"),
+                ("label", "eng::Motor::label"),
+                ("parts", "eng::Motor::parts"),
+                ("push", "Stack::push"),
+                ("push", "Stack::push"),
+                ("run_motor", "run_motor"),
+                ("start", "eng::Motor::start"),
+                ("start", "eng::Motor::start"),
+                ("stop", "eng::Motor::stop"),
+                ("stop", "eng::Motor::stop"),
+            ])
+        );
+        // A member using a qualified type does not move its class.
+        assert_eq!(
+            extracted(source, true, EntityKind::CStruct),
+            pairs(&[
+                ("Gauge", "Gauge"),
+                ("Motor", "eng::Motor"),
+                ("Stack", "Stack")
+            ])
         );
     }
 

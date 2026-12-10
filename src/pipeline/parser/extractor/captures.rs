@@ -740,7 +740,10 @@ fn handle_cpp_captures<'a>(
             state.name = Some(text.to_string());
             state.kind = Some(EntityKind::MacroDefinition);
             state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "preproc_def");
+            // `#define LIMIT 10` or the function-like `#define SQUARE(x) …`
+            // (issue #110).
+            state.entity_node =
+                find_parent_by_kind_any(ctx.node, &["preproc_def", "preproc_function_def"]);
         }
         "preproc.include" => {
             // Extract included file path and register it as an intent
