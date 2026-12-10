@@ -32,7 +32,7 @@ impl CrateDiscovery {
     /// to a directory is not walked (issue #87), nor is a gitignored
     /// manifest read.
     pub fn discover(repo_path: &Path) -> Self {
-        let files = list_repo_relative(repo_path);
+        let files = list_repo_relative(repo_path, false);
         Self::from_listed(repo_path, files.iter().map(String::as_str))
     }
 

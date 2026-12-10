@@ -4,7 +4,7 @@
 //! - the files discovery lists in the repository: a file read besides
 //!   those parsed must be one of them, so nothing from a gitignored file or
 //!   through a symlink reaches the index (`Directory.Packages.props`,
-//!   issue #94);
+//!   issue #94; the `Chart.yaml` naming a Helm chart, issue #108);
 //! - the crates of the repository, which anchor Rust FQNs, discovered once
 //!   per run rather than once per Rust file (issue #95);
 //! - the `Directory.Packages.props` files read, each parsed once per run
@@ -29,6 +29,9 @@ pub(crate) struct RunFiles {
     /// [`ParseConfig::repo_path`]: the root Rust files are qualified
     /// against, `None` when they are not.
     repo_path: Option<PathBuf>,
+    /// [`ParseConfig::include_config_files`]: whether the run indexes
+    /// configuration files, which discovery then lists too.
+    include_config_files: bool,
     /// The files discovery lists under `repo_root`, repo-relative.
     listed: OnceLock<BTreeSet<String>>,
     crates: OnceLock<CrateDiscovery>,
@@ -41,6 +44,7 @@ impl RunFiles {
         Self {
             repo_root: cfg.repo_root.clone(),
             repo_path: cfg.repo_path.as_ref().map(PathBuf::from),
+            include_config_files: cfg.include_config_files,
             listed: OnceLock::new(),
             crates: OnceLock::new(),
             cpm_cache: CpmCache::default(),
@@ -49,8 +53,11 @@ impl RunFiles {
     }
 
     fn listed(&self) -> &BTreeSet<String> {
-        self.listed
-            .get_or_init(|| list_repo_relative(&self.repo_root).into_iter().collect())
+        self.listed.get_or_init(|| {
+            list_repo_relative(&self.repo_root, self.include_config_files)
+                .into_iter()
+                .collect()
+        })
     }
 
     /// The repo-relative form of `path`, an absolute path under

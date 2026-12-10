@@ -231,10 +231,13 @@ pub(crate) fn list_indexable_files(
 }
 
 /// The files [`list_indexable_files`] returns under `root`, configuration
-/// files aside, as repo-relative paths; none, with a warning, when `root`
-/// cannot be listed.
-pub(crate) fn list_repo_relative(root: &Path) -> Vec<String> {
-    match root.to_str().map(|r| list_indexable_files(r, false)) {
+/// files among them only with `include_config_files`, as repo-relative
+/// paths; none, with a warning, when `root` cannot be listed.
+pub(crate) fn list_repo_relative(root: &Path, include_config_files: bool) -> Vec<String> {
+    match root
+        .to_str()
+        .map(|r| list_indexable_files(r, include_config_files))
+    {
         Some(Ok(listed)) => listed
             .iter()
             .map(|path| to_repo_relative(path, root))

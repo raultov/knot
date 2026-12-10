@@ -123,7 +123,7 @@ impl<'a> RepoFiles<'a> {
 
 /// The Java/Kotlin files discovery returns under `root`, repo-relative.
 fn discovered_jvm_files(root: &Path) -> Vec<String> {
-    let mut files = list_repo_relative(root);
+    let mut files = list_repo_relative(root, false);
     files.retain(|file| JVM_EXTENSIONS.iter().any(|ext| file.ends_with(ext)));
     files
 }

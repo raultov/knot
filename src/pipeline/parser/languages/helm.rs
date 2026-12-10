@@ -1,8 +1,57 @@
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::utils::truncate_string;
+use std::path::{Path, PathBuf};
 
 /// Maximum depth for values.yaml tree walking.
 const MAX_DEPTH: usize = 10;
+
+/// Where the chart of a values file or template was looked for.
+pub(crate) struct ChartLookup {
+    /// The nearest `Chart.yaml` above the file the run may read.
+    pub(crate) chart_yaml: Option<PathBuf>,
+    /// Every candidate looked at, nearest first, the one found last.
+    pub(crate) looked_at: Vec<PathBuf>,
+}
+
+impl ChartLookup {
+    /// The chart's `name`, else the name of the directory of `file`.
+    pub(crate) fn name(&self, file: &Path) -> String {
+        self.chart_yaml
+            .as_deref()
+            .and_then(|chart_yaml| std::fs::read_to_string(chart_yaml).ok())
+            .and_then(|source| serde_yaml::from_str::<serde_yaml::Value>(&source).ok())
+            .and_then(|yaml| yaml.get("name")?.as_str().map(str::to_string))
+            .or_else(|| Some(file.parent()?.file_name()?.to_str()?.to_string()))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
+/// Look for the `Chart.yaml` of `file` (absolute) in its directory and each
+/// one above it up to `repo_root`, never beyond: the first one `readable`
+/// accepts. The caller passes the run's discovery listing, so a gitignored
+/// or symlinked `Chart.yaml` counts as absent (issue #108).
+pub(crate) fn find_chart_yaml(
+    file: &Path,
+    repo_root: &Path,
+    readable: &dyn Fn(&Path) -> bool,
+) -> ChartLookup {
+    let mut looked_at = Vec::new();
+    let mut chart_yaml = None;
+    let mut current = file.parent();
+    while let Some(dir) = current.filter(|dir| dir.starts_with(repo_root)) {
+        let candidate = dir.join("Chart.yaml");
+        looked_at.push(candidate.clone());
+        if readable(&candidate) {
+            chart_yaml = Some(candidate);
+            break;
+        }
+        current = dir.parent();
+    }
+    ChartLookup {
+        chart_yaml,
+        looked_at,
+    }
+}
 
 pub(crate) fn extract_chart_yaml(
     source: &str,
@@ -371,6 +420,54 @@ fn extract_template_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #108: the chart of a values file is the nearest `Chart.yaml`
+    /// the run may read, looked for up to the repository root and never
+    /// above it; one it may not read (gitignored, a symlink) counts as
+    /// absent.
+    #[test]
+    fn test_find_chart_yaml_stays_in_the_repository_and_in_the_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("outer/repo");
+        let chart_dir = repo.join("charts/app");
+        std::fs::create_dir_all(chart_dir.join("templates")).unwrap();
+        let write_chart = |dir: &Path, name: &str| {
+            let path = dir.join("Chart.yaml");
+            std::fs::write(&path, format!("apiVersion: v2\nname: {name}\n")).unwrap();
+            path
+        };
+        let above = write_chart(&tmp.path().join("outer"), "parentmarker");
+        let nearest = write_chart(&chart_dir, "ignoredmarker");
+        let root = write_chart(&repo, "rootchart");
+        let values = chart_dir.join("values.yaml");
+
+        // Everything is listed: the nearest one names the chart.
+        let found = find_chart_yaml(&values, &repo, &|_| true);
+        assert_eq!(found.chart_yaml.as_deref(), Some(nearest.as_path()));
+        assert_eq!(found.looked_at, vec![nearest.clone()]);
+        assert_eq!(found.name(&values), "ignoredmarker");
+
+        // The nearest one is not listed: the lookup goes on up the tree.
+        let found = find_chart_yaml(&values, &repo, &|path| path == root);
+        assert_eq!(found.chart_yaml.as_deref(), Some(root.as_path()));
+        assert_eq!(
+            found.looked_at,
+            vec![
+                nearest.clone(),
+                repo.join("charts/Chart.yaml"),
+                root.clone()
+            ]
+        );
+        assert_eq!(found.name(&values), "rootchart");
+
+        // None is listed: the one above the repository is never looked at,
+        // and the directory names the chart.
+        let found = find_chart_yaml(&values, &repo, &|path| path == above);
+        assert_eq!(found.chart_yaml, None);
+        assert_eq!(found.looked_at.len(), 3);
+        assert!(!found.looked_at.contains(&above));
+        assert_eq!(found.name(&values), "app");
+    }
 
     #[test]
     fn test_parse_chart_yaml() {

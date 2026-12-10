@@ -606,12 +606,7 @@ fn dispatch_config_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntity
             if !ctx.parse_cfg.include_config_files {
                 return Some(Vec::new());
             }
-            Some(dispatch_yaml(
-                &ctx.source,
-                ctx.path,
-                &ctx.file_path,
-                &ctx.parse_cfg.repo_name,
-            ))
+            Some(dispatch_yaml(ctx))
         }
         "json" => {
             if !ctx.parse_cfg.include_config_files
@@ -640,7 +635,7 @@ fn dispatch_config_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntity
             if !ctx.parse_cfg.include_config_files {
                 return Some(Vec::new());
             }
-            let chart_name = detect_chart_name(ctx.path, &ctx.parse_cfg.repo_root);
+            let chart_name = helm_chart(ctx).name(ctx.path);
             Some(languages::helm::extract_helm_template(
                 &ctx.source,
                 &ctx.file_path,
@@ -723,48 +718,46 @@ fn dispatch_csproj(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
     parsed.entities
 }
 
+/// The Helm chart of the file: the nearest `Chart.yaml` above it that
+/// discovery lists, so a gitignored or symlinked one, or one above the
+/// repository root, never names a chart (issue #108). The candidates looked
+/// at are recorded as dependencies of the file, which follows their edit,
+/// addition and deletion.
+fn helm_chart(ctx: &FileCtx<'_>) -> languages::helm::ChartLookup {
+    let lookup = languages::helm::find_chart_yaml(ctx.path, &ctx.parse_cfg.repo_root, &|path| {
+        ctx.run_files.is_listed(path)
+    });
+    ctx.run_files
+        .record_dependencies(&ctx.file_path, &lookup.looked_at);
+    lookup
+}
+
 /// Dispatch YAML files to the appropriate parser based on content.
-fn dispatch_yaml(
-    source: &str,
-    absolute_path: &Path,
-    relative_path: &str,
-    repo_name: &str,
-) -> Vec<ParsedEntity> {
-    let filename = absolute_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
+fn dispatch_yaml(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+    let (source, relative_path) = (ctx.source.as_str(), ctx.file_path.as_str());
+    let repo_name = ctx.parse_cfg.repo_name.as_str();
 
     // 1. Is it Chart.yaml?
-    if filename == "Chart.yaml" {
+    if ctx.filename == "Chart.yaml" {
         return languages::helm::extract_chart_yaml(source, relative_path, repo_name);
     }
 
-    // 2. Is it inside a Helm chart directory?
-    if is_in_helm_chart_dir(absolute_path) {
-        if filename == "values.yaml" || filename == "values.yml" {
-            let chart_name = detect_chart_name(
-                absolute_path,
-                absolute_path.parent().unwrap_or(Path::new(".")),
-            );
-            return languages::helm::extract_values_yaml(
-                source,
-                relative_path,
-                repo_name,
-                &chart_name,
-            );
-        }
-        if is_in_templates_dir(absolute_path) {
-            let chart_name = detect_chart_name(
-                absolute_path,
-                absolute_path.parent().unwrap_or(Path::new(".")),
-            );
-            return languages::helm::extract_helm_template(
-                source,
-                relative_path,
-                repo_name,
-                &chart_name,
-            );
+    // 2. Is it a values file or a template of a Helm chart?
+    let is_values = ctx.filename == "values.yaml" || ctx.filename == "values.yml";
+    if is_values || is_in_templates_dir(ctx.path) {
+        let chart = helm_chart(ctx);
+        if chart.chart_yaml.is_some() {
+            let chart_name = chart.name(ctx.path);
+            return if is_values {
+                languages::helm::extract_values_yaml(source, relative_path, repo_name, &chart_name)
+            } else {
+                languages::helm::extract_helm_template(
+                    source,
+                    relative_path,
+                    repo_name,
+                    &chart_name,
+                )
+            };
         }
     }
 
@@ -778,12 +771,6 @@ fn dispatch_yaml(
     languages::yaml::extract_entities_yaml(source, relative_path, repo_name)
 }
 
-/// Check if the file is inside a Helm chart directory by looking for Chart.yaml in parent dirs.
-///
-/// `absolute_path` must be an absolute filesystem path — the function uses
-/// `.exists()` on each ancestor, which resolves against the **process CWD**
-/// for relative inputs. Callers in the pipeline always have the absolute
-/// path from `discover_files`; only the **persisted** entity `file_path`
 /// Disambiguate duplicate entity UUIDs across a collection of parsed entities.
 ///
 /// Runs a collision-only disambiguation pass over entities extracted from files.
@@ -858,19 +845,6 @@ pub(crate) fn disambiguate_entity_uuids(entities: &mut [ParsedEntity]) {
     }
 }
 
-/// Helper function to check if absolute_path is in a helm chart dir.
-fn is_in_helm_chart_dir(absolute_path: &Path) -> bool {
-    let mut current = absolute_path.parent();
-
-    while let Some(dir) = current {
-        if dir.join("Chart.yaml").exists() {
-            return true;
-        }
-        current = dir.parent();
-    }
-    false
-}
-
 /// Check if the file is inside a templates directory (Helm convention).
 fn is_in_templates_dir(absolute_path: &Path) -> bool {
     let mut current = Some(absolute_path);
@@ -882,37 +856,6 @@ fn is_in_templates_dir(absolute_path: &Path) -> bool {
         current = p.parent();
     }
     false
-}
-
-/// Detect the Helm chart name from the nearest Chart.yaml or directory name.
-///
-/// `absolute_path` must be an absolute filesystem path (see
-/// `is_in_helm_chart_dir`). The `repo_root` parameter is currently unused
-/// but kept for future disambiguation if multiple Chart.yamls are reachable.
-fn detect_chart_name(absolute_path: &Path, _repo_root: &Path) -> String {
-    let mut current = absolute_path.parent();
-
-    while let Some(dir) = current {
-        let chart_yaml = dir.join("Chart.yaml");
-        if chart_yaml.exists() {
-            if let Ok(source) = fs::read_to_string(&chart_yaml)
-                && let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&source)
-                && let Some(name) = yaml.get("name").and_then(|v| v.as_str())
-            {
-                return name.to_string();
-            }
-            break;
-        }
-        current = dir.parent();
-    }
-
-    // Fall back to parent directory name
-    absolute_path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or("unknown")
-        .to_string()
 }
 
 /// Return the query source string, preferring a custom file when available.
