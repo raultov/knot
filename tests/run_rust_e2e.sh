@@ -25,6 +25,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_data"
@@ -872,6 +873,25 @@ assert_exact_callers 43 "self_calls::Tier::as_str" ""
 # testing_files/rust/split_impl/.
 assert_exact_callers 44 "split_impl::gauge::Gauge::reading" "sample_twice"
 assert_exact_callers 45 "split_impl::decoy::Gauge::reading" ""
+
+# Tests 46-49: the same for an impl block whose self type comes through a
+# glob import (`use super::*; impl Gauge` in `src/gauge/glob_ops.rs`) or is
+# written as a path (`impl super::Gauge` in `src/gauge/path_ops.rs`): its
+# methods belong to `gauge::Gauge`, and their `self.m()` calls never reach
+# the homonym of `decoy::Gauge` (issue #107).
+assert_exact_callers 46 "split_impl::gauge::Gauge::peak" "widest"
+assert_exact_callers 47 "split_impl::decoy::Gauge::peak" ""
+assert_exact_callers 48 "split_impl::gauge::Gauge::floor" "lowest"
+assert_exact_callers 49 "split_impl::decoy::Gauge::floor" ""
+
+echo ""
+echo "Test 50: the methods of those impl blocks take the FQN of the type's module (#107)..."
+SPLIT_FQNS=$(neo4j_query_rows "MATCH (e:Entity {repo_name: '$REPO_NAME'}) WHERE e.name IN ['widest', 'lowest'] RETURN e.fqn ORDER BY e.fqn" | paste -sd, -)
+if [ "$SPLIT_FQNS" != "split_impl::gauge::Gauge::lowest,split_impl::gauge::Gauge::widest" ]; then
+    echo -e "${RED}✗ expected [split_impl::gauge::Gauge::lowest,split_impl::gauge::Gauge::widest], got [$SPLIT_FQNS]${NC}"
+    exit 1
+fi
+echo -e "${GREEN}✓ widest and lowest are methods of split_impl::gauge::Gauge${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

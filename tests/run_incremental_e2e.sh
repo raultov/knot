@@ -37,6 +37,14 @@
 #     method of its grandparent, not to a homonym (issue #89)
 # 15. Kotlin routes keep the constants of a file outside their package
 #     directory when only the controllers are re-indexed (issue #90)
+# 19. A Python caller re-indexed alone keeps ClassName() bound to the
+#     __init__ of a class of an unchanged file, inherited or not (issue #103)
+# 20. A Kotlin top-level const val, or a Java constants class, added later
+#     in another directory than the controller's is picked up (issue #105)
+# 21. A C++ caller re-indexed alone keeps its calls to the overloads an
+#     unchanged header declares, each by its arity (issue #112)
+# 22. The aggregator of a Varnish built-in sub stays single when one of its
+#     files is edited, and moves when its owner is deleted (issue #114)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -618,6 +626,99 @@ index_repo "$CPM_DIR" "$CPM_REPO"
 expect_cpm "2.0.0" "after deleting the props next to the project"
 echo -e "${GREEN}✓ The project's version follows the edit, addition and deletion of its props files${NC}"
 
+# Sorted names of the callers (CALLS) of $1 in repository $2.
+call_names() {
+    "$KNOT_CLI_BIN" callers "$1" -r "$2" -o json 2>/dev/null | jq -r '[.calls[]?.name] | sort | join(",")'
+}
+
+echo ""
+echo "Test 19: re-indexing only a Python caller keeps ClassName() bound to __init__ (#103)..."
+PI_DIR="$WORK_DIR/python_init_redirect"
+PI_REPO="incremental_python_init_e2e_repo"
+mkdir -p "$PI_DIR/pkg"
+printf 'class Engine:\n    def __init__(self, size):\n        self.size = size\n\n\nclass Turbo(Engine):\n    pass\n' > "$PI_DIR/pkg/models.py"
+printf 'from pkg.models import Engine, Turbo\n\n\ndef build_engine():\n    return Engine(4)\n\n\ndef build_turbo():\n    return Turbo(8)\n' > "$PI_DIR/app.py"
+# "<callers of Engine.__init__>|<callers of the class Engine>|<of the class Turbo>".
+init_callers() {
+    echo "$(call_names Engine.__init__ "$PI_REPO")|$(call_names Engine "$PI_REPO")|$(call_names Turbo "$PI_REPO")"
+}
+index_repo "$PI_DIR" "$PI_REPO" --clean
+[ "$(init_callers)" = "build_engine,build_turbo||" ] \
+    || fail "full index: expected [build_engine,build_turbo||], got [$(init_callers)]"
+printf '\n# touched\n' >> "$PI_DIR/app.py"
+index_repo "$PI_DIR" "$PI_REPO"
+[ "$(init_callers)" = "build_engine,build_turbo||" ] \
+    || fail "after editing app.py alone: expected [build_engine,build_turbo||], got [$(init_callers)]"
+echo -e "${GREEN}✓ Engine(4) and Turbo(8) still call Engine.__init__ after app.py alone was re-indexed${NC}"
+
+echo ""
+echo "Test 20: a constant declared later in another directory of the package is picked up (#105)..."
+FA_DIR="$WORK_DIR/jvm_const_added_elsewhere"
+FA_REPO="incremental_jvm_const_added_elsewhere_e2e_repo"
+FA_KT="$FA_DIR/src/main/kotlin"
+FA_JAVA="$FA_DIR/src/main/java"
+mkdir -p "$FA_KT/api" "$FA_JAVA/web" "$FA_JAVA/shared"
+printf 'package com.qa.flatadd\n\n@RestController\n@RequestMapping("/status")\nclass StatusController {\n    @GetMapping("/$VERSION")\n    fun status(): String = ""\n}\n' > "$FA_KT/api/StatusController.kt"
+printf 'package com.qa.jflat;\n\n@RestController\n@RequestMapping(Routes.BASE)\npublic class OrderController {\n    @GetMapping("/orders")\n    public String list() {\n        return "";\n    }\n}\n' > "$FA_JAVA/web/OrderController.java"
+index_repo "$FA_DIR" "$FA_REPO" --clean
+FA_UNRESOLVED=$(repo_paths "$FA_REPO")
+case "$FA_UNRESOLVED" in
+    *"<VERSION>"*"<Routes.BASE>"* | *"<Routes.BASE>"*"<VERSION>"*) ;;
+    *) fail "full index: expected both placeholders, got [$FA_UNRESOLVED]" ;;
+esac
+# A file of another package changes nothing.
+printf 'package com.qa.other\n\nconst val VERSION = "nope"\n' > "$FA_KT/Other.kt"
+index_repo "$FA_DIR" "$FA_REPO"
+[ "$(repo_paths "$FA_REPO")" = "$FA_UNRESOLVED" ] \
+    || fail "after adding a file of another package: expected [$FA_UNRESOLVED], got [$(repo_paths "$FA_REPO")]"
+printf 'package com.qa.flatadd\n\nconst val VERSION = "v7"\n' > "$FA_KT/Routes.kt"
+printf 'package com.qa.jflat;\n\npublic final class Routes {\n    public static final String BASE = "/api";\n}\n' > "$FA_JAVA/shared/Routes.java"
+index_repo "$FA_DIR" "$FA_REPO"
+[ "$(repo_paths "$FA_REPO")" = "/api/orders,/status/v7" ] \
+    || fail "after adding Routes.kt and Routes.java elsewhere: expected [/api/orders,/status/v7], got [$(repo_paths "$FA_REPO")]"
+echo -e "${GREEN}✓ Both routes resolve once files of their packages, in other directories, declare the constants${NC}"
+
+echo ""
+echo "Test 21: re-indexing only a C++ caller keeps its calls to the overloads of an unchanged header (#112)..."
+OV_DIR="$WORK_DIR/cpp_overloads"
+OV_REPO="incremental_cpp_overloads_e2e_repo"
+mkdir -p "$OV_DIR"
+printf '#pragma once\nclass Motor {\npublic:\n    int probe(int a) { return a; }\n    int probe(int a, int b) { return a + b; }\n};\n' > "$OV_DIR/motor.hpp"
+printf '#include "motor.hpp"\nint one_arg(Motor &m) { return m.probe(1); }\nint two_args(Motor &m) { return m.probe(1, 2); }\n' > "$OV_DIR/main.cpp"
+overload_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$OV_REPO'})-[:CALLS]->(b:Entity {name: 'probe'}) WITH a.name + '->' + b.signature AS x RETURN x ORDER BY x" | paste -sd, -
+}
+index_repo "$OV_DIR" "$OV_REPO" --clean
+[ "$(overload_calls)" = "one_arg->probe(int a),two_args->probe(int a, int b)" ] \
+    || fail "full index: expected each caller on its overload, got [$(overload_calls)]"
+printf '// touched\n' >> "$OV_DIR/main.cpp"
+index_repo "$OV_DIR" "$OV_REPO"
+[ "$(overload_calls)" = "one_arg->probe(int a),two_args->probe(int a, int b)" ] \
+    || fail "after editing main.cpp alone: expected each caller on its overload, got [$(overload_calls)]"
+echo -e "${GREEN}✓ one_arg and two_args keep their overload of Motor::probe after main.cpp alone was re-indexed${NC}"
+
+echo ""
+echo "Test 22: the aggregator of a Varnish built-in sub stays single across edits and deletions (#114)..."
+VA_DIR="$WORK_DIR/varnish_aggregator"
+VA_REPO="incremental_varnish_aggregator_e2e_repo"
+mkdir -p "$VA_DIR"
+cp "$SCRIPT_DIR/testing_files/varnish/multi_recv_a.vcl" "$SCRIPT_DIR/testing_files/varnish/multi_recv_b.vcl" "$VA_DIR/"
+cp "$SCRIPT_DIR/testing_files/varnish/multi_recv_b.vcl" "$VA_DIR/multi_recv_c.vcl"
+aggregator_files() {
+    neo4j_query_rows "MATCH (e:Entity {repo_name: '$VA_REPO', name: 'vcl_recv_aggregator'}) RETURN e.file_path ORDER BY e.file_path" | paste -sd, -
+}
+index_repo "$VA_DIR" "$VA_REPO" --clean
+[ "$(aggregator_files)" = "multi_recv_a.vcl" ] || fail "full index: expected [multi_recv_a.vcl], got [$(aggregator_files)]"
+printf '// touched\n' >> "$VA_DIR/multi_recv_c.vcl"
+index_repo "$VA_DIR" "$VA_REPO"
+[ "$(aggregator_files)" = "multi_recv_a.vcl" ] || fail "after editing multi_recv_c.vcl: expected [multi_recv_a.vcl], got [$(aggregator_files)]"
+rm "$VA_DIR/multi_recv_a.vcl"
+index_repo "$VA_DIR" "$VA_REPO"
+[ "$(aggregator_files)" = "multi_recv_b.vcl" ] || fail "after deleting multi_recv_a.vcl: expected [multi_recv_b.vcl], got [$(aggregator_files)]"
+index_repo "$VA_DIR" "$VA_REPO" --clean
+[ "$(aggregator_files)" = "multi_recv_b.vcl" ] || fail "full index of the remaining files: expected [multi_recv_b.vcl], got [$(aggregator_files)]"
+echo -e "${GREEN}✓ One aggregator after an edit, and one, owned by the next file, after its owner is deleted${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
@@ -639,6 +740,10 @@ echo "  ✓ A TypeScript subclass re-indexed alone keeps this.m() bound to its g
 echo "  ✓ Kotlin constants of files outside their package directory resolve incrementally (#90)"
 echo "  ✓ Method references and bare calls into unchanged files keep their full-index edges (#96)"
 echo "  ✓ A .csproj follows the edit, addition and deletion of its Directory.Packages.props (#98)"
+echo "  ✓ A Python caller re-indexed alone keeps ClassName() bound to __init__ (#103)"
+echo "  ✓ A constant declared later in another directory of its package is picked up (#105)"
+echo "  ✓ A C++ caller re-indexed alone keeps its calls to overloads of an unchanged header (#112)"
+echo "  ✓ A Varnish built-in sub keeps one aggregator across edits and deletions (#114)"
 echo ""
 
 exit 0

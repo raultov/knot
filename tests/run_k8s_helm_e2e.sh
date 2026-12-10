@@ -16,6 +16,8 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/k8s_helm"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_k8s_helm_data"
@@ -235,6 +237,119 @@ if echo "$MCP_RESP" | grep -qi "template" && echo "$CLI_RESP" | grep -qE "Templa
 else
     echo -e "${RED}✗ Helm template variables not found${NC}"; exit 1
 fi
+
+KH_SCRATCH="$(mktemp -d)"
+
+echo ""
+echo "Test 10: each document of a multi-document manifest is a resource, linked to those it names (#113)..."
+MD_REPO="k8s_scratch_multidoc_e2e_repo"
+mkdir -p "$KH_SCRATCH/multidoc"
+cat > "$KH_SCRATCH/multidoc/all.yaml" <<'MANIFEST'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+data:
+  a: b
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.21
+      volumes:
+        - name: cfg
+          configMap:
+            name: web-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-svc
+spec:
+  ports:
+    - port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            backend:
+              service:
+                name: web-svc
+MANIFEST
+printf 'apiVersion: v1\nkind: Service\nmetadata:\n  name: three\nspec:\n  ports:\n    - port: 80\n' > "$KH_SCRATCH/multidoc/single.yaml"
+scratch_index "$KH_SCRATCH/multidoc" "$MD_REPO" --include-config-files --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$MD_REPO'}) WHERE e.kind <> 'repository' WITH e.file_path + '|' + e.kind + '|' + e.fqn + '@' + toString(e.start_line) AS x RETURN x ORDER BY x")" \
+    "all.yaml|k8s_configmap|k8s:default/ConfigMap/web-config@1,all.yaml|k8s_deployment|k8s:default/Deployment/web@8,all.yaml|k8s_ingress|k8s:default/Ingress/web@31,all.yaml|k8s_service|k8s:default/Service/web-svc@23,single.yaml|k8s_service|k8s:default/Service/three@1" \
+    "entities of the manifests"
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: '$MD_REPO'})-[:REFERENCES]->(b:Entity {repo_name: '$MD_REPO'}) WITH a.fqn + '->' + b.fqn AS x RETURN x ORDER BY x")" \
+    "k8s:default/Deployment/web->k8s:default/ConfigMap/web-config,k8s:default/Ingress/web->k8s:default/Service/web-svc" \
+    "references between the resources"
+echo -e "${GREEN}✓ Four resources from all.yaml, the Deployment and the Ingress linked to the ConfigMap and the Service${NC}"
+
+echo ""
+echo "Test 11: a Chart.yaml that is gitignored, symlinked or above the repository names no chart (#108)..."
+# marker_fqns <repo>: the FQNs holding a marker read from a Chart.yaml.
+marker_fqns() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$1'}) WHERE e.fqn CONTAINS 'marker' OR e.name CONTAINS 'marker' RETURN e.fqn ORDER BY e.fqn"
+}
+# values_fqns <repo> <file>: "<kind>|<fqn>" of the entities of a values file.
+values_fqns() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$1', file_path: '$2'}) WITH e.kind + '|' + e.fqn AS x RETURN x ORDER BY x"
+}
+IGN_DIR="$KH_SCRATCH/ignored"; IGN_REPO="helm_scratch_ignored_e2e_repo"
+mkdir -p "$IGN_DIR/charts/ign"
+git -C "$IGN_DIR" init -q
+printf 'apiVersion: v2\nname: ignoredmarker\nversion: 0.1.0\n' > "$IGN_DIR/charts/ign/Chart.yaml"
+printf 'charts/ign/Chart.yaml\n' > "$IGN_DIR/.gitignore"
+printf 'ignTier: gold\n' > "$IGN_DIR/charts/ign/values.yaml"
+scratch_index "$IGN_DIR" "$IGN_REPO" --include-config-files --clean
+scratch_expect "$(marker_fqns "$IGN_REPO")" "" "gitignored Chart.yaml"
+scratch_expect "$(values_fqns "$IGN_REPO" charts/ign/values.yaml)" "config_property|$IGN_REPO:charts/ign/values.yaml:ignTier" \
+    "values.yaml under a gitignored Chart.yaml"
+
+PAR_DIR="$KH_SCRATCH/outer/repo"; PAR_REPO="helm_scratch_parent_e2e_repo"
+mkdir -p "$PAR_DIR"
+printf 'apiVersion: v2\nname: parentmarker\nversion: 0.1.0\n' > "$KH_SCRATCH/outer/Chart.yaml"
+printf 'replicaCount: 2\n' > "$PAR_DIR/values.yaml"
+scratch_index "$PAR_DIR" "$PAR_REPO" --include-config-files --clean
+scratch_expect "$(marker_fqns "$PAR_REPO")" "" "Chart.yaml above the repository root"
+
+SYM_DIR="$KH_SCRATCH/symlinked"; SYM_REPO="helm_scratch_symlink_e2e_repo"
+mkdir -p "$SYM_DIR/charts/sym" "$KH_SCRATCH/outside"
+printf 'apiVersion: v2\nname: symlinkmarker\nversion: 0.1.0\n' > "$KH_SCRATCH/outside/Chart.yaml"
+ln -s "$KH_SCRATCH/outside/Chart.yaml" "$SYM_DIR/charts/sym/Chart.yaml"
+printf 'symTier: silver\n' > "$SYM_DIR/charts/sym/values.yaml"
+scratch_index "$SYM_DIR" "$SYM_REPO" --include-config-files --clean
+scratch_expect "$(marker_fqns "$SYM_REPO")" "" "symlinked Chart.yaml"
+echo -e "${GREEN}✓ No chart name read from outside discovery reaches the graph${NC}"
+
+echo ""
+echo "Test 12: a values file follows its Chart.yaml: listed, then renamed (#108)..."
+# A listed Chart.yaml still names the values, and the values file is
+# re-indexed when a Chart.yaml its lookup looked at changes.
+printf 'apiVersion: v2\nname: listedchart\nversion: 0.1.0\n' > "$IGN_DIR/charts/ign/Chart.yaml"
+: > "$IGN_DIR/.gitignore"
+scratch_index "$IGN_DIR" "$IGN_REPO" --include-config-files
+scratch_expect "$(values_fqns "$IGN_REPO" charts/ign/values.yaml)" "helm_value|helm:values.listedchart.ignTier" \
+    "values.yaml once its Chart.yaml is listed"
+printf 'apiVersion: v2\nname: renamedchart\nversion: 0.1.0\n' > "$IGN_DIR/charts/ign/Chart.yaml"
+scratch_index "$IGN_DIR" "$IGN_REPO" --include-config-files
+scratch_expect "$(values_fqns "$IGN_REPO" charts/ign/values.yaml)" "helm_value|helm:values.renamedchart.ignTier" \
+    "values.yaml after its Chart.yaml was renamed"
+rm -rf "$KH_SCRATCH"
+echo -e "${GREEN}✓ The values take the chart name once the Chart.yaml is listed, and follow its edits${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

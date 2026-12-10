@@ -50,6 +50,7 @@ export NEO4J_USER
 export NEO4J_PASSWORD
 
 source "$SCRIPT_DIR/lib/assert_neo4j_relationships.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 
 echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}knot C# E2E Integration Test${NC}"
@@ -846,6 +847,43 @@ else
     echo -e "${RED}✗ H52. CLI/MCP parity failed for short query \"Ges\"${NC}"
     FAILURES=$((FAILURES + 1))
 fi
+
+# ── Scratch repository: implicit this, this.field, nested types ──────────────
+# Issues #101, #102 and #104, each with a same-named method on an unrelated
+# type that must get no caller. The classes sit in separate files, and the
+# calling files are then re-indexed alone: both runs must give the same
+# callers.
+echo ""
+echo "Scratch: C# calls through the enclosing type's hierarchy and field types (#101, #102, #104)..."
+CS_SCRATCH="$(mktemp -d)"
+CS_SCRATCH_REPO="csharp_scratch_e2e_repo"
+mkdir -p "$CS_SCRATCH/Web" "$CS_SCRATCH/Store" "$CS_SCRATCH/Jobs"
+printf 'namespace Qa.Web;\n\npublic class MidPage\n{\n    public string Title() { return "t"; }\n}\n' > "$CS_SCRATCH/Web/MidPage.cs"
+printf 'namespace Qa.Web;\n\npublic class Frame\n{\n    public string Title() { return "f"; }\n}\n' > "$CS_SCRATCH/Web/Frame.cs"
+printf 'namespace Qa.Web;\n\npublic class CdpPage : MidPage\n{\n    public string Head() { return Title(); }\n    public string Head2() { return this.Title(); }\n}\n' > "$CS_SCRATCH/Web/CdpPage.cs"
+printf 'namespace Qa.Store;\n\npublic class UserRepository\n{\n    public string FindById(int id) { return "u"; }\n}\n\npublic class OrderRepository\n{\n    public string FindById(int id) { return "o"; }\n}\n' > "$CS_SCRATCH/Store/Repos.cs"
+printf 'namespace Qa.Store;\n\npublic class UserService\n{\n    private readonly UserRepository store;\n\n    public string Plain(int id) { return store.FindById(id); }\n\n    public string Qualified(int id) { return this.store.FindById(id); }\n}\n' > "$CS_SCRATCH/Store/UserService.cs"
+printf 'namespace Qa.Jobs;\n\npublic class OuterBase\n{\n    public virtual void Run() { }\n    public void Log() { }\n}\n\npublic class WorkerBase\n{\n    public virtual void Run() { }\n    public void Log() { }\n}\n' > "$CS_SCRATCH/Jobs/Bases.cs"
+printf 'namespace Qa.Jobs;\n\npublic class Outer : OuterBase\n{\n    public class Worker : WorkerBase\n    {\n        public void Execute()\n        {\n            base.Run();\n            this.Log();\n        }\n    }\n}\n' > "$CS_SCRATCH/Jobs/Outer.cs"
+# "<entity>=<callers>" for every method the three issues are about.
+cs_scratch_callers() {
+    local entity
+    for entity in Qa.Web.MidPage.Title Qa.Web.Frame.Title \
+        Qa.Store.UserRepository.FindById Qa.Store.OrderRepository.FindById \
+        Qa.Jobs.WorkerBase.Run Qa.Jobs.OuterBase.Run Qa.Jobs.WorkerBase.Log Qa.Jobs.OuterBase.Log; do
+        echo -n "${entity#Qa.}=$(scratch_callers "$entity" "$CS_SCRATCH_REPO") "
+    done
+}
+CS_SCRATCH_EXPECTED="Web.MidPage.Title=Head,Head2 Web.Frame.Title= Store.UserRepository.FindById=Plain,Qualified Store.OrderRepository.FindById= Jobs.WorkerBase.Run=Execute Jobs.OuterBase.Run= Jobs.WorkerBase.Log=Execute Jobs.OuterBase.Log= "
+scratch_index "$CS_SCRATCH" "$CS_SCRATCH_REPO" --clean
+scratch_expect "$(cs_scratch_callers)" "$CS_SCRATCH_EXPECTED" "full index"
+for touched in Web/CdpPage.cs Store/UserService.cs Jobs/Outer.cs; do
+    printf '\n// touched\n' >> "$CS_SCRATCH/$touched"
+done
+scratch_index "$CS_SCRATCH" "$CS_SCRATCH_REPO"
+scratch_expect "$(cs_scratch_callers)" "$CS_SCRATCH_EXPECTED" "after re-indexing the calling files alone"
+rm -rf "$CS_SCRATCH"
+echo -e "${GREEN}✓ Bare inherited calls, this.field receivers and nested-type base/this calls reach their own type, never the homonym${NC}"
 
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""

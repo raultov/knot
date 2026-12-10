@@ -27,6 +27,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/python"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_python_data"
@@ -668,6 +669,18 @@ else
     echo "MCP Response: $MCP_RESPONSE"
     exit 1
 fi
+
+echo ""
+echo "Test 33: Leaf() and super().__init__() reach a grandparent's __init__ (#106)..."
+PY_SCRATCH="$(mktemp -d)"
+PY_SCRATCH_REPO="python_scratch_e2e_repo"
+printf 'class Base:\n    def __init__(self, name):\n        self.name = name\n\n\nclass Middle(Base):\n    pass\n\n\nclass Leaf(Middle):\n    pass\n\n\nclass Custom(Middle):\n    def __init__(self, name):\n        super().__init__(name)\n\n\ndef make_middle():\n    return Middle("m")\n\n\ndef make_leaf():\n    return Leaf("l")\n' > "$PY_SCRATCH/base.py"
+scratch_index "$PY_SCRATCH" "$PY_SCRATCH_REPO" --clean
+scratch_expect "$(scratch_callers Base.__init__ "$PY_SCRATCH_REPO")" "__init__,make_leaf,make_middle" "callers of Base.__init__"
+scratch_expect "$(scratch_callers Leaf "$PY_SCRATCH_REPO")" "" "callers of the class Leaf"
+scratch_expect "$(scratch_callers Middle "$PY_SCRATCH_REPO")" "" "callers of the class Middle"
+rm -rf "$PY_SCRATCH"
+echo -e "${GREEN}✓ Instantiations and super().__init__() two levels below Base call Base.__init__${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

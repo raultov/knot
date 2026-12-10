@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Scratch repositories for E2E tests: a small tree the test writes itself,
+# indexed under its own repository name, next to the suite's fixtures.
+#
+# A test that needs a precise layout (a file ignored, a class split over
+# files, a file edited between two runs) writes it with printf / heredocs
+# under "$(mktemp -d)" and indexes it with scratch_index, instead of adding
+# files to tests/testing_files and to every assertion counting them.
+#
+# Needs $KNOT_INDEXER_BIN and $KNOT_CLI_BIN (tests/lib/knot_bins.sh), the
+# KNOT_NEO4J_* / KNOT_QDRANT_* variables of the suite, and jq. scratch_rows
+# also needs tests/lib/neo4j_query.sh.
+#
+# Functions:
+#   scratch_fail <message>                    print the failure and exit 1
+#   scratch_index <dir> <repo> [flags...]     index <dir> as repository <repo>
+#   scratch_callers <entity> <repo>           callers (CALLS), sorted, joined by ","
+#   scratch_rows <cypher>                     rows of the query, joined by ","
+#   scratch_expect <actual> <expected> <what> fail unless both are equal
+
+scratch_fail() {
+    echo -e "\033[0;31m✗ $1\033[0m"
+    exit 1
+}
+
+scratch_index() {
+    local dir=$1 name=$2
+    shift 2
+    KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1 \
+        || scratch_fail "indexer failed on $name"
+}
+
+scratch_callers() {
+    "$KNOT_CLI_BIN" callers "$1" -r "$2" -o json 2>/dev/null \
+        | jq -r '[.calls[]?.name] | sort | join(",")'
+}
+
+scratch_rows() {
+    neo4j_query_rows "$1" | paste -sd, -
+}
+
+scratch_expect() {
+    [ "$1" = "$2" ] || scratch_fail "$3: expected [$2], got [$1]"
+}

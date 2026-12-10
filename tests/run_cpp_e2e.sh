@@ -16,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_cpp_repo"
 
@@ -583,6 +584,80 @@ else
     echo -e "${RED}✗ Print class NOT extracted from Print.h (may be parsed as C instead of C++)${NC}"
     exit 1
 fi
+
+# ── Scratch repositories: macros, pointer returns, FQNs, overloads, nesting ──
+export KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
+export KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
+CPP_SCRATCH="$(mktemp -d)"
+
+echo -n "Test 17: function-like macros and T** returns are indexed, with their callers (#110)... "
+C_REPO="cpp_scratch_macros_e2e"
+mkdir -p "$CPP_SCRATCH/macros"
+cat > "$CPP_SCRATCH/macros/geom.c" <<'GEOM'
+#define LIMIT 10
+#define SQUARE(x) ((x) * (x))
+
+char **split_words(const char *s) {
+    return 0;
+}
+
+int area(int w) {
+    return SQUARE(w) + LIMIT;
+}
+
+int count_words(const char *s) {
+    char **words = split_words(s);
+    return words ? 1 : 0;
+}
+GEOM
+scratch_index "$CPP_SCRATCH/macros" "$C_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$C_REPO'}) WITH e.name + ':' + e.kind AS x RETURN x ORDER BY x")" \
+    "LIMIT:macro_definition,SQUARE:macro_definition,area:c_function,count_words:c_function,split_words:c_function" "entities of geom.c"
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: '$C_REPO'})-[:CALLS]->(b:Entity {repo_name: '$C_REPO'}) WITH a.name + '->' + b.name AS x RETURN x ORDER BY x")" \
+    "area->LIMIT,area->SQUARE,count_words->split_words" "calls of geom.c"
+echo -e "${GREEN}✓ SQUARE and split_words are entities with callers${NC}"
+
+echo -n "Test 18: a function's FQN comes from its own name and enclosing scopes only (#111)... "
+FQN_REPO="cpp_scratch_fqn_e2e"
+mkdir -p "$CPP_SCRATCH/fqn/src"
+printf 'namespace eng { class Motor { public: void start(); }; }\n' > "$CPP_SCRATCH/fqn/src/motor.hpp"
+printf '#include "motor.hpp"\nnamespace eng {\nvoid Motor::start() {}\n}\n' > "$CPP_SCRATCH/fqn/src/in_ns.cpp"
+printf '#include "motor.hpp"\nint run_motor() {\n    eng::Motor m;\n    return 0;\n}\n' > "$CPP_SCRATCH/fqn/src/free_fn.cpp"
+printf 'struct Gauge { std::string name; int label() const; };\nstd::string Gauge::label() const { return "g"; }\n' > "$CPP_SCRATCH/fqn/src/ret_type.cpp"
+printf 'namespace eng { struct Pump { int stop(); }; }\nint eng::Pump::stop() { return 1; }\n' > "$CPP_SCRATCH/fqn/src/nested_q.cpp"
+scratch_index "$CPP_SCRATCH/fqn" "$FQN_REPO" --clean
+# The in-class declaration and the out-of-class definition share one FQN.
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$FQN_REPO'}) WHERE e.name IN ['start', 'run_motor', 'label', 'stop', 'Gauge'] AND e.file_path ENDS WITH '.cpp' WITH e.file_path + '|' + e.fqn AS x, count(*) AS n RETURN x + '|' + toString(n) ORDER BY x")" \
+    "src/free_fn.cpp|run_motor|1,src/in_ns.cpp|eng::Motor::start|1,src/nested_q.cpp|eng::Pump::stop|2,src/ret_type.cpp|Gauge|1,src/ret_type.cpp|Gauge::label|2" "FQNs of the .cpp files"
+echo -e "${GREEN}✓ run_motor, Gauge::label, eng::Motor::start and eng::Pump::stop${NC}"
+
+echo -n "Test 19: a call from another file reaches the overload of its arity (#112)... "
+OV_REPO="cpp_scratch_overloads_e2e"
+mkdir -p "$CPP_SCRATCH/overloads"
+printf '#pragma once\nclass Motor {\npublic:\n    int probe(int a) { return a; }\n    int probe(int a, int b) { return a + b; }\n};\n' > "$CPP_SCRATCH/overloads/motor.hpp"
+printf '#include "motor.hpp"\nint one_arg(Motor &m) { return m.probe(1); }\nint two_args(Motor &m) { return m.probe(1, 2); }\n' > "$CPP_SCRATCH/overloads/main.cpp"
+scratch_index "$CPP_SCRATCH/overloads" "$OV_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: '$OV_REPO'})-[:CALLS]->(b:Entity {name: 'probe'}) WITH a.name + '->' + b.signature AS x RETURN x ORDER BY x")" \
+    "one_arg->probe(int a),two_args->probe(int a, int b)" "calls to Motor::probe"
+scratch_expect "$(scratch_callers Motor::probe "$OV_REPO")" "one_arg,two_args" "callers of Motor::probe"
+echo -e "${GREEN}✓ one_arg and two_args each call their overload of Motor::probe${NC}"
+
+echo -n "Test 20: a file nested too deep is skipped, the others are indexed (#109)... "
+DEEP_REPO="cpp_scratch_deep_e2e"
+mkdir -p "$CPP_SCRATCH/deep"
+DEEP_OPEN=$(head -c 8000 /dev/zero | tr '\0' '(')
+DEEP_CLOSE=$(head -c 8000 /dev/zero | tr '\0' ')')
+printf 'int probe(int x) { return x; }\nint deep(void) { return %sprobe(1)%s; }\n' "$DEEP_OPEN" "$DEEP_CLOSE" > "$CPP_SCRATCH/deep/deep.c"
+printf 'int fine(void) { return 1; }\n' > "$CPP_SCRATCH/deep/ok.c"
+DEEP_STATUS=0
+DEEP_LOG=$(KNOT_REPO_PATH="$CPP_SCRATCH/deep" KNOT_REPO_NAME="$DEEP_REPO" "$KNOT_INDEXER_BIN" --clean 2>&1) || DEEP_STATUS=$?
+scratch_expect "$DEEP_STATUS" "0" "exit status of the indexer"
+echo "$DEEP_LOG" | grep -q "Skipping .*deep\.c: syntax nested deeper" \
+    || scratch_fail "no warning names deep.c as skipped"
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$DEEP_REPO'}) WITH e.file_path + ':' + e.name AS x RETURN x ORDER BY x")" \
+    "ok.c:fine" "entities of the repository"
+echo -e "${GREEN}✓ exit 0, deep.c skipped with a warning, ok.c indexed${NC}"
+rm -rf "$CPP_SCRATCH"
 
 # Cleanup isolated compose artifacts only when running standalone
 if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
