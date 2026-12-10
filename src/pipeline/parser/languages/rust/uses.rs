@@ -1,10 +1,17 @@
 //! The names `use` declarations bring into a module, so that the self type
 //! of an `impl` block written in another file than its type
 //! (`use super::Model; impl Model { … }` in `src/model/ops.rs`) is
-//! qualified by the module declaring it (issue #91).
+//! qualified by the module declaring it (issue #91). A glob import
+//! (`use super::*;`) is kept under the name [`GLOB`], and the self types
+//! written as a path (`impl super::Model { … }`) are collected too
+//! (issue #107).
 
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
+
+/// The [`UseBinding::name`] of a glob import: `use super::*;` is the
+/// binding `*` of the path `super`.
+pub(super) const GLOB: &str = "*";
 
 /// A name a `use` declaration binds in a module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,15 +19,52 @@ pub(super) struct UseBinding {
     /// The inline module path the declaration sits in (`""`: the file's
     /// top level, `"outer::inner"`), as entities record theirs.
     pub(super) module: String,
-    /// The name bound: the last segment, or the alias of `as`.
+    /// The name bound: the last segment, the alias of `as`, or [`GLOB`].
     pub(super) name: String,
-    /// The path as written, segment by segment (`["super", "Model"]`).
+    /// The path as written, segment by segment (`["super", "Model"]`); for
+    /// a glob, the module whose names it brings in (`["super"]`).
     pub(super) path: Vec<String>,
+}
+
+/// An `impl` block whose self type is written as a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ImplPath {
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
+    /// The self type as written, segment by segment (`["super", "Model"]`).
+    pub(super) path: Vec<String>,
+}
+
+/// Every `impl` block under `root` whose self type is a path
+/// (`impl super::Model`, `impl Trait for crate::model::Model<T>`).
+pub(super) fn collect_impl_paths(root: Node<'_>, source: &[u8]) -> Vec<ImplPath> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "impl_item"
+            && let Some(self_type) = node.child_by_field_name("type")
+        {
+            let named = match self_type.kind() {
+                "generic_type" => self_type.child_by_field_name("type"),
+                _ => Some(self_type),
+            };
+            if let Some(named) = named.filter(|n| n.kind() == "scoped_type_identifier") {
+                found.push(ImplPath {
+                    start_line: node.start_position().row + 1,
+                    end_line: node.end_position().row + 1,
+                    path: segments(&node_text(named, source)).collect(),
+                });
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    found
 }
 
 /// Every name the module-level `use` declarations under `root` bind: those
 /// of the file and of its inline `mod` blocks, not those of function
-/// bodies. Glob imports bind no name.
+/// bodies. A glob import binds [`GLOB`].
 pub(super) fn collect_use_bindings(root: Node<'_>, source: &[u8]) -> Vec<UseBinding> {
     let mut bindings = Vec::new();
     collect_in_module(root, source, "", &mut bindings);
@@ -103,6 +147,12 @@ fn collect_use_clause(
                 collect_use_clause(child, source, prefix, out);
             }
         }
+        "use_wildcard" => {
+            let text = node_text(node, source);
+            let module = text.trim_end_matches('*').trim_end_matches("::");
+            let path = prefix.iter().cloned().chain(segments(module)).collect();
+            out.push((GLOB.to_string(), path));
+        }
         _ => {}
     }
 }
@@ -175,11 +225,59 @@ mod outer;
                 ("", "Model", "super::Model"),
                 ("", "Cfg", "crate::a::b::Config"),
                 ("", "Other", "crate::a::Other"),
+                ("", "*", "std::collections"),
                 ("", "Deep", "self::inner::Deep"),
                 ("", "Deeper", "self::inner::more::Deeper"),
                 ("tests", "M", "super::Model"),
             ]
             .map(|(m, n, p)| (m.to_string(), n.to_string(), p.to_string()))
+        );
+    }
+
+    /// Issue #107: a glob keeps the module it brings in, also inside a
+    /// use list.
+    #[test]
+    fn glob_imports_bind_the_glob_name() {
+        assert_eq!(
+            bindings("use super::*;\nuse crate::{a::*, b::{self, *}};\n"),
+            [
+                ("", "*", "super"),
+                ("", "*", "crate::a"),
+                ("", "*", "crate::b"),
+            ]
+            .map(|(m, n, p)| (m.to_string(), n.to_string(), p.to_string()))
+        );
+    }
+
+    /// Issue #107: only the impl blocks whose self type is a path.
+    #[test]
+    fn impl_paths_are_the_path_qualified_self_types() {
+        let source = "\
+impl super::Model {
+    fn a(&self) {}
+}
+impl Plain {}
+impl<T> fmt::Display for crate::model::Wrapper<T> {
+    fn fmt(&self) {}
+}
+";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("rust grammar");
+        let tree = parser.parse(source, None).expect("parse");
+        let mut found: Vec<(usize, usize, String)> =
+            collect_impl_paths(tree.root_node(), source.as_bytes())
+                .into_iter()
+                .map(|i| (i.start_line, i.end_line, i.path.join("::")))
+                .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (1, 3, "super::Model".to_string()),
+                (5, 7, "crate::model::Wrapper".to_string()),
+            ]
         );
     }
 

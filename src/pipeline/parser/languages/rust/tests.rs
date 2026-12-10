@@ -2006,6 +2006,107 @@ mod tests {
     );
 }
 
+/// Issue #107: the methods of an impl block whose self type comes through
+/// a glob import (`use super::*`) or is written as a path
+/// (`impl super::Model`) are anchored at the type's module. A type the
+/// module declares itself, or one another crate brings, keeps the impl
+/// file's module; with several globs the one of `super` is taken.
+#[test]
+fn test_qualify_rust_fqns_method_of_glob_or_path_self_type() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "splitvar");
+    let file = repo.join("src/model/ops.rs").to_string_lossy().into_owned();
+    let source = "\
+use super::*;
+use crate::prelude::*;
+use serde::*;
+use crate::store;
+
+pub struct Local;
+
+impl Model {
+    pub fn run_glob(&self) {}
+}
+
+impl super::Model {
+    pub fn run_path(&self) {}
+}
+
+impl<T> fmt::Display for crate::decoy::Wrapper<T> {
+    fn fmt(&self) {}
+}
+
+impl store::Table {
+    pub fn scan(&self) {}
+}
+
+impl Local {
+    pub fn stay(&self) {}
+}
+
+impl serde::Value {
+    pub fn foreign(&self) {}
+}
+";
+    let method = |name: &str, class: &str, line: usize| {
+        let mut e = make_rust_entity(
+            name,
+            EntityKind::RustMethod,
+            &format!("{class}::{name}"),
+            &file,
+            Some(class),
+        );
+        e.start_line = line;
+        e.end_line = line;
+        e
+    };
+    let mut local = make_rust_entity("Local", EntityKind::RustStruct, "Local", &file, None);
+    local.start_line = 6;
+    local.end_line = 6;
+    let mut entities = vec![
+        local,
+        method("run_glob", "Model", 9),
+        method("run_path", "Model", 13),
+        method("fmt", "Wrapper", 17),
+        method("scan", "Table", 21),
+        method("stay", "Local", 25),
+        method("foreign", "Value", 29),
+    ];
+
+    qualify_in_repo(&mut entities, &file, repo, Some(source));
+
+    let fqns: Vec<&str> = entities.iter().skip(1).map(|e| e.fqn.as_str()).collect();
+    assert_eq!(
+        fqns,
+        [
+            "splitvar::model::Model::run_glob",
+            "splitvar::model::Model::run_path",
+            "splitvar::decoy::Wrapper::fmt",
+            "splitvar::store::Table::scan",
+            "splitvar::model::ops::Local::stay",
+            "splitvar::model::ops::Value::foreign",
+        ]
+    );
+    assert_eq!(
+        entities[1].enclosing_class_fqn.as_deref(),
+        Some("splitvar::model::Model")
+    );
+
+    // A single glob from another crate brings no type of this one.
+    let foreign_glob = "use serde::*;\n\nimpl Model {\n    pub fn run(&self) {}\n}\n";
+    let mut entities = vec![method("run", "Model", 4)];
+    qualify_in_repo(&mut entities, &file, repo, Some(foreign_glob));
+    assert_eq!(entities[0].fqn, "splitvar::model::ops::Model::run");
+
+    // Two crate globs, none of `super`: the type's module cannot be told.
+    let two_globs =
+        "use crate::a::*;\nuse crate::b::*;\n\nimpl Model {\n    pub fn run(&self) {}\n}\n";
+    let mut entities = vec![method("run", "Model", 5)];
+    qualify_in_repo(&mut entities, &file, repo, Some(two_globs));
+    assert_eq!(entities[0].fqn, "splitvar::model::ops::Model::run");
+}
+
 /// Parse `body` as the body of `impl Foo { fn caller(&self) { <body> } }`
 /// and return the `(method, receiver)` of every Call intent attached to
 /// `caller`, in source order.

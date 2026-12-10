@@ -7,11 +7,14 @@
 //! the bare name, and lets consumers tell `#[cfg(test)]`-gated code apart from
 //! production code.
 
-use super::uses::{UseBinding, collect_use_bindings, crate_relative_path};
+use super::uses::{
+    GLOB, ImplPath, UseBinding, collect_impl_paths, collect_use_bindings, crate_relative_path,
+};
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::context::RustFileKind;
 use crate::pipeline::parser::utils::node_text;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
+use std::collections::HashSet;
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -98,10 +101,21 @@ pub(crate) fn qualify_rust_fqns(
         .map(|cr| cr.crate_name.as_str())
         .unwrap_or("__loose");
 
-    // Inline `mod foo { ... }` blocks and `use` bindings: when available, the
-    // source is reparsed to gather them. When `source` is `None` (e.g. legacy
-    // unit tests), both passes become no-ops.
-    let (module_contexts, use_bindings) = source.map(extract_rust_scopes).unwrap_or_default();
+    // Inline `mod foo { ... }` blocks, `use` bindings and path-qualified
+    // impl blocks: when available, the source is reparsed to gather them.
+    // When `source` is `None` (e.g. legacy unit tests), the passes become
+    // no-ops.
+    let scopes = source.map(extract_rust_scopes).unwrap_or_default();
+    let module_contexts = &scopes.modules;
+    // The types each module of the file declares itself.
+    let local_types: HashSet<(String, String)> = entities
+        .iter()
+        .filter(|e| is_rust_type_kind(&e.kind))
+        .map(|e| {
+            let (module, _) = inline_module_path_for_entity(module_contexts, e.start_line);
+            (module, e.name.clone())
+        })
+        .collect();
 
     for entity in entities.iter_mut() {
         if entity.language != "rust" {
@@ -111,17 +125,20 @@ pub(crate) fn qualify_rust_fqns(
             continue;
         }
         let (inline_path, is_test) =
-            inline_module_path_for_entity(&module_contexts, entity.start_line);
+            inline_module_path_for_entity(module_contexts, entity.start_line);
 
-        // A method of a type imported from another module is anchored at
-        // that type, as its own module's methods are (issue #91).
+        // A method of a type declared in another module is anchored at
+        // that type, as its own module's methods are (issues #91, #107).
         if entity.kind == EntityKind::RustMethod
-            && let Some(type_fqn) = imported_self_type(
-                entity.enclosing_class.as_deref(),
-                &inline_path,
-                &file_kind,
-                crate_name,
-                &use_bindings,
+            && let Some(type_fqn) = foreign_self_type(
+                entity,
+                &ModuleScope {
+                    inline_path: &inline_path,
+                    file_kind: &file_kind,
+                    crate_name,
+                    scopes: &scopes,
+                    local_types: &local_types,
+                },
             )
         {
             entity.fqn = format!("{type_fqn}::{}", entity.name);
@@ -189,39 +206,110 @@ fn inline_module_path_for_entity(contexts: &[RustModuleContext], line: usize) ->
     (path, is_test)
 }
 
-/// The FQN of `class`, the self type of an impl block in the inline module
-/// `inline_path` of a crate source file, when a `use` of that module
-/// imports it from a module of the crate: `use super::Model; impl Model`
-/// in `src/model/ops.rs` implements `<crate>::model::Model`, not a
-/// `<crate>::model::ops::Model` (issue #91). `None` when the type is not
-/// imported that way: it is then declared in the module itself.
-fn imported_self_type(
-    class: Option<&str>,
-    inline_path: &str,
-    file_kind: &RustFileKind,
-    crate_name: &str,
-    bindings: &[UseBinding],
-) -> Option<String> {
-    let class = class?;
-    let RustFileKind::CrateSrc { module_path } = file_kind else {
+/// What the source of a Rust file says about its scopes.
+#[derive(Default)]
+struct RustScopes {
+    /// Its inline `mod foo { ... }` blocks.
+    modules: Vec<RustModuleContext>,
+    /// The names its module-level `use` declarations bind.
+    uses: Vec<UseBinding>,
+    /// Its impl blocks whose self type is written as a path.
+    impl_paths: Vec<ImplPath>,
+}
+
+/// The module an impl block sits in: the inline module `inline_path` of a
+/// file of the crate `crate_name`.
+struct ModuleScope<'a> {
+    inline_path: &'a str,
+    file_kind: &'a RustFileKind,
+    crate_name: &'a str,
+    scopes: &'a RustScopes,
+    /// `(inline module, name)` of the types the file declares.
+    local_types: &'a HashSet<(String, String)>,
+}
+
+/// The FQN of the self type of the impl block holding `method`, when the
+/// type is declared in another module of the crate than the block:
+///
+/// - the self type is written as a path: `impl super::Model` (issue #107);
+/// - a `use` of the module imports it: `use super::Model; impl Model` in
+///   `src/model/ops.rs` implements `<crate>::model::Model`, not a
+///   `<crate>::model::ops::Model` (issue #91);
+/// - the module does not declare it and a glob import brings it in:
+///   `use super::*; impl Model` (issue #107). With several globs from the
+///   crate, the one of `super` is taken, the usual way to split an impl.
+///
+/// `None` otherwise: the type is then declared in the module itself, or
+/// comes from another crate.
+fn foreign_self_type(method: &ParsedEntity, module: &ModuleScope<'_>) -> Option<String> {
+    let class = method.enclosing_class.as_deref()?;
+    let RustFileKind::CrateSrc { module_path } = module.file_kind else {
         return None;
     };
-    let binding = bindings
-        .iter()
-        .find(|b| b.module == inline_path && b.name == class)?;
     let current: Vec<String> = module_path
         .split("::")
-        .chain(inline_path.split("::"))
+        .chain(module.inline_path.split("::"))
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    let path = crate_relative_path(&binding.path, &current)?;
+    let bound = |name: &str| {
+        module
+            .scopes
+            .uses
+            .iter()
+            .find(|b| b.module == module.inline_path && b.name == name && name != GLOB)
+    };
+    let impl_path = module
+        .scopes
+        .impl_paths
+        .iter()
+        .filter(|i| method.start_line > i.start_line && method.start_line <= i.end_line)
+        .max_by_key(|i| i.start_line);
+
+    let written: Vec<String> = if let Some(impl_path) = impl_path {
+        // `use crate::model; impl model::Model`: the first segment may be
+        // a name a `use` binds.
+        let (first, rest) = impl_path.path.split_first()?;
+        let head = bound(first).map_or_else(|| vec![first.clone()], |b| b.path.clone());
+        head.into_iter().chain(rest.iter().cloned()).collect()
+    } else if let Some(binding) = bound(class) {
+        binding.path.clone()
+    } else if !module
+        .local_types
+        .contains(&(module.inline_path.to_string(), class.to_string()))
+    {
+        let mut path = glob_module(module, &current)?.clone();
+        path.push(class.to_string());
+        path
+    } else {
+        return None;
+    };
+    let path = crate_relative_path(&written, &current)?;
     Some(
-        std::iter::once(crate_name)
+        std::iter::once(module.crate_name)
             .chain(path.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("::"),
     )
+}
+
+/// The module of the crate a glob import of `module` brings names from:
+/// the only one, or with several the one of `super`.
+fn glob_module<'a>(module: &ModuleScope<'a>, current: &[String]) -> Option<&'a Vec<String>> {
+    let globs: Vec<&Vec<String>> = module
+        .scopes
+        .uses
+        .iter()
+        .filter(|b| b.module == module.inline_path && b.name == GLOB)
+        .map(|b| &b.path)
+        .filter(|path| crate_relative_path(path, current).is_some())
+        .collect();
+    match globs.as_slice() {
+        [only] => Some(only),
+        _ => globs
+            .into_iter()
+            .find(|path| path.as_slice() == ["super".to_string()]),
+    }
 }
 
 /// Reparse `source` and walk the tree to enumerate every inline
@@ -231,7 +319,7 @@ fn imported_self_type(
 ///
 /// External declarations (`mod foo;` with no body) are intentionally ignored
 /// because they don't introduce a textual scope in the current file.
-fn extract_rust_scopes(source: &str) -> (Vec<RustModuleContext>, Vec<UseBinding>) {
+fn extract_rust_scopes(source: &str) -> RustScopes {
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -244,12 +332,13 @@ fn extract_rust_scopes(source: &str) -> (Vec<RustModuleContext>, Vec<UseBinding>
     };
 
     let source_bytes = source.as_bytes();
-    let mut contexts = Vec::new();
-    collect_inline_mod_items(&tree.root_node(), source_bytes, &mut contexts);
-    (
-        contexts,
-        collect_use_bindings(tree.root_node(), source_bytes),
-    )
+    let mut modules = Vec::new();
+    collect_inline_mod_items(&tree.root_node(), source_bytes, &mut modules);
+    RustScopes {
+        modules,
+        uses: collect_use_bindings(tree.root_node(), source_bytes),
+        impl_paths: collect_impl_paths(tree.root_node(), source_bytes),
+    }
 }
 
 /// Walk the AST recursively, pushing every inline `mod_item` (one whose body
@@ -335,6 +424,17 @@ fn node_attribute_marks_cfg_test(mod_node: &Node<'_>, source: &[u8]) -> bool {
 fn attribute_text_marks_cfg_test(text: &str) -> bool {
     let normalised: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     normalised.contains("cfg(test)") || normalised.contains("cfg_attr(test,")
+}
+
+fn is_rust_type_kind(kind: &EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::RustStruct
+            | EntityKind::RustEnum
+            | EntityKind::RustUnion
+            | EntityKind::RustTrait
+            | EntityKind::RustTypeAlias
+    )
 }
 
 fn is_qualifiable_rust_kind(kind: &EntityKind) -> bool {
