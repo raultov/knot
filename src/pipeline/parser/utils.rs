@@ -6,6 +6,53 @@ pub(crate) fn node_text(node: Node<'_>, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or_default().trim().to_owned()
 }
 
+/// The deepest syntax tree a parse thread walks. The extraction passes are
+/// recursive, so a tree nested deeper (an expression in thousands of
+/// parentheses, as generated code holds) would overflow the stack and abort
+/// the whole run (issue #109); such a file is skipped instead. Parse threads
+/// get [`PARSE_STACK_BYTES`] so that every pass fits at this depth.
+pub(crate) const MAX_AST_DEPTH: usize = 3_000;
+
+/// The deepest tree walked on a thread with a default stack: the files read
+/// besides those parsed (route constants).
+pub(crate) const MAX_AST_DEPTH_SMALL_STACK: usize = 500;
+
+/// Stack of a parse thread: room for the recursive passes over a tree of
+/// [`MAX_AST_DEPTH`] levels, debug builds included.
+pub(crate) const PARSE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Whether the tree under `root` is nested deeper than `limit` levels.
+/// Iterative, so it is safe on any tree.
+pub(crate) fn exceeds_depth(root: Node<'_>, limit: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// An error for a tree the recursive passes must not walk (see
+/// [`MAX_AST_DEPTH`]).
+pub(crate) fn ensure_walkable(root: Node<'_>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !exceeds_depth(root, MAX_AST_DEPTH),
+        "syntax nested deeper than {MAX_AST_DEPTH} levels"
+    );
+    Ok(())
+}
+
 /// Check if a name starts with an uppercase letter (likely a class/type/component).
 pub(crate) fn is_capitalized(name: &str) -> bool {
     name.chars().next().is_some_and(|ch| ch.is_uppercase())
@@ -273,5 +320,68 @@ mod tests {
             let parent = find_parent_by_kind(identifier, "method_declaration");
             assert!(parent.is_some(), "Should find method_declaration parent");
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    fn nested_c(depth: usize) -> String {
+        format!(
+            "int deep(void) {{ return {}1{}; }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    }
+
+    /// Issue #109: the depth check walks any tree without recursing.
+    #[test]
+    fn exceeds_depth_measures_nesting_iteratively() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .expect("c grammar");
+        let shallow = parser.parse(nested_c(10), None).expect("parse");
+        assert!(!exceeds_depth(shallow.root_node(), 100));
+        assert!(exceeds_depth(shallow.root_node(), 5));
+        assert!(ensure_walkable(shallow.root_node()).is_ok());
+
+        let deep = parser.parse(nested_c(20_000), None).expect("parse");
+        assert!(exceeds_depth(deep.root_node(), MAX_AST_DEPTH));
+        let error = ensure_walkable(deep.root_node()).expect_err("too deep");
+        assert!(error.to_string().contains("nested deeper"), "{error}");
+    }
+
+    /// Issue #109: a file nested deeper than the limit is skipped and the
+    /// other files of the run are parsed; one nested just under the limit
+    /// is parsed on the parse thread's stack.
+    #[test]
+    fn a_file_nested_too_deep_is_skipped_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).expect("write");
+            path
+        };
+        let files = [
+            write("deep.c", &nested_c(MAX_AST_DEPTH + 5_000)),
+            write(
+                "near.c",
+                &nested_c(MAX_AST_DEPTH - 100).replace("deep", "near"),
+            ),
+            write("ok.c", "int fine(void) { return 1; }\n"),
+        ];
+        let cfg = crate::pipeline::parser::ParseConfig {
+            repo_root: dir.path().to_path_buf(),
+            repo_name: "deep".to_string(),
+            ..Default::default()
+        };
+        let mut names: Vec<String> = crate::pipeline::parser::parse_files(&files, &cfg)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["fine", "near"]);
     }
 }

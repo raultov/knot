@@ -72,6 +72,7 @@ pub(crate) fn extract_entities(
     let tree = parser
         .parse(source, None)
         .context("Tree-sitter failed to parse source")?;
+    ensure_walkable(tree.root_node())?;
 
     let query = Query::new(&language, query_src).context("Failed to compile Tree-sitter query")?;
 

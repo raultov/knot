@@ -383,6 +383,13 @@ fn read_constants(path: &Path) -> Option<FileConstants> {
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
     let tree = parser.parse(&source, None)?;
+    // This runs on the caller's thread, not on a parse thread (issue #109).
+    if crate::pipeline::parser::utils::exceeds_depth(
+        tree.root_node(),
+        crate::pipeline::parser::utils::MAX_AST_DEPTH_SMALL_STACK,
+    ) {
+        return None;
+    }
     Some(extract_file_constants(
         tree.root_node(),
         source.as_bytes(),

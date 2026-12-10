@@ -181,22 +181,28 @@ pub fn parse_files_stream(
             let on_file_parsed = callbacks.as_ref().and_then(|c| c.on_file_parsed.clone());
             let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
 
-            s.spawn(move || {
-                match parse_single_file(&path, &parse_cfg, run_files, on_file_read.as_ref()) {
-                    Ok(entities) => buffer.lock().unwrap().extend(entities),
-                    Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
-                }
+            // The extraction passes recurse over the syntax tree: the
+            // thread's stack is sized for the deepest tree they accept
+            // (`utils::MAX_AST_DEPTH`, issue #109).
+            std::thread::Builder::new()
+                .stack_size(utils::PARSE_STACK_BYTES)
+                .spawn_scoped(s, move || {
+                    match parse_single_file(&path, &parse_cfg, run_files, on_file_read.as_ref()) {
+                        Ok(entities) => buffer.lock().unwrap().extend(entities),
+                        Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
+                    }
 
-                if let Some(cb) = &on_file_parsed {
-                    cb();
-                }
+                    if let Some(cb) = &on_file_parsed {
+                        cb();
+                    }
 
-                // Release: decrement active count and wake waiter
-                let (lock, cvar) = &*sem;
-                let mut active = lock.lock().unwrap();
-                *active -= 1;
-                cvar.notify_one();
-            });
+                    // Release: decrement active count and wake waiter
+                    let (lock, cvar) = &*sem;
+                    let mut active = lock.lock().unwrap();
+                    *active -= 1;
+                    cvar.notify_one();
+                })
+                .expect("failed to spawn a parse thread");
         }
     });
     // All threads joined here (std::thread::scope guarantees this).
@@ -581,6 +587,7 @@ fn dispatch_html_lang(ext: &str, ctx: &FileCtx<'_>) -> Result<Option<Vec<ParsedE
     let tree = parser
         .parse(&ctx.source, None)
         .context("Failed to parse HTML")?;
+    utils::ensure_walkable(tree.root_node())?;
     Ok(Some(languages::html::extract_entities_html(
         tree.root_node(),
         ctx.source.as_bytes(),
