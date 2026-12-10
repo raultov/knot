@@ -376,8 +376,9 @@ fn dependency_set(files: &[&str]) -> std::collections::BTreeSet<String> {
 
 /// Issue #74: each file's endpoints report the files they looked up route
 /// constants in — the one found and, for a constant found nowhere, the
-/// paths where its owner type would be — so that a change to one of them
-/// re-parses the endpoint's file.
+/// paths where its owner type would be and its package, which a file of
+/// any directory may declare (issue #105) — so that a change to one of
+/// them re-parses the endpoint's file.
 #[test]
 fn test_route_constants_report_their_files() {
     let files = [PATHS_JAVA, RESOURCE_JAVA];
@@ -385,6 +386,7 @@ fn test_route_constants_report_their_files() {
         RESOURCE_JAVA.0.to_string(),
         dependency_set(&[
             PATHS_JAVA.0,
+            "jvm-package:com.shop.web",
             "src/main/java/com/shop/web/Missing.java",
             "src/main/java/com/shop/web/Missing.kt",
         ]),
@@ -486,6 +488,12 @@ fn test_kotlin_top_level_lookup_reports_the_directories_it_listed() {
         "src/main/kotlin/com/qa/shared/*.kt",
     ] {
         assert!(deps.contains(dir), "{dir} missing from {deps:?}");
+    }
+    // And every package it looked in: a file declaring one of them may
+    // bring the constant from another directory (issue #105).
+    for package in ["com.qa.kep", "com.qa.other", "com.qa.shared"] {
+        let dep = format!("jvm-package:{package}");
+        assert!(deps.contains(&dep), "{dep} missing from {deps:?}");
     }
 
     // A constant found in its package's directory depends on its file only.

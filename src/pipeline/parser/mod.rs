@@ -24,6 +24,7 @@ mod comments;
 mod context;
 pub(crate) mod extractor;
 pub(crate) mod http_endpoints;
+pub(crate) use http_endpoints::declared_package as declared_jvm_package;
 pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;
 mod orphans;
@@ -215,7 +216,11 @@ pub fn parse_files_stream(
     languages::varnish::aggregate_varnish_builtin_subs(&mut entities, &parse_cfg.repo_name);
     let mut dependencies =
         http_endpoints::resolve_cross_file_constants(&mut entities, &parse_cfg.repo_root);
-    for (file, files) in run_files.into_dependencies() {
+    let other_dependencies = run_files
+        .into_dependencies()
+        .into_iter()
+        .chain(languages::varnish::aggregator_dependencies(&entities));
+    for (file, files) in other_dependencies {
         dependencies.entry(file).or_default().extend(files);
     }
     if let Some(cb) = callbacks

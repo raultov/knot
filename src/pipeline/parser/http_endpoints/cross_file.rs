@@ -19,7 +19,9 @@
 //! endpoint's file, so that a change to one of them re-parses the
 //! endpoint's file on the next incremental run (issue #74). So is a package
 //! directory listed without finding the constant, as `<dir>/*.kt`: a file
-//! added to it later may declare it (issue #81).
+//! added to it later may declare it (issue #81). And so is the package of a
+//! constant resolved nowhere, as `jvm-package:<package>`: a file declaring
+//! that package may bring it later from any directory (issue #105).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -28,7 +30,7 @@ use super::constants::{FileConstants, extract_file_constants};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
-use crate::pipeline::state::FileDependencies;
+use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 
 /// Constants of the files read so far, by repo-relative path (`None`:
 /// missing or unreadable).
@@ -182,17 +184,32 @@ impl OwnerLookup<'_> {
     fn member_constant(&mut self, owner: &str, name: &str) -> Option<String> {
         let owner_simple = owner.rsplit('.').next()?;
         let key = format!("{owner_simple}.{name}");
-        self.owner_fqns(owner).into_iter().find_map(|fqn| {
-            let owner_files = self.owner_files(&fqn);
+        let owner_fqns = self.owner_fqns(owner);
+        let value = owner_fqns.iter().find_map(|fqn| {
+            let owner_files = self.owner_files(fqn);
             owner_files
                 .iter()
                 .find_map(|file| self.value_in(file, |c| c.values.get(&key)))
                 .or_else(|| {
-                    self.package_files(&fqn, &owner_files)
+                    self.package_files(fqn, &owner_files)
                         .iter()
                         .find_map(|file| self.value_in(file, |c| c.values.get(&key)))
                 })
-        })
+        });
+        if value.is_none() {
+            for fqn in &owner_fqns {
+                let package = fqn.rsplit_once('.').map_or("", |(package, _)| package);
+                self.consult_package(package);
+            }
+        }
+        value
+    }
+
+    /// Record `package` as consulted: its constant was found nowhere, and a
+    /// file declaring the package may bring it later (issue #105).
+    fn consult_package(&mut self, package: &str) {
+        self.consulted
+            .insert(format!("{PACKAGE_DEPENDENCY}{package}"));
     }
 
     /// Candidate FQNs of `owner` in Java/Kotlin precedence order.
@@ -265,7 +282,8 @@ impl OwnerLookup<'_> {
     /// parsed file declaring it, else in the `.kt` files of the package
     /// directory, else in the other `.kt` files declaring the package
     /// (issue #90). A directory where no file declares it is recorded as
-    /// consulted too, as `<dir>/*.kt` (issue #81).
+    /// consulted too, as `<dir>/*.kt` (issue #81), and so is the package
+    /// (issue #105).
     fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<String> {
         let fqn = if package.is_empty() {
             name.to_string()
@@ -294,10 +312,11 @@ impl OwnerLookup<'_> {
                     .iter()
                     .find_map(|file| self.value_in(file, |c| c.top_level.get(name)))
             });
-        if value.is_none()
-            && let Some(dir) = dir
-        {
-            self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
+        if value.is_none() {
+            if let Some(dir) = dir {
+                self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
+            }
+            self.consult_package(package);
         }
         value
     }

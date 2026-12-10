@@ -26,6 +26,7 @@ pub(crate) use config::AppConfig;
 pub(crate) use constants::extract_string_constants;
 pub(crate) use cross_file::resolve_cross_file_constants;
 pub(crate) use imperative::extract_imperative_calls;
+pub(crate) use repo_files::declared_package;
 
 use annotation::{Annotation, StringConstants, eval_identifiers, eval_strings, parse_annotation};
 

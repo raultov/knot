@@ -141,7 +141,7 @@ fn names_word(text: &str, word: &str) -> bool {
 
 /// The package a Java/Kotlin file declares (`""`: the default package), or
 /// `None` when it cannot be read.
-fn declared_package(path: &Path) -> Option<String> {
+pub(crate) fn declared_package(path: &Path) -> Option<String> {
     let mut head = Vec::new();
     std::fs::File::open(path)
         .ok()?

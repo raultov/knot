@@ -91,8 +91,16 @@ pub type ReadHashes = HashMap<PathBuf, String>;
 /// besides its own: the files its endpoints looked up route constants in
 /// (issue #74). All paths are repo-relative. A dependency `dir/*.ext`
 /// stands for the files of `dir` (not of its subdirectories) whose name ends
-/// with `.ext`, those added later included (issue #81).
+/// with `.ext`, those added later included (issue #81), and `**/*.ext` for
+/// those of every directory (issue #114). A dependency
+/// `jvm-package:<package>` ([`PACKAGE_DEPENDENCY`]) stands for the Java and
+/// Kotlin files declaring that package, wherever they are (issue #105).
 pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
+
+/// Prefix of a [`FileDependencies`] entry naming a Java/Kotlin package
+/// rather than a path: a constant resolved nowhere may be declared later by
+/// any file of its package, whatever its directory (issue #105).
+pub(crate) const PACKAGE_DEPENDENCY: &str = "jvm-package:";
 
 /// Persistent index state tracking file hashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,11 +394,25 @@ impl IndexState {
             .collect();
         changed_keys.extend(deleted.iter().cloned());
 
+        // The packages the changed Java/Kotlin files declare, read only
+        // when a dependency names a package (issue #105).
+        let changed_packages: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
+        let declares_package = |package: &str| {
+            changed_packages
+                .get_or_init(|| declared_packages(modified.iter().chain(&added)))
+                .contains(package)
+        };
         let (dependents, unchanged): (Vec<PathBuf>, Vec<PathBuf>) =
             unchanged.into_iter().partition(|file_path| {
                 self.file_dependencies
                     .get(&to_repo_relative(file_path, repo_root))
-                    .is_some_and(|deps| deps.iter().any(|dep| names_changed(dep, &changed_keys)))
+                    .is_some_and(|deps| {
+                        deps.iter()
+                            .any(|dep| match dep.strip_prefix(PACKAGE_DEPENDENCY) {
+                                Some(package) => declares_package(package),
+                                None => names_changed(dep, &changed_keys),
+                            })
+                    })
             });
         if !dependents.is_empty() {
             info!(
@@ -468,7 +490,8 @@ impl IndexState {
 
 /// Whether the dependency `dep` (see [`FileDependencies`]) names one of the
 /// `changed` files: that file itself or, for a `dir/*.ext` pattern, a file of
-/// `dir` whose name ends with `.ext` (issue #81).
+/// `dir` whose name ends with `.ext` (issue #81); for `**/*.ext`, a file of
+/// any directory (issue #114).
 fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
     let (dir, name) = dep.rsplit_once('/').unwrap_or(("", dep));
     let Some(suffix) = name.strip_prefix('*') else {
@@ -476,8 +499,25 @@ fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
     };
     changed.iter().any(|key| {
         let (key_dir, key_name) = key.rsplit_once('/').unwrap_or(("", key));
-        key_dir == dir && key_name.ends_with(suffix)
+        (dir == ANY_DIRECTORY || key_dir == dir) && key_name.ends_with(suffix)
     })
+}
+
+/// The directory part of a dependency pattern naming the files of every
+/// directory: `**/*.vcl`.
+const ANY_DIRECTORY: &str = "**";
+
+/// The packages the Java and Kotlin files among `files` declare (`""`: the
+/// default package), those that cannot be read aside.
+fn declared_packages<'a>(files: impl Iterator<Item = &'a PathBuf>) -> HashSet<String> {
+    files
+        .filter(|path| {
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "java" | "kt"))
+        })
+        .filter_map(|path| crate::pipeline::parser::declared_jvm_package(path))
+        .collect()
 }
 
 /// Tracing macros carry a large clippy cognitive-complexity cost, so the
@@ -716,6 +756,10 @@ mod tests {
         assert!(!names_changed("*.kt", &changed(&["src/Routes.kt"])));
         assert!(names_changed("src/A.kt", &changed(&["src/A.kt"])));
         assert!(!names_changed("src/A.kt", &changed(&["src/B.kt"])));
+        // Issue #114: `**/*.ext` names the files of every directory.
+        assert!(names_changed("**/*.vcl", &changed(&["main.vcl"])));
+        assert!(names_changed("**/*.vcl", &changed(&["etc/sub/a.vcl"])));
+        assert!(!names_changed("**/*.vcl", &changed(&["etc/a.vtc"])));
     }
 
     /// Issue #81: an unchanged controller whose lookup listed a package
@@ -759,6 +803,49 @@ mod tests {
         let (unchanged, modified, _, _) = state.classify_files(&current, repo_root).unwrap();
         assert_eq!(unchanged, vec![other]);
         assert_eq!(modified, vec![controller]);
+    }
+
+    /// Issue #105: an unchanged controller whose lookup found a constant
+    /// nowhere in a package is re-parsed when a Java or Kotlin file
+    /// declaring that package is added or edited, whatever its directory;
+    /// a file of another package leaves it unchanged.
+    #[test]
+    fn test_classify_files_reparses_dependents_of_packages() {
+        let dir = tempdir().unwrap();
+        let repo_root = dir.path();
+        fs::create_dir_all(repo_root.join("src/api")).unwrap();
+        let write = |name: &str, content: &str| {
+            let path = repo_root.join(name);
+            fs::write(&path, content).unwrap();
+            path
+        };
+        let controller = write("src/api/Controller.kt", "package com.x\n");
+        let mut state = IndexState::default();
+        state.file_hashes.insert(
+            "src/api/Controller.kt".to_string(),
+            IndexState::compute_file_hash(&controller).unwrap(),
+        );
+        state.file_dependencies = [(
+            "src/api/Controller.kt".to_string(),
+            [format!("{PACKAGE_DEPENDENCY}com.x")].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+
+        let elsewhere = write("src/Other.kt", "// header\npackage com.y\n");
+        let unrelated = write("src/notes.md", "package com.x\n");
+        let current = [controller.clone(), elsewhere.clone(), unrelated.clone()];
+        let (unchanged, modified, added, _) = state.classify_files(&current, repo_root).unwrap();
+        assert_eq!(unchanged, vec![controller.clone()]);
+        assert!(modified.is_empty());
+        assert_eq!(added.len(), 2);
+
+        let routes = write("src/Routes.kt", "@file:JvmName(\"R\")\npackage com.x\n");
+        let current = [controller.clone(), elsewhere, unrelated, routes];
+        let (unchanged, modified, added, _) = state.classify_files(&current, repo_root).unwrap();
+        assert!(unchanged.is_empty());
+        assert_eq!(modified, vec![controller]);
+        assert_eq!(added.len(), 3);
     }
 
     /// Issue #82: a file the parser could not read is remembered while it
