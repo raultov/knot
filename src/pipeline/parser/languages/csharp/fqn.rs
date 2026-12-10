@@ -79,6 +79,29 @@ pub(crate) fn build_csharp_fqn_prefix(node: Node<'_>, source: &[u8]) -> Option<S
     }
 }
 
+/// Name of the innermost type declaration containing `node`, `None` at
+/// namespace or file scope. The class contexts shared by every language
+/// name the outermost one, so a member of a nested type would resolve
+/// `base.M()` and `this.M()` through the outer type's hierarchy (issue #104).
+pub(crate) fn innermost_enclosing_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if matches!(
+            parent.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+        ) && let Some(name_node) = parent.child_by_field_name("name")
+        {
+            return Some(node_text(name_node, source));
+        }
+        current = parent.parent();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

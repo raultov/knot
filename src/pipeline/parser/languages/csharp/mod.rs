@@ -25,7 +25,9 @@ mod tests;
 pub(crate) mod refs;
 
 pub(crate) use capture::handle_csharp_capture;
-pub(crate) use fqn::{build_csharp_fqn_prefix, extract_file_scoped_namespace};
+pub(crate) use fqn::{
+    build_csharp_fqn_prefix, extract_file_scoped_namespace, innermost_enclosing_type,
+};
 pub(crate) use refs::{
     collect_all_reference_intents_csharp, extract_attribute_references,
     extract_class_inheritance_csharp, extract_reference_intents_csharp,

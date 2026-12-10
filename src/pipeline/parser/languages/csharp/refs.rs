@@ -18,9 +18,9 @@
 //! Two C#-specific refinements improve resolution:
 //!
 //! - **Receiver-type substitution** — a member call on a field
-//!   (`_repository.FindByIdAsync()`) rewrites the receiver to the field's
-//!   declared type (`UserRepository`), letting the resolver find the exact
-//!   implementation method.
+//!   (`_repository.FindByIdAsync()`, `this._repository.FindByIdAsync()`)
+//!   rewrites the receiver to the field's declared type (`UserRepository`),
+//!   letting the resolver find the exact implementation method.
 //! - **`base` → `super`** — `base.Process()` is emitted with the receiver
 //!   `super`, which the shared resolver already routes through the extends
 //!   map (C# `base` ≡ Java `super`).
@@ -392,15 +392,28 @@ fn receiver_text(expr: Node<'_>, source: &[u8], field_types: &HashMap<String, St
         return "super".to_string();
     }
 
-    // Field receiver: `_repository.FindByIdAsync()` — substitute the
-    // receiver with the field's declared type when known.
-    if expr.kind() == "identifier"
-        && let Some(declared) = field_types.get(raw.as_str())
+    // Field receiver: `_repository.FindByIdAsync()`, or the same field
+    // spelled `this._repository` (issue #102) — substitute the receiver
+    // with the field's declared type when known.
+    let field = match expr.kind() {
+        "identifier" => Some(expr),
+        "member_access_expression" => this_member(expr, source),
+        _ => None,
+    };
+    if let Some(field) = field
+        && let Some(declared) = field_types.get(node_text(field, source).as_str())
     {
         return declared.clone();
     }
 
     raw
+}
+
+/// The `name` of a `this.<name>` member access, when it is a plain identifier.
+fn this_member<'a>(access: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    let receiver = access.child_by_field_name("expression")?;
+    let name = access.child_by_field_name("name")?;
+    (node_text(receiver, source) == "this" && name.kind() == "identifier").then_some(name)
 }
 
 /// Build a map of field name → base type name for the type that encloses

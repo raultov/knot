@@ -575,6 +575,86 @@ class UserService
     );
 }
 
+/// Issue #102: `this.field.M()` names the same field as `field.M()`, so its
+/// receiver is the field's declared type too; a `this.` member that is not
+/// a field keeps its text.
+#[test]
+fn test_call_this_field_receiver_substituted_with_field_type() {
+    let code = r#"
+class UserService
+{
+    private readonly UserRepository store;
+    string Qualified(int id)
+    {
+        this.Other.Touch();
+        return this.store.FindById(id);
+    }
+}
+"#;
+    let tree = parse_csharp_snippet(code).unwrap();
+    let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
+    let mut intents = Vec::new();
+    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    let receiver_of = |name: &str| {
+        intents.iter().find_map(|i| match i {
+            ReferenceIntent::Call {
+                method, receiver, ..
+            } if method == name => receiver.clone(),
+            _ => None,
+        })
+    };
+    assert_eq!(receiver_of("FindById").as_deref(), Some("UserRepository"));
+    assert_eq!(receiver_of("Touch").as_deref(), Some("this.Other"));
+}
+
+/// Issue #104: a member of a nested type is enclosed by that type, not by
+/// the outer one, so `base.M()` and `this.M()` walk the nested type's
+/// hierarchy; the nested type itself is enclosed by the outer one, and a
+/// top-level type by none.
+#[test]
+fn test_enclosing_class_is_the_innermost_type() {
+    let code = r#"
+namespace Qa.Jobs;
+
+public class Outer : OuterBase
+{
+    public void Top() { }
+
+    public class Worker : WorkerBase
+    {
+        public void Execute() { base.Run(); }
+    }
+}
+"#;
+    let entities = extract(code);
+    let enclosing = |name: &str, kind: EntityKind| {
+        let entity = find_entity(&entities, name, &kind);
+        (
+            entity.enclosing_class.clone(),
+            entity.enclosing_class_fqn.clone(),
+        )
+    };
+    assert_eq!(
+        enclosing("Execute", EntityKind::CSharpMethod),
+        (
+            Some("Worker".to_string()),
+            Some("Qa.Jobs.Outer.Worker".to_string())
+        )
+    );
+    assert_eq!(
+        enclosing("Top", EntityKind::CSharpMethod),
+        (Some("Outer".to_string()), Some("Qa.Jobs.Outer".to_string()))
+    );
+    assert_eq!(
+        enclosing("Worker", EntityKind::CSharpClass),
+        (Some("Outer".to_string()), Some("Qa.Jobs.Outer".to_string()))
+    );
+    assert_eq!(
+        enclosing("Outer", EntityKind::CSharpClass),
+        (None, Some("Qa.Jobs".to_string()))
+    );
+}
+
 #[test]
 fn test_call_base_receiver_maps_to_super() {
     let code = r#"

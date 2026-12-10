@@ -346,6 +346,9 @@ impl FqnEnrichment<'_> {
                 self.fqn = format!("{}.{}", prefix, self.name);
                 self.enclosing_class_fqn = Some(prefix);
             }
+            if let Some(innermost) = csharp::innermost_enclosing_type(node, self.source_bytes) {
+                self.enclosing_class = Some(innermost);
+            }
         }
     }
 }
