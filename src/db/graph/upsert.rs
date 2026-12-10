@@ -28,6 +28,19 @@ pub struct EntityMappings {
     /// name and FQN as the batch's own are: a call walking a hierarchy
     /// reaches the ancestors of a type outside the batch (issue #89).
     pub extends_map: HashMap<String, Vec<String>>,
+    /// What the batch's entities carry, for the local repository's entities
+    /// read: FQN, file and signature. An overload outside the batch is then
+    /// told apart by arity as one of the batch is (issue #112).
+    pub local_entities: HashMap<Uuid, StoredEntity>,
+}
+
+/// A local entity outside the batch, as resolution needs it.
+#[derive(Debug, Clone, Default)]
+pub struct StoredEntity {
+    pub name: String,
+    pub fqn: String,
+    pub file_path: String,
+    pub signature: Option<String>,
 }
 
 /// Every `EXTENDS` edge leaving an entity of `$repo_names`.
@@ -163,14 +176,16 @@ impl UpsertExt for GraphDb {
              WHERE e.repo_name = $repo_names[0]
              RETURN e.name AS name, e.uuid AS uuid_str, 
                     COALESCE(e.fqn, e.name) AS fqn,
-                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind"
+                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
+                    COALESCE(e.file_path, '') AS file_path, e.signature AS signature"
                 .to_string()
         } else {
             "MATCH (e:Entity)
              WHERE e.repo_name IN $repo_names
              RETURN e.name AS name, e.uuid AS uuid_str, 
                     COALESCE(e.fqn, e.name) AS fqn,
-                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind"
+                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
+                    COALESCE(e.file_path, '') AS file_path, e.signature AS signature"
                 .to_string()
         };
         let mut stream = self
@@ -193,8 +208,19 @@ impl UpsertExt for GraphDb {
                 .with_context(|| format!("Invalid UUID string: {}", uuid_str))?;
             if repo_name != local_repo {
                 mappings.dependency_uuids.insert(uuid);
-            } else if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
-                mappings.local_type_names.insert(name.clone());
+            } else {
+                if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
+                    mappings.local_type_names.insert(name.clone());
+                }
+                mappings.local_entities.insert(
+                    uuid,
+                    StoredEntity {
+                        name: name.clone(),
+                        fqn: fqn.clone(),
+                        file_path: row.get("file_path").unwrap_or_default(),
+                        signature: row.get::<Option<String>>("signature").ok().flatten(),
+                    },
+                );
             }
             if let Some(kind) = EntityKind::from_wire(&kind) {
                 mappings.target_kinds.insert(uuid, kind);

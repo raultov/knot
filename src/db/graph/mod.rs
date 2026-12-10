@@ -44,7 +44,7 @@ pub use query::QueryExt;
 pub use query_repo::{RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::SupertypeContextExt;
-pub use upsert::{EntityMappings, UpsertExt};
+pub use upsert::{EntityMappings, StoredEntity, UpsertExt};
 
 #[cfg(test)]
 pub(crate) mod test_utils {

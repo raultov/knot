@@ -180,6 +180,94 @@ fn build_extends_map(entities: &[ResolutionEntity]) -> HashMap<String, Vec<Strin
         .collect()
 }
 
+/// An entity resolution knows the declaration of: one of the batch, or a
+/// local one read from the graph.
+struct Known<'a> {
+    uuid: Uuid,
+    name: &'a str,
+    fqn: &'a str,
+    file_path: &'a str,
+    signature: Option<&'a str>,
+}
+
+/// What resolution reads from an entity's declaration, for the batch and
+/// for the local entities outside it (the unchanged files of an incremental
+/// run). A call into those is then resolved as on a `--clean` run, which
+/// holds them all in the batch (issue #112).
+struct DeclarationMaps {
+    uuid_to_file: HashMap<Uuid, String>,
+    uuid_to_arg_count: HashMap<Uuid, usize>,
+    uuid_to_fqn: HashMap<Uuid, String>,
+    fqn_overloads: HashMap<String, Vec<Uuid>>,
+}
+
+impl DeclarationMaps {
+    fn build(
+        entities: &[ResolutionEntity],
+        local_entities: HashMap<Uuid, crate::db::graph::StoredEntity>,
+    ) -> Self {
+        let batch_uuids: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+        let stored: Vec<(Uuid, crate::db::graph::StoredEntity)> = local_entities
+            .into_iter()
+            .filter(|(uuid, _)| !batch_uuids.contains(uuid))
+            .collect();
+        let known = || {
+            stored
+                .iter()
+                .map(|(uuid, e)| Known {
+                    uuid: *uuid,
+                    name: &e.name,
+                    fqn: &e.fqn,
+                    file_path: &e.file_path,
+                    signature: e.signature.as_deref(),
+                })
+                .chain(entities.iter().map(|e| Known {
+                    uuid: e.uuid,
+                    name: &e.name,
+                    fqn: &e.fqn,
+                    file_path: &e.file_path,
+                    signature: e.signature.as_deref(),
+                }))
+        };
+
+        let uuid_to_arg_count: HashMap<Uuid, usize> = known()
+            .filter_map(|e| {
+                // Variable-arity methods (varargs, defaults) get no entry: an
+                // unknown arity never rules a candidate out.
+                let signature = e.signature?;
+                let count = match overrides::declared_call_arity(signature, e.name, e.file_path) {
+                    overrides::DeclaredArity::Fixed(count) => Some(count),
+                    overrides::DeclaredArity::Variable => None,
+                    overrides::DeclaredArity::Unparsed => count_params_from_signature(signature),
+                };
+                count.map(|c| (e.uuid, c))
+            })
+            .collect();
+
+        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
+        // them; this map keeps them all (issue #35). Sorted for a
+        // deterministic pick among same-arity overloads.
+        let mut fqn_overloads: HashMap<String, Vec<Uuid>> = HashMap::new();
+        for e in known() {
+            fqn_overloads
+                .entry(e.fqn.to_string())
+                .or_default()
+                .push(e.uuid);
+        }
+        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
+        for uuids in fqn_overloads.values_mut() {
+            uuids.sort();
+        }
+
+        Self {
+            uuid_to_file: known().map(|e| (e.uuid, e.file_path.to_string())).collect(),
+            uuid_to_arg_count,
+            uuid_to_fqn: known().map(|e| (e.uuid, e.fqn.to_string())).collect(),
+            fqn_overloads,
+        }
+    }
+}
+
 /// Owned lookup maps for reference resolution: the incoming global context
 /// seeded with the current batch, plus the per-batch derived maps.
 struct LookupMaps {
@@ -208,7 +296,14 @@ impl LookupMaps {
             mut local_type_names,
             target_kinds,
             extends_map: stored_extends,
+            local_entities,
         } = mappings;
+        let DeclarationMaps {
+            uuid_to_file,
+            uuid_to_arg_count,
+            uuid_to_fqn,
+            fqn_overloads,
+        } = DeclarationMaps::build(entities, local_entities);
         // The batch is always the local repository.
         local_type_names.extend(
             entities
@@ -218,41 +313,6 @@ impl LookupMaps {
                 })
                 .map(|e| e.name.clone()),
         );
-        let uuid_to_file: HashMap<Uuid, String> = entities
-            .iter()
-            .map(|e| (e.uuid, e.file_path.clone()))
-            .collect();
-
-        let uuid_to_arg_count: HashMap<Uuid, usize> = entities
-            .iter()
-            .filter_map(|e| {
-                // Variable-arity methods (varargs, defaults) get no entry: an
-                // unknown arity never rules a candidate out.
-                let signature = e.signature.as_deref()?;
-                let count = match overrides::declared_call_arity(signature, &e.name, &e.file_path) {
-                    overrides::DeclaredArity::Fixed(count) => Some(count),
-                    overrides::DeclaredArity::Variable => None,
-                    overrides::DeclaredArity::Unparsed => count_params_from_signature(signature),
-                };
-                count.map(|c| (e.uuid, c))
-            })
-            .collect();
-
-        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
-        // them; this map keeps them all (issue #35). Sorted for a
-        // deterministic pick among same-arity overloads.
-        let mut fqn_overloads: HashMap<String, Vec<Uuid>> = HashMap::new();
-        for e in entities {
-            fqn_overloads.entry(e.fqn.clone()).or_default().push(e.uuid);
-        }
-        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
-        for uuids in fqn_overloads.values_mut() {
-            uuids.sort();
-        }
-
-        let uuid_to_fqn: HashMap<Uuid, String> =
-            entities.iter().map(|e| (e.uuid, e.fqn.clone())).collect();
-
         // The kinds read from the graph, then the batch's: a target outside
         // the batch keeps its kind, so a type (issue #67), HTML id or CSS
         // class (issue #88), method or constant (issue #96) resolves as it
@@ -260,8 +320,20 @@ impl LookupMaps {
         let mut uuid_to_kind: HashMap<Uuid, EntityKind> = target_kinds;
         uuid_to_kind.extend(entities.iter().map(|e| (e.uuid, e.kind.clone())));
 
-        let uuid_to_name: HashMap<Uuid, String> =
-            entities.iter().map(|e| (e.uuid, e.name.clone())).collect();
+        // The names of the classes read from the graph, then the batch's:
+        // instantiating a class outside the batch is redirected to its
+        // `__init__` as on a `--clean` run (issue #103).
+        let mut uuid_to_name: HashMap<Uuid, String> = name_to_uuids
+            .iter()
+            .flat_map(|(name, uuids)| uuids.iter().map(move |uuid| (uuid, name)))
+            .filter(|(uuid, _)| {
+                uuid_to_kind
+                    .get(*uuid)
+                    .is_some_and(calls::is_constructible_kind)
+            })
+            .map(|(uuid, name)| (*uuid, name.clone()))
+            .collect();
+        uuid_to_name.extend(entities.iter().map(|e| (e.uuid, e.name.clone())));
 
         // The supertypes stored in the graph, then the batch's, which
         // replace those of a type it re-parsed: a hierarchy walk goes on
@@ -433,6 +505,7 @@ fn caller_scope(entity: &ResolutionEntity) -> calls::CallerScope<'_> {
                     "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
                 )
             }),
+        implicit_this: calls::has_implicit_this(&entity.file_path),
     }
 }
 

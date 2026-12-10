@@ -285,6 +285,14 @@ pub(crate) fn pick_deterministic_candidate(
         .map(|(_, _, uuid)| uuid)
 }
 
+/// Kinds whose call is an instantiation: `Foo()` runs `Foo.__init__`.
+pub(crate) fn is_constructible_kind(kind: &EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Class | EntityKind::RustStruct | EntityKind::CStruct | EntityKind::PythonClass
+    )
+}
+
 /// Redirect a resolved class call UUID to its constructor (`__init__`) when applicable.
 ///
 /// For languages where class instantiation is semantically equivalent to invoking
@@ -293,10 +301,13 @@ pub(crate) fn pick_deterministic_candidate(
 /// works for every parser without language-specific changes.
 ///
 /// Only triggers when:
-/// 1. `uuid` resolves to a class-like entity (`Class`, `PythonClass`, `RustStruct`,
-///    or `CStruct`).
-/// 2. The class has an explicit `__init__` method, or one is reachable via the
-///    extends-map (inheritance chain).
+/// 1. `uuid` resolves to a class-like entity (see [`is_constructible_kind`]).
+/// 2. The class has an explicit `__init__` method, or one is reachable through
+///    the extends-map, however many levels up (issue #106).
+///
+/// The class may be outside the batch (an unchanged file in an incremental
+/// run): its kind and name are read from the graph, so the redirect is the
+/// one a `--clean` run makes (issue #103).
 ///
 /// Other intents (`TypeReference`, `ValueReference`, `Extends`, …) are unaffected.
 pub(crate) fn redirect_class_call_to_constructor(
@@ -304,104 +315,18 @@ pub(crate) fn redirect_class_call_to_constructor(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Uuid {
-    let Some(kind_map) = ctx.uuid_to_kind else {
+    let is_class = ctx
+        .uuid_to_kind
+        .and_then(|kinds| kinds.get(&uuid))
+        .is_some_and(is_constructible_kind);
+    let Some(class_name) = ctx
+        .uuid_to_name
+        .and_then(|names| names.get(&uuid))
+        .filter(|_| is_class)
+    else {
         return uuid;
     };
-    let Some(name_map) = ctx.uuid_to_name else {
-        return uuid;
-    };
-
-    let Some(kind) = kind_map.get(&uuid) else {
-        return uuid;
-    };
-    if !matches!(
-        kind,
-        EntityKind::Class | EntityKind::RustStruct | EntityKind::CStruct | EntityKind::PythonClass
-    ) {
-        return uuid;
-    }
-
-    let Some(class_name) = name_map.get(&uuid) else {
-        return uuid;
-    };
-
-    if let Some(init_uuid) = lookup_init_in_class_hierarchy(class_name, caller_file_path, ctx) {
-        return init_uuid;
-    }
-
-    if let Some(parents) = ctx.extends_map.get(class_name) {
-        for parent in parents {
-            if let Some(init_uuid) = lookup_init_in_class_hierarchy(parent, caller_file_path, ctx) {
-                return init_uuid;
-            }
-        }
-    }
-
-    uuid
-}
-
-/// Locate a class's `__init__` constructor by trying every FQN shape the parser
-/// may have produced (`<ClassName>.__init__`, `<mod.ClassName>.__init__`, …).
-fn lookup_init_in_class_hierarchy(
-    class_name: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    lookup_method_in_class_hierarchy(class_name, "__init__", caller_file_path, ctx)
-}
-
-/// Locate `<class_name>.<method>` by trying every FQN shape the parser may
-/// have produced. Falls back to suffix matching against the FQN map so that
-/// short class names (e.g. `"ChatModel"`) resolve to fully-qualified
-/// methods (e.g. `"llamafactory.chat.ChatModel.__init__"`).
-fn lookup_method_in_class_hierarchy(
-    class_name: &str,
-    method: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    if let Some(uuid) = lookup_local_fqn(class_name, method, ctx) {
-        return Some(uuid);
-    }
-
-    if let Some(uuid_to_fqn) = ctx.uuid_to_fqn {
-        // The suffix predicate matches every class that ends with the short
-        // name, so a name reused across modules (`pkg.alpha.ChatModel`,
-        // `pkg.beta.ChatModel`, …) yields several methods at once. Collect
-        // them all and rank them instead of returning the first hit out of
-        // the map: `uuid_to_fqn` iteration order is randomized per process.
-        // Recall is unchanged — an edge is still produced whenever at least
-        // one class FQN matches.
-        let candidates: Vec<(&str, Uuid)> = uuid_to_fqn
-            .values()
-            .filter_map(|class_fqn| {
-                let is_class_match = class_fqn == class_name
-                    || class_fqn.ends_with(&format!(".{}", class_name))
-                    || class_fqn.ends_with(&format!("::{}", class_name));
-                if !is_class_match {
-                    return None;
-                }
-                lookup_fqn_by_fqn(class_fqn, method, ctx.fqn_to_uuid)
-                    .filter(|uuid| !ctx.is_shadowed_dependency(uuid, class_name))
-                    .map(|uuid| (class_fqn.as_str(), uuid))
-            })
-            .collect();
-        return pick_deterministic_candidate(
-            &candidates,
-            Some((caller_file_path, ctx.uuid_to_file)),
-        );
-    }
-
-    None
-}
-
-/// Lookup `__init__` using a fully-qualified class path (handles `mod.Class.__init__`).
-fn lookup_fqn_by_fqn(
-    class_fqn: &str,
-    method: &str,
-    fqn_to_uuid: &HashMap<String, Uuid>,
-) -> Option<Uuid> {
-    lookup_fqn(class_fqn, method, fqn_to_uuid)
+    lookup_in_type_hierarchy(class_name, "__init__", caller_file_path, ctx).unwrap_or(uuid)
 }
 
 /// Fallback ladder for homonym candidates that share the callee's method name
@@ -416,7 +341,9 @@ fn lookup_fqn_by_fqn(
 /// 2. receiver-chain disambiguation (only when a receiver is available);
 /// 3. a callee name declared exactly once — for a receiver call from Java or
 ///    Kotlin, only when the target is visible from the caller's file (see
-///    [`visible_from_jvm_caller`], issue #42).
+///    [`visible_from_jvm_caller`], issue #42). The overloads of one method
+///    are one declaration ([`is_single_declaration`]): the one matching
+///    the call's arity is taken (issue #112).
 ///
 /// Steps 2 and 3 are skipped for a receiver of an external type (see
 /// [`is_external_type_receiver`]): `String.valueOf(..)` or a field typed as
@@ -447,7 +374,7 @@ fn resolve_homonym_fallback(
             })
         })
         .collect();
-    let declared_once = uuids.len() == 1 && unshadowed.len() == 1;
+    let declared_once = is_single_declaration(uuids, ctx) && unshadowed.len() == uuids.len();
     let candidates: Vec<Uuid> = unshadowed
         .into_iter()
         .filter(|uuid| match (arg_count, declared_arity(uuid)) {
@@ -475,6 +402,21 @@ fn resolve_homonym_fallback(
         });
     }
     None
+}
+
+/// Whether `uuids`, the entities sharing a callee's name, declare a single
+/// thing: one entity, or several of one FQN — the overloads of a method, or
+/// a C++ member declared in a header and defined in a source file. An FQN
+/// is then as unique a name as a single entity's (issue #112).
+fn is_single_declaration(uuids: &[Uuid], ctx: &ResolutionContext) -> bool {
+    let fqn = |uuid: &Uuid| ctx.uuid_to_fqn.and_then(|fqns| fqns.get(uuid));
+    match uuids {
+        [] => false,
+        [_] => true,
+        [first, rest @ ..] => {
+            fqn(first).is_some_and(|declared| rest.iter().all(|u| fqn(u) == Some(declared)))
+        }
+    }
 }
 
 /// Java/Kotlin: whether a method found only by its unique name is visible
@@ -520,19 +462,18 @@ fn visible_from_jvm_caller(uuid: &Uuid, caller_file_path: &str, ctx: &Resolution
         })
 }
 
+/// `super.m()` / `base.M()` / `super().m()`: the nearest ancestor of the
+/// enclosing type declaring `m`, however many levels up (issue #106) — never
+/// the enclosing type's own override.
 fn resolve_super_call(
     intent: &CallIntent,
-    caller_enclosing_class: Option<&str>,
-    caller_file_path: &str,
+    caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let enclosing_class = caller_enclosing_class?;
-    let parents = ctx.extends_map.get(enclosing_class)?;
+    let parents = parents_of(hierarchy_root(caller, ctx)?, ctx);
     for parent in parents {
-        if let Some(uuid) =
-            lookup_method_in_class_hierarchy(parent, &intent.method, caller_file_path, ctx)
-        {
-            return Some(disambiguate_overload(uuid, intent, ctx));
+        if let Some(uuid) = resolve_in_type_hierarchy(parent, intent, caller.file_path, ctx) {
+            return Some(uuid);
         }
     }
     None
@@ -552,6 +493,41 @@ pub(crate) struct CallerScope<'a> {
     /// The caller is an ES module or CommonJS file: receiverless calls obey
     /// file/import visibility instead of repository-global name fallback.
     pub is_javascript: bool,
+    /// A receiverless `m()` inside a type may be a method the type inherits
+    /// (Java, Kotlin, Groovy, C#): see [`has_implicit_this`].
+    pub implicit_this: bool,
+}
+
+/// Languages where a receiverless call inside a type looks the method up in
+/// the type and its supertypes before anything else, as `this.m()` does
+/// (issue #101). Elsewhere a bare `m()` is a free-function call: Rust,
+/// Python, JavaScript and TypeScript always spell the receiver.
+pub(crate) fn has_implicit_this(file_path: &str) -> bool {
+    std::path::Path::new(file_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension, "java" | "kt" | "kts" | "groovy" | "cs"))
+}
+
+/// The key of the caller's enclosing type the hierarchy walk starts from:
+/// its FQN when the extends-map knows it under that key (exact, so a
+/// same-named type of another namespace is never walked instead), its simple
+/// name otherwise.
+fn hierarchy_root<'a>(caller: &CallerScope<'a>, ctx: &ResolutionContext) -> Option<&'a str> {
+    caller
+        .enclosing_class_fqn
+        .filter(|fqn| ctx.extends_map.contains_key(*fqn))
+        .or(caller.enclosing_class)
+}
+
+/// The `extends` parents of `class`, looked up by the name given and, for a
+/// qualified or generic one the map does not know (`models.Base`,
+/// `Base<T>`), by its simple name.
+fn parents_of<'a>(class: &str, ctx: &'a ResolutionContext) -> &'a [String] {
+    ctx.extends_map
+        .get(class)
+        .or_else(|| ctx.extends_map.get(simple_type_name(class)))
+        .map_or(&[], Vec::as_slice)
 }
 
 /// `true` for a receiver the Rust parser renders from a compound expression:
@@ -642,10 +618,12 @@ fn resolve_implicit_this_call(
     // module-qualified. Without this the call falls through to the
     // name-only homonym fallback and may bind to a same-named method of
     // another type, or stay unresolved when several types declare it
-    // (issue #41). A bare `m()` is not covered: in Rust it is a
-    // free-function call, never a method of the enclosing type.
-    if explicit_receiver {
-        return resolve_in_type_hierarchy(enclosing_class, intent, caller.file_path, ctx);
+    // (issue #41). A bare `m()` is covered only where the language makes
+    // `this` implicit (issue #101): in Rust it is a free-function call,
+    // never a method of the enclosing type.
+    if explicit_receiver || caller.implicit_this {
+        let root = hierarchy_root(caller, ctx).unwrap_or(enclosing_class);
+        return resolve_in_type_hierarchy(root, intent, caller.file_path, ctx);
     }
     None
 }
@@ -752,16 +730,26 @@ fn resolve_in_type_hierarchy(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
+    lookup_in_type_hierarchy(class, &intent.method, caller_file_path, ctx)
+        .map(|uuid| disambiguate_overload(uuid, intent, ctx))
+}
+
+/// [`resolve_in_type_hierarchy`] without the overload pick.
+fn lookup_in_type_hierarchy(
+    class: &str,
+    method: &str,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
     let mut visited: HashSet<&str> = HashSet::from([class]);
     let mut queue: VecDeque<&str> = VecDeque::from([class]);
     while let Some(class_name) = queue.pop_front() {
         if let Some(uuid) =
-            lookup_method_by_class_and_name(class_name, &intent.method, caller_file_path, ctx)
+            lookup_method_by_class_and_name(class_name, method, caller_file_path, ctx)
         {
-            return Some(disambiguate_overload(uuid, intent, ctx));
+            return Some(uuid);
         }
-        let parents = ctx.extends_map.get(class_name).into_iter().flatten();
-        for parent in parents {
+        for parent in parents_of(class_name, ctx) {
             if visited.insert(parent.as_str()) {
                 queue.push_back(parent.as_str());
             }
@@ -960,7 +948,7 @@ pub(crate) fn resolve_single_call_intent(
     // `super.` calls are terminal: an unresolved super() must never fall
     // through to the bare-name fallback (it would be misattributed to self).
     if intent.receiver.as_deref().is_some_and(is_super_receiver) {
-        return resolve_super_call(intent, caller.enclosing_class, caller_file_path, ctx);
+        return resolve_super_call(intent, caller, ctx);
     }
     if caller.is_rust
         && let Some(receiver) = intent.receiver.as_deref()
@@ -3486,5 +3474,324 @@ mod tests {
             (base_method_uuid, RelationshipType::Calls),
             "Expected call to resolve to BaseProvider.fetchItems via extends hierarchy"
         );
+    }
+
+    /// A type `name` declared in `<name>.<ext>`, extending `parent`.
+    fn type_in(name: &str, parent: Option<&str>, ext: &str, kind: EntityKind) -> ResolutionEntity {
+        let mut class =
+            mock_resolution_entity_with_kind(name, name, None, &format!("src/{name}.{ext}"), kind);
+        if let Some(parent) = parent {
+            class.reference_intents.push(ReferenceIntent::Extends {
+                parent: parent.to_string(),
+                line: 1,
+            });
+        }
+        class
+    }
+
+    /// The method `<class>.<name>` declared in `<class>.<ext>`.
+    fn method_in(class: &str, name: &str, ext: &str) -> ResolutionEntity {
+        mock_resolution_entity_at(
+            name,
+            &format!("{class}.{name}"),
+            Some(class),
+            &format!("src/{class}.{ext}"),
+        )
+    }
+
+    fn bare_call(method: &str) -> ReferenceIntent {
+        ReferenceIntent::Call {
+            method: method.to_string(),
+            receiver: None,
+            line: 1,
+            arg_count: Some(0),
+        }
+    }
+
+    /// The FQNs `caller` (the first entity) calls once `entities` are
+    /// resolved.
+    fn called_fqns(mut entities: Vec<ResolutionEntity>) -> Vec<String> {
+        resolve_reference_intents(&mut entities);
+        let mut fqns: Vec<String> = entities[0]
+            .relationships
+            .iter()
+            .filter(|(_, rel)| *rel == RelationshipType::Calls)
+            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+            .map(|e| e.fqn.clone())
+            .collect();
+        fqns.sort();
+        fqns
+    }
+
+    /// Issue #101: where `this` is implicit (C#, Java, Kotlin, Groovy), a
+    /// bare call to an inherited method binds through the enclosing type's
+    /// hierarchy, as `this.M()` does, and never to a same-named method of
+    /// an unrelated type. In TypeScript a bare call is a function call.
+    #[test]
+    fn test_bare_call_walks_supertypes_where_this_is_implicit() {
+        let hierarchy = |ext: &str, kind: EntityKind| {
+            let mut head = method_in("CdpPage", "Head", ext);
+            head.reference_intents = vec![bare_call("Title")];
+            vec![
+                head,
+                type_in("CdpPage", Some("MidPage"), ext, kind.clone()),
+                type_in("MidPage", Some("Page"), ext, kind.clone()),
+                type_in("Page", None, ext, kind.clone()),
+                type_in("Frame", None, ext, kind),
+                method_in("Page", "Title", ext),
+                method_in("Frame", "Title", ext),
+            ]
+        };
+        for ext in ["cs", "java", "kt", "groovy"] {
+            assert_eq!(
+                called_fqns(hierarchy(ext, EntityKind::CSharpClass)),
+                ["Page.Title"],
+                "{ext}"
+            );
+        }
+        assert!(called_fqns(hierarchy("ts", EntityKind::Class)).is_empty());
+        assert!(has_implicit_this("src/A.cs") && !has_implicit_this("src/a.rs"));
+    }
+
+    /// Issue #104: `base.M()` and `this.M()` start at the enclosing type's
+    /// FQN when the hierarchy knows it, so a nested `Outer.Worker` walks its
+    /// own base class and not the one of a same-named type elsewhere.
+    #[test]
+    fn test_super_and_this_start_at_the_enclosing_type_fqn() {
+        let class = |fqn: &str, parent: &str| {
+            let name = fqn.rsplit('.').next().unwrap();
+            let mut class = mock_resolution_entity_with_kind(
+                name,
+                fqn,
+                None,
+                "src/Jobs.cs",
+                EntityKind::CSharpClass,
+            );
+            class.reference_intents.push(ReferenceIntent::Extends {
+                parent: parent.to_string(),
+                line: 1,
+            });
+            class
+        };
+        let method = |class_fqn: &str, name: &str| {
+            let class = class_fqn.rsplit('.').next().unwrap();
+            let mut method = mock_resolution_entity_at(
+                name,
+                &format!("{class_fqn}.{name}"),
+                Some(class),
+                "src/Jobs.cs",
+            );
+            method.enclosing_class_fqn = Some(class_fqn.to_string());
+            method
+        };
+        let mut execute = method("Qa.Outer.Worker", "Execute");
+        execute.reference_intents =
+            vec![receiver_call("Run", "super"), receiver_call("Log", "this")];
+        let entities = vec![
+            execute,
+            class("Qa.Outer.Worker", "WorkerBase"),
+            // Another `Worker`, whose base declares the same methods.
+            class("Qa.Other.Worker", "OtherBase"),
+            method("Qa.WorkerBase", "Run"),
+            method("Qa.WorkerBase", "Log"),
+            method("Qa.OtherBase", "Run"),
+            method("Qa.OtherBase", "Log"),
+        ];
+        assert_eq!(
+            called_fqns(entities),
+            ["Qa.WorkerBase.Log", "Qa.WorkerBase.Run"]
+        );
+    }
+
+    /// Issue #106: instantiating a class with no `__init__` of its own
+    /// reaches the nearest inherited one, however many levels up, and so
+    /// does `super().__init__()`.
+    #[test]
+    fn test_python_init_is_found_through_the_whole_hierarchy() {
+        let class = |name: &str, parent: Option<&str>| {
+            let mut class = type_in(name, parent, "py", EntityKind::PythonClass);
+            class.fqn = format!("base.{name}");
+            class.file_path = "base.py".to_string();
+            class
+        };
+        let init = |class: &str| {
+            mock_resolution_entity_at(
+                "__init__",
+                &format!("base.{class}.__init__"),
+                Some(class),
+                "base.py",
+            )
+        };
+        let hierarchy = || {
+            vec![
+                class("Base", None),
+                class("Middle", Some("Base")),
+                class("Leaf", Some("Middle")),
+                class("Custom", Some("Middle")),
+                init("Base"),
+            ]
+        };
+
+        let mut make_leaf = mock_resolution_entity_with_kind(
+            "make_leaf",
+            "base.make_leaf",
+            None,
+            "base.py",
+            EntityKind::Function,
+        );
+        make_leaf.reference_intents = vec![ReferenceIntent::Call {
+            method: "Leaf".to_string(),
+            receiver: None,
+            line: 9,
+            arg_count: Some(1),
+        }];
+        let mut entities = vec![make_leaf];
+        entities.extend(hierarchy());
+        assert_eq!(called_fqns(entities), ["base.Base.__init__"]);
+
+        let mut custom_init = init("Custom");
+        custom_init.reference_intents = vec![receiver_call("__init__", "super()")];
+        let mut entities = vec![custom_init];
+        entities.extend(hierarchy());
+        assert_eq!(called_fqns(entities), ["base.Base.__init__"]);
+    }
+
+    /// Issue #103: a class outside the batch (its file unchanged in an
+    /// incremental run) is still redirected to its `__init__`: its kind
+    /// and name are read from the graph.
+    #[test]
+    fn test_python_class_call_outside_the_batch_redirects_to_init() {
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+
+        let mut build_engine = mock_resolution_entity_with_kind(
+            "build_engine",
+            "app.build_engine",
+            None,
+            "app.py",
+            EntityKind::Function,
+        );
+        build_engine.reference_intents = vec![
+            ReferenceIntent::Call {
+                method: "Engine".to_string(),
+                receiver: None,
+                line: 5,
+                arg_count: Some(1),
+            },
+            ReferenceIntent::Call {
+                method: "Turbo".to_string(),
+                receiver: None,
+                line: 6,
+                arg_count: Some(1),
+            },
+        ];
+        let (mut mappings, uuids) = stored_mappings(&[
+            ("Engine", "pkg.models.Engine", EntityKind::PythonClass),
+            (
+                "__init__",
+                "pkg.models.Engine.__init__",
+                EntityKind::PythonMethod,
+            ),
+            ("Turbo", "pkg.models.Turbo", EntityKind::PythonClass),
+        ]);
+        mappings
+            .extends_map
+            .insert("Turbo".to_string(), vec!["pkg.models.Engine".to_string()]);
+
+        let mut entities = vec![build_engine];
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+
+        // Both calls reach the one `__init__`, deduplicated.
+        assert_eq!(
+            entities[0].relationships,
+            vec![(uuids[1], RelationshipType::Calls)]
+        );
+    }
+
+    /// A C++ method `Motor::probe` with the parameter list `params`.
+    fn probe_overload(params: &str) -> ResolutionEntity {
+        let mut entity =
+            mock_resolution_entity_at("probe", "Motor::probe", Some("Motor"), "motor.hpp");
+        entity.signature = Some(format!("probe{params}"));
+        entity
+    }
+
+    fn probe_call(arg_count: usize) -> ResolutionEntity {
+        let mut caller = mock_resolution_entity_at("one_arg", "one_arg", None, "main.cpp");
+        caller.reference_intents = vec![ReferenceIntent::Call {
+            method: "probe".to_string(),
+            receiver: Some("m".to_string()),
+            line: 2,
+            arg_count: Some(arg_count),
+        }];
+        caller
+    }
+
+    /// Issue #112: the overloads of one method are one declaration, so a
+    /// call from another file on a receiver of unknown type binds to the
+    /// overload of its arity; with a same-named method of another type the
+    /// name stays ambiguous.
+    #[test]
+    fn test_overloads_in_another_file_are_one_declaration() {
+        for arity in [1usize, 2] {
+            let (one, two) = (probe_overload("(int a)"), probe_overload("(int a, int b)"));
+            let expected = if arity == 1 { one.uuid } else { two.uuid };
+            let mut entities = vec![probe_call(arity), two, one];
+            resolve_reference_intents(&mut entities);
+            assert_eq!(
+                entities[0].relationships,
+                vec![(expected, RelationshipType::Calls)],
+                "arity {arity}"
+            );
+        }
+
+        // No overload takes three arguments.
+        let mut entities = vec![
+            probe_call(3),
+            probe_overload("(int a)"),
+            probe_overload("(int a, int b)"),
+        ];
+        resolve_reference_intents(&mut entities);
+        assert!(entities[0].relationships.is_empty());
+
+        // A `probe` of another type: two declarations, no evidence.
+        let mut other = mock_resolution_entity_at("probe", "Pump::probe", Some("Pump"), "pump.hpp");
+        other.signature = Some("probe(int a)".to_string());
+        let mut entities = vec![probe_call(1), probe_overload("(int a)"), other];
+        resolve_reference_intents(&mut entities);
+        assert!(entities[0].relationships.is_empty());
+    }
+
+    /// Issue #112: the overloads read from the graph (their header
+    /// unchanged in an incremental run) are told apart by arity as those of
+    /// the batch are.
+    #[test]
+    fn test_overloads_outside_the_batch_are_told_apart_by_arity() {
+        use crate::db::graph::StoredEntity;
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+
+        for arity in [1usize, 2] {
+            let (mut mappings, uuids) = stored_mappings(&[
+                ("probe", "Motor::probe", EntityKind::CppMethod),
+                ("probe", "Motor::probe", EntityKind::CppMethod),
+            ]);
+            for (uuid, params) in uuids.iter().zip(["(int a)", "(int a, int b)"]) {
+                mappings.local_entities.insert(
+                    *uuid,
+                    StoredEntity {
+                        name: "probe".to_string(),
+                        fqn: "Motor::probe".to_string(),
+                        file_path: "motor.hpp".to_string(),
+                        signature: Some(format!("probe{params}")),
+                    },
+                );
+            }
+            let mut entities = vec![probe_call(arity)];
+            resolve_reference_intents_with_mappings(&mut entities, mappings);
+            assert_eq!(
+                entities[0].relationships,
+                vec![(uuids[arity - 1], RelationshipType::Calls)],
+                "arity {arity}"
+            );
+        }
     }
 }
