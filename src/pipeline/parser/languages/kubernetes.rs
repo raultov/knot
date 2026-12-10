@@ -1,32 +1,78 @@
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 
+/// A document of a `---`-separated YAML stream and the lines it spans.
+struct YamlDocument<'a> {
+    text: &'a str,
+    start_line: usize,
+    end_line: usize,
+}
+
+/// The non-empty documents of `source`, a YAML stream whose documents are
+/// separated by `---` lines.
+fn yaml_documents(source: &str) -> Vec<YamlDocument<'_>> {
+    const SEPARATOR: &str = "\n---";
+    let mut documents = Vec::new();
+    // A stream may open with a separator line too.
+    let mut start = if source.starts_with(SEPARATOR.trim_start()) {
+        SEPARATOR.trim_start().len()
+    } else {
+        0
+    };
+    let ends = source
+        .match_indices(SEPARATOR)
+        .map(|(index, _)| index)
+        .chain(std::iter::once(source.len()));
+    for end in ends {
+        let raw = &source[start..end];
+        let text = raw.trim();
+        if !text.is_empty() {
+            let leading = raw.len() - raw.trim_start().len();
+            let start_line = 1 + source[..start + leading].matches('\n').count();
+            documents.push(YamlDocument {
+                text,
+                start_line,
+                end_line: start_line + text.matches('\n').count(),
+            });
+        }
+        start = (end + SEPARATOR.len()).min(source.len());
+    }
+    documents
+}
+
+/// The Kubernetes resources among the documents of `source`: those with an
+/// `apiVersion` and a `kind`.
+fn k8s_resources(source: &str) -> impl Iterator<Item = (YamlDocument<'_>, serde_yaml::Value)> {
+    yaml_documents(source).into_iter().filter_map(|document| {
+        let yaml = serde_yaml::from_str::<serde_yaml::Value>(document.text).ok()?;
+        (yaml.get("apiVersion").is_some() && yaml.get("kind").is_some()).then_some((document, yaml))
+    })
+}
+
+/// Whether `source` is a Kubernetes manifest: one of its documents is a
+/// resource. A multi-document manifest (`---`) counts like a
+/// single-document one (issue #113).
+pub(crate) fn is_k8s_manifest(source: &str) -> bool {
+    k8s_resources(source).next().is_some()
+}
+
+/// One entity per resource of the manifest, at the lines of its document.
 pub(crate) fn extract_entities_k8s(
     source: &str,
     file_path: &str,
     repo_name: &str,
 ) -> Vec<ParsedEntity> {
-    let mut entities = Vec::new();
-
-    for doc_str in source.split("\n---") {
-        let trimmed = doc_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(trimmed)
-            && yaml.get("apiVersion").is_some()
-            && yaml.get("kind").is_some()
-            && let Some(kind_str) = yaml.get("kind").and_then(|v| v.as_str())
-        {
-            let entity_kind = map_k8s_kind(kind_str);
-            if let Some(entity) =
-                extract_single_k8s_resource(&yaml, file_path, repo_name, entity_kind)
-            {
-                entities.push(entity);
-            }
-        }
-    }
-
-    entities
+    k8s_resources(source)
+        .filter_map(|(document, yaml)| {
+            let kind_str = yaml.get("kind")?.as_str()?;
+            extract_single_k8s_resource(
+                &yaml,
+                &document,
+                file_path,
+                repo_name,
+                map_k8s_kind(kind_str),
+            )
+        })
+        .collect()
 }
 
 fn map_k8s_kind(kind: &str) -> EntityKind {
@@ -43,6 +89,7 @@ fn map_k8s_kind(kind: &str) -> EntityKind {
 
 fn extract_single_k8s_resource(
     yaml: &serde_yaml::Value,
+    document: &YamlDocument<'_>,
     file_path: &str,
     repo_name: &str,
     entity_kind: EntityKind,
@@ -96,7 +143,7 @@ fn extract_single_k8s_resource(
 
     let mut reference_intents = Vec::new();
 
-    extract_k8s_references(yaml, &mut reference_intents);
+    extract_k8s_references(yaml, namespace, &mut reference_intents);
 
     let mut entity = ParsedEntity::new(
         &name,
@@ -106,8 +153,8 @@ fn extract_single_k8s_resource(
         docstring,
         "yaml",
         file_path,
-        1,
-        1,
+        document.start_line,
+        document.end_line,
         None,
         repo_name,
     );
@@ -210,23 +257,33 @@ fn push_container_image_refs(
     }
 }
 
-fn push_volume_refs(template_spec: &serde_yaml::Value, intents: &mut Vec<ReferenceIntent>) {
+/// Prefix of the FQN of a Kubernetes resource: `k8s:<namespace>/<Kind>/<name>`.
+pub(crate) const K8S_FQN_PREFIX: &str = "k8s:";
+
+/// A reference to the resource `kind`/`name` of `namespace`, by its FQN:
+/// a resource names those of its own namespace (issue #113).
+fn resource_ref(namespace: &str, kind: &str, name: &str) -> ReferenceIntent {
+    ReferenceIntent::ValueReference {
+        value_name: format!("{K8S_FQN_PREFIX}{namespace}/{kind}/{name}"),
+        line: 1,
+    }
+}
+
+fn push_volume_refs(
+    template_spec: &serde_yaml::Value,
+    namespace: &str,
+    intents: &mut Vec<ReferenceIntent>,
+) {
     for volume in yaml_seq(template_spec, "volumes") {
         if let Some(cm) = volume.get("configMap")
             && let Some(cm_name) = yaml_str(cm, "name")
         {
-            intents.push(ReferenceIntent::ValueReference {
-                value_name: format!("configmap:{}", cm_name),
-                line: 1,
-            });
+            intents.push(resource_ref(namespace, "ConfigMap", cm_name));
         }
         if let Some(secret) = volume.get("secret")
             && let Some(secret_name) = yaml_str(secret, "secretName")
         {
-            intents.push(ReferenceIntent::ValueReference {
-                value_name: format!("secret:{}", secret_name),
-                line: 1,
-            });
+            intents.push(resource_ref(namespace, "Secret", secret_name));
         }
     }
 }
@@ -248,7 +305,11 @@ fn push_selector_refs(yaml: &serde_yaml::Value, intents: &mut Vec<ReferenceInten
     }
 }
 
-fn push_ingress_backend_refs(yaml: &serde_yaml::Value, intents: &mut Vec<ReferenceIntent>) {
+fn push_ingress_backend_refs(
+    yaml: &serde_yaml::Value,
+    namespace: &str,
+    intents: &mut Vec<ReferenceIntent>,
+) {
     if let Some(spec) = yaml.get("spec") {
         for rule in yaml_seq(spec, "rules") {
             if let Some(http) = rule.get("http") {
@@ -257,10 +318,7 @@ fn push_ingress_backend_refs(yaml: &serde_yaml::Value, intents: &mut Vec<Referen
                         && let Some(service) = backend.get("service")
                         && let Some(svc_name) = yaml_str(service, "name")
                     {
-                        intents.push(ReferenceIntent::ValueReference {
-                            value_name: svc_name.to_string(),
-                            line: 1,
-                        });
+                        intents.push(resource_ref(namespace, "Service", svc_name));
                     }
                 }
             }
@@ -268,19 +326,127 @@ fn push_ingress_backend_refs(yaml: &serde_yaml::Value, intents: &mut Vec<Referen
     }
 }
 
-fn extract_k8s_references(yaml: &serde_yaml::Value, intents: &mut Vec<ReferenceIntent>) {
+fn extract_k8s_references(
+    yaml: &serde_yaml::Value,
+    namespace: &str,
+    intents: &mut Vec<ReferenceIntent>,
+) {
     if let Some(template_spec) = yaml_path(yaml, &["spec", "template", "spec"]) {
         push_container_image_refs(template_spec, intents);
-        push_volume_refs(template_spec, intents);
+        push_volume_refs(template_spec, namespace, intents);
     }
 
     push_selector_refs(yaml, intents);
-    push_ingress_backend_refs(yaml, intents);
+    push_ingress_backend_refs(yaml, namespace, intents);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MULTI_DOCUMENT: &str = "\
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: web-config
+  namespace: shop
+data:
+  a: b
+---
+# not a resource
+note: kept apart
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  template:
+    spec:
+      volumes:
+        - name: cfg
+          configMap:
+            name: web-config
+        - name: tls
+          secret:
+            secretName: web-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  rules:
+    - http:
+        paths:
+          - backend:
+              service:
+                name: web-svc
+";
+
+    /// Issue #113: each resource of a `---`-separated manifest gives its
+    /// entity, at the lines of its document; a document that is no
+    /// resource gives none.
+    #[test]
+    fn test_multi_document_manifest_gives_one_entity_per_resource() {
+        assert!(is_k8s_manifest(MULTI_DOCUMENT));
+        assert!(is_k8s_manifest("apiVersion: v1\nkind: Service\n"));
+        assert!(!is_k8s_manifest("a: 1\n---\nkind: only\n"));
+
+        let entities = extract_entities_k8s(MULTI_DOCUMENT, "all.yaml", "repo");
+        let found: Vec<(&str, &EntityKind, usize, usize)> = entities
+            .iter()
+            .map(|e| (e.fqn.as_str(), &e.kind, e.start_line, e.end_line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "k8s:shop/ConfigMap/web-config",
+                    &EntityKind::K8sConfigMap,
+                    2,
+                    8
+                ),
+                (
+                    "k8s:shop/Deployment/web",
+                    &EntityKind::K8sDeployment,
+                    13,
+                    27
+                ),
+                ("k8s:default/Ingress/web", &EntityKind::K8sIngress, 29, 39),
+            ]
+        );
+    }
+
+    /// Issue #113: a resource names the ConfigMap, Secret or Service it
+    /// uses by the FQN that resource has in its own namespace.
+    #[test]
+    fn test_resource_references_carry_the_target_fqn() {
+        let entities = extract_entities_k8s(MULTI_DOCUMENT, "all.yaml", "repo");
+        let references = |fqn: &str| -> Vec<String> {
+            entities
+                .iter()
+                .find(|e| e.fqn == fqn)
+                .expect("resource")
+                .reference_intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    ReferenceIntent::ValueReference { value_name, .. } => Some(value_name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            references("k8s:shop/Deployment/web"),
+            ["k8s:shop/ConfigMap/web-config", "k8s:shop/Secret/web-tls"]
+        );
+        assert_eq!(
+            references("k8s:default/Ingress/web"),
+            ["k8s:default/Service/web-svc"]
+        );
+    }
 
     #[test]
     fn test_parse_deployment() {
@@ -418,7 +584,7 @@ spec:
 
         let refs = &ingrs[0].reference_intents;
         assert!(refs.iter().any(|r| {
-            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "backend-svc")
+            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "k8s:default/Service/backend-svc")
         }));
     }
 
@@ -503,10 +669,10 @@ spec:
         assert_eq!(entities.len(), 1);
         let refs = &entities[0].reference_intents;
         assert!(refs.iter().any(|r| {
-            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "configmap:app-config")
+            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "k8s:default/ConfigMap/app-config")
         }));
         assert!(refs.iter().any(|r| {
-            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "secret:app-creds")
+            matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "k8s:default/Secret/app-creds")
         }));
         assert!(refs.iter().any(|r| {
             matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "myapp:v2")

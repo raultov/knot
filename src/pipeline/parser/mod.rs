@@ -24,6 +24,7 @@ mod comments;
 mod context;
 pub(crate) mod extractor;
 pub(crate) mod http_endpoints;
+pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;
 mod orphans;
 mod run_files;
@@ -767,11 +768,9 @@ fn dispatch_yaml(
         }
     }
 
-    // 3. Is it a K8s manifest? (has apiVersion + kind at root level)
-    if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(source)
-        && yaml.get("apiVersion").is_some()
-        && yaml.get("kind").is_some()
-    {
+    // 3. Is it a K8s manifest? (a document with apiVersion + kind at its
+    //    root, `---`-separated documents included, issue #113)
+    if languages::kubernetes::is_k8s_manifest(source) {
         return languages::kubernetes::extract_entities_k8s(source, relative_path, repo_name);
     }
 

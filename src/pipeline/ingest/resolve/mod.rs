@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::graph::{EntityMappings, GraphDb, RepoQueryExt, SupertypeContextExt, UpsertExt};
 use crate::models::{EntityKind, ImportScope, ReferenceIntent, RelationshipType, ResolutionEntity};
+use crate::pipeline::parser::K8S_FQN_PREFIX;
 
 pub use context::{ResolutionContext, RunMetrics};
 pub use cross_repo::link_cross_repo_dependencies;
@@ -542,6 +543,15 @@ fn resolve_intent(
             resolve_typed(type_name, entity, ctx, metrics),
             RelationshipType::References,
         ),
+        // A Kubernetes resource is named by its FQN (issue #113).
+        ReferenceIntent::ValueReference { value_name, .. }
+            if value_name.starts_with(K8S_FQN_PREFIX) =>
+        {
+            (
+                ctx.fqn_to_uuid.get(value_name).copied(),
+                RelationshipType::References,
+            )
+        }
         ReferenceIntent::ValueReference { value_name, .. } => (
             resolve_plain(value_name, entity, ctx, metrics),
             RelationshipType::References,
