@@ -427,9 +427,10 @@ Found 3 entity(entities):
 **Solutions:**
 1. Check environment variables:
    ```bash
-   echo $QDRANT_URL          # Should be http://localhost:6333
-   echo $NEO4J_URI           # Should be bolt://localhost:7687
-   echo $NEO4J_USER          # Should be neo4j
+   echo $KNOT_QDRANT_URL     # Should be http://localhost:6334 (Qdrant's gRPC port)
+   echo $KNOT_NEO4J_URI      # Should be bolt://localhost:7687
+   echo $KNOT_NEO4J_USER     # Should be neo4j
+   # KNOT_NEO4J_PASSWORD is required; ~/.config/knot/.env may set them all
    ```
 
 2. Verify services are running:
@@ -440,8 +441,8 @@ Found 3 entity(entities):
 
 3. Test connectivity:
    ```bash
-   curl http://localhost:6333/health
-   curl -u neo4j:password bolt://localhost:7687
+   curl http://localhost:6333/healthz            # Qdrant's REST port
+   curl -u neo4j:<password> http://localhost:7474 # Neo4j's HTTP port
    ```
 
 ---

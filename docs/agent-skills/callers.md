@@ -420,6 +420,6 @@ was previously untracked (macro calls, DOM/CSS usage — all consulted now)
 **Solutions:**
 - Verify Neo4j is running and accessible
 - Check environment variables:
-  - `NEO4J_URI` should be `bolt://localhost:7687` (or your server)
-  - `NEO4J_USER` and `NEO4J_PASSWORD` must be correct
-- Test connectivity: `curl -u neo4j:password bolt://localhost:7687`
+  - `KNOT_NEO4J_URI` should be `bolt://localhost:7687` (or your server)
+  - `KNOT_NEO4J_USER` and `KNOT_NEO4J_PASSWORD` must be correct
+- Test connectivity: `curl -u neo4j:<password> http://localhost:7474` (Neo4j's HTTP port)

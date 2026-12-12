@@ -283,7 +283,7 @@ the wording says so instead of claiming emptiness)
 **Solutions:**
 - Verify repository name: `--repo my-repo`
 - Ensure Qdrant and Neo4j are running
-- Check environment variables (`QDRANT_URL`, `NEO4J_URI`, etc.)
+- Check environment variables (`KNOT_QDRANT_URL`, `KNOT_NEO4J_URI`, `KNOT_NEO4J_PASSWORD`, etc.)
 - Re-index the repository: `knot-indexer index <repo-path>`
 
 ### Missing decorators or documentation

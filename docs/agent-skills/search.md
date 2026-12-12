@@ -260,4 +260,4 @@ knot search "Hilt dependency injection" --repo android
 **Solutions:**
 - Re-index: `knot-indexer index <repo-path>`
 - Verify repository name: Use `--repo my-actual-repo-name`
-- Check connection: Ensure `QDRANT_URL` and `NEO4J_URI` are correct
+- Check connection: Ensure `KNOT_QDRANT_URL` and `KNOT_NEO4J_URI` are correct
