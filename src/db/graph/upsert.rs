@@ -3,7 +3,7 @@ use crate::models::{EmbeddedEntity, EntityKind, RelationshipType, ResolutionEnti
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use std::collections::{HashMap, HashSet};
-use tracing::info;
+use tracing::{debug, info};
 use uuid::Uuid;
 /// The entity context relationship resolution runs against: the local
 /// repository plus every dependency repository it may call into.
@@ -390,7 +390,7 @@ impl UpsertExt for GraphDb {
                 .await
                 .context("Failed to upsert entity nodes into Neo4j")?;
         }
-        info!(
+        debug!(
             "[{}] Upserted {} entity nodes into Neo4j",
             entities[0].entity.repo_name,
             entities.len()

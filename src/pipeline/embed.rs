@@ -13,7 +13,7 @@
 //! All entities are embedded in a single batched call to maximize throughput.
 
 use anyhow::Result;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::models::{EmbeddedEntity, ParsedEntity};
 
@@ -162,7 +162,7 @@ impl Embedder {
             passages.iter().map(String::as_str).collect()
         };
 
-        info!(
+        debug!(
             "[{repo_name}] Embedding {} entities (batch_size={})…",
             texts.len(),
             batch_size
@@ -175,7 +175,7 @@ impl Embedder {
 
         let embedded = pair_vectors(entities, vectors, &repo_name)?;
 
-        info!(
+        debug!(
             "[{repo_name}] Embedding complete — {} vectors produced",
             embedded.len()
         );

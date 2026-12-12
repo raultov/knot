@@ -2,7 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use qdrant_client::Payload;
 use qdrant_client::qdrant::{PointStruct, UpsertPointsBuilder};
-use tracing::info;
+use tracing::debug;
 
 use super::{VectorDb, utils};
 use crate::models::EmbeddedEntity;
@@ -61,7 +61,7 @@ impl VectorUpsertExt for VectorDb {
             .await
             .context("Failed to upsert points into Qdrant")?;
 
-        info!(
+        debug!(
             "[{}] Upserted {} vectors into Qdrant",
             entities[0].entity.repo_name,
             entities.len()

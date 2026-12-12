@@ -1,5 +1,5 @@
 use anyhow::Result;
-use tracing::info;
+use tracing::debug;
 
 use crate::{
     db::{
@@ -21,7 +21,7 @@ pub async fn ingest_batch(
         return Ok(());
     }
 
-    info!(
+    debug!(
         "[{}] Ingesting batch of {} entities…",
         entities[0].entity.repo_name,
         entities.len()
@@ -33,7 +33,7 @@ pub async fn ingest_batch(
         graph_db.upsert_entities(entities),
     )?;
 
-    info!(
+    debug!(
         "[{}] Batch ingestion complete",
         entities[0].entity.repo_name
     );
