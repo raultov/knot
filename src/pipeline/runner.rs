@@ -378,10 +378,12 @@ fn classify_pipeline_inputs(
 ) -> Result<Option<PipelineInputs>> {
     let all_files = discover_files(&cfg.repo_path, cfg.include_config_files)?;
     // A state that still tracks files has their deletion to apply, even when
-    // none is left (issue #62).
+    // none is left (issue #62), and `--clean` its wipe (issue #117).
     if all_files.is_empty() && index_state.file_hashes.is_empty() {
         log_nothing_to_index("No supported source files found.");
-        return Ok(None);
+        if !cfg.clean {
+            return Ok(None);
+        }
     }
 
     progress.set_stage(IndexingStage::Classifying);
@@ -396,7 +398,8 @@ fn classify_pipeline_inputs(
         deleted_files.len(),
     );
 
-    if modified_files.is_empty() && added_files.is_empty() && deleted_files.is_empty() {
+    if !cfg.clean && modified_files.is_empty() && added_files.is_empty() && deleted_files.is_empty()
+    {
         log_nothing_to_index("No files changed — index is up to date!");
         return Ok(None);
     }
@@ -1015,14 +1018,10 @@ mod tests {
         assert!(error_seen);
     }
 
-    #[tokio::test]
-    async fn test_run_indexing_pipeline_empty_repo() {
-        use tempfile::tempdir;
-        let dir = tempdir().unwrap();
-        let repo_path = dir.path().to_str().unwrap().to_string();
-
-        let _cfg = Config {
-            repo_path: repo_path.clone(),
+    /// A configuration indexing `repo_path` as `test-repo`.
+    fn config_for(repo_path: &str, clean: bool) -> Config {
+        Config {
+            repo_path: repo_path.to_string(),
             repo_name: "test-repo".to_string(),
             qdrant_url: "http://localhost:6334".to_string(),
             qdrant_collection: "test".to_string(),
@@ -1034,7 +1033,7 @@ mod tests {
             embed_model: crate::pipeline::embed::DEFAULT_EMBED_MODEL.to_string(),
             embedder_reset_interval: 0,
             batch_size: 64,
-            clean: false,
+            clean,
             dependency_repos: Vec::new(),
             watch: false,
             dry_run: false,
@@ -1043,19 +1042,28 @@ mod tests {
             ingest_concurrency: 4,
             rayon_threads: None,
             include_config_files: false,
-        };
+        }
+    }
 
-        // We need to mock DBs if we want to run the full pipeline,
-        // but here we just want to see if it returns Ok(()) when no files are found.
-        // discover_files will return empty Vec.
+    /// With no supported file and no tracked state, an incremental run has
+    /// nothing to do, but `--clean` still runs to wipe what the repository
+    /// held (issue #117).
+    #[test]
+    fn empty_tree_is_a_no_op_unless_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let progress = Arc::new(ProgressTracker::new());
+        let state = IndexState::default();
 
-        // However, init_databases is called before this in main.
-        // Here we just test the function directly.
-        // We'll need a way to create Arc<VectorDb> and Arc<GraphDb> without connecting if possible,
-        // or just accept that this test might be limited.
+        let incremental =
+            classify_pipeline_inputs(&config_for(repo_path, false), &state, &progress);
+        assert!(incremental.unwrap().is_none());
 
-        // Actually, discovering files happens FIRST.
-        // If it's empty, it returns Ok(()).
-        // Let's try to pass dummy Arcs.
+        let clean = classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress)
+            .unwrap()
+            .expect("a --clean run goes on to its wipe");
+        assert!(clean.added_files.is_empty());
+        assert!(clean.modified_files.is_empty());
+        assert!(clean.deleted_files.is_empty());
     }
 }
