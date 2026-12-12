@@ -34,6 +34,20 @@ pub struct EntityMappings {
     pub local_entities: HashMap<Uuid, StoredEntity>,
 }
 
+impl EntityMappings {
+    /// Map `fqn` to `uuid`. A local entity wins over a dependency's with the
+    /// same FQN, whatever order the rows come in: an incremental run then
+    /// binds as a `--clean` one, whose batch holds every local entity (issue
+    /// #119).
+    fn map_fqn(&mut self, fqn: String, uuid: Uuid, is_local: bool) {
+        if is_local {
+            self.fqn_to_uuid.insert(fqn, uuid);
+        } else {
+            self.fqn_to_uuid.entry(fqn).or_insert(uuid);
+        }
+    }
+}
+
 /// A local entity outside the batch, as resolution needs it.
 #[derive(Debug, Clone, Default)]
 pub struct StoredEntity {
@@ -206,7 +220,8 @@ impl UpsertExt for GraphDb {
             let kind: String = row.get("kind").context("Missing 'kind' field")?;
             let uuid = Uuid::parse_str(&uuid_str)
                 .with_context(|| format!("Invalid UUID string: {}", uuid_str))?;
-            if repo_name != local_repo {
+            let is_local = repo_name == local_repo;
+            if !is_local {
                 mappings.dependency_uuids.insert(uuid);
             } else {
                 if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
@@ -225,8 +240,7 @@ impl UpsertExt for GraphDb {
             if let Some(kind) = EntityKind::from_wire(&kind) {
                 mappings.target_kinds.insert(uuid, kind);
             }
-            // Populate fqn -> uuid mapping
-            mappings.fqn_to_uuid.insert(fqn, uuid);
+            mappings.map_fqn(fqn, uuid, is_local);
             // Populate name -> uuids mapping (multiple entities can have the same name)
             mappings.name_to_uuids.entry(name).or_default().push(uuid);
         }
@@ -575,6 +589,21 @@ async fn auto_link_contains(db: &GraphDb, entities: &[EmbeddedEntity]) -> Result
 }
 #[cfg(test)]
 mod tests {
+    /// Issue #119: a dependency's entity never replaces the local one with
+    /// the same FQN, read before or after it.
+    #[test]
+    fn test_local_entity_wins_the_fqn_over_a_dependency() {
+        let fqn = "k8s:default/ConfigMap/app-cfg";
+        let (local, dep_before, dep_after) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut mappings = super::EntityMappings::default();
+        mappings.map_fqn(fqn.into(), dep_before, false);
+        mappings.map_fqn(fqn.into(), local, true);
+        mappings.map_fqn(fqn.into(), dep_after, false);
+        assert_eq!(mappings.fqn_to_uuid[fqn], local);
+        mappings.map_fqn("lib.Only".into(), dep_after, false);
+        assert_eq!(mappings.fqn_to_uuid["lib.Only"], dep_after);
+    }
+
     /// Issue #89: an edge is keyed by the child's name and FQN, each parent
     /// listed once.
     #[test]
