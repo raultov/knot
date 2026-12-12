@@ -17,9 +17,12 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::graph::{EntityMappings, GraphDb, RepoQueryExt, SupertypeContextExt, UpsertExt};
+use crate::db::graph::{
+    EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt, SupertypeContextExt, UpsertExt,
+};
 use crate::models::{EntityKind, ImportScope, ReferenceIntent, RelationshipType, ResolutionEntity};
 use crate::pipeline::parser::K8S_FQN_PREFIX;
+use crate::pipeline::progress::{ProgressEvent, ProgressTracker};
 
 pub use context::{ResolutionContext, RunMetrics};
 pub use cross_repo::link_cross_repo_dependencies;
@@ -29,6 +32,19 @@ pub async fn resolve_and_save_relationships(
     entities: &mut [ResolutionEntity],
     graph_db: &GraphDb,
     cfg: &Config,
+) -> Result<RunMetrics> {
+    let progress = ProgressTracker::new();
+    progress.begin_run(&cfg.repo_name);
+    resolve_and_save_relationships_with_progress(entities, graph_db, cfg, &progress).await
+}
+
+/// `resolve_and_save_relationships`, reporting the relationships it creates
+/// to `progress` (issue #124).
+pub async fn resolve_and_save_relationships_with_progress(
+    entities: &mut [ResolutionEntity],
+    graph_db: &GraphDb,
+    cfg: &Config,
+    progress: &ProgressTracker,
 ) -> Result<RunMetrics> {
     if !entities.is_empty() {
         let auto_deps = graph_db
@@ -74,12 +90,34 @@ pub async fn resolve_and_save_relationships(
         overrides::link_method_overrides_with_context(entities, &context);
 
         info!("Creating typed relationships in Neo4j...");
-        graph_db.upsert_relationships(entities).await?;
+        save_relationships(entities, graph_db, progress).await?;
 
         Ok(metrics)
     } else {
         Ok(RunMetrics::new(0))
     }
+}
+
+/// Creates the relationships of `entities`, counted first, and logs the
+/// progress after each chunk written.
+async fn save_relationships(
+    entities: &[ResolutionEntity],
+    graph_db: &GraphDb,
+    progress: &ProgressTracker,
+) -> Result<()> {
+    let total = entities.iter().map(|e| e.relationships.len() as u64).sum();
+    progress.set_total_relationships(total);
+    let on_chunk = |chunk: RelationshipChunk| {
+        progress.set_relationships_created(chunk.created);
+        progress
+            .snapshot()
+            .log_progress(ProgressEvent::RelationshipsCreated {
+                rel_type: chunk.rel_type,
+            });
+    };
+    graph_db
+        .upsert_relationships_with_progress(entities, &on_chunk)
+        .await
 }
 
 pub fn print_run_summary(metrics: &RunMetrics) {

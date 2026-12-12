@@ -23,7 +23,9 @@ pub mod rust_crate_discovery;
 pub mod state;
 pub mod watch;
 
-pub use progress::{IndexingProgress, IndexingStage, ProgressTracker};
+pub use progress::{
+    IndexingProgress, IndexingStage, PROGRESS_TARGET, ProgressEvent, ProgressTracker,
+};
 
 #[cfg(test)]
 mod tests {

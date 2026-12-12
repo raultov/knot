@@ -83,6 +83,90 @@ fn add_extends_edge(
     }
 }
 
+/// Edges created per `UNWIND` query: bounds each Neo4j transaction and paces
+/// the progress reports (issue #124).
+pub const RELATIONSHIP_CHUNK_SIZE: usize = 5_000;
+
+/// Progress of [`UpsertExt::upsert_relationships_with_progress`], reported
+/// once a chunk of edges is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationshipChunk {
+    /// The type of the chunk's edges.
+    pub rel_type: RelationshipType,
+    /// Edges created so far, every type included.
+    pub created: u64,
+}
+
+/// `(caller, callee)` UUID pairs of the edges to create.
+type Edges = Vec<(String, String)>;
+
+/// A chunk of edges of one type, with the progress once it is written.
+type EdgeChunk<'a> = (&'a [(String, String)], RelationshipChunk);
+
+/// The edges of `entities` grouped by type, the types sorted by label.
+fn relationship_groups(entities: &[ResolutionEntity]) -> Vec<(RelationshipType, Edges)> {
+    let mut by_type: HashMap<RelationshipType, Edges> = HashMap::new();
+    for e in entities {
+        for (callee_uuid, rel_type) in &e.relationships {
+            by_type
+                .entry(*rel_type)
+                .or_default()
+                .push((e.uuid.to_string(), callee_uuid.to_string()));
+        }
+    }
+    let mut groups: Vec<_> = by_type.into_iter().collect();
+    groups.sort_by_cached_key(|(rel_type, _)| rel_type.to_string());
+    groups
+}
+
+/// The writes of `groups` in order: chunks of at most `chunk_size` edges of
+/// one type, each with the progress once it is written.
+fn relationship_chunks(
+    groups: &[(RelationshipType, Edges)],
+    chunk_size: usize,
+) -> Vec<EdgeChunk<'_>> {
+    let mut created = 0;
+    let mut chunks = Vec::new();
+    for (rel_type, edges) in groups {
+        for chunk in edges.chunks(chunk_size) {
+            created += chunk.len() as u64;
+            let progress = RelationshipChunk {
+                rel_type: *rel_type,
+                created,
+            };
+            chunks.push((chunk, progress));
+        }
+    }
+    chunks
+}
+
+/// Creates the `rel_type` edges between the `(caller, callee)` UUIDs.
+async fn create_relationship_chunk(
+    db: &GraphDb,
+    rel_type: RelationshipType,
+    edges: &[(String, String)],
+) -> Result<()> {
+    let edge_params: Vec<HashMap<String, BoltType>> = edges
+        .iter()
+        .map(|(caller, callee)| {
+            let mut map = HashMap::new();
+            map.insert("caller_uuid".to_string(), caller.clone().into());
+            map.insert("callee_uuid".to_string(), callee.clone().into());
+            map
+        })
+        .collect();
+    let cipher = format!(
+        "UNWIND $edges AS e
+         MATCH (caller:Entity {{uuid: e.caller_uuid}})
+         MATCH (callee:Entity {{uuid: e.callee_uuid}})
+         MERGE (caller)-[:{rel_type}]->(callee)"
+    );
+    db.graph
+        .run(query(&cipher).param("edges", edge_params))
+        .await
+        .with_context(|| format!("Failed to create {rel_type} relationships in Neo4j"))
+}
+
 fn group_entities_by_kind(entities: &[EmbeddedEntity]) -> HashMap<String, Vec<&EmbeddedEntity>> {
     let mut groups: HashMap<String, Vec<&EmbeddedEntity>> = HashMap::new();
     for e in entities {
@@ -137,6 +221,12 @@ pub trait UpsertExt {
     ) -> Result<EntityMappings>;
     async fn upsert_entities(&self, entities: &[EmbeddedEntity]) -> Result<()>;
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()>;
+    /// `upsert_relationships`, calling `on_chunk` after each chunk written.
+    async fn upsert_relationships_with_progress(
+        &self,
+        entities: &[ResolutionEntity],
+        on_chunk: &(dyn Fn(RelationshipChunk) + Sync),
+    ) -> Result<()>;
     async fn upsert_calls(&self, entities: &[EmbeddedEntity]) -> Result<()>;
     #[expect(
         clippy::too_many_arguments,
@@ -309,48 +399,28 @@ impl UpsertExt for GraphDb {
         Ok(())
     }
     /// Create typed relationships (CALLS, EXTENDS, IMPLEMENTS, REFERENCES) for all resolved edges.
-    ///
-    /// Batched via `UNWIND` — one Cipher query per relationship type instead of
-    /// one per edge. Grouping by relationship type is necessary because Cipher
-    /// cannot parameterize relationship labels.
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()> {
-        let mut by_type: HashMap<RelationshipType, Vec<(String, String)>> = HashMap::new();
-        for e in entities {
-            for (callee_uuid, rel_type) in &e.relationships {
-                by_type
-                    .entry(*rel_type)
-                    .or_default()
-                    .push((e.uuid.to_string(), callee_uuid.to_string()));
-            }
+        self.upsert_relationships_with_progress(entities, &|_| {})
+            .await
+    }
+    /// Batched via `UNWIND` — one Cipher query per relationship type and
+    /// chunk of `RELATIONSHIP_CHUNK_SIZE` edges instead of one per edge.
+    /// Grouping by relationship type is necessary because Cipher cannot
+    /// parameterize relationship labels.
+    async fn upsert_relationships_with_progress(
+        &self,
+        entities: &[ResolutionEntity],
+        on_chunk: &(dyn Fn(RelationshipChunk) + Sync),
+    ) -> Result<()> {
+        let groups = relationship_groups(entities);
+        for (edges, progress) in relationship_chunks(&groups, RELATIONSHIP_CHUNK_SIZE) {
+            create_relationship_chunk(self, progress.rel_type, edges).await?;
+            on_chunk(progress);
         }
-        let mut total_edges = 0usize;
-        for (rel_type, edges) in &by_type {
-            let rel_label = rel_type.to_string();
-            let edge_params: Vec<HashMap<String, BoltType>> = edges
-                .iter()
-                .map(|(caller, callee)| {
-                    let mut map = HashMap::new();
-                    map.insert("caller_uuid".to_string(), caller.clone().into());
-                    map.insert("callee_uuid".to_string(), callee.clone().into());
-                    map
-                })
-                .collect();
-            let cipher = format!(
-                "UNWIND $edges AS e
-                 MATCH (caller:Entity {{uuid: e.caller_uuid}})
-                 MATCH (callee:Entity {{uuid: e.callee_uuid}})
-                 MERGE (caller)-[:{rel_label}]->(callee)"
-            );
-            self.graph
-                .run(query(&cipher).param("edges", edge_params))
-                .await
-                .context(format!(
-                    "Failed to create {rel_label} relationships in Neo4j"
-                ))?;
-            total_edges += edges.len();
-            info!("Created {} {rel_label} relationships in Neo4j", edges.len());
+        for (rel_type, edges) in &groups {
+            info!("Created {} {rel_type} relationships in Neo4j", edges.len());
         }
-        if total_edges == 0 {
+        if groups.is_empty() {
             info!("No relationships to create");
         }
         Ok(())
@@ -671,10 +741,13 @@ mod tests {
         assert!(cipher.contains("repo_name: $repo_name"));
     }
     use super::super::GraphDb;
-    use super::UpsertExt;
+    use super::{
+        RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, UpsertExt, relationship_chunks,
+        relationship_groups,
+    };
     use crate::db::graph::connection::ConnectExt;
     use crate::db::graph::test_utils::create_embedded_test_entity;
-    use crate::models::{EntityKind, ResolutionEntity};
+    use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
     use neo4rs::BoltType;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -1054,6 +1127,89 @@ mod tests {
         use crate::models::RelationshipType;
         let by_type: HashMap<RelationshipType, Vec<(String, String)>> = HashMap::new();
         assert!(by_type.is_empty());
+    }
+    /// An entity of `relationships` edges, each to a distinct target.
+    fn entity_with_edges(name: &str, relationships: &[RelationshipType]) -> ResolutionEntity {
+        let mut entity =
+            ResolutionEntity::from(&create_embedded_test_entity(name, EntityKind::Method));
+        entity.relationships = relationships
+            .iter()
+            .enumerate()
+            .map(|(i, rel_type)| {
+                let target = format!("{name}-{i}");
+                (
+                    Uuid::new_v5(&crate::models::NAMESPACE_KNOT, target.as_bytes()),
+                    *rel_type,
+                )
+            })
+            .collect();
+        entity
+    }
+    #[test]
+    fn test_relationship_groups_sorted_by_label() {
+        use RelationshipType::{Calls, Extends, References};
+        let entities = [
+            entity_with_edges("a", &[References, Calls, Calls]),
+            entity_with_edges("b", &[Extends, Calls]),
+        ];
+        let groups = relationship_groups(&entities);
+        let shape: Vec<(String, usize)> = groups
+            .iter()
+            .map(|(rel_type, edges)| (rel_type.to_string(), edges.len()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("CALLS".to_string(), 3),
+                ("EXTENDS".to_string(), 1),
+                ("REFERENCES".to_string(), 1)
+            ]
+        );
+        assert!(relationship_groups(&[]).is_empty());
+    }
+    #[test]
+    fn test_relationship_chunks_report_the_edges_created_across_types() {
+        use RelationshipType::{Calls, Extends};
+        let entities = [entity_with_edges(
+            "a",
+            &[Calls, Calls, Calls, Calls, Calls, Extends, Extends],
+        )];
+        let groups = relationship_groups(&entities);
+        let chunks = relationship_chunks(&groups, 2);
+        let shape: Vec<(usize, RelationshipChunk)> = chunks
+            .iter()
+            .map(|(edges, progress)| (edges.len(), *progress))
+            .collect();
+        let chunk = |rel_type, created| RelationshipChunk { rel_type, created };
+        assert_eq!(
+            shape,
+            [
+                (2, chunk(Calls, 2)),
+                (2, chunk(Calls, 4)),
+                (1, chunk(Calls, 5)),
+                (2, chunk(Extends, 7)),
+            ]
+        );
+        // Every edge is written once, in its group's order.
+        let written: Vec<&(String, String)> =
+            chunks.iter().flat_map(|(edges, _)| edges.iter()).collect();
+        let expected: Vec<&(String, String)> =
+            groups.iter().flat_map(|(_, edges)| edges.iter()).collect();
+        assert_eq!(written, expected);
+    }
+    #[test]
+    fn test_relationship_chunks_of_the_default_size() {
+        let entities = [entity_with_edges(
+            "a",
+            &vec![RelationshipType::Calls; RELATIONSHIP_CHUNK_SIZE + 1],
+        )];
+        let groups = relationship_groups(&entities);
+        let sizes: Vec<usize> = relationship_chunks(&groups, RELATIONSHIP_CHUNK_SIZE)
+            .iter()
+            .map(|(edges, _)| edges.len())
+            .collect();
+        assert_eq!(sizes, [RELATIONSHIP_CHUNK_SIZE, 1]);
+        assert!(relationship_chunks(&[], RELATIONSHIP_CHUNK_SIZE).is_empty());
     }
     /// Verify UNWIND edge parameter map construction.
     #[test]

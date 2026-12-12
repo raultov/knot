@@ -1,6 +1,16 @@
 use serde::Serialize;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tracing::info;
+
+use crate::models::RelationshipType;
+
+/// Tracing target of the `[Progress]` log lines, so that a consumer can tell
+/// them apart without parsing their text (issue #124).
+pub const PROGRESS_TARGET: &str = "knot::pipeline::progress";
+
+/// Width of the text bar of a `[Progress]` line, in characters.
+const BAR_WIDTH: usize = 10;
 
 /// Lower bound of the ingest band, expressed as a percentage of the whole run.
 /// `parse band`     → 0% .. PARSE_BAND_END
@@ -27,6 +37,9 @@ struct PercentInputs {
     /// repo; the latter is "still aggregating").
     total_entities: Option<u64>,
     entities_ingested: u64,
+    /// `Some(n)` once the edges to create are counted; `None` until then.
+    total_relationships: Option<u64>,
+    relationships_created: u64,
 }
 
 /// Banded percentage formula (v1.6.2).
@@ -65,9 +78,61 @@ fn compute_percent(inputs: &PercentInputs) -> f32 {
     0.0
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Percentage of the stage the run is in, from 0 to 100% (issue #124): the
+/// files parsed while `Parsing`, the entities written while `Ingesting`, the
+/// relationships created while `ResolvingReferences`. `Failed` keeps the
+/// percentage of the last stage whose total was known.
+fn compute_stage_percent(inputs: &PercentInputs) -> f32 {
+    let files = ratio_percent(inputs.parsed_files, Some(inputs.total_files));
+    let entities = ratio_percent(inputs.entities_ingested, inputs.total_entities);
+    let relationships = ratio_percent(inputs.relationships_created, inputs.total_relationships);
+    match inputs.stage {
+        IndexingStage::Completed => 100.0,
+        IndexingStage::Parsing => files,
+        IndexingStage::Ingesting => entities,
+        IndexingStage::ResolvingReferences => relationships,
+        IndexingStage::Failed if inputs.total_relationships.is_some() => relationships,
+        IndexingStage::Failed if inputs.total_entities.is_some() => entities,
+        IndexingStage::Failed if inputs.total_files > 0 => files,
+        _ => 0.0,
+    }
+}
+
+/// `done` of `total` as a percentage: 0 while the total is unknown, 100 when
+/// there is nothing to do.
+fn ratio_percent(done: u64, total: Option<u64>) -> f32 {
+    match total {
+        None => 0.0,
+        Some(0) => 100.0,
+        Some(total) => ((done as f64 * 100.0 / total as f64) as f32).clamp(0.0, 100.0),
+    }
+}
+
+/// A bar of `BAR_WIDTH` characters, one filled per complete tenth.
+fn text_bar(percent: f32) -> String {
+    let filled = ((percent.clamp(0.0, 100.0) * BAR_WIDTH as f32 / 100.0) as usize).min(BAR_WIDTH);
+    format!("{}{}", "█".repeat(filled), "░".repeat(BAR_WIDTH - filled))
+}
+
+/// A moment of the run that a `[Progress]` line reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressEvent {
+    /// Every file is parsed and the entities are extracted.
+    Parsed,
+    /// Batch `batch` is written to both databases.
+    EntitiesWritten { batch: usize },
+    /// Reference resolution starts; no relationship is created yet.
+    Resolving,
+    /// A chunk of `rel_type` relationships is created.
+    RelationshipsCreated { rel_type: RelationshipType },
+    /// The run is complete.
+    Complete,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexingStage {
+    #[default]
     Idle,
     Discovering,
     Classifying,
@@ -79,17 +144,82 @@ pub enum IndexingStage {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct IndexingProgress {
     pub repo_name: String,
     pub stage: IndexingStage,
     pub total_files: u64,
     pub parsed_files: u64,
+    /// The whole run, non-decreasing: banded over the stages.
     pub percent_complete: f32,
+    /// The stage in `stage`, from 0 to 100% (see `compute_stage_percent`).
+    pub stage_percent: f32,
+    /// Entities written to both databases.
     pub entities_ingested: u64,
+    /// Batches written to both databases.
     pub batches_ingested: u64,
     pub total_entities: u64,
+    pub relationships_created: u64,
+    /// Relationships to create, `0` until they are counted.
+    pub total_relationships: u64,
     pub error: Option<String>,
+}
+
+impl IndexingProgress {
+    /// The `[Progress]` line reporting `event`: the stage and its percentage
+    /// first, with a text bar, then the counters.
+    pub fn progress_line(&self, event: ProgressEvent) -> String {
+        let (stage, percent, detail) = match event {
+            ProgressEvent::Parsed => (
+                "parsing",
+                ratio_percent(self.parsed_files, Some(self.total_files)),
+                format!(
+                    "files {}/{}, {} entities extracted",
+                    self.parsed_files, self.total_files, self.total_entities
+                ),
+            ),
+            ProgressEvent::EntitiesWritten { batch } => (
+                "entities",
+                ratio_percent(self.entities_ingested, Some(self.total_entities)),
+                format!(
+                    "{}/{} (batch #{batch})",
+                    self.entities_ingested, self.total_entities
+                ),
+            ),
+            ProgressEvent::Resolving => ("relationships", 0.0, "resolving references…".into()),
+            ProgressEvent::RelationshipsCreated { rel_type } => (
+                "relationships",
+                ratio_percent(self.relationships_created, Some(self.total_relationships)),
+                format!(
+                    "{}/{} ({rel_type})",
+                    self.relationships_created, self.total_relationships
+                ),
+            ),
+            ProgressEvent::Complete => (
+                "complete",
+                100.0,
+                format!(
+                    "files {}/{}, entities {}/{}, relationships {}/{}",
+                    self.parsed_files,
+                    self.total_files,
+                    self.entities_ingested,
+                    self.total_entities,
+                    self.relationships_created,
+                    self.total_relationships
+                ),
+            ),
+        };
+        format!(
+            "[Progress] [{}] {stage} {} {percent:.1}% — {detail}",
+            self.repo_name,
+            text_bar(percent)
+        )
+    }
+
+    /// Logs the `[Progress]` line of `event` under `PROGRESS_TARGET`.
+    pub(crate) fn log_progress(&self, event: ProgressEvent) {
+        info!(target: PROGRESS_TARGET, "{}", self.progress_line(event));
+    }
 }
 
 pub struct ProgressTracker {
@@ -102,6 +232,9 @@ pub struct ProgressTracker {
     batches_ingested: AtomicU64,
     total_entities: AtomicU64,
     total_entities_known: AtomicBool,
+    relationships_created: AtomicU64,
+    total_relationships: AtomicU64,
+    total_relationships_known: AtomicBool,
 }
 
 impl ProgressTracker {
@@ -116,6 +249,9 @@ impl ProgressTracker {
             batches_ingested: AtomicU64::new(0),
             total_entities: AtomicU64::new(0),
             total_entities_known: AtomicBool::new(false),
+            relationships_created: AtomicU64::new(0),
+            total_relationships: AtomicU64::new(0),
+            total_relationships_known: AtomicBool::new(false),
         }
     }
 
@@ -126,35 +262,36 @@ impl ProgressTracker {
         let entities = self.entities_ingested.load(Ordering::Relaxed);
         let batches = self.batches_ingested.load(Ordering::Relaxed);
         let total_entities_value = self.total_entities.load(Ordering::Acquire);
-        let total_entities_known = self.total_entities_known.load(Ordering::Acquire);
+        let relationships = self.relationships_created.load(Ordering::Relaxed);
+        let total_relationships_value = self.total_relationships.load(Ordering::Acquire);
 
-        // The `known` flag is consumed here so its semantics are local to
-        // the snapshot computation. Without it, we could not distinguish
-        // "parser has not finished aggregating yet" from "parser finished
-        // and produced zero entities".
-        let total_entities = if total_entities_known {
-            Some(total_entities_value)
-        } else {
-            None
-        };
-
-        let pct = compute_percent(&PercentInputs {
+        // The `known` flags are consumed here so their semantics are local
+        // to the snapshot computation. Without them, we could not
+        // distinguish "parser has not finished aggregating yet" from
+        // "parser finished and produced zero entities".
+        let known = |value: u64, flag: &AtomicBool| flag.load(Ordering::Acquire).then_some(value);
+        let inputs = PercentInputs {
             stage,
             total_files: total,
             parsed_files: parsed,
-            total_entities,
+            total_entities: known(total_entities_value, &self.total_entities_known),
             entities_ingested: entities,
-        });
+            total_relationships: known(total_relationships_value, &self.total_relationships_known),
+            relationships_created: relationships,
+        };
 
         IndexingProgress {
             repo_name: self.repo_name.read().unwrap().clone(),
             stage,
             total_files: total,
             parsed_files: parsed,
-            percent_complete: pct,
+            percent_complete: compute_percent(&inputs),
+            stage_percent: compute_stage_percent(&inputs),
             entities_ingested: entities,
             batches_ingested: batches,
             total_entities: total_entities_value,
+            relationships_created: relationships,
+            total_relationships: total_relationships_value,
             error: self.error.read().unwrap().clone(),
         }
     }
@@ -169,6 +306,10 @@ impl ProgressTracker {
         self.batches_ingested.store(0, Ordering::Relaxed);
         self.total_entities.store(0, Ordering::Release);
         self.total_entities_known.store(false, Ordering::Release);
+        self.relationships_created.store(0, Ordering::Relaxed);
+        self.total_relationships.store(0, Ordering::Release);
+        self.total_relationships_known
+            .store(false, Ordering::Release);
     }
 
     pub(crate) fn set_stage(&self, stage: IndexingStage) {
@@ -183,6 +324,7 @@ impl ProgressTracker {
         self.parsed_files.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts a batch once both databases hold it (issue #124).
     pub(crate) fn record_batch_ingested(&self, entity_count: u64) {
         self.batches_ingested.fetch_add(1, Ordering::Relaxed);
         self.entities_ingested
@@ -199,6 +341,19 @@ impl ProgressTracker {
     pub(crate) fn set_total_entities(&self, n: u64) {
         self.total_entities.store(n, Ordering::Release);
         self.total_entities_known.store(true, Ordering::Release);
+    }
+
+    /// Record the number of relationships to create, before the first is
+    /// written. `0` is a real total, as for `set_total_entities`.
+    pub(crate) fn set_total_relationships(&self, n: u64) {
+        self.total_relationships.store(n, Ordering::Release);
+        self.total_relationships_known
+            .store(true, Ordering::Release);
+    }
+
+    /// Record the number of relationships created so far.
+    pub(crate) fn set_relationships_created(&self, n: u64) {
+        self.relationships_created.store(n, Ordering::Relaxed);
     }
 
     pub(crate) fn complete(&self) {
@@ -603,5 +758,221 @@ mod tests {
 
         // And the bar lands at exactly 100% on completion.
         assert_eq!(pct.last().copied(), Some(100.0));
+    }
+
+    // ---- issue #124: a percentage per stage ----
+
+    /// A tracker of 168 files and 1573 entities, every file parsed.
+    fn parsed_tracker() -> ProgressTracker {
+        let t = ProgressTracker::new();
+        t.begin_run("my-repo");
+        t.set_total_files(168);
+        t.set_stage(IndexingStage::Parsing);
+        for _ in 0..168 {
+            t.incr_parsed_files();
+        }
+        t.set_total_entities(1573);
+        t.set_stage(IndexingStage::Ingesting);
+        t
+    }
+
+    #[test]
+    fn given_each_stage_when_snapshot_then_stage_percent_measures_that_stage_alone() {
+        let t = ProgressTracker::new();
+        t.begin_run("my-repo");
+        assert_eq!(t.snapshot().stage_percent, 0.0);
+        t.set_total_files(200);
+        t.set_stage(IndexingStage::Parsing);
+        for _ in 0..50 {
+            t.incr_parsed_files();
+        }
+        assert_eq!(t.snapshot().stage_percent, 25.0);
+
+        let t = parsed_tracker();
+        assert_eq!(t.snapshot().stage_percent, 0.0);
+        t.record_batch_ingested(1536);
+        let snap = t.snapshot();
+        assert!((snap.stage_percent - 97.647).abs() < 0.01, "{snap:?}");
+        assert!((snap.percent_complete - 88.118).abs() < 0.01, "{snap:?}");
+        t.record_batch_ingested(37);
+        assert_eq!(t.snapshot().stage_percent, 100.0);
+
+        // Relationships: nothing created while they are not counted yet.
+        t.set_stage(IndexingStage::ResolvingReferences);
+        assert_eq!(t.snapshot().stage_percent, 0.0);
+        t.set_total_relationships(2000);
+        t.set_relationships_created(500);
+        let snap = t.snapshot();
+        assert_eq!(snap.stage_percent, 25.0);
+        assert_eq!(
+            snap.percent_complete, 95.0,
+            "the overall percentage is unchanged"
+        );
+        assert_eq!(
+            (snap.relationships_created, snap.total_relationships),
+            (500, 2000)
+        );
+
+        t.complete();
+        assert_eq!(t.snapshot().stage_percent, 100.0);
+    }
+
+    #[test]
+    fn given_a_stage_with_nothing_to_do_when_snapshot_then_stage_percent_is_complete() {
+        let t = parsed_tracker();
+        t.set_total_entities(0);
+        assert_eq!(t.snapshot().stage_percent, 100.0);
+        t.set_stage(IndexingStage::ResolvingReferences);
+        t.set_total_relationships(0);
+        assert_eq!(t.snapshot().stage_percent, 100.0);
+    }
+
+    #[test]
+    fn given_a_failed_run_when_snapshot_then_stage_percent_is_the_last_known_stage() {
+        let t = ProgressTracker::new();
+        t.set_total_files(4);
+        t.set_stage(IndexingStage::Parsing);
+        t.incr_parsed_files();
+        t.fail("boom");
+        assert_eq!(t.snapshot().stage_percent, 25.0);
+
+        let t = parsed_tracker();
+        t.record_batch_ingested(1573);
+        t.fail("boom");
+        assert_eq!(t.snapshot().stage_percent, 100.0);
+
+        let t = parsed_tracker();
+        t.set_stage(IndexingStage::ResolvingReferences);
+        t.set_total_relationships(10);
+        t.set_relationships_created(3);
+        t.fail("boom");
+        assert_eq!(t.snapshot().stage_percent, 30.0);
+    }
+
+    #[test]
+    fn given_relationship_counters_when_begin_run_then_they_are_reset() {
+        let t = parsed_tracker();
+        t.set_total_relationships(10);
+        t.set_relationships_created(10);
+        t.begin_run("repo2");
+        let snap = t.snapshot();
+        assert_eq!(
+            (snap.relationships_created, snap.total_relationships),
+            (0, 0)
+        );
+        t.set_stage(IndexingStage::ResolvingReferences);
+        assert_eq!(
+            t.snapshot().stage_percent,
+            0.0,
+            "the total is unknown again"
+        );
+    }
+
+    #[test]
+    fn given_a_snapshot_when_serialized_then_stage_percent_and_relationships_are_exposed() {
+        let val = serde_json::to_value(parsed_tracker().snapshot()).unwrap();
+        assert!(val["stage_percent"].is_number());
+        assert_eq!(val["relationships_created"], 0);
+        assert_eq!(val["total_relationships"], 0);
+        let default = IndexingProgress::default();
+        assert_eq!(default.stage, IndexingStage::Idle);
+        assert_eq!(default.stage_percent, 0.0);
+    }
+
+    #[test]
+    fn given_percentages_when_text_bar_then_one_cell_per_complete_tenth() {
+        assert_eq!(text_bar(0.0), "░░░░░░░░░░");
+        assert_eq!(text_bar(9.9), "░░░░░░░░░░");
+        assert_eq!(text_bar(70.0), "███████░░░");
+        assert_eq!(text_bar(97.6), "█████████░");
+        assert_eq!(text_bar(100.0), "██████████");
+        assert_eq!(text_bar(150.0), "██████████");
+    }
+
+    #[test]
+    fn given_each_event_when_progress_line_then_stage_and_percentage_come_first() {
+        let t = parsed_tracker();
+        let line = |event| t.snapshot().progress_line(event);
+        assert_eq!(
+            line(ProgressEvent::Parsed),
+            "[Progress] [my-repo] parsing ██████████ 100.0% — files 168/168, 1573 entities extracted"
+        );
+        t.record_batch_ingested(1536);
+        assert_eq!(
+            line(ProgressEvent::EntitiesWritten { batch: 24 }),
+            "[Progress] [my-repo] entities █████████░ 97.6% — 1536/1573 (batch #24)"
+        );
+        t.record_batch_ingested(37);
+        assert_eq!(
+            line(ProgressEvent::EntitiesWritten { batch: 25 }),
+            "[Progress] [my-repo] entities ██████████ 100.0% — 1573/1573 (batch #25)"
+        );
+        t.set_stage(IndexingStage::ResolvingReferences);
+        assert_eq!(
+            line(ProgressEvent::Resolving),
+            "[Progress] [my-repo] relationships ░░░░░░░░░░ 0.0% — resolving references…"
+        );
+        t.set_total_relationships(2261);
+        t.set_relationships_created(1540);
+        assert_eq!(
+            line(ProgressEvent::RelationshipsCreated {
+                rel_type: RelationshipType::References
+            }),
+            "[Progress] [my-repo] relationships ██████░░░░ 68.1% — 1540/2261 (REFERENCES)"
+        );
+        t.set_relationships_created(2261);
+        t.complete();
+        assert_eq!(
+            line(ProgressEvent::Complete),
+            "[Progress] [my-repo] complete ██████████ 100.0% — files 168/168, entities 1573/1573, relationships 2261/2261"
+        );
+    }
+
+    /// The target, level and message of every event `f` logs.
+    fn captured_events(f: impl FnOnce()) -> Vec<(String, tracing::Level, String)> {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        type Events = Arc<Mutex<Vec<(String, tracing::Level, String)>>>;
+        struct Capture(Events);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                let metadata = event.metadata();
+                self.0.lock().unwrap().push((
+                    metadata.target().to_string(),
+                    *metadata.level(),
+                    message.0,
+                ));
+            }
+        }
+
+        let events = Events::default();
+        let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&events)));
+        tracing::subscriber::with_default(subscriber, f);
+        std::mem::take(&mut *events.lock().unwrap())
+    }
+
+    #[test]
+    fn given_a_progress_event_when_logged_then_it_goes_to_the_progress_target_at_info() {
+        let snap = parsed_tracker().snapshot();
+        let events = captured_events(|| snap.log_progress(ProgressEvent::Parsed));
+        assert_eq!(
+            events,
+            [(
+                PROGRESS_TARGET.to_string(),
+                tracing::Level::INFO,
+                snap.progress_line(ProgressEvent::Parsed)
+            )]
+        );
     }
 }

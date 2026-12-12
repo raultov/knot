@@ -24,7 +24,7 @@ use crate::pipeline::{
     },
     ingest::{
         RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls, print_run_summary,
-        resolve_and_save_relationships,
+        resolve_and_save_relationships_with_progress,
     },
     input::discover_files,
     parser::{
@@ -32,7 +32,7 @@ use crate::pipeline::{
         ParseConfig, parse_files_stream,
     },
     prepare::prepare_entities,
-    progress::{IndexingStage, ProgressTracker},
+    progress::{IndexingStage, ProgressEvent, ProgressTracker},
     state::{FileDependencies, IndexState, ReadHashes},
 };
 
@@ -70,19 +70,9 @@ pub async fn run_indexing_pipeline_with_progress(
     match &result {
         Ok(_) => {
             progress.complete();
-            // Emit a final log line so operators see the explicit 100%
-            // completion signal. The in-pipeline log at 90% fires before
-            // reference resolution; without this terminal line the user
-            // would never see the bar actually reach 100%.
-            let snap = progress.snapshot();
-            info!(
-                "[Progress] [{}] 100.0% — files {}/{}, entities {}/{} — indexing complete",
-                snap.repo_name,
-                snap.parsed_files,
-                snap.total_files,
-                snap.entities_ingested,
-                snap.total_entities,
-            );
+            // A final line with every counter, so operators see the run
+            // reach 100%.
+            progress.snapshot().log_progress(ProgressEvent::Complete);
         }
         Err(e) => progress.fail(&format!("{e:#}")),
     }
@@ -173,23 +163,14 @@ async fn run_pipeline_inner(
         run_streaming_ingest(cfg, vector_db, graph_db, progress, &files_to_parse).await?
     };
 
-    // Edges from unchanged files into the re-indexed ones (issue #53): their
-    // targets were deleted and re-created, the files pointing at them were
-    // not re-parsed. Edges into a deleted file follow an entity it moved to
-    // another file (issue #76).
-    if !incoming_edges.is_empty() {
-        let reindexed: Vec<String> = files_to_parse
-            .iter()
-            .map(|path| to_repo_relative(path, &repo_root))
-            .collect();
-        let restored = graph_db
-            .restore_incoming_edges(&cfg.repo_name, &incoming_edges, &reindexed)
-            .await?;
-        info!(
-            "Restored {restored} of {} edge(s) into re-indexed files",
-            incoming_edges.len()
-        );
-    }
+    restore_edges_into_reindexed(
+        graph_db,
+        &cfg.repo_name,
+        &incoming_edges,
+        &files_to_parse,
+        &repo_root,
+    )
+    .await?;
 
     // Stage 7: Relationship Resolution
     // Cross-repo dependency linking: upsert Repository nodes and create DEPENDS_ON edges.
@@ -228,7 +209,13 @@ async fn run_pipeline_inner(
     let metrics = if files_to_parse.is_empty() {
         RunMetrics::new(0)
     } else {
-        resolve_and_save_relationships(&mut resolution_entities, graph_db, cfg).await?
+        resolve_and_save_relationships_with_progress(
+            &mut resolution_entities,
+            graph_db,
+            cfg,
+            progress,
+        )
+        .await?
     };
     update_index_state(
         index_state,
@@ -247,6 +234,34 @@ async fn run_pipeline_inner(
         print_run_summary(&metrics);
     }
     Ok(metrics)
+}
+
+/// Edges from unchanged files into the re-indexed ones (issue #53): their
+/// targets were deleted and re-created, the files pointing at them were not
+/// re-parsed. Edges into a deleted file follow an entity it moved to another
+/// file (issue #76).
+async fn restore_edges_into_reindexed(
+    graph_db: &GraphDb,
+    repo_name: &str,
+    incoming_edges: &[IncomingEdge],
+    files_to_parse: &[PathBuf],
+    repo_root: &Path,
+) -> Result<()> {
+    if incoming_edges.is_empty() {
+        return Ok(());
+    }
+    let reindexed: Vec<String> = files_to_parse
+        .iter()
+        .map(|path| to_repo_relative(path, repo_root))
+        .collect();
+    let restored = graph_db
+        .restore_incoming_edges(repo_name, incoming_edges, &reindexed)
+        .await?;
+    info!(
+        "Restored {restored} of {} edge(s) into re-indexed files",
+        incoming_edges.len()
+    );
+    Ok(())
 }
 
 /// Files to process for one indexing run, as classified against the
@@ -480,13 +495,11 @@ async fn run_streaming_ingest(
     drop(embed_tx); // Ensure ingest task finishes when embed_rx is empty
     let total_entities = ingest_handle.await??;
 
-    // Final progress log showing 100% parse completion
-    log_parse_and_ingest_complete(progress);
-
     // Stage 7: Relationship Resolution
     // The ingest task drops res_tx on exit, which closes the channel
     // and causes res_handle to finish naturally.
     progress.set_stage(IndexingStage::ResolvingReferences);
+    progress.snapshot().log_progress(ProgressEvent::Resolving);
     let resolution_entities = res_handle.await?;
 
     // Every file was read before the parse stage closed its channel, which
@@ -514,21 +527,6 @@ struct ParseRecords {
     read_hashes: Arc<std::sync::Mutex<ReadHashes>>,
     /// The files each parsed file depends on.
     file_dependencies: Arc<std::sync::Mutex<FileDependencies>>,
-}
-
-/// Logs the final progress snapshot once parsing and ingestion are complete
-/// and reference resolution is about to start.
-fn log_parse_and_ingest_complete(progress: &Arc<ProgressTracker>) {
-    let snap = progress.snapshot();
-    info!(
-        "[Progress] [{}] {:.1}% — files {}/{}, entities {}/{} — parsing and ingestion complete, resolving references...",
-        snap.repo_name,
-        snap.percent_complete,
-        snap.parsed_files,
-        snap.total_files,
-        snap.entities_ingested,
-        snap.total_entities
-    );
 }
 
 /// Spawns the OS-thread pool that parses `files_to_parse` and streams
@@ -563,16 +561,20 @@ fn spawn_parse_stage(
     // entity and *before* any entity is pushed into the bounded channel.
     // This is the moment the progress observer learns the total entity
     // count and switches from the parse band (0–10%) to the ingest band
-    // (10–90%) — preventing the "100% then frozen" bug.
+    // (10–90%) — preventing the "100% then frozen" bug. Every file is
+    // parsed by then: the entities stage starts.
     let total_progress = Arc::clone(progress);
     let on_entities_extracted: crate::pipeline::parser::EntitiesExtractedCallback =
         Arc::new(move |n: usize| {
             total_progress.set_total_entities(n as u64);
+            total_progress.set_stage(IndexingStage::Ingesting);
+            total_progress
+                .snapshot()
+                .log_progress(ProgressEvent::Parsed);
         });
 
     progress.set_stage(IndexingStage::Parsing);
 
-    let parse_done_progress = Arc::clone(progress);
     let ParseRecords {
         read_hashes,
         file_dependencies,
@@ -603,12 +605,10 @@ fn spawn_parse_stage(
             cpus,
             Some(parse_callbacks),
         );
+        // Every entity is in the channel; ingest continues draining. The
+        // stage was flipped to `Ingesting` once the entities were counted:
+        // flipping it here could overwrite `ResolvingReferences`.
         info!("Stage 2: Parallel parsing complete.");
-        // Parsing stage done; ingest continues draining.
-        // The stage is flipped here while the ingest task may already
-        // have been ingesting — this matches the state-machine
-        // simplification where Parsing/Ingesting overlap in reality.
-        parse_done_progress.set_stage(IndexingStage::Ingesting);
     });
 }
 
@@ -729,20 +729,6 @@ fn spawn_ingest_task(
             let bl = embedded_batch.len();
             total_ingested += bl;
 
-            ingest_progress.record_batch_ingested(bl as u64);
-            let snap = ingest_progress.snapshot();
-            info!(
-                "[Progress] [{}] {:.1}% — files {}/{}, entities {}/{}, batch #{} ({} entities)",
-                snap.repo_name,
-                snap.percent_complete,
-                snap.parsed_files,
-                snap.total_files,
-                snap.entities_ingested,
-                snap.total_entities,
-                snap.batches_ingested,
-                bl
-            );
-
             // Dispatch resolution entities before ingestion spawns
             for ee in &embedded_batch {
                 res_tx.send(ResolutionEntity::from(ee)).await?;
@@ -752,6 +738,7 @@ fn spawn_ingest_task(
             let permit = semaphore.clone().acquire_owned().await?;
             let vdb = Arc::clone(&vector_db);
             let gdb = Arc::clone(&graph_db);
+            let batch_progress = Arc::clone(&ingest_progress);
             let bc = batch_count;
 
             join_set.spawn(async move {
@@ -761,7 +748,13 @@ fn spawn_ingest_task(
                 );
                 let result = ingest_batch(&embedded_batch, &vdb, &gdb).await;
                 drop(permit);
-                result
+                result?;
+                // Counted once written, not when received (issue #124).
+                batch_progress.record_batch_ingested(bl as u64);
+                batch_progress
+                    .snapshot()
+                    .log_progress(ProgressEvent::EntitiesWritten { batch: bc });
+                Ok::<(), anyhow::Error>(())
             });
         }
 
