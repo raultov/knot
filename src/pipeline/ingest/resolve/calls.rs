@@ -522,11 +522,17 @@ fn hierarchy_root<'a>(caller: &CallerScope<'a>, ctx: &ResolutionContext) -> Opti
 
 /// The `extends` parents of `class`, looked up by the name given and, for a
 /// qualified or generic one the map does not know (`models.Base`,
-/// `Base<T>`), by its simple name.
+/// `Base<T>`), by its simple name. The FQN of an indexed type is exact: one
+/// the map does not know has no parents, whatever a same-named type of
+/// another package extends (issue #118).
 fn parents_of<'a>(class: &str, ctx: &'a ResolutionContext) -> &'a [String] {
+    let simple = simple_type_name(class);
     ctx.extends_map
         .get(class)
-        .or_else(|| ctx.extends_map.get(simple_type_name(class)))
+        .or_else(|| {
+            let exact = simple != class && ctx.fqn_to_uuid.contains_key(class);
+            (!exact).then(|| ctx.extends_map.get(simple)).flatten()
+        })
         .map_or(&[], Vec::as_slice)
 }
 
@@ -3601,6 +3607,51 @@ mod tests {
             called_fqns(entities),
             ["Qa.WorkerBase.Log", "Qa.WorkerBase.Run"]
         );
+    }
+
+    /// Issue #118: two packages each declare `Base`, `Mid extends Base` and
+    /// `Page extends Mid`; `Page.head()`'s `title()` and `this.title()` bind
+    /// to the `Base.title` of its own package, in Java and Groovy (whose
+    /// members record no enclosing-type FQN) as in C#, whichever package
+    /// comes first.
+    #[test]
+    fn test_inherited_call_binds_in_the_callers_package() {
+        let declarations = |package: &str, ext: &str| {
+            let class = |name: &str, parent: Option<&str>| {
+                let mut class = type_in(name, parent, ext, EntityKind::Class);
+                class.fqn = format!("{package}.{name}");
+                class.file_path = format!("{package}/{name}.{ext}");
+                class
+            };
+            let method = |class: &str, name: &str| {
+                mock_resolution_entity_at(
+                    name,
+                    &format!("{package}.{class}.{name}"),
+                    Some(class),
+                    &format!("{package}/{class}.{ext}"),
+                )
+            };
+            let mut head = method("Page", "head");
+            head.reference_intents = vec![bare_call("title"), receiver_call("title", "this")];
+            vec![
+                head,
+                class("Page", Some("Mid")),
+                class("Mid", Some("Base")),
+                class("Base", None),
+                method("Base", "title"),
+            ]
+        };
+        for ext in ["java", "groovy", "cs"] {
+            for (own, other) in [("qa.one", "qa.two"), ("qa.two", "qa.one")] {
+                let mut entities = declarations(own, ext);
+                entities.extend(declarations(other, ext));
+                assert_eq!(
+                    called_fqns(entities),
+                    [format!("{own}.Base.title")],
+                    "{ext}, caller in {own}"
+                );
+            }
+        }
     }
 
     /// Issue #106: instantiating a class with no `__init__` of its own

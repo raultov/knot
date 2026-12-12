@@ -153,8 +153,12 @@ fn resolve_vcl_include(
 /// `extends` parents of every type, keyed by its simple name and, for
 /// package-qualified types, by its FQN too: a type pinned by the caller's
 /// imports walks its own supertypes even when another package declares a
-/// type with the same name (issue #45).
-fn build_extends_map(entities: &[ResolutionEntity]) -> HashMap<String, Vec<String>> {
+/// type with the same name (issue #45). Each parent is the name `qualify`
+/// gives the written one.
+fn build_extends_map(
+    entities: &[ResolutionEntity],
+    qualify: impl Fn(&str, &ResolutionEntity) -> String,
+) -> HashMap<String, Vec<String>> {
     entities
         .iter()
         .flat_map(|e| {
@@ -163,7 +167,7 @@ fn build_extends_map(entities: &[ResolutionEntity]) -> HashMap<String, Vec<Strin
                 .iter()
                 .filter_map(|i| {
                     if let ReferenceIntent::Extends { parent, .. } = i {
-                        Some(parent.clone())
+                        Some(qualify(parent, e))
                     } else {
                         None
                     }
@@ -336,11 +340,10 @@ impl LookupMaps {
             .collect();
         uuid_to_name.extend(entities.iter().map(|e| (e.uuid, e.name.clone())));
 
-        // The supertypes stored in the graph, then the batch's, which
-        // replace those of a type it re-parsed: a hierarchy walk goes on
-        // past a type outside the batch (issue #89).
-        let mut extends_map = stored_extends;
-        extends_map.extend(build_extends_map(entities));
+        // The supertypes stored in the graph; the batch's replace those of
+        // a type it re-parsed (`qualify_batch_parents`): a hierarchy walk
+        // goes on past a type outside the batch (issue #89).
+        let extends_map = stored_extends;
 
         let import_scopes: HashMap<String, Arc<ImportScope>> = entities
             .iter()
@@ -363,7 +366,7 @@ impl LookupMaps {
         let alias_map = aliases::build_alias_map(entities, &uuid_to_file);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
 
-        Self {
+        let mut maps = Self {
             fqn_to_uuid,
             name_to_uuids,
             uuid_to_file,
@@ -378,7 +381,24 @@ impl LookupMaps {
             dependency_uuids,
             local_type_names,
             import_scopes,
-        }
+        };
+        let batch_extends = maps.qualify_batch_parents(entities);
+        maps.extends_map.extend(batch_extends);
+        maps
+    }
+
+    /// The batch's `extends` parents, each replaced by the FQN of the local
+    /// type its `EXTENDS` edge resolves to: a hierarchy walk then follows the
+    /// edges, never a same-named type of another package (issue #118). A
+    /// parent resolving to no local type keeps its written name.
+    fn qualify_batch_parents(&self, entities: &[ResolutionEntity]) -> HashMap<String, Vec<String>> {
+        let ctx = self.context();
+        let scratch = RunMetrics::new(0);
+        build_extends_map(entities, |parent, entity| {
+            resolve_typed(parent, entity, &ctx, &scratch)
+                .and_then(|uuid| self.uuid_to_fqn.get(&uuid).cloned())
+                .unwrap_or_else(|| parent.to_string())
+        })
     }
 
     fn context(&self) -> ResolutionContext<'_> {
@@ -483,12 +503,32 @@ fn push_relationship(
     }
 }
 
+/// The FQN of the type enclosing `entity`: the one the parser records (C#,
+/// Kotlin, Rust), else the entity's FQN without its name when that ends with
+/// the enclosing type (`qa.two.Page.head` → `qa.two.Page` in Java and
+/// Groovy). A hierarchy walk then starts at the caller's own type, never at
+/// a same-named type of another package (issue #118).
+fn enclosing_type_fqn(entity: &ResolutionEntity) -> Option<&str> {
+    if let Some(fqn) = entity.enclosing_class_fqn.as_deref() {
+        return Some(fqn);
+    }
+    let class = entity.enclosing_class.as_deref()?;
+    let owner = entity
+        .fqn
+        .strip_suffix(entity.name.as_str())?
+        .strip_suffix('.')?;
+    owner
+        .strip_suffix(class)
+        .is_some_and(|package| package.ends_with('.'))
+        .then_some(owner)
+}
+
 /// The caller-side context call intents of `entity` are resolved from.
 fn caller_scope(entity: &ResolutionEntity) -> calls::CallerScope<'_> {
     calls::CallerScope {
         file_path: &entity.file_path,
         enclosing_class: entity.enclosing_class.as_deref(),
-        enclosing_class_fqn: entity.enclosing_class_fqn.as_deref(),
+        enclosing_class_fqn: enclosing_type_fqn(entity),
         is_rust: matches!(
             entity.kind,
             EntityKind::RustFunction
@@ -726,6 +766,12 @@ fn resolve_typed(
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return target;
     }
+    if let Some(uuid) = type_in_enclosing_scopes(name, &entity.fqn, ctx) {
+        metrics
+            .references_resolved
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(uuid);
+    }
     non_calls::resolve_non_call_reference_typed(
         name,
         &entity.file_path,
@@ -737,6 +783,49 @@ fn resolve_typed(
         ctx.uuid_to_fqn,
         metrics,
     )
+}
+
+/// The type a simple `name` denotes from inside `scope_fqn`, looked up in the
+/// scopes enclosing it, innermost first: from `qa.two.Page`, `Base` is
+/// `qa.two.Base` whatever other `Base` the repositories declare (issue #118).
+/// A package or module scope (lowercase last segment) is the last one tried:
+/// Java, Kotlin, Groovy and Rust see a parent package's types only through
+/// an import. `None` leaves the name to the name-based ladder.
+fn type_in_enclosing_scopes(name: &str, scope_fqn: &str, ctx: &ResolutionContext) -> Option<Uuid> {
+    let is_simple = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let (Some(kinds), Some(fqns)) = (ctx.uuid_to_kind, ctx.uuid_to_fqn) else {
+        return None;
+    };
+    if !is_simple {
+        return None;
+    }
+    let types: Vec<Uuid> = ctx
+        .name_to_uuids
+        .get(name)?
+        .iter()
+        .filter(|uuid| kinds.get(*uuid).is_some_and(EntityKind::is_type_like))
+        .copied()
+        .collect();
+    let separator = if scope_fqn.contains("::") { "::" } else { "." };
+    let mut scope = scope_fqn;
+    while let Some((outer, _)) = scope.rsplit_once(separator) {
+        let candidate = format!("{outer}{separator}{name}");
+        if let Some(uuid) = types
+            .iter()
+            .find(|uuid| fqns.get(*uuid).is_some_and(|fqn| *fqn == candidate))
+        {
+            return Some(*uuid);
+        }
+        let is_package = outer
+            .rsplit(separator)
+            .next()
+            .is_some_and(|segment| segment.starts_with(char::is_lowercase));
+        if is_package {
+            break;
+        }
+        scope = outer;
+    }
+    None
 }
 
 pub fn resolve_reference_intents(entities: &mut [ResolutionEntity]) -> RunMetrics {
@@ -773,6 +862,62 @@ mod tests {
     use super::test_utils::*;
     use super::*;
     use crate::models::{ReferenceIntent, RelationshipType, ResolutionEntity};
+
+    /// Issue #118: a simple type name resolves in the scopes enclosing the
+    /// referencing entity first — its enclosing types, then its package or
+    /// namespace — and a package is the last scope tried: a parent
+    /// namespace is searched only when capitalized (C#).
+    #[test]
+    fn test_type_names_resolve_in_the_enclosing_scopes() {
+        let class = |fqn: &str, file: &str| {
+            let name = fqn.rsplit('.').next().unwrap();
+            mock_resolution_entity_with_kind(name, fqn, None, file, EntityKind::Class)
+        };
+        let extends_target = |child: &str, file: &str, types: &[&str]| {
+            let mut page = class(child, file);
+            page.reference_intents.push(ReferenceIntent::Extends {
+                parent: "Base".to_string(),
+                line: 1,
+            });
+            let mut entities = vec![page];
+            entities.extend(types.iter().map(|fqn| class(fqn, &format!("{fqn}.x"))));
+            resolve_reference_intents(&mut entities);
+            entities[0]
+                .relationships
+                .iter()
+                .filter(|(_, rel)| *rel == RelationshipType::Extends)
+                .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+                .map(|e| e.fqn.clone())
+                .collect::<Vec<_>>()
+        };
+        // Groovy: no import scope, the package's own `Base`.
+        assert_eq!(
+            extends_target(
+                "qa.gtwo.Page",
+                "qa/gtwo/Page.groovy",
+                &["qa.gone.Base", "qa.gtwo.Base"]
+            ),
+            ["qa.gtwo.Base"]
+        );
+        // C#: namespaces nest, so `Qa.Base` is visible from `Qa.Ctwo`.
+        assert_eq!(
+            extends_target(
+                "Qa.Ctwo.Page",
+                "Qa/Ctwo/Page.cs",
+                &["Qa.Base", "Other.Base"]
+            ),
+            ["Qa.Base"]
+        );
+        // A package does not see its parent's types: still ambiguous.
+        assert!(
+            extends_target(
+                "qa.two.Page",
+                "qa/two/Page.groovy",
+                &["qa.Base", "other.Base"]
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn test_resolve_deduplication() {
