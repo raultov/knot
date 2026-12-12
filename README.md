@@ -551,10 +551,12 @@ Use `--clean` when:
 
 ### Indexing Progress
 
-The indexer emits `[Progress]` log lines showing real-time completion across
-the whole pipeline (parsing, embedding, ingestion, reference resolution).
-The percentage is **monotonically non-decreasing** and reaches `100%` only
-once the run genuinely terminates.
+The indexer emits `[Progress]` log lines for each stage of the run: parsing,
+entities (embedded and written to both databases) and relationships. Each
+line starts with the stage and its own percentage, from `0%` to `100%`, with a
+text bar. `ProgressTracker::snapshot()` also reports an overall percentage
+(`percent_complete`), **monotonically non-decreasing**, that reaches `100%`
+only once the run genuinely terminates.
 
 > **Upgrade note (v1.6.2):** The percentage now spans the entire pipeline via
 > weighted bands. Previously it measured only file reading and saturated at
@@ -563,38 +565,71 @@ once the run genuinely terminates.
 > [`docs/specs/indexing_progress_accuracy_plan.md`](docs/specs/indexing_progress_accuracy_plan.md)
 > for the full design.
 
-Example with 5000 files where 1000 have been parsed and 5,000 entities are
-half-way through ingestion:
+A run of 168 files and 1,573 entities:
 
 ```
-[Progress] [my-repo] 50.0% — files 5000/5000, entities 41600/83200, batch #325 (128 entities)
+[Progress] [my-repo] parsing ██████████ 100.0% — files 168/168, 1573 entities extracted
+[Progress] [my-repo] entities ░░░░░░░░░░ 4.1% — 64/1573 (batch #1)
+…
+[Progress] [my-repo] entities █████████░ 97.6% — 1536/1573 (batch #24)
+[Progress] [my-repo] entities ██████████ 100.0% — 1573/1573 (batch #25)
+[Progress] [my-repo] relationships ░░░░░░░░░░ 0.0% — resolving references…
+[Progress] [my-repo] relationships ██████░░░░ 68.1% — 1540/2261 (REFERENCES)
+[Progress] [my-repo] relationships ██████████ 100.0% — 2261/2261 (REFERENCES)
+[Progress] [my-repo] complete ██████████ 100.0% — files 168/168, entities 1573/1573, relationships 2261/2261
 ```
 
-#### Band table
+- **parsing**: one line once every file is parsed and the entities are counted.
+- **entities**: one line per batch, once both Qdrant and Neo4j hold it, so
+  `1573/1573` means every entity is written. Batches are written concurrently
+  (`KNOT_INGEST_CONCURRENCY`), so batch numbers can appear out of order.
+- **relationships**: the edges are counted before the first is written, then
+  created in chunks of 5,000 per `UNWIND` query (one type per chunk); a line
+  follows each chunk, naming its type.
+- **complete**: the last line, with every counter.
+
+The lines are logged under their own tracing target,
+`knot::pipeline::progress` (`knot::pipeline::progress::PROGRESS_TARGET`), so a
+consumer can pick them out without parsing their text. The per-batch write
+details (`Ingesting batch of N entities…`, `Upserted N vectors into Qdrant`,
+`Upserted N entity nodes into Neo4j`, `Batch ingestion complete`, `Embedding N
+entities…`, `Embedding complete — N vectors produced`) are logged at DEBUG:
+`RUST_LOG=info,knot=debug` brings them back.
+
+> **Upgrade note (v1.24.2):** The `[Progress]` lines changed format (stage
+> first, per-stage percentage, text bar) and the line printed when parsing and
+> ingestion ended (`90.0% — … resolving references...`) is now the
+> `relationships … 0.0% — resolving references…` line. Anything parsing the
+> old text must follow; prefer the tracing target or the `IndexingProgress`
+> fields.
+
+#### Stage percentage (`stage_percent`)
+
+| `stage` | `stage_percent` |
+|---|---|
+| `Idle` / `Discovering` / `Classifying` / `CleaningStaleData` | `0%` |
+| `Parsing` | `parsed_files / total_files` |
+| `Ingesting` (from the moment every file is parsed) | `entities_ingested / total_entities` |
+| `ResolvingReferences` | `relationships_created / total_relationships` (`0%` until they are counted) |
+| `Completed` | `100%` |
+| `Failed` | the last stage whose total was known |
+
+A stage with nothing to do (`0` entities, `0` relationships) is at `100%`.
+
+#### Band table (`percent_complete`)
 
 | Phase | Band | Driver |
 |---|---|---|
 | `Idle` / `Discovering` / `Classifying` / `CleaningStaleData` | `0%` | — |
 | Parsing | `0% → 10%` | `parsed_files / total_files` |
 | Embedding + Ingestion | `10% → 90%` | `entities_ingested / total_entities` |
-| `ResolvingReferences` | `95%` | fixed (no sub-counters available) |
+| `ResolvingReferences` | `95%` | fixed (`stage_percent` follows the relationships) |
 | `Completed` | `100%` | forced |
 | `Failed` | last computed value | frozen |
 
-When parsing and ingestion end, a log line says so at the top of the ingest
-band, just before reference resolution starts (the `95%` of
-`ResolvingReferences` is what `ProgressTracker::snapshot()` reports during
-resolution; no log line prints it):
-
-```
-[Progress] [my-repo] 90.0% — files 5000/5000, entities 83200/83200 — parsing and ingestion complete, resolving references...
-```
-
-A final log line confirms completion:
-
-```
-[Progress] [my-repo] 100.0% — files 5000/5000, entities 83200/83200 — indexing complete
-```
+The overall percentage is not printed in the log lines; `percent_complete`
+holds it for API consumers (knot-server exposes it and checks that it never
+decreases).
 
 #### Library API (knot-server integration)
 
@@ -612,12 +647,16 @@ tokio::spawn(async move {
     loop {
         let snap = progress_clone.snapshot();
         println!(
-            "{:.1}% — files {}/{}, entities {}/{}",
+            "{:.1}% ({:?} {:.1}%) — files {}/{}, entities {}/{}, relationships {}/{}",
             snap.percent_complete,
+            snap.stage,
+            snap.stage_percent,
             snap.parsed_files,
             snap.total_files,
             snap.entities_ingested,
-            snap.total_entities
+            snap.total_entities,
+            snap.relationships_created,
+            snap.total_relationships
         );
         if snap.stage == IndexingStage::Completed || snap.stage == IndexingStage::Failed {
             break;
@@ -631,6 +670,8 @@ run_indexing_pipeline_with_progress(&cfg, &vdb, &gdb, &mut state, progress).awai
 
 The `snapshot()` method is thread-safe (read-only locks + atomic loads) and returns a
 `IndexingProgress` struct that serializes directly to JSON for REST endpoints.
+`IndexingProgress` implements `Default`, so a struct literal (in tests, say) can end
+with `..Default::default()` and keep compiling when fields are added.
 
 ### Running E2E Integration Tests
 
