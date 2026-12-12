@@ -73,8 +73,8 @@ fi
 # Verify files
 printf '%bVerifying%b files... ' "$YELLOW" "$NC"
 files_found=0
-files_expected=6
-for file in search.md callers.md explore.md deps.md repos.md workflows.md; do
+files_expected=8
+for file in search.md callers.md explore.md files.md endpoints.md deps.md repos.md workflows.md; do
   if [ -f "$TARGET_DIR/$file" ]; then
     ((files_found++)) || true
   fi
@@ -93,6 +93,8 @@ printf '%b📖 Available documentation:%b\n' "$BLUE" "$NC"
 printf '   • %s/search.md       — Semantic code discovery\n' "$TARGET_DIR"
 printf '   • %s/callers.md      — Reverse dependency lookup\n' "$TARGET_DIR"
 printf '   • %s/explore.md      — File anatomy discovery\n' "$TARGET_DIR"
+printf '   • %s/files.md        — Indexed file listing\n' "$TARGET_DIR"
+printf '   • %s/endpoints.md    — HTTP endpoint catalogue\n' "$TARGET_DIR"
 printf '   • %s/deps.md         — Repository dependency graph\n' "$TARGET_DIR"
 printf '   • %s/repos.md        — Indexed repository inventory\n' "$TARGET_DIR"
 printf '   • %s/workflows.md    — Common patterns & best practices\n' "$TARGET_DIR"

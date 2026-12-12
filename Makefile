@@ -1,4 +1,4 @@
-.PHONY: all fmt fmt-check clippy test check-no-default dupes dupes-cleanup e2e-lint check check-all e2e build install help
+.PHONY: all fmt fmt-check clippy test check-no-default dupes dupes-cleanup e2e-lint skills-check check check-all e2e build install help
 
 # Default target: run all mandatory quality gates
 all: check
@@ -37,9 +37,13 @@ dupes-cleanup:
 e2e-lint:
 	./tests/lint_e2e_scripts.sh
 
+# The agent-skills bundles match docs/agent-skills/ (issue #123)
+skills-check:
+	./scripts/build-agent-skills.sh --check
+
 # Run all local quality gates sequentially (fmt, clippy, unit tests, build
-# without default features, dupes, E2E script lint)
-check: fmt-check clippy test check-no-default dupes e2e-lint
+# without default features, dupes, E2E script lint, agent-skills bundles)
+check: fmt-check clippy test check-no-default dupes e2e-lint skills-check
 
 # Build release binaries (default features: `--all-features` would turn on
 # `ort-load-dynamic`, and the binaries would then need ORT_DYLIB_PATH)
@@ -78,7 +82,7 @@ check-all: check e2e
 help:
 	@echo "Available targets:"
 	@echo "  make (or make all) - Default target: alias for 'make check'"
-	@echo "  make check         - Run all local quality gates (fmt-check, clippy, test, dupes, e2e-lint)"
+	@echo "  make check         - Run all local quality gates (fmt-check, clippy, test, dupes, e2e-lint, skills-check)"
 	@echo "  make check-all     - Run all local quality gates AND E2E integration tests"
 	@echo "  make fmt           - Auto-fix code formatting with cargo fmt"
 	@echo "  make fmt-check     - Verify code formatting with cargo fmt -- --check"
@@ -87,6 +91,7 @@ help:
 	@echo "  make dupes         - Run code duplication check with cargo-dupes (auto-installs if missing)"
 	@echo "  make dupes-cleanup - Show stale duplication suppressions"
 	@echo "  make e2e-lint      - Static checks on the E2E scripts (no database needed)"
+	@echo "  make skills-check  - Check the agent-skills bundles against docs/agent-skills/"
 	@echo "  make build         - Build release binaries"
 	@echo "  make install       - Build release binaries and copy them to ~/.cargo/bin"
 	@echo "  make e2e           - Run all E2E integration tests (requires Docker)"

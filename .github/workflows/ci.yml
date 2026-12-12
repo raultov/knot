@@ -103,6 +103,8 @@ jobs:
         run: cargo dupes cleanup --dry-run
       - name: E2E script lint
         run: ./tests/lint_e2e_scripts.sh
+      - name: Agent-skills bundles match docs/agent-skills
+        run: ./scripts/build-agent-skills.sh --check
 
   test-e2e:
     name: E2E Integration Tests
