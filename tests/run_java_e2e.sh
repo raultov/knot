@@ -26,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/java"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_java_data"
@@ -1116,6 +1117,52 @@ STATIC_PKG="com.example.knot.statics.web"
 assert_endpoints 77 "GET /statics/api/v1/orders/{id} $STATIC_PKG.OrderController.read,GET /statics/items $STATIC_PKG.ItemController.list" \
     "Statically imported route constants resolve" --path /statics
 
+# Test 78: an inherited call binds to the base class of the caller's own
+# package (issue #118). Two packages per JVM language declare Base, Mid and
+# Page with the same names; each Page.head calls the inherited title(), bare
+# and through this. The pages are then re-indexed alone: both runs must give
+# the same callers.
+echo ""
+echo "Test 78: inherited calls bind to the caller's own package, never a same-named base elsewhere (#118)..."
+JVM_SCRATCH="$(mktemp -d)"
+JVM_SCRATCH_REPO="java_scratch_inherited_e2e_repo"
+for p in one two; do
+    mkdir -p "$JVM_SCRATCH/java/$p" "$JVM_SCRATCH/kotlin/$p" "$JVM_SCRATCH/groovy/$p"
+    printf 'package qa.j%s;\n\npublic class Base {\n    public String title() { return "b"; }\n}\n' $p > "$JVM_SCRATCH/java/$p/Base.java"
+    printf 'package qa.j%s;\n\npublic class Mid extends Base {\n}\n' $p > "$JVM_SCRATCH/java/$p/Mid.java"
+    printf 'package qa.j%s;\n\npublic class Page extends Mid {\n    public String head() { return title(); }\n    public String head2() { return this.title(); }\n}\n' $p > "$JVM_SCRATCH/java/$p/Page.java"
+    printf 'package qa.k%s\n\nopen class Base {\n    fun title(): String = "b"\n}\n' $p > "$JVM_SCRATCH/kotlin/$p/Base.kt"
+    printf 'package qa.k%s\n\nclass Page : Base() {\n    fun head(): String = title()\n}\n' $p > "$JVM_SCRATCH/kotlin/$p/Page.kt"
+    printf 'package qa.g%s\n\nclass Base {\n    String title() { return "b" }\n}\n' $p > "$JVM_SCRATCH/groovy/$p/Base.groovy"
+    printf 'package qa.g%s\n\nclass Page extends Base {\n    String head() { return title() }\n}\n' $p > "$JVM_SCRATCH/groovy/$p/Page.groovy"
+done
+# "<caller>-><callee>" for every CALLS edge, and "<child>-><parent>" for
+# every EXTENDS edge of the scratch repository.
+jvm_scratch_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$JVM_SCRATCH_REPO'})-[r:$1]->(b:Entity) WITH a.fqn + '->' + b.fqn AS x RETURN x ORDER BY x"
+}
+JVM_CALLS_EXPECTED="qa.gone.Page.head->qa.gone.Base.title,qa.gtwo.Page.head->qa.gtwo.Base.title,qa.jone.Page.head->qa.jone.Base.title,qa.jone.Page.head2->qa.jone.Base.title,qa.jtwo.Page.head->qa.jtwo.Base.title,qa.jtwo.Page.head2->qa.jtwo.Base.title,qa.kone.Page.head->qa.kone.Base.title,qa.ktwo.Page.head->qa.ktwo.Base.title"
+JVM_EXTENDS_EXPECTED="qa.gone.Page->qa.gone.Base,qa.gtwo.Page->qa.gtwo.Base,qa.jone.Mid->qa.jone.Base,qa.jone.Page->qa.jone.Mid,qa.jtwo.Mid->qa.jtwo.Base,qa.jtwo.Page->qa.jtwo.Mid,qa.kone.Page->qa.kone.Base,qa.ktwo.Page->qa.ktwo.Base"
+scratch_index "$JVM_SCRATCH" "$JVM_SCRATCH_REPO" --clean
+scratch_expect "$(jvm_scratch_edges CALLS)" "$JVM_CALLS_EXPECTED" "CALLS after a full index"
+scratch_expect "$(jvm_scratch_edges EXTENDS)" "$JVM_EXTENDS_EXPECTED" "EXTENDS after a full index"
+for p in one two; do
+    for touched in java/$p/Page.java kotlin/$p/Page.kt groovy/$p/Page.groovy; do
+        printf '\n// touched\n' >> "$JVM_SCRATCH/$touched"
+    done
+done
+scratch_index "$JVM_SCRATCH" "$JVM_SCRATCH_REPO"
+scratch_expect "$(jvm_scratch_edges CALLS)" "$JVM_CALLS_EXPECTED" "CALLS after re-indexing the pages alone"
+scratch_expect "$(jvm_scratch_edges EXTENDS)" "$JVM_EXTENDS_EXPECTED" "EXTENDS after re-indexing the pages alone"
+for p in one two; do
+    for lang in j k g; do
+        scratch_expect "$(scratch_callers "qa.$lang$p.Base.title" "$JVM_SCRATCH_REPO")" \
+            "$([ $lang = j ] && echo head,head2 || echo head)" "callers of qa.$lang$p.Base.title"
+    done
+done
+rm -rf "$JVM_SCRATCH"
+echo -e "${GREEN}✓ Each Page.head calls its own package's Base.title (Java, Kotlin, Groovy; full and incremental)${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1145,6 +1192,7 @@ echo "  ✓ Search caller summary matches find_callers (homonyms, dispatched cal
 echo "  ✓ Overload disambiguation stays within the receiver class and its supertypes"
 echo "  ✓ Calls on JDK / third-party types never bind to repo homonyms"
 echo "  ✓ Same-named types in different packages resolve through imports and package"
+echo "  ✓ Inherited calls bind to the base class of the caller's own package (#118)"
 echo "  ✓ HTTP endpoint catalogue (JAX-RS, Spring MVC) routed to handlers"
 echo "  ✓ One overload addressable by its parameter list (Foo.bar(int, int))"
 echo "  ✓ Untyped (var) receivers bind by name only with package/import evidence"

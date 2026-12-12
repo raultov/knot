@@ -352,6 +352,47 @@ rm -rf "$KH_SCRATCH"
 echo -e "${GREEN}✓ The values take the chart name once the Chart.yaml is listed, and follow its edits${NC}"
 
 echo ""
+echo "Test 13: a workload references its own repository's resource, not a dependency's namesake (#119)..."
+# The app and the library both declare ConfigMap app-cfg and Secret app-key;
+# the app's Deployment mounts both and is indexed with --dependencies on the
+# library, then re-indexed alone: both runs must link the app's resources.
+DEP_SCRATCH="$(mktemp -d)"
+DEP_APP="k8s_scratch_dep_app_e2e_repo"; DEP_LIB="k8s_scratch_dep_lib_e2e_repo"
+mkdir -p "$DEP_SCRATCH/app" "$DEP_SCRATCH/lib"
+for side in app lib; do
+    printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cfg\ndata:\n  a: "1"\n' > "$DEP_SCRATCH/$side/cm.yaml"
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-key\ntype: Opaque\n' > "$DEP_SCRATCH/$side/secret.yaml"
+done
+cat > "$DEP_SCRATCH/app/deploy.yaml" <<'MANIFEST'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  template:
+    spec:
+      volumes:
+        - name: cfg
+          configMap:
+            name: app-cfg
+        - name: key
+          secret:
+            secretName: app-key
+MANIFEST
+dep_references() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$DEP_APP'})-[:REFERENCES]->(b:Entity) WHERE b.fqn STARTS WITH 'k8s:' WITH a.fqn + '->' + b.repo_name + '|' + b.fqn AS x RETURN x ORDER BY x"
+}
+DEP_EXPECTED="k8s:default/Deployment/web->$DEP_APP|k8s:default/ConfigMap/app-cfg,k8s:default/Deployment/web->$DEP_APP|k8s:default/Secret/app-key"
+scratch_index "$DEP_SCRATCH/lib" "$DEP_LIB" --include-config-files --clean
+scratch_index "$DEP_SCRATCH/app" "$DEP_APP" --include-config-files --dependencies "$DEP_LIB" --clean
+scratch_expect "$(dep_references)" "$DEP_EXPECTED" "references after a full index"
+printf '# touched\n' >> "$DEP_SCRATCH/app/deploy.yaml"
+scratch_index "$DEP_SCRATCH/app" "$DEP_APP" --include-config-files --dependencies "$DEP_LIB"
+scratch_expect "$(dep_references)" "$DEP_EXPECTED" "references after re-indexing deploy.yaml alone"
+rm -rf "$DEP_SCRATCH"
+echo -e "${GREEN}✓ The Deployment references the app's ConfigMap and Secret on both runs${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All K8s/Helm E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

@@ -32,6 +32,12 @@
 #     constants file nor a linked Kotlin package directory (issue #86)
 # 15. A Rust crate with two directory links to itself is indexed in
 #     seconds (issue #87)
+# 19. --clean on a repository with no supported file left deletes its
+#     entities (issue #117)
+# 20. A --repo-path that does not exist or is not a directory stops the run
+#     with an error naming it, the index left as it was (issue #121)
+# 21. knot and knot-mcp report a configuration error as "Error: ..." with
+#     exit code 1, not a panic (issue #120)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -734,6 +740,71 @@ WATCH_PID=""
         "$(grep -E 'Change|classification|Saved index state' "$WATCH_LOG")"
 echo -e "${GREEN}✓ The watch run re-parses the project and reads the edited props, not the copy of the initial run${NC}"
 
+echo ""
+echo "Test 19: --clean on a repository with no supported file left deletes its entities (#117)..."
+REPO_NAME="lifecycle_clean_empty_e2e"
+REPO=$(new_dir)
+printf 'def alpha_clean(x):\n    return x\n' > "$REPO/a.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+[ "$(entity_count "$REPO_NAME" "e.name = 'alpha_clean'")" = "1" ] || fail "alpha_clean was not indexed"
+# A fresh checkout of the emptied repository: no file, no state.
+rm -rf "$REPO/a.py" "$REPO/.knot"
+index "$REPO" "$REPO_NAME" --clean || fail "the --clean run on the empty tree failed" "$(cat "$INDEX_LOG")"
+grep -q "No supported source files found" "$INDEX_LOG" || fail "expected the empty-tree message" "$(cat "$INDEX_LOG")"
+LEFT=$(entity_count "$REPO_NAME")
+[ "$LEFT" = "0" ] || fail "--clean left $LEFT entities in Neo4j" "$(cat "$INDEX_LOG")"
+FILES=$(indexed_files "$REPO_NAME")
+[ -z "$FILES" ] || fail "files still lists [$FILES]"
+SEARCH=$("$KNOT_CLI_BIN" search alpha_clean -r "$REPO_NAME" -o json 2>/dev/null || true)
+! echo "$SEARCH" | grep -q '"alpha_clean"' || fail "search still returns alpha_clean (Qdrant)" "$SEARCH"
+echo -e "${GREEN}✓ --clean empties the repository in Neo4j and Qdrant when no file is left${NC}"
+
+echo ""
+echo "Test 20: a --repo-path that does not exist or is not a directory stops the run (#121)..."
+REPO_NAME="lifecycle_bad_path_e2e"
+REPO=$(new_dir)
+printf 'def kept_value():\n    return 1\n' > "$REPO/kept.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+MISSING="$REPO/no_such_dir"
+for flags in "" "--clean"; do
+    # shellcheck disable=SC2086
+    if index "$MISSING" "$REPO_NAME" $flags; then
+        fail "a missing --repo-path ($flags) exited 0" "$(cat "$INDEX_LOG")"
+    fi
+    grep -qF "Error: Repository path '$MISSING' does not exist" "$INDEX_LOG" \
+        || fail "expected the missing path to be named ($flags)" "$(cat "$INDEX_LOG")"
+    ! grep -q "indexing complete" "$INDEX_LOG" || fail "the run reported completion ($flags)" "$(cat "$INDEX_LOG")"
+done
+if index "$REPO/kept.py" "$REPO_NAME" --clean; then
+    fail "a regular file as --repo-path exited 0" "$(cat "$INDEX_LOG")"
+fi
+grep -qF "is not a directory" "$INDEX_LOG" || fail "expected 'is not a directory'" "$(cat "$INDEX_LOG")"
+[ "$(entity_count "$REPO_NAME" "e.name = 'kept_value'")" = "1" ] || fail "the index of the repository changed"
+echo -e "${GREEN}✓ Both runs stop with exit 1 and name the path; the index is left as it was${NC}"
+
+echo ""
+echo "Test 21: knot and knot-mcp report configuration errors without a panic (#120)..."
+NO_ENV_DIR=$(new_dir)
+CONFIG_ERR="$WORK_ROOT/config_err.log"
+# expect_config_error <what> <message> <command...>
+expect_config_error() {
+    local what=$1 message=$2 rc=0
+    shift 2
+    "$@" < /dev/null > "$CONFIG_ERR" 2>&1 || rc=$?
+    [ "$rc" = "1" ] || fail "$what: expected exit 1, got $rc" "$(cat "$CONFIG_ERR")"
+    ! grep -q "panicked" "$CONFIG_ERR" || fail "$what: panicked" "$(cat "$CONFIG_ERR")"
+    grep -qF "Error: $message" "$CONFIG_ERR" || fail "$what: expected 'Error: $message'" "$(cat "$CONFIG_ERR")"
+}
+expect_config_error "knot, unknown model" "Unknown embedding model 'BGESmallENV15'" \
+    env KNOT_CONFIG_DIR="$NO_ENV_DIR" KNOT_EMBED_MODEL=BGESmallENV15 "$KNOT_CLI_BIN" repos
+expect_config_error "knot-mcp, unknown model" "Unknown embedding model 'BGESmallENV15'" \
+    env KNOT_CONFIG_DIR="$NO_ENV_DIR" KNOT_EMBED_MODEL=BGESmallENV15 "$KNOT_MCP_BIN"
+expect_config_error "knot, no password" "Neo4j password is required" \
+    env -u KNOT_NEO4J_PASSWORD KNOT_CONFIG_DIR="$NO_ENV_DIR" "$KNOT_CLI_BIN" repos
+expect_config_error "knot-mcp, contradicting KNOT_EMBED_DIM" "KNOT_EMBED_DIM (999) contradicts" \
+    env KNOT_CONFIG_DIR="$NO_ENV_DIR" KNOT_EMBED_DIM=999 "$KNOT_MCP_BIN"
+echo -e "${GREEN}✓ knot and knot-mcp print 'Error: ...' and exit 1${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -759,6 +830,9 @@ echo "  ✓ Directory links to the root do not stall a Rust repository (#87)"
 echo "  ✓ Directory.Packages.props is read neither through a symlink nor when gitignored (#94)"
 echo "  ✓ Rust crates are discovered once per run, from discovered manifests (#95)"
 echo "  ✓ --watch reads an edited Directory.Packages.props anew (#99)"
+echo "  ✓ --clean empties a repository with no supported file left (#117)"
+echo "  ✓ A missing or non-directory --repo-path stops the run (#121)"
+echo "  ✓ knot and knot-mcp report configuration errors without a panic (#120)"
 echo ""
 
 exit 0

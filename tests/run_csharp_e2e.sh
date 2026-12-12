@@ -885,6 +885,31 @@ scratch_expect "$(cs_scratch_callers)" "$CS_SCRATCH_EXPECTED" "after re-indexing
 rm -rf "$CS_SCRATCH"
 echo -e "${GREEN}✓ Bare inherited calls, this.field receivers and nested-type base/this calls reach their own type, never the homonym${NC}"
 
+# Two namespaces each declare Base and Page : Base (issue #118): each Page
+# extends and calls the Base of its own namespace, on a full index and once
+# the pages are re-indexed alone.
+echo ""
+echo "Scratch: C# base classes resolve in the caller's own namespace (#118)..."
+CS_NS="$(mktemp -d)"
+CS_NS_REPO="csharp_scratch_namespaces_e2e_repo"
+for p in One Two; do
+    mkdir -p "$CS_NS/$p"
+    printf 'namespace Qa.%s\n{\n    public class Base\n    {\n        public string Title() { return "b"; }\n    }\n}\n' $p > "$CS_NS/$p/Base.cs"
+    printf 'namespace Qa.%s\n{\n    public class Page : Base\n    {\n        public string Head() { return Title(); }\n    }\n}\n' $p > "$CS_NS/$p/Page.cs"
+done
+cs_ns_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$CS_NS_REPO'})-[r:CALLS|EXTENDS]->(b:Entity) WITH a.fqn + ' ' + type(r) + ' ' + b.fqn AS x RETURN x ORDER BY x"
+}
+CS_NS_EXPECTED="Qa.One.Page EXTENDS Qa.One.Base,Qa.One.Page.Head CALLS Qa.One.Base.Title,Qa.Two.Page EXTENDS Qa.Two.Base,Qa.Two.Page.Head CALLS Qa.Two.Base.Title"
+scratch_index "$CS_NS" "$CS_NS_REPO" --clean
+scratch_expect "$(cs_ns_edges)" "$CS_NS_EXPECTED" "full index"
+printf '\n// touched\n' >> "$CS_NS/One/Page.cs"
+printf '\n// touched\n' >> "$CS_NS/Two/Page.cs"
+scratch_index "$CS_NS" "$CS_NS_REPO"
+scratch_expect "$(cs_ns_edges)" "$CS_NS_EXPECTED" "after re-indexing the pages alone"
+rm -rf "$CS_NS"
+echo -e "${GREEN}✓ Each Page extends and calls the Base of its own namespace${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
