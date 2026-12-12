@@ -789,7 +789,9 @@ pub struct StaleFiles<'a> {
 /// only the files that already exist in the database (deleted and modified)
 /// are removed incrementally. Returns the edges from other files into the
 /// modified and deleted ones, to restore once they are re-indexed (issue
-/// #53) or moved (issue #76).
+/// #53) or moved (issue #76); on a full run, the edges from other
+/// repositories into this one, which no other run would re-create (issue
+/// #125).
 pub async fn clean_stale_data(
     vector_db: &VectorDb,
     graph_db: &GraphDb,
@@ -810,11 +812,21 @@ pub async fn clean_stale_data(
                 cfg.repo_name
             );
         }
+        let from_other_repos = graph_db
+            .incoming_edges_from_other_repositories(&cfg.repo_name)
+            .await?;
+        if !from_other_repos.is_empty() {
+            info!(
+                "Keeping {} edge(s) from other repositories into '{}' to restore after the wipe",
+                from_other_repos.len(),
+                cfg.repo_name
+            );
+        }
         tokio::try_join!(
             vector_db.delete_by_repo(&cfg.repo_name),
             graph_db.delete_by_repo(&cfg.repo_name),
         )?;
-        return Ok(Vec::new());
+        return Ok(from_other_repos);
     }
 
     // Incremental: delete only modified and deleted files

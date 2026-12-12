@@ -11,11 +11,16 @@
 //! deleted file are captured too, and re-pointed at the entity with the
 //! same FQN, kind and signature in a file the same run re-indexed
 //! (issue #76).
+//!
+//! A full run (`--clean`, or no state on disk) deletes every entity of the
+//! repository, and the repositories depending on it are not re-resolved:
+//! their edges into it are captured before the wipe and re-pointed in the
+//! same way, every file being re-indexed (issue #125).
 
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result};
-use neo4rs::{BoltType, query};
+use neo4rs::{BoltType, Query, query};
 
 use super::GraphDb;
 
@@ -52,6 +57,12 @@ pub trait IncomingEdgeExt {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<Vec<IncomingEdge>>;
+    /// The edges from entities of other repositories into entities of
+    /// `repo_name`.
+    async fn incoming_edges_from_other_repositories(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<IncomingEdge>>;
     /// Re-create `edges` towards the re-indexed entities of `repo_name`:
     /// in the same file, or for an edge into a file that is not among
     /// `reindexed_files` (deleted), in one of them. Returns how many were
@@ -73,53 +84,27 @@ impl IncomingEdgeExt for GraphDb {
         if file_paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut rows = self
-            .graph
-            .execute(
-                query(
-                    "MATCH (src:Entity)-[r]->(t:Entity)
-                     WHERE t.repo_name = $repo_name AND t.file_path IN $file_paths
-                       AND t.fqn IS NOT NULL
-                       AND NOT (src.repo_name = $repo_name AND src.file_path IN $file_paths)
-                       AND NOT type(r) IN $recomputed
-                     RETURN DISTINCT src.uuid AS source, type(r) AS rel_type,
-                            t.file_path AS file_path, t.fqn AS fqn, t.kind AS kind,
-                            coalesce(t.signature, '') AS signature, t.start_line AS start_line",
-                )
-                .param("repo_name", repo_name)
-                .param("file_paths", file_paths)
-                .param(
-                    "recomputed",
-                    RECOMPUTED_EDGES
-                        .iter()
-                        .map(|t| t.to_string())
-                        .collect::<Vec<_>>(),
-                ),
-            )
-            .await
-            .context("Failed to read the edges into re-indexed files")?;
-        let mut edges = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let (Ok(source), Ok(rel_type), Ok(file_path), Ok(fqn), Ok(kind)) = (
-                row.get::<String>("source"),
-                row.get::<String>("rel_type"),
-                row.get::<String>("file_path"),
-                row.get::<String>("fqn"),
-                row.get::<String>("kind"),
-            ) else {
-                continue;
-            };
-            edges.push(IncomingEdge {
-                source,
-                rel_type,
-                file_path,
-                fqn,
-                kind,
-                signature: row.get::<String>("signature").unwrap_or_default(),
-                start_line: row.get::<i64>("start_line").unwrap_or_default(),
-            });
-        }
-        Ok(edges)
+        self.read_incoming_edges(
+            query(&incoming_query(
+                "t.file_path IN $file_paths
+                 AND NOT (src.repo_name = $repo_name AND src.file_path IN $file_paths)",
+            ))
+            .param("repo_name", repo_name)
+            .param("file_paths", file_paths),
+        )
+        .await
+        .context("Failed to read the edges into re-indexed files")
+    }
+
+    async fn incoming_edges_from_other_repositories(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<IncomingEdge>> {
+        self.read_incoming_edges(
+            query(&incoming_query("src.repo_name <> $repo_name")).param("repo_name", repo_name),
+        )
+        .await
+        .context("Failed to read the edges from other repositories")
     }
 
     async fn restore_incoming_edges(
@@ -150,6 +135,60 @@ impl IncomingEdgeExt for GraphDb {
         }
         Ok(restored)
     }
+}
+
+impl GraphDb {
+    /// The edges an [`incoming_query`] returns (`$recomputed` bound here).
+    async fn read_incoming_edges(&self, incoming: Query) -> Result<Vec<IncomingEdge>> {
+        let mut rows = self
+            .graph
+            .execute(
+                incoming.param(
+                    "recomputed",
+                    RECOMPUTED_EDGES
+                        .iter()
+                        .map(|t| t.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .await?;
+        let mut edges = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let (Ok(source), Ok(rel_type), Ok(file_path), Ok(fqn), Ok(kind)) = (
+                row.get::<String>("source"),
+                row.get::<String>("rel_type"),
+                row.get::<String>("file_path"),
+                row.get::<String>("fqn"),
+                row.get::<String>("kind"),
+            ) else {
+                continue;
+            };
+            edges.push(IncomingEdge {
+                source,
+                rel_type,
+                file_path,
+                fqn,
+                kind,
+                signature: row.get::<String>("signature").unwrap_or_default(),
+                start_line: row.get::<i64>("start_line").unwrap_or_default(),
+            });
+        }
+        Ok(edges)
+    }
+}
+
+/// The edges into entities of `$repo_name` leaving the entities `sources`
+/// selects (on `src`, `t` being the target).
+fn incoming_query(sources: &str) -> String {
+    format!(
+        "MATCH (src:Entity)-[r]->(t:Entity)
+         WHERE t.repo_name = $repo_name AND t.fqn IS NOT NULL
+           AND {sources}
+           AND NOT type(r) IN $recomputed
+         RETURN DISTINCT src.uuid AS source, type(r) AS rel_type,
+                t.file_path AS file_path, t.fqn AS fqn, t.kind AS kind,
+                coalesce(t.signature, '') AS signature, t.start_line AS start_line"
+    )
 }
 
 /// `edges` grouped by relationship type, types that are not plain Cypher
@@ -246,6 +285,16 @@ mod tests {
         assert!(q.contains("NOT e.file_path IN $reindexed AND t.file_path IN $reindexed"));
         assert!(q.contains("coalesce(t.signature, '') = e.signature"));
         assert!(q.contains("ORDER BY abs(t.start_line - e.start_line)"));
+    }
+
+    #[test]
+    fn incoming_query_selects_the_sources_into_the_repository() {
+        let q = incoming_query("src.repo_name <> $repo_name");
+        assert!(q.contains("WHERE t.repo_name = $repo_name AND t.fqn IS NOT NULL"));
+        // Issue #125: a full run keeps the edges of the other repositories.
+        assert!(q.contains("AND src.repo_name <> $repo_name"));
+        assert!(q.contains("AND NOT type(r) IN $recomputed"));
+        assert!(q.contains("src.uuid AS source, type(r) AS rel_type"));
     }
 
     #[test]
