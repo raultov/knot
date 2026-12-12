@@ -95,6 +95,8 @@ Located in `src/pipeline/parser/languages/`:
 
 Each module extracts `ParsedEntity` (name, kind, signature, docstring, FQN) and references (calls, extends, implements, references).
 
+The class contexts of the generic extractor (`parser/context.rs::compute_fqn_and_context`) make the innermost class containing an entity its enclosing class, and a dot-qualified FQN carries every enclosing class, outermost first (`qa.Outer.Worker.execute`, Python `Outer.Worker`, issue #115). C# replaces that FQN with its namespace and type ancestor walk; Groovy's line scanner keeps its own scopes.
+
 ### Data Flow
 ```
 Code Files (100+ languages)
