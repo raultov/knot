@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let cfg = Config::load_knot_cli().expect("Failed to load configuration");
+    let cfg = Config::load_knot_cli()?;
 
     utils::inject_custom_ca_certs(&cfg.custom_ca_certs);
 

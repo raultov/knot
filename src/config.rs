@@ -372,6 +372,22 @@ fn resolve_repo_path(repo_path: Option<String>) -> Result<String> {
     }
 }
 
+/// The repository an indexer run reads must be a directory: a mistyped
+/// `--repo-path` would otherwise index nothing and report success (issue
+/// #121).
+fn ensure_repo_directory(repo_path: &str) -> Result<()> {
+    match std::fs::metadata(repo_path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => anyhow::bail!("Repository path '{repo_path}' is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("Repository path '{repo_path}' does not exist")
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("Repository path '{repo_path}' cannot be read"))
+        }
+    }
+}
+
 fn resolve_repo_name(repo_name: Option<String>, repo_path: &str) -> String {
     if let Some(name) = repo_name {
         name
@@ -414,6 +430,7 @@ impl Config {
     pub fn load_indexer() -> Result<Self> {
         Self::load_env_and_parse::<IndexerCli>().and_then(|parsed| {
             let (cli, collection_supplied, repo_path, repo_name, neo4j_password) = parsed;
+            ensure_repo_directory(&repo_path)?;
             let (embed_dim, qdrant_collection) = resolve_embed_and_collection(
                 &cli.embed_model,
                 cli.embed_dim,
@@ -1023,6 +1040,30 @@ mod tests {
         let repo_path = resolve_repo_path(Some(".".to_string())).unwrap();
         assert!(!repo_path.contains("."));
         assert!(std::path::Path::new(&repo_path).is_absolute());
+    }
+
+    #[test]
+    fn test_repo_path_must_be_an_existing_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        assert!(ensure_repo_directory(&root).is_ok());
+
+        let missing = dir
+            .path()
+            .join("no_such_dir")
+            .to_string_lossy()
+            .into_owned();
+        let error = ensure_repo_directory(&missing).unwrap_err().to_string();
+        assert_eq!(error, format!("Repository path '{missing}' does not exist"));
+
+        let file = dir.path().join("a.py");
+        fs::write(&file, "x = 1\n").unwrap();
+        let file = file.to_string_lossy().into_owned();
+        let error = ensure_repo_directory(&file).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!("Repository path '{file}' is not a directory")
+        );
     }
 
     #[test]

@@ -17,11 +17,20 @@ use tracing::info;
 
 use knot::{config::Config, mcp_handler, utils};
 
+/// A startup failure ends the process with `Error: …` and exit code 1, as
+/// knot-indexer does, instead of a panic (issue #120).
+fn exit_on_error<T>(result: anyhow::Result<T>) -> T {
+    result.unwrap_or_else(|error| {
+        eprintln!("Error: {error:?}");
+        std::process::exit(1)
+    })
+}
+
 #[tokio::main]
 async fn main() -> SdkResult<()> {
-    utils::init_logging().expect("Failed to initialize logging");
+    exit_on_error(utils::init_logging());
 
-    let cfg = Config::load_mcp().expect("Failed to load configuration");
+    let cfg = exit_on_error(Config::load_mcp());
 
     utils::inject_custom_ca_certs(&cfg.custom_ca_certs);
 
@@ -39,21 +48,20 @@ async fn main() -> SdkResult<()> {
     } else {
         // Startup guard: refuse to serve with a model/collection mismatch
         // (§F4.3). Runs before databases are opened for serving.
-        knot::startup_guard::verify_startup(&cfg)
-            .await
-            .expect("Embedding-model startup guard failed");
+        exit_on_error(knot::startup_guard::verify_startup(&cfg).await);
 
-        let h = mcp_handler::KnotMcpHandler::new(
-            &cfg.qdrant_url,
-            &cfg.qdrant_collection,
-            &cfg.neo4j_uri,
-            &cfg.neo4j_user,
-            &cfg.neo4j_password,
-            cfg.embed_dim,
-            knot::pipeline::state::fastembed_cache_dir(&cfg.repo_path),
-        )
-        .await
-        .expect("Failed to initialize MCP handler");
+        let h = exit_on_error(
+            mcp_handler::KnotMcpHandler::new(
+                &cfg.qdrant_url,
+                &cfg.qdrant_collection,
+                &cfg.neo4j_uri,
+                &cfg.neo4j_user,
+                &cfg.neo4j_password,
+                cfg.embed_dim,
+                knot::pipeline::state::fastembed_cache_dir(&cfg.repo_path),
+            )
+            .await,
+        );
 
         info!("Databases initialized successfully");
         h
