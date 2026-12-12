@@ -16,6 +16,9 @@
 #   scratch_index <dir> <repo> [flags...]     index <dir> as repository <repo>
 #   scratch_callers <entity> <repo>           callers (CALLS), sorted, joined by ","
 #   scratch_rows <cypher>                     rows of the query, joined by ","
+#   scratch_edges <repo> <types> [where]      "<from fqn> <TYPE> <to fqn>" of the edges of
+#                                             <types> (`CALLS|EXTENDS`) leaving entities of
+#                                             <repo> that match [where] (on `a`), sorted
 #   scratch_expect <actual> <expected> <what> fail unless both are equal
 
 scratch_fail() {
@@ -37,6 +40,10 @@ scratch_callers() {
 
 scratch_rows() {
     neo4j_query_rows "$1" | paste -sd, -
+}
+
+scratch_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$1'})-[r:$2]->(b:Entity) WHERE ${3:-true} WITH a.fqn + ' ' + type(r) + ' ' + b.fqn AS x RETURN x ORDER BY x"
 }
 
 scratch_expect() {

@@ -25,6 +25,8 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/kotlin"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_kotlin_data"
@@ -632,6 +634,52 @@ assert_override_pairs 36 "$KINTEROP_PKG.EmailNotifier.send" \
     "(String msg) -> (msg: String)" \
     "Identically named parameter types still link"
 
+# Test 37: a member of a nested class or object is enclosed by the innermost
+# one and its FQN carries every class around it, so super/this/bare calls
+# walk the nested class's own base (issue #115). The bases sit in another
+# file, and Outer.kt is then re-indexed alone: both runs must agree.
+echo ""
+echo "Test 37: members of nested classes take the innermost class (#115)..."
+NEST_SCRATCH="$(mktemp -d)"
+NEST_REPO="kotlin_scratch_nested_e2e_repo"
+printf 'package qk\n\nopen class OuterBase {\n    open fun run() { }\n}\n\nopen class WorkerBase {\n    open fun run() { }\n    fun log() { }\n}\n' > "$NEST_SCRATCH/Bases.kt"
+cat > "$NEST_SCRATCH/Outer.kt" <<'KOTLIN'
+package qk
+
+class Outer : OuterBase() {
+    fun top() { run() }
+
+    class Worker : WorkerBase() {
+        fun execute() {
+            super.run()
+            this.log()
+            log()
+        }
+
+        object Deep {
+            fun dive() { }
+        }
+    }
+}
+KOTLIN
+NEST_MEMBERS_EXPECTED="qk.Outer.Worker.Deep.dive|Deep|qk.Outer.Worker.Deep,qk.Outer.Worker.Deep|Worker|qk.Outer.Worker,qk.Outer.Worker.execute|Worker|qk.Outer.Worker,qk.Outer.Worker|Outer|qk.Outer,qk.Outer.top|Outer|qk.Outer"
+NEST_EDGES_EXPECTED="qk.Outer CONTAINS qk.Outer.Worker,qk.Outer CONTAINS qk.Outer.top,qk.Outer.Worker CONTAINS qk.Outer.Worker.Deep,qk.Outer.Worker CONTAINS qk.Outer.Worker.execute,qk.Outer.Worker.Deep CONTAINS qk.Outer.Worker.Deep.dive,qk.Outer.Worker.execute CALLS qk.WorkerBase.log,qk.Outer.Worker.execute CALLS qk.WorkerBase.run,qk.Outer.top CALLS qk.OuterBase.run"
+nest_members() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$NEST_REPO'}) WHERE e.name IN ['top', 'Worker', 'execute', 'Deep', 'dive'] WITH e.fqn + '|' + coalesce(e.enclosing_class, '') + '|' + coalesce(e.enclosing_class_fqn, '') AS x RETURN x ORDER BY x"
+}
+nest_edges() {
+    scratch_edges "$NEST_REPO" "CALLS|CONTAINS" "a.file_path = 'Outer.kt'"
+}
+scratch_index "$NEST_SCRATCH" "$NEST_REPO" --clean
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class|its FQN after a full index"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after a full index"
+printf '\n// touched\n' >> "$NEST_SCRATCH/Outer.kt"
+scratch_index "$NEST_SCRATCH" "$NEST_REPO"
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class|its FQN after re-indexing Outer.kt alone"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after re-indexing Outer.kt alone"
+rm -rf "$NEST_SCRATCH"
+echo -e "${GREEN}✓ qk.Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
+
 # Step 5: Success
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -650,6 +698,7 @@ echo "  ✓ Kotlin extension function declarations"
 echo "  ✓ Kotlin property declarations"
 echo "  ✓ Kotlin annotation extraction"
 echo "  ✓ MCP server query functionality for Kotlin entities"
+echo "  ✓ Members of nested classes take the innermost class (#115)"
 echo "  ✓ Kotlin internal object method resolution (v0.10.0)"
 echo "  ✓ Kotlin interface vs class classification (v0.10.0)"
 echo "  ✓ Kotlin EXTENDS/IMPLEMENTS extraction (v0.10.0)"

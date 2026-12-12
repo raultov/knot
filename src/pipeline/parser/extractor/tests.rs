@@ -2347,6 +2347,52 @@ fn test_extract_entities_kotlin_package_fqn() {
 /// Members record their package-qualified enclosing type, so implicit
 /// `this` calls and the CONTAINS auto-link match it by FQN; top-level
 /// declarations have none.
+/// Issue #115: a member of a nested class is enclosed by the innermost
+/// class, and its FQN carries every class around it.
+#[test]
+fn test_nested_class_members_take_the_innermost_class() {
+    let java = extract_java(
+        "package qa;\n\npublic class Outer {\n    void top() { }\n\n    static class Worker {\n        void execute() { }\n\n        static class Deep {\n            void dive() { }\n        }\n    }\n}\n",
+    );
+    let kotlin = extract_kotlin(
+        "package qk\n\nclass Outer {\n    fun top() { }\n\n    class Worker {\n        fun execute() { }\n\n        object Deep {\n            fun dive() { }\n        }\n    }\n}\n",
+    );
+    let python = extract_entities(
+        "class Outer:\n    def top(self):\n        pass\n\n    class Worker:\n        def execute(self):\n            pass\n\n        class Deep:\n            def dive(self):\n                pass\n",
+        tree_sitter_python::LANGUAGE.into(),
+        include_str!("../../../../queries/python.scm"),
+        "python",
+        "/outer.py",
+        "test-repo",
+    )
+    .unwrap();
+    for (entities, package) in [(&java, "qa."), (&kotlin, "qk."), (&python, "")] {
+        let shape = |name: &str| {
+            let e = entities.iter().find(|e| e.name == name).unwrap();
+            (e.fqn.clone(), e.enclosing_class.clone())
+        };
+        let expect = |fqn: &str, enclosing: Option<&str>| {
+            (format!("{package}{fqn}"), enclosing.map(str::to_string))
+        };
+        assert_eq!(shape("top"), expect("Outer.top", Some("Outer")));
+        assert_eq!(shape("Worker"), expect("Outer.Worker", Some("Outer")));
+        assert_eq!(
+            shape("execute"),
+            expect("Outer.Worker.execute", Some("Worker"))
+        );
+        assert_eq!(shape("Deep"), expect("Outer.Worker.Deep", Some("Worker")));
+        assert_eq!(
+            shape("dive"),
+            expect("Outer.Worker.Deep.dive", Some("Deep"))
+        );
+    }
+    let execute = kotlin.iter().find(|e| e.name == "execute").unwrap();
+    assert_eq!(
+        execute.enclosing_class_fqn.as_deref(),
+        Some("qk.Outer.Worker")
+    );
+}
+
 #[test]
 fn test_extract_entities_kotlin_enclosing_class_fqn() {
     let source = "package com.example.app\n\nclass Config {\n    fun load(): String = \"x\"\n}\n\nfun bootstrap() {}\n";

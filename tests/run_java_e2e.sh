@@ -1163,6 +1163,53 @@ done
 rm -rf "$JVM_SCRATCH"
 echo -e "${GREEN}✓ Each Page.head calls its own package's Base.title (Java, Kotlin, Groovy; full and incremental)${NC}"
 
+# Test 79: a member of a nested class is enclosed by the innermost class and
+# its FQN carries every class around it, so super/this/bare calls walk the
+# nested class's own base (issue #115). The bases sit in another file, and
+# Outer.java is then re-indexed alone: both runs must agree.
+echo ""
+echo "Test 79: members of nested classes take the innermost class (#115)..."
+NEST_SCRATCH="$(mktemp -d)"
+NEST_REPO="java_scratch_nested_e2e_repo"
+mkdir -p "$NEST_SCRATCH/qa"
+printf 'package qa;\n\nclass OuterBase {\n    void run() { }\n}\n\nclass WorkerBase {\n    void run() { }\n    void log() { }\n}\n' > "$NEST_SCRATCH/qa/Bases.java"
+cat > "$NEST_SCRATCH/qa/Outer.java" <<'JAVA'
+package qa;
+
+public class Outer extends OuterBase {
+    void top() { run(); }
+
+    static class Worker extends WorkerBase {
+        void execute() {
+            super.run();
+            this.log();
+            log();
+        }
+
+        static class Deep {
+            void dive() { }
+        }
+    }
+}
+JAVA
+NEST_MEMBERS_EXPECTED="qa.Outer.Worker.Deep.dive|Deep,qa.Outer.Worker.Deep|Worker,qa.Outer.Worker.execute|Worker,qa.Outer.Worker|Outer,qa.Outer.top|Outer"
+NEST_EDGES_EXPECTED="qa.Outer CONTAINS qa.Outer.Worker,qa.Outer CONTAINS qa.Outer.top,qa.Outer.Worker CONTAINS qa.Outer.Worker.Deep,qa.Outer.Worker CONTAINS qa.Outer.Worker.execute,qa.Outer.Worker.Deep CONTAINS qa.Outer.Worker.Deep.dive,qa.Outer.Worker.execute CALLS qa.WorkerBase.log,qa.Outer.Worker.execute CALLS qa.WorkerBase.run,qa.Outer.top CALLS qa.OuterBase.run"
+nest_members() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$NEST_REPO'}) WHERE e.name IN ['top', 'Worker', 'execute', 'Deep', 'dive'] WITH e.fqn + '|' + coalesce(e.enclosing_class, '') AS x RETURN x ORDER BY x"
+}
+nest_edges() {
+    scratch_edges "$NEST_REPO" "CALLS|CONTAINS" "a.file_path = 'qa/Outer.java'"
+}
+scratch_index "$NEST_SCRATCH" "$NEST_REPO" --clean
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class after a full index"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after a full index"
+printf '\n// touched\n' >> "$NEST_SCRATCH/qa/Outer.java"
+scratch_index "$NEST_SCRATCH" "$NEST_REPO"
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class after re-indexing Outer.java alone"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after re-indexing Outer.java alone"
+rm -rf "$NEST_SCRATCH"
+echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1193,6 +1240,7 @@ echo "  ✓ Overload disambiguation stays within the receiver class and its supe
 echo "  ✓ Calls on JDK / third-party types never bind to repo homonyms"
 echo "  ✓ Same-named types in different packages resolve through imports and package"
 echo "  ✓ Inherited calls bind to the base class of the caller's own package (#118)"
+echo "  ✓ Members of nested classes take the innermost class (#115)"
 echo "  ✓ HTTP endpoint catalogue (JAX-RS, Spring MVC) routed to handlers"
 echo "  ✓ One overload addressable by its parameter list (Foo.bar(int, int))"
 echo "  ✓ Untyped (var) receivers bind by name only with package/import evidence"

@@ -27,6 +27,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/python"
@@ -681,6 +682,48 @@ scratch_expect "$(scratch_callers Leaf "$PY_SCRATCH_REPO")" "" "callers of the c
 scratch_expect "$(scratch_callers Middle "$PY_SCRATCH_REPO")" "" "callers of the class Middle"
 rm -rf "$PY_SCRATCH"
 echo -e "${GREEN}✓ Instantiations and super().__init__() two levels below Base call Base.__init__${NC}"
+
+echo ""
+echo "Test 34: members of nested classes take the innermost class (#115)..."
+# The bases sit in another module, and outer.py is then re-indexed alone:
+# both runs must agree.
+NEST_SCRATCH="$(mktemp -d)"
+NEST_REPO="python_scratch_nested_e2e_repo"
+printf 'class OuterBase:\n    def run(self):\n        pass\n\n\nclass WorkerBase:\n    def run(self):\n        pass\n\n    def log(self):\n        pass\n' > "$NEST_SCRATCH/bases.py"
+cat > "$NEST_SCRATCH/outer.py" <<'PYTHON'
+from bases import OuterBase, WorkerBase
+
+
+class Outer(OuterBase):
+    def top(self):
+        self.run()
+
+    class Worker(WorkerBase):
+        def execute(self):
+            super().run()
+            self.log()
+
+        class Deep:
+            def dive(self):
+                pass
+PYTHON
+NEST_MEMBERS_EXPECTED="Outer.Worker.Deep.dive|Deep,Outer.Worker.Deep|Worker,Outer.Worker.execute|Worker,Outer.Worker|Outer,Outer.top|Outer"
+NEST_EDGES_EXPECTED="Outer CONTAINS Outer.Worker,Outer CONTAINS Outer.top,Outer.Worker CONTAINS Outer.Worker.Deep,Outer.Worker CONTAINS Outer.Worker.execute,Outer.Worker.Deep CONTAINS Outer.Worker.Deep.dive,Outer.Worker.execute CALLS WorkerBase.log,Outer.Worker.execute CALLS WorkerBase.run,Outer.top CALLS OuterBase.run"
+nest_members() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$NEST_REPO'}) WHERE e.name IN ['top', 'Worker', 'execute', 'Deep', 'dive'] WITH e.fqn + '|' + coalesce(e.enclosing_class, '') AS x RETURN x ORDER BY x"
+}
+nest_edges() {
+    scratch_edges "$NEST_REPO" "CALLS|CONTAINS" "a.file_path = 'outer.py' AND b.kind <> 'python_import'"
+}
+scratch_index "$NEST_SCRATCH" "$NEST_REPO" --clean
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class after a full index"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after a full index"
+printf '\n# touched\n' >> "$NEST_SCRATCH/outer.py"
+scratch_index "$NEST_SCRATCH" "$NEST_REPO"
+scratch_expect "$(nest_members)" "$NEST_MEMBERS_EXPECTED" "FQN|enclosing class after re-indexing outer.py alone"
+scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after re-indexing outer.py alone"
+rm -rf "$NEST_SCRATCH"
+echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"
