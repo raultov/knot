@@ -309,6 +309,11 @@ pub(crate) fn is_constructible_kind(kind: &EntityKind) -> bool {
 /// run): its kind and name are read from the graph, so the redirect is the
 /// one a `--clean` run makes (issue #103).
 ///
+/// The `__init__` is looked up from the class's FQN, so a nested class
+/// (`Outer.Worker`) never takes the `__init__` of a same-named class nested
+/// elsewhere (`Other.Worker`, issue #127). The name is the fallback for a
+/// class whose FQN is unknown.
+///
 /// Other intents (`TypeReference`, `ValueReference`, `Extends`, …) are unaffected.
 pub(crate) fn redirect_class_call_to_constructor(
     uuid: Uuid,
@@ -319,14 +324,15 @@ pub(crate) fn redirect_class_call_to_constructor(
         .uuid_to_kind
         .and_then(|kinds| kinds.get(&uuid))
         .is_some_and(is_constructible_kind);
-    let Some(class_name) = ctx
-        .uuid_to_name
-        .and_then(|names| names.get(&uuid))
+    let Some(class) = ctx
+        .uuid_to_fqn
+        .and_then(|fqns| fqns.get(&uuid))
+        .or_else(|| ctx.uuid_to_name.and_then(|names| names.get(&uuid)))
         .filter(|_| is_class)
     else {
         return uuid;
     };
-    lookup_in_type_hierarchy(class_name, "__init__", caller_file_path, ctx).unwrap_or(uuid)
+    lookup_in_type_hierarchy(class, "__init__", caller_file_path, ctx).unwrap_or(uuid)
 }
 
 /// Fallback ladder for homonym candidates that share the callee's method name
@@ -2856,6 +2862,63 @@ mod tests {
                 .relationships
                 .contains(&(parent_init_uuid, RelationshipType::Calls)),
             "Child() with no own __init__ must redirect to Parent.__init__ via inheritance"
+        );
+    }
+
+    /// Issue #127: `Outer.Worker(1)` runs `Outer.Worker.__init__`, never the
+    /// `__init__` of a class nested under the same name in another class.
+    #[test]
+    fn test_python_nested_class_call_redirects_to_its_own_init() {
+        let entity = |name: &str, fqn: &str, class: Option<&str>, kind: EntityKind| {
+            mock_resolution_entity_with_kind(name, fqn, class, "test/models.py", kind)
+        };
+        let mut make_outer = entity("make_outer", "make_outer", None, EntityKind::Function);
+        make_outer.reference_intents.push(ReferenceIntent::Call {
+            method: "Worker".to_string(),
+            receiver: Some("Outer".to_string()),
+            line: 14,
+            arg_count: Some(1),
+        });
+        let entities = vec![
+            entity("Other", "Other", None, EntityKind::Class),
+            entity("Worker", "Other.Worker", Some("Other"), EntityKind::Class),
+            entity(
+                "__init__",
+                "Other.Worker.__init__",
+                Some("Worker"),
+                EntityKind::Method,
+            ),
+            entity("Outer", "Outer", None, EntityKind::Class),
+            entity("Worker", "Outer.Worker", Some("Outer"), EntityKind::Class),
+            entity(
+                "__init__",
+                "Outer.Worker.__init__",
+                Some("Worker"),
+                EntityKind::Method,
+            ),
+            make_outer,
+        ];
+        let uuid_of = |fqn: &str| entities.iter().find(|e| e.fqn == fqn).unwrap().uuid;
+        let (outer_init, other_init) = (
+            uuid_of("Outer.Worker.__init__"),
+            uuid_of("Other.Worker.__init__"),
+        );
+        let mut entities = entities;
+        resolve_reference_intents(&mut entities);
+
+        let caller = entities.iter().find(|e| e.name == "make_outer").unwrap();
+        assert!(
+            caller
+                .relationships
+                .contains(&(outer_init, RelationshipType::Calls)),
+            "Outer.Worker(1) must call Outer.Worker.__init__: {:?}",
+            caller.relationships
+        );
+        assert!(
+            !caller
+                .relationships
+                .contains(&(other_init, RelationshipType::Calls)),
+            "Outer.Worker(1) must not call Other.Worker.__init__"
         );
     }
 
