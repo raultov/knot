@@ -5,6 +5,19 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.24.0
+
+- **Fixed(callers)**: An inherited call binds to the base class of the caller's own package or namespace, never to a same-named base class of another package or language (#118). Java and Groovy members now root the hierarchy walk at their own type's FQN (read from the member's FQN), the walk follows the types the `EXTENDS` edges resolve to instead of the parent's bare name, and a simple type name resolves in the scopes enclosing the referencing entity first (`qa.two.Page extends Base` → `qa.two.Base`). This also gives Groovy and C# the `EXTENDS` edges they lost when two packages declared the same base class name.
+- **Fixed(k8s)**: After an incremental run, a workload's `REFERENCES` edge points to the ConfigMap or Secret of its own repository, not to a `--dependencies` repository's resource with the same namespace, kind and name (#119). A local entity now wins its FQN over a dependency's whatever order the graph returns them; this applies to every FQN-based binding, not only K8s.
+- **Fixed(indexer)**: `--clean` on a repository with no supported file left deletes its entities from Neo4j and Qdrant (#117); the run stopped at "No supported source files found." before its wipe. Without `--clean` and without a state file, such a run still changes nothing.
+- **Fixed(cli)**: `knot-indexer` stops with `Error: Repository path '…' does not exist` (or `is not a directory`) and exit code 1 for a wrong `--repo-path`, instead of indexing nothing and reporting success (#121). `knot` and `knot-mcp` report configuration and startup errors as `Error: …` with exit code 1 instead of panicking with exit code 101 (#120).
+- **Fixed(docs)**: The agent skills name the `KNOT_*` environment variables and their real defaults (`KNOT_QDRANT_URL` `http://localhost:6334`, `KNOT_QDRANT_COLLECTION` `knot_entities`) instead of `QDRANT_URL`/`NEO4J_*` with Qdrant's REST port (#116). The README's final `[Progress]` example is the `100.0% … indexing complete` line; the `resolving references` line prints at 90% (#122).
+- **Fixed(docs)**: `.knot-agent-skills.tar.gz` and the payloads of `.knot-agent-skills.sh` are regenerated from `docs/agent-skills/` and now carry all eight guides, `files.md` and `endpoints.md` included (#123). `scripts/build-agent-skills.sh` builds both; its `--check` mode runs in `make check` and in CI and fails when a bundle differs from the directory.
+- **Test**: `run_java_e2e.sh` Test 78 (Java, Kotlin and Groovy) and a new scratch case in `run_csharp_e2e.sh` (#118), `run_k8s_helm_e2e.sh` Test 13 (#119), and `run_index_lifecycle_e2e.sh` Tests 19–21 (#117, #121, #120); each fails against 1.23.0 and passes now, as does the reproduction script of each issue.
+- **Upgrade**: Re-index Java and Groovy repositories (`--clean`) to rebind inherited calls; an incremental run fixes only the files it re-parses.
+
+---
+
 ## v1.23.0
 
 - **Fixed(security)**: A Helm `Chart.yaml` that is gitignored, reached through a symlink or located above the repository root no longer names a chart in the index (#108). The chart of a values file or template was found by walking up the filesystem with plain reads; it is now the nearest `Chart.yaml` discovery lists, looked for up to the repository root only, and a values file with none is indexed as plain configuration. The values and templates record the `Chart.yaml` candidates as dependencies, so they follow its edits.
