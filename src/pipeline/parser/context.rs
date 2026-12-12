@@ -136,6 +136,7 @@ fn fqn_shape(kind: &EntityKind) -> FqnShape {
         // For nested objects/companions, include enclosing class name
         | EntityKind::KotlinObject
         | EntityKind::KotlinCompanionObject
+        | EntityKind::PythonClass
         | EntityKind::PythonMethod
         | EntityKind::GroovyMethod => FqnShape::DotQualified,
         EntityKind::RustMethod => FqnShape::PathQualified,
@@ -154,14 +155,15 @@ fn fqn_shape(kind: &EntityKind) -> FqnShape {
     }
 }
 
-/// Dot-joins the enclosing class (if any) with the entity name — the JVM,
-/// C++ and C# qualification convention.
-fn dot_qualified(enclosing_class: &Option<String>, name: &str) -> String {
-    if let Some(class_name) = enclosing_class {
-        format!("{}.{}", class_name, name)
-    } else {
-        name.to_string()
-    }
+/// Dot-joins the enclosing classes, outermost first, with the entity name —
+/// the JVM, C++ and C# qualification convention (`Outer.Worker.execute`).
+fn dot_qualified(enclosing: &[&ClassContext], name: &str) -> String {
+    enclosing
+        .iter()
+        .map(|ctx| ctx.name.as_str())
+        .chain(std::iter::once(name))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Double-colon-joins the enclosing class (if any) with the entity name —
@@ -185,14 +187,17 @@ pub(crate) fn compute_fqn_and_context(
     _lang_name: &str,
     class_contexts: &[ClassContext],
 ) -> (String, Option<String>) {
-    // Find which class contains this entity (if any)
-    let enclosing_class = class_contexts
+    // The classes containing this entity, outermost first: the contexts are
+    // listed in document order, a declaration before those nested in it. The
+    // innermost one encloses the entity (issue #115).
+    let enclosing: Vec<&ClassContext> = class_contexts
         .iter()
-        .find(|ctx| start_line > ctx.start_line && start_line < ctx.end_line)
-        .map(|ctx| ctx.name.clone());
+        .filter(|ctx| start_line > ctx.start_line && start_line < ctx.end_line)
+        .collect();
+    let enclosing_class = enclosing.last().map(|ctx| ctx.name.clone());
 
     let fqn = match fqn_shape(kind) {
-        FqnShape::DotQualified => dot_qualified(&enclosing_class, name),
+        FqnShape::DotQualified => dot_qualified(&enclosing, name),
         FqnShape::PathQualified => path_qualified(&enclosing_class, name),
         FqnShape::Prefixed(prefix) => format!("{}{}", prefix, name),
         FqnShape::MacroInvoke => format!("{}!", name),
@@ -639,6 +644,51 @@ mod tests {
         );
         assert_eq!(fqn, "OuterClass.InnerObject");
         assert_eq!(enclosing_class, Some("OuterClass".to_string()));
+    }
+
+    /// Issue #115: the innermost class encloses a member, and a
+    /// dot-qualified FQN carries every class around it. A Rust method keeps
+    /// the innermost impl's type alone.
+    #[test]
+    fn test_compute_fqn_and_context_nested_classes() {
+        let context = |name: &str, start_line: usize, end_line: usize| ClassContext {
+            name: name.to_string(),
+            start_line,
+            end_line,
+        };
+        let contexts = vec![
+            context("Outer", 1, 30),
+            context("Worker", 5, 20),
+            context("Deep", 10, 15),
+        ];
+        let at = |name: &str, kind: EntityKind, line: usize| {
+            compute_fqn_and_context(name, &kind, line, "java", &contexts)
+        };
+        let shape = |fqn: &str, enclosing: &str| (fqn.to_string(), Some(enclosing.to_string()));
+        assert_eq!(
+            at("top", EntityKind::Method, 25),
+            shape("Outer.top", "Outer")
+        );
+        assert_eq!(
+            at("Worker", EntityKind::Class, 5),
+            shape("Outer.Worker", "Outer")
+        );
+        assert_eq!(
+            at("execute", EntityKind::Method, 7),
+            shape("Outer.Worker.execute", "Worker")
+        );
+        assert_eq!(
+            at("dive", EntityKind::PythonMethod, 12),
+            shape("Outer.Worker.Deep.dive", "Deep")
+        );
+        assert_eq!(
+            at("Deep", EntityKind::PythonClass, 10),
+            shape("Outer.Worker.Deep", "Worker")
+        );
+        assert_eq!(
+            at("g", EntityKind::RustMethod, 12),
+            shape("Deep::g", "Deep")
+        );
     }
 
     #[test]
