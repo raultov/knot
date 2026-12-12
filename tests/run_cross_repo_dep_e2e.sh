@@ -12,6 +12,7 @@
 # 8. Cleans up containers and data
 # Test 11: a dependency removed from a manifest loses its edge (issue #68)
 # Test 12: a negative list_repo_dependencies max_depth floors to 1 (issue #72)
+# Test 13: a full run of a library keeps its consumers' CALLS into it (issue #125)
 #
 # Usage: ./tests/run_cross_repo_dep_e2e.sh
 # Requirements: docker, docker-compose
@@ -31,6 +32,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_cross_repo_data"
@@ -1454,6 +1456,42 @@ if ! echo "$DEPTH_NEGATIVE" | grep -q "depth-neg-b" || echo "$DEPTH_NEGATIVE" | 
 fi
 echo -e "${GREEN}✓ max_depth -1 returns direct dependencies only, with a notice${NC}"
 rm -rf "$DEPTH_DIR"
+
+# Test 13: a full run of a library (--clean, or no state on disk) deletes
+# and re-creates its entities; its consumers' CALLS into them must follow,
+# as on an incremental run (issue #125). A method the library no longer
+# declares loses its caller; a class moved to another file keeps them.
+echo ""
+echo "Test 13: --clean and a full index of a library keep the consumers' CALLS into it (#125)..."
+KEEP_DIR=$(mktemp -d)
+KEEP_LIB="clean-keep-lib"
+KEEP_APP="clean-keep-app"
+mkdir -p "$KEEP_DIR/lib/com/acme/lib" "$KEEP_DIR/app/com/acme/app"
+printf 'package com.acme.lib;\n\npublic class Util {\n    public static int run() { return 1; }\n\n    public static int stop() { return 0; }\n}\n' > "$KEEP_DIR/lib/com/acme/lib/Util.java"
+printf 'package com.acme.app;\n\nimport com.acme.lib.Util;\n\npublic class App {\n    public int go() { return Util.run(); }\n\n    public int halt() { return Util.stop(); }\n}\n' > "$KEEP_DIR/app/com/acme/app/App.java"
+KEEP_EXPECTED="com.acme.app.App.go CALLS com.acme.lib.Util.run,com.acme.app.App.halt CALLS com.acme.lib.Util.stop"
+keep_calls() {
+    scratch_edges "$KEEP_APP" CALLS
+}
+scratch_index "$KEEP_DIR/lib" "$KEEP_LIB" --clean
+scratch_index "$KEEP_DIR/app" "$KEEP_APP" --clean --dependencies "$KEEP_LIB"
+scratch_expect "$(keep_calls)" "$KEEP_EXPECTED" "the app's CALLS before the library is re-indexed"
+scratch_index "$KEEP_DIR/lib" "$KEEP_LIB" --clean
+scratch_expect "$(keep_calls)" "$KEEP_EXPECTED" "the app's CALLS after --clean on the library"
+rm -rf "$KEEP_DIR/lib/.knot"
+scratch_index "$KEEP_DIR/lib" "$KEEP_LIB"
+scratch_expect "$(keep_calls)" "$KEEP_EXPECTED" "the app's CALLS after a full index of the library (no state on disk)"
+scratch_expect "$(scratch_callers com.acme.lib.Util.run "$KEEP_LIB")" "go" "callers of com.acme.lib.Util.run"
+mkdir -p "$KEEP_DIR/lib/src"
+printf 'package com.acme.lib;\n\npublic class Util {\n    public static int run() { return 1; }\n}\n' > "$KEEP_DIR/lib/src/Util.java"
+rm "$KEEP_DIR/lib/com/acme/lib/Util.java"
+scratch_index "$KEEP_DIR/lib" "$KEEP_LIB" --clean
+scratch_expect "$(keep_calls)" "com.acme.app.App.go CALLS com.acme.lib.Util.run" \
+    "the app's CALLS after Util moved to src/Util.java without stop()"
+scratch_expect "$(scratch_rows "MATCH (:Entity {repo_name: '$KEEP_APP'})-[:CALLS]->(t:Entity) RETURN t.file_path")" \
+    "src/Util.java" "the file of the app's CALLS target"
+rm -rf "$KEEP_DIR"
+echo -e "${GREEN}✓ App.go keeps calling Util.run through --clean, a full index and a move; App.halt loses Util.stop${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

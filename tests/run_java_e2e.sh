@@ -1210,6 +1210,55 @@ scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after 
 rm -rf "$NEST_SCRATCH"
 echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
 
+# Test 80: a receiver typed Outer.Zeta binds within the member type of the
+# Outer the caller imports, never a same-named Outer.Zeta of another package
+# (issue #126): a field, a var initialized by `new Outer.Zeta()`, and a
+# method only the other package's Zeta declares; `extends Outer.Zeta`
+# likewise. The caller, then the imported Outer, are re-indexed alone:
+# every run must agree.
+echo ""
+echo "Test 80: a receiver typed Outer.Zeta binds through the imported Outer (#126)..."
+MEMBER_SCRATCH="$(mktemp -d)"
+MEMBER_REPO="java_scratch_member_type_e2e_repo"
+mkdir -p "$MEMBER_SCRATCH/qa/alpha" "$MEMBER_SCRATCH/qa/zed" "$MEMBER_SCRATCH/qa/client"
+printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta {\n        public void execute() { }\n\n        public void stop() { }\n    }\n}\n' > "$MEMBER_SCRATCH/qa/alpha/Outer.java"
+printf 'package qa.zed;\n\npublic class Outer {\n    public static class Zeta {\n        public void execute() { }\n    }\n}\n' > "$MEMBER_SCRATCH/qa/zed/Outer.java"
+cat > "$MEMBER_SCRATCH/qa/client/Client.java" <<'JAVA'
+package qa.client;
+
+import qa.zed.Outer;
+
+public class Client {
+    private Outer.Zeta zeta;
+
+    public void viaField() { zeta.execute(); }
+
+    public void viaVar() {
+        var z = new Outer.Zeta();
+        z.execute();
+    }
+
+    public void viaMissing() { zeta.stop(); }
+}
+JAVA
+printf 'package qa.client;\n\nimport qa.zed.Outer;\n\npublic class Sub extends Outer.Zeta {\n}\n' > "$MEMBER_SCRATCH/qa/client/Sub.java"
+MEMBER_EXPECTED="qa.client.Client.viaField CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta.execute,qa.client.Sub EXTENDS qa.zed.Outer.Zeta"
+member_calls() {
+    scratch_edges "$MEMBER_REPO" "CALLS|EXTENDS" "a.file_path STARTS WITH 'qa/client/'"
+}
+scratch_index "$MEMBER_SCRATCH" "$MEMBER_REPO" --clean
+scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/client after a full index"
+printf '\n// touched\n' >> "$MEMBER_SCRATCH/qa/client/Client.java"
+scratch_index "$MEMBER_SCRATCH" "$MEMBER_REPO"
+scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/client after re-indexing Client.java alone"
+printf '\n// touched\n' >> "$MEMBER_SCRATCH/qa/zed/Outer.java"
+scratch_index "$MEMBER_SCRATCH" "$MEMBER_REPO"
+scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/client after re-indexing qa/zed/Outer.java alone"
+scratch_expect "$(scratch_callers qa.zed.Outer.Zeta.execute "$MEMBER_REPO")" "viaField,viaVar" "callers of qa.zed.Outer.Zeta.execute"
+scratch_expect "$(scratch_callers qa.alpha.Outer.Zeta.execute "$MEMBER_REPO")" "" "callers of qa.alpha.Outer.Zeta.execute"
+rm -rf "$MEMBER_SCRATCH"
+echo -e "${GREEN}✓ zeta.execute() calls qa.zed.Outer.Zeta.execute, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1241,6 +1290,7 @@ echo "  ✓ Calls on JDK / third-party types never bind to repo homonyms"
 echo "  ✓ Same-named types in different packages resolve through imports and package"
 echo "  ✓ Inherited calls bind to the base class of the caller's own package (#118)"
 echo "  ✓ Members of nested classes take the innermost class (#115)"
+echo "  ✓ Receivers typed Outer.Inner bind through the imported Outer (#126)"
 echo "  ✓ HTTP endpoint catalogue (JAX-RS, Spring MVC) routed to handlers"
 echo "  ✓ One overload addressable by its parameter list (Foo.bar(int, int))"
 echo "  ✓ Untyped (var) receivers bind by name only with package/import evidence"

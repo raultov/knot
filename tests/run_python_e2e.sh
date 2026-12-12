@@ -726,6 +726,48 @@ rm -rf "$NEST_SCRATCH"
 echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
 
 echo ""
+echo "Test 35: Outer.Worker() calls Outer.Worker.__init__, never another nested Worker's (#127)..."
+# Called from the module declaring both Workers and from another module;
+# each module is then re-indexed alone: every run must agree.
+INIT_SCRATCH="$(mktemp -d)"
+INIT_REPO="python_scratch_nested_init_e2e_repo"
+cat > "$INIT_SCRATCH/models.py" <<'PYTHON'
+class Other:
+    class Worker:
+        def __init__(self):
+            pass
+
+
+class Outer:
+    class Worker:
+        def __init__(self, n):
+            self.n = n
+
+
+def make_outer():
+    return Outer.Worker(1)
+
+
+def make_other():
+    return Other.Worker()
+PYTHON
+printf 'from models import Outer\n\n\ndef make_from_app():\n    return Outer.Worker(2)\n' > "$INIT_SCRATCH/app.py"
+INIT_EXPECTED="make_from_app,make_outer|make_other"
+nested_init_callers() {
+    echo "$(scratch_callers Outer.Worker.__init__ "$INIT_REPO")|$(scratch_callers Other.Worker.__init__ "$INIT_REPO")"
+}
+scratch_index "$INIT_SCRATCH" "$INIT_REPO" --clean
+scratch_expect "$(nested_init_callers)" "$INIT_EXPECTED" "callers of Outer.Worker.__init__|Other.Worker.__init__ after a full index"
+printf '\n# touched\n' >> "$INIT_SCRATCH/models.py"
+scratch_index "$INIT_SCRATCH" "$INIT_REPO"
+scratch_expect "$(nested_init_callers)" "$INIT_EXPECTED" "callers of Outer.Worker.__init__|Other.Worker.__init__ after re-indexing models.py alone"
+printf '\n# touched\n' >> "$INIT_SCRATCH/app.py"
+scratch_index "$INIT_SCRATCH" "$INIT_REPO"
+scratch_expect "$(nested_init_callers)" "$INIT_EXPECTED" "callers of Outer.Worker.__init__|Other.Worker.__init__ after re-indexing app.py alone"
+rm -rf "$INIT_SCRATCH"
+echo -e "${GREEN}✓ Outer.Worker(n) calls Outer.Worker.__init__ and Other.Worker() calls Other.Worker.__init__${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Python E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
