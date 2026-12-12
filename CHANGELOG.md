@@ -5,6 +5,16 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.25.0
+
+- **Fixed(graph)**: A full run of a repository (`--clean`, or no state on disk) no longer deletes the edges other repositories hold into it (#125). The run deletes every entity of the repository and the consumers are not re-indexed, so a consumer's `CALLS` into a library vanished until the consumer itself ran with `--clean`. They are now captured before the wipe (`IncomingEdgeExt::incoming_edges_from_other_repositories`) and re-pointed after ingestion as on an incremental run: same FQN, kind and signature, following a class moved to another file. An edge into an entity the repository no longer declares is dropped.
+- **Fixed(java)**: A receiver typed by a member type written through its outer type (`private Outer.Zeta zeta;`, `var z = new Outer.Zeta();`) binds within the `Outer` the caller imports, never a same-named `Outer.Zeta` of another package (#126). The parser keeps the outer types of a declared receiver type (`Outer.Zeta`, `java.util.Map.Entry` → `Map.Entry`; the package is still dropped), and the resolver pins `Outer` through the caller's imports and package, then the member type under it (`pinned_member_type`). A method the pinned `Outer.Zeta` does not declare binds to nothing; a member of an external outer type is external. `extends Outer.Zeta` gets its `EXTENDS` edge to the imported `qa.zed.Outer.Zeta` (1.24.2 left it out).
+- **Fixed(resolve)**: A Python class call is redirected to the `__init__` found from the class's FQN, not its simple name, so `Outer.Worker(1)` calls `Outer.Worker.__init__`, never the `__init__` of a `Worker` nested in another class (#127). The same holds from another module and after an incremental run.
+- **Test**: `run_cross_repo_dep_e2e.sh` Test 13 (a consumer's `CALLS` kept through `--clean` and a full index of the library, re-pointed after a move, dropped for a removed method), `run_java_e2e.sh` Test 80 (field, `var`, a method only the other package declares and `extends Outer.Zeta`; full and incremental) and `run_python_e2e.sh` Test 35 (from the declaring module and another one; full and incremental). Each fails against 1.24.2.
+- **Upgrade**: Edges already lost by an earlier `--clean` run of a library come back with a `--clean` run of each consumer. Wrong `CALLS` edges of the #126 and #127 cases are corrected by a `--clean` run, or on the next incremental run of the calling file.
+
+---
+
 ## v1.24.2
 
 - **Feat(pipeline)**: Each stage has its own percentage, from 0 to 100% (#124). `IndexingProgress` gains `stage_percent` (files parsed while `Parsing`, entities written while `Ingesting`, relationships created while `ResolvingReferences`), `relationships_created` and `total_relationships`; `percent_complete` keeps its bands and never decreases. `IndexingProgress` and `IndexingStage` implement `Default`.
