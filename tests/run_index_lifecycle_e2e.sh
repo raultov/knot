@@ -773,7 +773,7 @@ for flags in "" "--clean"; do
     fi
     grep -qF "Error: Repository path '$MISSING' does not exist" "$INDEX_LOG" \
         || fail "expected the missing path to be named ($flags)" "$(cat "$INDEX_LOG")"
-    ! grep -q "indexing complete" "$INDEX_LOG" || fail "the run reported completion ($flags)" "$(cat "$INDEX_LOG")"
+    ! grep -qF "] complete ██████████" "$INDEX_LOG" || fail "the run reported completion ($flags)" "$(cat "$INDEX_LOG")"
 done
 if index "$REPO/kept.py" "$REPO_NAME" --clean; then
     fail "a regular file as --repo-path exited 0" "$(cat "$INDEX_LOG")"
@@ -805,6 +805,78 @@ expect_config_error "knot-mcp, contradicting KNOT_EMBED_DIM" "KNOT_EMBED_DIM (99
     env KNOT_CONFIG_DIR="$NO_ENV_DIR" KNOT_EMBED_DIM=999 "$KNOT_MCP_BIN"
 echo -e "${GREEN}✓ knot and knot-mcp print 'Error: ...' and exit 1${NC}"
 
+echo ""
+echo "Test 22: [Progress] gives each stage its own 0-100%, counts entities once written, and the per-batch writes log at DEBUG (#124)..."
+REPO_NAME="lifecycle_progress_e2e"
+REPO=$(new_dir)
+for f in 1 2 3; do
+    {
+        printf 'class Base%s:\n    def run(self):\n        return %s\n\n' "$f" "$f"
+        printf 'class Worker%s(Base%s):\n    def go(self):\n        return self.run()\n\n' "$f" "$f"
+        for i in 1 2 3 4 5 6 7 8; do
+            printf 'def step_%s_%s():\n    return Worker%s().go()\n\n' "$f" "$i" "$f"
+        done
+    } > "$REPO/mod$f.py"
+done
+# Batches of 8 entities, so that the entities stage reports several lines.
+KNOT_BATCH_SIZE=8 index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+N=$(entity_count "$REPO_NAME")
+BATCHES=$(((N + 7) / 8))
+[ "$BATCHES" -ge 3 ] || fail "expected several batches, got $N entities"
+# progress_lines <log> <stage>: the [Progress] lines of the stage, from "[Progress]" on.
+progress_lines() {
+    grep -F "[Progress] [$REPO_NAME] $2 " "$1" | sed 's/^.*\[Progress\]/[Progress]/'
+}
+# Lines whose percentage is not the one of their "done/total" counts.
+wrong_percentages() {
+    LC_ALL=C awk '{ split($7, c, "/"); want = sprintf("%.1f%%", c[1] * 100 / c[2]); if ($5 != want) print }'
+}
+P="[Progress] [$REPO_NAME]"
+[ "$(progress_lines "$INDEX_LOG" parsing)" = "$P parsing ██████████ 100.0% — files 3/3, $N entities extracted" ] \
+    || fail "expected one parsing line at 100% with the $N entities" "$(grep -F '[Progress]' "$INDEX_LOG")"
+ENTITY_LINES=$(progress_lines "$INDEX_LOG" entities)
+[ "$(echo "$ENTITY_LINES" | wc -l)" -eq "$BATCHES" ] || fail "expected one entities line per batch ($BATCHES)" "$ENTITY_LINES"
+[ "$(echo "$ENTITY_LINES" | grep -oE '#[0-9]+\)$' | sort -u | wc -l)" -eq "$BATCHES" ] \
+    || fail "expected each batch number once" "$ENTITY_LINES"
+[ -z "$(echo "$ENTITY_LINES" | wrong_percentages)" ] \
+    || fail "entities percentages do not match their counts" "$(echo "$ENTITY_LINES" | wrong_percentages)"
+echo "$ENTITY_LINES" | grep -qE "^\[Progress\] \[$REPO_NAME\] entities ██████████ 100\.0% — $N/$N \(batch #[0-9]+\)$" \
+    || fail "expected the entities stage to reach 100.0% at $N/$N" "$ENTITY_LINES"
+REL_LINES=$(progress_lines "$INDEX_LOG" relationships)
+[ "$(echo "$REL_LINES" | head -1)" = "$P relationships ░░░░░░░░░░ 0.0% — resolving references…" ] \
+    || fail "expected the relationships stage to start at 0%" "$REL_LINES"
+REL_CHUNKS=$(echo "$REL_LINES" | tail -n +2)
+[ -n "$REL_CHUNKS" ] || fail "expected relationships progress lines" "$REL_LINES"
+[ -z "$(echo "$REL_CHUNKS" | wrong_percentages)" ] \
+    || fail "relationships percentages do not match their counts" "$(echo "$REL_CHUNKS" | wrong_percentages)"
+T=$(echo "$REL_CHUNKS" | tail -1 | awk '{ split($7, c, "/"); print c[2] }')
+EDGES=$(neo4j_query_value "MATCH (a:Entity {repo_name: '$REPO_NAME'})-[r]->(:Entity) WHERE type(r) <> 'CONTAINS' RETURN count(r)")
+[ "$T" = "$EDGES" ] || fail "expected $EDGES relationships to create, the lines count $T" "$REL_CHUNKS"
+echo "$REL_CHUNKS" | tail -1 | grep -qE "^\[Progress\] \[$REPO_NAME\] relationships ██████████ 100\.0% — $T/$T \([A-Z_]+\)$" \
+    || fail "expected the relationships stage to end at 100.0% ($T/$T)" "$REL_LINES"
+[ "$(grep -F '[Progress]' "$INDEX_LOG" | tail -1 | sed 's/^.*\[Progress\]/[Progress]/')" \
+    = "$P complete ██████████ 100.0% — files 3/3, entities $N/$N, relationships $T/$T" ] \
+    || fail "expected the last [Progress] line to report completion" "$(grep -F '[Progress]' "$INDEX_LOG")"
+for line in "Upserted [0-9]+ vectors into Qdrant" "Upserted [0-9]+ entity nodes into Neo4j" \
+    "Ingesting batch of" "Batch ingestion complete" "Embedding [0-9]+ entities \(batch_size" "Embedding complete —"; do
+    ! grep -qE "$line" "$INDEX_LOG" || fail "'$line' is still logged at INFO" "$(grep -E "$line" "$INDEX_LOG" | head -3)"
+done
+# With knot at DEBUG the per-batch writes come back, and every one of them
+# precedes the line that counts the last entity.
+DEBUG_LOG="$WORK_ROOT/progress_debug.log"
+RUST_LOG=info,knot=debug KNOT_BATCH_SIZE=8 KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+    "$KNOT_INDEXER_BIN" --clean > "$DEBUG_LOG" 2>&1 || fail "indexer failed at DEBUG" "$(tail -20 "$DEBUG_LOG")"
+for line in "Upserted [0-9]+ vectors into Qdrant" "Upserted [0-9]+ entity nodes into Neo4j" "Ingesting batch of"; do
+    [ "$(grep -cE "$line" "$DEBUG_LOG")" -eq "$BATCHES" ] \
+        || fail "expected '$line' once per batch at DEBUG" "$(grep -E "$line" "$DEBUG_LOG")"
+done
+LAST_WRITE=$(grep -nE "Upserted [0-9]+ (vectors into Qdrant|entity nodes into Neo4j)" "$DEBUG_LOG" | tail -1 | cut -d: -f1)
+ALL_COUNTED=$(grep -nF "] entities ██████████ 100.0% — $N/$N " "$DEBUG_LOG" | head -1 | cut -d: -f1)
+[ -n "$ALL_COUNTED" ] && [ "$LAST_WRITE" -lt "$ALL_COUNTED" ] \
+    || fail "the last entities were counted (line ${ALL_COUNTED:-none}) before the last write (line $LAST_WRITE)" \
+        "$(grep -nE 'Upserted|\] entities ' "$DEBUG_LOG")"
+echo -e "${GREEN}✓ parsing, entities ($N in $BATCHES batches) and relationships ($T) each reach 100.0%; the writes log at DEBUG, before they are counted${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -833,6 +905,7 @@ echo "  ✓ --watch reads an edited Directory.Packages.props anew (#99)"
 echo "  ✓ --clean empties a repository with no supported file left (#117)"
 echo "  ✓ A missing or non-directory --repo-path stops the run (#121)"
 echo "  ✓ knot and knot-mcp report configuration errors without a panic (#120)"
+echo "  ✓ [Progress] gives each stage its own percentage and counts entities once written (#124)"
 echo ""
 
 exit 0

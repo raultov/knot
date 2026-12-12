@@ -165,11 +165,11 @@ if echo "$INDEXER_OUTPUT" | grep -q "No files changed"; then
 elif echo "$INDEXER_OUTPUT" | grep -q "No supported source files found"; then
     echo -e "${YELLOW}⚠ Empty repo — skipping progress log checks${NC}"
 else
-    if ! echo "$INDEXER_OUTPUT" | grep -qE '\[Progress\] \[.*\] [0-9.]+% — files [0-9]+/[0-9]+'; then
-        echo -e "${RED}✗ No [Progress] log line found in indexer output${NC}"
+    if ! echo "$INDEXER_OUTPUT" | grep -qE '\[Progress\] \[.*\] entities (█|░)+ [0-9.]+% — [0-9]+/[0-9]+ \(batch #[0-9]+\)'; then
+        echo -e "${RED}✗ No [Progress] entities line found in indexer output${NC}"
         exit 1
     fi
-    if ! echo "$INDEXER_OUTPUT" | grep -q '100\.0%'; then
+    if ! echo "$INDEXER_OUTPUT" | grep -qE '\[Progress\] \[.*\] complete ██████████ 100\.0% — files [0-9]+/[0-9]+'; then
         echo -e "${RED}✗ No 100.0% progress line found in indexer output${NC}"
         exit 1
     fi
