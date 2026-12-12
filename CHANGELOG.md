@@ -5,6 +5,14 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.24.1
+
+- **Fixed(parser)**: A member of a nested class is enclosed by the innermost class, and its FQN carries every class around it, in Java, Kotlin and Python (#115). `execute` in `Outer.Worker` was `qa.Outer.execute`, enclosed by `Outer`, so its `super.run()` and `this.m()` walked `Outer`'s hierarchy; it is now `qa.Outer.Worker.execute`, enclosed by `Worker`, calling `WorkerBase.run`, and `Worker` `CONTAINS` it. A nested Python class is qualified the same way (`Outer.Worker`, was `Worker`). Groovy keeps its own scopes and C# its ancestor walk.
+- **Test**: `run_java_e2e.sh` Test 79, `run_kotlin_e2e.sh` Test 37 and `run_python_e2e.sh` Test 34 check FQNs, enclosing classes, `CALLS` and `CONTAINS` on a full index and after re-indexing the nested classes' file alone; each fails against 1.24.0 and passes now, as does the reproduction script of the issue. `tests/lib/scratch_repo.sh` gains `scratch_edges`.
+- **Upgrade**: Members of nested classes change FQN (`Outer.method` → `Outer.Inner.method`): re-index Java, Kotlin and Python repositories with `--clean`, and query those members by their new name.
+
+---
+
 ## v1.24.0
 
 - **Fixed(callers)**: An inherited call binds to the base class of the caller's own package or namespace, never to a same-named base class of another package or language (#118). Java and Groovy members now root the hierarchy walk at their own type's FQN (read from the member's FQN), the walk follows the types the `EXTENDS` edges resolve to instead of the parent's bare name, and a simple type name resolves in the scopes enclosing the referencing entity first (`qa.two.Page extends Base` → `qa.two.Base`). This also gives Groovy and C# the `EXTENDS` edges they lost when two packages declared the same base class name.
