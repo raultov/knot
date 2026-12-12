@@ -5,6 +5,17 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.24.2
+
+- **Feat(pipeline)**: Each stage has its own percentage, from 0 to 100% (#124). `IndexingProgress` gains `stage_percent` (files parsed while `Parsing`, entities written while `Ingesting`, relationships created while `ResolvingReferences`), `relationships_created` and `total_relationships`; `percent_complete` keeps its bands and never decreases. `IndexingProgress` and `IndexingStage` implement `Default`.
+- **Fixed(pipeline)**: A batch's entities are counted once Qdrant and Neo4j hold them, not when the ingester receives the batch, so `1573/1573` is logged after the last write. The stage turns `Ingesting` as soon as every file is parsed, and the parse task no longer sets it after parsing, where it could overwrite `ResolvingReferences`.
+- **Feat(db)**: Relationships are counted before the first is written and created in chunks of 5,000 per `UNWIND` (`RELATIONSHIP_CHUNK_SIZE`), types in label order; `UpsertExt::upsert_relationships_with_progress` reports each chunk, and `resolve_and_save_relationships_with_progress` feeds the tracker. `upsert_relationships` and `resolve_and_save_relationships` keep their signatures.
+- **Changed(log)**: `[Progress]` lines put the stage and its percentage first, with a text bar (`[Progress] [my-repo] entities █████████░ 97.6% — 1536/1573 (batch #24)`), and are logged under the tracing target `knot::pipeline::progress` (`PROGRESS_TARGET`). A line marks the end of parsing, one follows each batch written and each relationship chunk, and a `complete` line closes the run with every counter. `Ingesting batch of N entities…`, `Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Batch ingestion complete`, `Embedding N entities…` and `Embedding complete — N vectors produced` move to DEBUG (`RUST_LOG=info,knot=debug` brings them back).
+- **Test**: `run_index_lifecycle_e2e.sh` Test 22 checks the parsing, entities, relationships and complete lines (each percentage against its counts, one entities line per batch, the relationship total against the graph's edges), the per-batch lines absent at INFO and back at DEBUG, and every write logged before the line counting the last entity; it fails against 1.24.1. The Rust and C# suites check the new line format.
+- **Upgrade**: Anything parsing the text of `[Progress]` lines must follow the new format, and the `90.0% — … resolving references...` line is now `relationships … 0.0% — resolving references…`. knot-server tests building `IndexingProgress` with a struct literal need the new fields or `..Default::default()`.
+
+---
+
 ## v1.24.1
 
 - **Fixed(parser)**: A member of a nested class is enclosed by the innermost class, and its FQN carries every class around it, in Java, Kotlin and Python (#115). `execute` in `Outer.Worker` was `qa.Outer.execute`, enclosed by `Outer`, so its `super.run()` and `this.m()` walked `Outer`'s hierarchy; it is now `qa.Outer.Worker.execute`, enclosed by `Worker`, calling `WorkerBase.run`, and `Worker` `CONTAINS` it. A nested Python class is qualified the same way (`Outer.Worker`, was `Worker`). Groovy keeps its own scopes and C# its ancestor walk.
