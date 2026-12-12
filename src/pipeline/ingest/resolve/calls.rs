@@ -704,6 +704,8 @@ pub(crate) enum TypePin {
 /// then a type of the caller's own package, then an on-demand import.
 /// Same-package and on-demand candidates only count when indexed, since
 /// the name may equally come from `java.lang` or another implicit scope.
+/// A member type written through its outer type (`Outer.Zeta`) is pinned
+/// through the outer type ([`pinned_member_type`], issue #126).
 /// `None` when the caller's file carries no imports (other languages) or
 /// nothing pins the name, so the name-based lookups apply unchanged.
 pub(crate) fn pinned_type(
@@ -711,11 +713,10 @@ pub(crate) fn pinned_type(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<TypePin> {
-    if !name.chars().next().is_some_and(char::is_uppercase)
-        || !name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-    {
+    if let Some((outer, members)) = name.split_once('.') {
+        return pinned_member_type(outer, members, caller_file_path, ctx);
+    }
+    if !is_type_identifier(name) {
         return None;
     }
     let scope = ctx.import_scopes.get(caller_file_path)?;
@@ -730,6 +731,42 @@ pub(crate) fn pinned_type(
         .implicit_candidates(name)
         .find(|type_fqn| ctx.fqn_to_uuid.contains_key(type_fqn))
         .map(TypePin::Indexed)
+}
+
+/// A capitalized identifier: `Outer`, `Zeta`, `Inner$1`.
+fn is_type_identifier(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// `Outer.Zeta`: `outer` pinned as a simple name, then `members` looked up
+/// as an indexed type under it, so a same-named member type of another
+/// package's `Outer` is never taken (issue #126). A member of an external
+/// type is external. `None` when a segment is not a type name or the
+/// pinned outer type has no such indexed member type (it may inherit one).
+fn pinned_member_type(
+    outer: &str,
+    members: &str,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> Option<TypePin> {
+    if !members.split('.').all(is_type_identifier) {
+        return None;
+    }
+    match pinned_type(outer, caller_file_path, ctx)? {
+        TypePin::External => Some(TypePin::External),
+        TypePin::Indexed(outer_fqn) => {
+            let fqn = format!("{outer_fqn}.{members}");
+            let is_type = ctx.fqn_to_uuid.get(&fqn).is_some_and(|uuid| {
+                ctx.uuid_to_kind
+                    .and_then(|kinds| kinds.get(uuid))
+                    .is_none_or(EntityKind::is_type_like)
+            });
+            is_type.then_some(TypePin::Indexed(fqn))
+        }
+    }
 }
 
 /// Breadth-first over `class` and its `extends` ancestors, so a method
@@ -812,9 +849,12 @@ fn resolve_receiver_call(
     let receiver = intent.receiver.as_ref()?;
     let (receiver_class, capitalized) = receiver_type_names(receiver);
     // A receiver named after a type the caller's file pins (`config` for an
-    // imported `com.b.Config`) binds within that type only: the name-based
-    // scan below would mix in same-named types of other packages.
-    match pinned_type(&capitalized, caller_file_path, ctx) {
+    // imported `com.b.Config`, a field typed `Outer.Zeta` for an imported
+    // `com.b.Outer`) binds within that type only: the name-based scan below
+    // would mix in same-named types of other packages.
+    match pinned_type(receiver, caller_file_path, ctx)
+        .or_else(|| pinned_type(&capitalized, caller_file_path, ctx))
+    {
         Some(TypePin::Indexed(type_fqn)) => {
             return resolve_in_type_hierarchy(&type_fqn, intent, caller_file_path, ctx);
         }
@@ -2101,6 +2141,80 @@ mod tests {
                     .clone()
             })
             .collect()
+    }
+
+    /// Targets of `zeta.execute()` and `zeta.stop()`, `zeta` typed
+    /// `Outer.Zeta`, from a file importing `Outer` as `imported_outer`.
+    /// `qa.alpha` and `qa.zed` both declare `Outer.Zeta.execute`; only
+    /// `qa.alpha` declares `Outer.Zeta.stop`.
+    fn member_type_targets(imported_outer: &str) -> Vec<String> {
+        let mut entities = Vec::new();
+        for package in ["qa.alpha", "qa.zed"] {
+            let outer = format!("{package}.Outer");
+            let zeta = format!("{outer}.Zeta");
+            entities.push(jvm_entity(&outer, &outer, EntityKind::Class));
+            entities.push(jvm_entity(&zeta, &zeta, EntityKind::Class));
+            entities.push(jvm_entity(
+                &format!("{zeta}.execute"),
+                &zeta,
+                EntityKind::Method,
+            ));
+        }
+        let alpha_zeta = "qa.alpha.Outer.Zeta";
+        entities.push(jvm_entity(
+            &format!("{alpha_zeta}.stop"),
+            alpha_zeta,
+            EntityKind::Method,
+        ));
+        let mut caller = jvm_entity(
+            "qa.client.Client.viaField",
+            "qa.client.Client",
+            EntityKind::Method,
+        );
+        caller.import_scope = Some(std::sync::Arc::new(import_scope(
+            "qa.client",
+            &[("Outer", imported_outer)],
+            &[],
+        )));
+        caller.reference_intents = ["execute", "stop"]
+            .map(|method| ReferenceIntent::Call {
+                method: method.to_string(),
+                receiver: Some("Outer.Zeta".to_string()),
+                line: 7,
+                arg_count: None,
+            })
+            .to_vec();
+        entities.push(caller);
+        resolve_reference_intents(&mut entities);
+        let caller = entities.last().unwrap();
+        caller
+            .relationships
+            .iter()
+            .map(|(uuid, _)| {
+                entities
+                    .iter()
+                    .find(|e| e.uuid == *uuid)
+                    .unwrap()
+                    .fqn
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// Issue #126: a receiver typed `Outer.Zeta` binds within the member type
+    /// of the `Outer` the file imports, never a same-named `Outer.Zeta` of
+    /// another package; a member of an external `Outer` binds to nothing.
+    #[test]
+    fn test_member_type_receiver_resolves_through_the_imported_outer_type() {
+        assert_eq!(
+            member_type_targets("qa.zed.Outer"),
+            ["qa.zed.Outer.Zeta.execute"]
+        );
+        assert_eq!(
+            member_type_targets("qa.alpha.Outer"),
+            ["qa.alpha.Outer.Zeta.execute", "qa.alpha.Outer.Zeta.stop"]
+        );
+        assert!(member_type_targets("org.lib.Outer").is_empty());
     }
 
     /// Targets of `mapper.convertPayload(e)` (an untyped receiver) issued

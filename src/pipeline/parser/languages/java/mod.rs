@@ -1047,6 +1047,23 @@ mod tests {
         assert_eq!(receiver_of(code, "run"), Some("Foo".to_string()));
     }
 
+    /// Issue #126: a member type keeps its outer type, so the resolver can
+    /// pin `Outer` through the caller's imports; the package is dropped.
+    #[test]
+    fn test_member_type_receiver_keeps_its_outer_type() {
+        let outer_zeta = Some("Outer.Zeta".to_string());
+        let code = "class A { private Outer.Zeta zeta; void m() { zeta.execute(); } }";
+        assert_eq!(receiver_of(code, "execute"), outer_zeta);
+        let code = "class A { private qa.zed.Outer.Zeta zeta; void m() { this.zeta.execute(); } }";
+        assert_eq!(receiver_of(code, "execute"), outer_zeta);
+        let code = "class A { void m() { var z = new Outer.Zeta(); z.execute(); } }";
+        assert_eq!(receiver_of(code, "execute"), outer_zeta);
+        let code = "class A { void m(java.util.Map.Entry<String, Integer> e) { e.getKey(); } }";
+        assert_eq!(receiver_of(code, "getKey"), Some("Map.Entry".to_string()));
+        let code = "class A { void m(Outer.inner x) { x.run(); } }";
+        assert_eq!(receiver_of(code, "run"), Some("x".to_string()));
+    }
+
     #[test]
     fn test_untyped_lambda_param_shadows_field() {
         let code = "class A { private Foo x; void m() { l.f(x -> x.run()); } }";

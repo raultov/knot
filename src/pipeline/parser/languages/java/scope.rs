@@ -116,8 +116,11 @@ fn binding_in_scope(
     }
 }
 
-/// Simple class name of a declared type, or `None` when the type cannot
-/// receive the calls the resolver links (`var`, primitives, arrays).
+/// Class name of a declared type without its package (`com.x.DataProvider`
+/// → `DataProvider`), a member type keeping its outer types (`Outer.Zeta`,
+/// so the resolver pins `Outer` through the imports, issue #126), or `None`
+/// when the type cannot receive the calls the resolver links (`var`,
+/// primitives, arrays).
 fn base_type_name(type_node: Node<'_>, source: &[u8]) -> Option<String> {
     if matches!(
         type_node.kind(),
@@ -126,12 +129,19 @@ fn base_type_name(type_node: Node<'_>, source: &[u8]) -> Option<String> {
         return None;
     }
     let raw = node_text(type_node, source);
-    let without_generics = raw.split('<').next()?.trim();
-    let simple = without_generics.rsplit('.').next()?.trim();
-    if simple == "var" || !simple.chars().next().is_some_and(char::is_uppercase) {
+    let without_generics = raw.split('<').next()?;
+    // Annotations precede the type: `@NonNull Outer.Zeta`.
+    let path = without_generics.split_whitespace().last()?;
+    let type_path = path
+        .split('.')
+        .skip_while(|segment| !segment.starts_with(char::is_uppercase))
+        .collect::<Vec<_>>()
+        .join(".");
+    let simple = type_path.rsplit('.').next()?;
+    if !simple.starts_with(char::is_uppercase) {
         return None;
     }
-    Some(simple.to_string())
+    Some(type_path)
 }
 
 fn typed_binding(type_node: Option<Node<'_>>, source: &[u8]) -> Option<String> {
