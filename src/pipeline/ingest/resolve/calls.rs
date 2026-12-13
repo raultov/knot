@@ -820,6 +820,22 @@ fn receiver_type_names(receiver: &str) -> (&str, String) {
     (receiver_class, capitalized)
 }
 
+/// The suffixes of a dotted `receiver` with two segments or more, longest
+/// first: `models.Outer.Mid` → `models.Outer.Mid`, `Outer.Mid`. None for a
+/// receiver that is not a path of identifiers (`a.b()`, `xs[0].y`).
+fn receiver_type_paths(receiver: &str) -> impl Iterator<Item = &str> {
+    let is_path = receiver.split('.').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    });
+    std::iter::once(0)
+        .chain(receiver.match_indices('.').map(|(dot, _)| dot + 1))
+        .map(move |start| &receiver[start..])
+        .filter(move |path| is_path && path.contains('.'))
+}
+
 /// `true` when the receiver names a type nothing in the loaded repositories
 /// declares: its last segment is a capitalized identifier (`String`,
 /// `ModelMapper`, `java.util.Objects`, `std::string::String`) and no segment
@@ -860,6 +876,15 @@ fn resolve_receiver_call(
         }
         Some(TypePin::External) => return None,
         None => {}
+    }
+    // A dotted receiver names its type by more than its last segment
+    // (`models.Outer.Mid`): the longest suffix declaring the method wins,
+    // where the last segment alone (`Mid`) also matches a homonym nested in
+    // another type (`Other.Mid`, issue #132).
+    if let Some(uuid) = receiver_type_paths(receiver).find_map(|path| {
+        lookup_method_by_class_and_name(path, &intent.method, caller_file_path, ctx)
+    }) {
+        return Some(disambiguate_overload(uuid, intent, ctx));
     }
     let shadowed = |uuid: &Uuid| {
         ctx.is_shadowed_dependency(uuid, receiver_class)
@@ -3034,6 +3059,71 @@ mod tests {
                 .contains(&(other_init, RelationshipType::Calls)),
             "Outer.Worker(1) must not call Other.Worker.__init__"
         );
+    }
+
+    /// Issue #132: `models.Outer.Mid.Leaf(3)` resolves the class through the
+    /// longest suffix of its receiver naming a type (`Outer.Mid`), never the
+    /// homonym `Other.Mid.Leaf` its last segment alone also matches.
+    #[test]
+    fn test_python_module_qualified_nested_class_call() {
+        let entity = |name: &str, fqn: &str, class: Option<&str>, kind: EntityKind| {
+            mock_resolution_entity_with_kind(name, fqn, class, "test/models.py", kind)
+        };
+        let mut via_module = mock_resolution_entity_with_kind(
+            "via_module",
+            "via_module",
+            None,
+            "test/app.py",
+            EntityKind::Function,
+        );
+        via_module.reference_intents.push(ReferenceIntent::Call {
+            method: "Leaf".to_string(),
+            receiver: Some("models.Outer.Mid".to_string()),
+            line: 6,
+            arg_count: Some(1),
+        });
+        let mut entities = Vec::new();
+        for outer in ["Other", "Outer"] {
+            let mid = format!("{outer}.Mid");
+            let leaf = format!("{mid}.Leaf");
+            entities.push(entity(outer, outer, None, EntityKind::Class));
+            entities.push(entity("Mid", &mid, Some(outer), EntityKind::Class));
+            entities.push(entity("Leaf", &leaf, Some("Mid"), EntityKind::Class));
+            entities.push(entity(
+                "__init__",
+                &format!("{leaf}.__init__"),
+                Some("Leaf"),
+                EntityKind::Method,
+            ));
+        }
+        entities.push(via_module);
+        resolve_reference_intents(&mut entities);
+
+        let caller = entities.last().unwrap();
+        let targets: Vec<&str> = caller
+            .relationships
+            .iter()
+            .map(|(uuid, _)| {
+                entities
+                    .iter()
+                    .find(|e| e.uuid == *uuid)
+                    .unwrap()
+                    .fqn
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(targets, ["Outer.Mid.Leaf.__init__"]);
+    }
+
+    #[test]
+    fn test_receiver_type_paths_are_the_dotted_suffixes_longest_first() {
+        let paths = |receiver| receiver_type_paths(receiver).collect::<Vec<_>>();
+        assert_eq!(paths("models.Outer.Mid"), ["models.Outer.Mid", "Outer.Mid"]);
+        assert_eq!(paths("Outer.Zeta"), ["Outer.Zeta"]);
+        assert!(paths("zeta").is_empty());
+        assert!(paths("a.b().c").is_empty());
+        assert!(paths("xs[0].y").is_empty());
+        assert!(paths("a..b").is_empty());
     }
 
     #[test]
