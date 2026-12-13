@@ -5,6 +5,18 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.25.1
+
+- **Fixed(cli)**: `knot files` / `list_files` with an absolute glob under the current directory (`$PWD/src/*.py`) matched no file unless `KNOT_REPO_PATH` was set, and `knot explore` missed the absolute path of a file deleted since it was indexed (#128). A path that does not exist on disk is now canonicalized up to its longest existing ancestor, the rest kept as written, and resolved against `KNOT_REPO_PATH` or the current directory like an existing path, through a symlinked directory too.
+- **Fixed(mcp)**: The `initialize` response advertised `websiteUrl` `https://github.com/anomalyco/knot`; it is now the package repository, `https://github.com/raultov/knot` (#129).
+- **Fixed(mcp)**: `max_results`, `max_targets` and `max_depth` given as an integral float (`1000.0`) or an integer beyond `i64` were taken for absent: the default applied, with no notice (#130). They are now read as integers (`mcp_tools::integer_arg` / `count_arg`) and clamped with the usual notice. A value that is not an integer (`2.5`, `"5"`) still takes the default.
+- **Fixed(mcp)**: `search_hybrid_context`, `find_callers`, `explore_file`, `list_files` and `list_endpoints` declared `repo_name` as a string only, so a client validating arguments against the schema rejected the array form the server accepts (#131). `KnotMcpHandler::tools()` now declares it as a name, an array of names or null (`anyOf`), the length bounds applying to every name, and the descriptions mention the array form. knot-server serves the same list.
+- **Fixed(resolve)**: A call through a dotted receiver (`models.Outer.Mid.Leaf(3)`) resolved its type by the receiver's last segment alone, `Mid`, and could bind to a homonym nested in another class (`Other.Mid.Leaf.__init__`) (#132). The receiver's suffixes of two segments or more are tried first, longest first (`Outer.Mid`).
+- **Test**: `run_index_lifecycle_e2e.sh` Test 10 (absolute globs from the real and the symlinked directory, a deleted file), `run_repo_scope_e2e.sh` Group H (the `repo_name` forms in `tools/list`, `websiteUrl`, `max_results` `1000.0` and `18446744073709551615`, `max_targets` `500.0`, `max_depth` `1000.0`) and `run_python_e2e.sh` Test 36 (full and incremental). Each fails against 1.25.0.
+- **Upgrade**: A relative path that does not exist on disk now resolves against the current directory like an existing one: from a subdirectory of `KNOT_REPO_PATH`, it is taken relative to that subdirectory. Wrong `CALLS` edges of the #132 case are corrected by a `--clean` run, or on the next run that re-parses the calling file.
+
+---
+
 ## v1.25.0
 
 - **Fixed(graph)**: A full run of a repository (`--clean`, or no state on disk) no longer deletes the edges other repositories hold into it (#125). The run deletes every entity of the repository and the consumers are not re-indexed, so a consumer's `CALLS` into a library vanished until the consumer itself ran with `--clean`. They are now captured before the wipe (`IncomingEdgeExt::incoming_edges_from_other_repositories`) and re-pointed after ingestion as on an incremental run: same FQN, kind and signature, following a class moved to another file. An edge into an entity the repository no longer declares is dropped.
