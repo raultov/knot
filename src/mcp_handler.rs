@@ -19,7 +19,7 @@ use crate::mcp_tools::{
     explore_file::ExploreFileTool, find_callers::FindCallersTool,
     list_endpoints::ListEndpointsTool, list_files::ListFilesTool,
     list_repo_dependencies::ListRepoDependenciesTool, list_repositories::ListRepositoriesTool,
-    search_hybrid_context::SearchHybridContextTool,
+    search_hybrid_context::SearchHybridContextTool, with_repo_scope_schema,
 };
 use crate::pipeline::embed::Embedder;
 
@@ -86,14 +86,15 @@ impl KnotMcpHandler {
     ///
     /// `knot-mcp` serves it over stdio; embedders such as knot-server serve the
     /// same list over HTTP. Keeping one list here is what makes those surfaces
-    /// identical by construction.
+    /// identical by construction. The tools taking a repository scope
+    /// declare `repo_name` as a name or an array of names (issue #131).
     pub fn tools() -> Vec<Tool> {
         vec![
-            SearchHybridContextTool::tool(),
-            FindCallersTool::tool(),
-            ExploreFileTool::tool(),
-            ListFilesTool::tool(),
-            ListEndpointsTool::tool(),
+            with_repo_scope_schema(SearchHybridContextTool::tool()),
+            with_repo_scope_schema(FindCallersTool::tool()),
+            with_repo_scope_schema(ExploreFileTool::tool()),
+            with_repo_scope_schema(ListFilesTool::tool()),
+            with_repo_scope_schema(ListEndpointsTool::tool()),
             ListRepoDependenciesTool::tool(),
             ListRepositoriesTool::tool(),
         ]

@@ -49,7 +49,7 @@ pub struct ListEndpointsTool {
     )]
     pub path: Option<String>,
     #[json_schema(
-        description = "Optional but HIGHLY RECOMMENDED: repository scope. Accepts a single repository name (`'my-repo'`), a comma-separated list (`'repo-a,repo-b'`), or `'all'` (or `'*'`) to query every indexed repository.",
+        description = "Optional but HIGHLY RECOMMENDED: repository scope. Accepts a single repository name (`'my-repo'`), a comma-separated list (`'repo-a,repo-b'`), an array of names (`[\"repo-a\", \"repo-b\"]`), or `'all'` (or `'*'`) to query every indexed repository.",
         min_length = 1,
         max_length = 255
     )]

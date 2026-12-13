@@ -9,6 +9,7 @@ pub mod list_repositories;
 pub mod search_hybrid_context;
 
 use crate::models::RepoScope;
+use rust_mcp_sdk::schema::Tool;
 
 /// Extract the repository scope from tool-call arguments.
 /// Accepts: absent/null → All · string (comma-separated, "all"/"*" sentinel) → parse
@@ -40,6 +41,44 @@ pub(crate) fn integer_arg(value: Option<&serde_json::Value>) -> Option<i128> {
 /// An [`integer_arg`] as a count: negative → 0, beyond `usize` → `usize::MAX`.
 pub(crate) fn count_arg(value: Option<&serde_json::Value>) -> Option<usize> {
     integer_arg(value).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX))
+}
+
+/// `tool` with its `repo_name` declared as a repository name or an array of
+/// names, as [`repo_scope_from_args`] reads it: a client validating the
+/// arguments against the schema would otherwise reject the array form
+/// before it reaches the server (issue #131). The derive behind
+/// `#[mcp_tool]` cannot express a union, so the property is rewritten here:
+/// its length bounds apply to every name, and an optional `repo_name` stays
+/// nullable.
+pub(crate) fn with_repo_scope_schema(mut tool: Tool) -> Tool {
+    let Some(property) = tool
+        .input_schema
+        .properties
+        .as_mut()
+        .and_then(|properties| properties.get_mut("repo_name"))
+    else {
+        return tool;
+    };
+    let nullable = property
+        .get("type")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|types| types.iter().any(|t| t == "null"));
+    let mut name = serde_json::Map::from_iter([("type".to_string(), "string".into())]);
+    for bound in ["minLength", "maxLength"] {
+        if let Some(value) = property.remove(bound) {
+            name.insert(bound.to_string(), value);
+        }
+    }
+    let mut forms = vec![
+        serde_json::Value::Object(name.clone()),
+        serde_json::json!({"type": "array", "items": name, "minItems": 1}),
+    ];
+    if nullable {
+        forms.push(serde_json::json!({"type": "null"}));
+    }
+    property.remove("type");
+    property.insert("anyOf".to_string(), forms.into());
+    tool
 }
 
 #[cfg(test)]
@@ -134,6 +173,48 @@ mod tests {
                 desc
             );
         }
+    }
+
+    /// Issue #131: every tool taking a repository scope advertises `repo_name`
+    /// as a name, an array of names or null; `list_repo_dependencies` takes
+    /// one required name.
+    #[test]
+    fn test_advertised_repo_name_accepts_a_name_or_an_array() {
+        use serde_json::json;
+        let name = json!({"type": "string", "minLength": 1, "maxLength": 255});
+        let expected =
+            json!([name, {"type": "array", "items": name, "minItems": 1}, {"type": "null"}]);
+        let tools = crate::mcp_handler::KnotMcpHandler::tools();
+        let mut scoped = Vec::new();
+        for tool in &tools {
+            let properties = tool.input_schema.properties.as_ref().unwrap();
+            let Some(repo_name) = properties.get("repo_name") else {
+                continue;
+            };
+            if tool.name == "list_repo_dependencies" {
+                assert_eq!(repo_name.get("type"), Some(&json!("string")));
+                continue;
+            }
+            scoped.push(tool.name.as_str());
+            assert_eq!(repo_name.get("anyOf"), Some(&expected), "{}", tool.name);
+            assert!(repo_name.get("type").is_none(), "{}", tool.name);
+            let description = repo_name.get("description").unwrap().as_str().unwrap();
+            assert!(
+                description.contains(r#"an array of names (`["repo-a", "repo-b"]`)"#),
+                "{}: {description}",
+                tool.name
+            );
+        }
+        assert_eq!(
+            scoped,
+            [
+                "search_hybrid_context",
+                "find_callers",
+                "explore_file",
+                "list_files",
+                "list_endpoints"
+            ]
+        );
     }
 
     #[test]
