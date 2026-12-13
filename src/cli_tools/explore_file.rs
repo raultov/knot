@@ -62,17 +62,15 @@ pub fn normalize_explore_input(input: &str, repo_root: Option<&Path>) -> String 
 /// An input written under `repo_root` keeps that textual strip. Otherwise
 /// both the input and the roots are canonicalized before comparing them, so
 /// a root reached through a symlink still matches the input's real path
-/// (issue #71).
+/// (issue #71). An input that does not exist on disk — a glob, a file
+/// deleted since it was indexed — is canonicalized up to its longest
+/// existing ancestor, the rest kept as written (issue #128).
 pub fn resolve_explore_input(input: &str, cwd: Option<&Path>, repo_root: Option<&Path>) -> String {
     let candidate = normalize_explore_input(input, repo_root);
     if candidate != normalize_explore_input(input, None) {
         return candidate;
     }
-    let input_path = Path::new(input);
-    if !input_path.exists() {
-        return candidate;
-    }
-    let Ok(canonical) = std::fs::canonicalize(input_path) else {
+    let Some(canonical) = canonicalize_existing_prefix(Path::new(input)) else {
         return candidate;
     };
     for root in [repo_root, cwd].into_iter().flatten() {
@@ -83,6 +81,22 @@ pub fn resolve_explore_input(input: &str, cwd: Option<&Path>, repo_root: Option<
         }
     }
     candidate
+}
+
+/// `path` with its longest existing ancestor canonicalized and the
+/// components below it appended as written: `/repo/src/*.py` →
+/// `/real/repo/src/*.py`. `None` when no ancestor exists (a relative path
+/// absent from the CWD) or a missing component is `..`.
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            return Some(missing.iter().rev().fold(canonical, |acc, c| acc.join(c)));
+        }
+        missing.push(current.file_name()?);
+        current = current.parent()?;
+    }
 }
 
 /// Main explore_file function called by both CLI and MCP.
@@ -1229,6 +1243,29 @@ mod tests {
         assert_eq!(resolved, "src/pkg/mod.py");
         let outside = resolve_explore_input(input.to_str().unwrap(), Some(&real.join("src")), None);
         assert_eq!(outside, "pkg/mod.py");
+    }
+
+    /// Issue #128: an absolute glob, or a file deleted since it was indexed,
+    /// never exists on disk; it resolves against the CWD like an existing
+    /// path, through a symlink as well.
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_explore_input_missing_absolute_paths_under_cwd() {
+        let (_base, real, link) = symlinked_checkout();
+        for (input, cwd) in [
+            (real.join("src/pkg/*.py"), &real),
+            (link.join("src/pkg/*.py"), &real),
+            (real.join("src/pkg/*.py"), &link),
+        ] {
+            let resolved = resolve_explore_input(input.to_str().unwrap(), Some(cwd), None);
+            assert_eq!(resolved, "src/pkg/*.py", "{input:?} from {cwd:?}");
+        }
+        let deleted = real.join("src/pkg/gone.py");
+        let resolved = resolve_explore_input(deleted.to_str().unwrap(), Some(&real), None);
+        assert_eq!(resolved, "src/pkg/gone.py");
+        let glob_dir = real.join("src/**/mod.py");
+        let resolved = resolve_explore_input(glob_dir.to_str().unwrap(), Some(&real), None);
+        assert_eq!(resolved, "src/**/mod.py");
     }
 
     #[test]
