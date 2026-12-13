@@ -13,6 +13,9 @@
 # Group E — JSON array form (MCP only)
 # Group F — CLI parity:  --repo list / all / single / default
 # Group G — Output labeling: every result row carries (repo: ...)
+# Group H — MCP contract: repo_name declared as a name or an array (#131),
+#             the handshake's websiteUrl (#129), integral-float and huge
+#             max_results / max_targets / max_depth clamped (#130)
 #
 # Expected red: groups A / B / C (sentinel+list) / D (sentinel/array cases) /
 # E / F (list/all cases) / G FAIL — current code treats "scope_alpha,scope_beta"
@@ -555,6 +558,68 @@ if [ "$REPO_TAGS_CLI" -ge 2 ]; then
 else
     fail "G2. Multi-repo CLI results missing (repo: ...) annotation (found $REPO_TAGS_CLI)"
 fi
+
+echo ""
+echo -e "${BLUE}── Group H: MCP schema, handshake and integer arguments ──${NC}"
+
+# H1 (#131): every tool taking a repository scope declares repo_name as a
+# name, an array of names or null; list_repo_dependencies takes one name.
+REPO_NAME_FORMS=$(call_mcp '{"jsonrpc":"2.0","id":30,"method":"tools/list"}' \
+    | jq -c '[.result.tools[] | select(.inputSchema.properties.repo_name) | {(.name): ([.inputSchema.properties.repo_name.anyOf[]?.type] + [.inputSchema.properties.repo_name.type // empty])}] | add')
+SCOPE_FORMS='["string","array","null"]'
+EXPECTED_FORMS="{\"search_hybrid_context\":$SCOPE_FORMS,\"find_callers\":$SCOPE_FORMS,\"explore_file\":$SCOPE_FORMS,\"list_files\":$SCOPE_FORMS,\"list_endpoints\":$SCOPE_FORMS,\"list_repo_dependencies\":[\"string\"]}"
+if [ "$REPO_NAME_FORMS" = "$EXPECTED_FORMS" ]; then
+    pass "H1. tools/list declares repo_name as a name, an array of names or null (#131)"
+else
+    fail "H1. tools/list repo_name forms: expected $EXPECTED_FORMS, got $REPO_NAME_FORMS"
+fi
+
+# H2 (#129): the handshake advertises the project's repository.
+WEBSITE=$(call_mcp '{"jsonrpc":"2.0","id":31,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}' \
+    | jq -r '.result.serverInfo.websiteUrl')
+if [ "$WEBSITE" = "https://github.com/raultov/knot" ]; then
+    pass "H2. initialize advertises websiteUrl https://github.com/raultov/knot (#129)"
+else
+    fail "H2. initialize websiteUrl: expected https://github.com/raultov/knot, got $WEBSITE"
+fi
+
+# H3-H5 (#130): an integral float (1000.0) or an integer beyond i64 is a
+# request like any other, clamped with a notice, never taken for an absent
+# one. 30 functions named func_NN give more results than the default of 5
+# and more targets than the default of 25.
+MANY_DIR=$(mktemp -d)
+for i in $(seq -w 0 29); do
+    printf 'def func_%s():\n    return %d\n\n\n' "$i" "$((10#$i))" >> "$MANY_DIR/funcs.py"
+done
+run_indexer "scope_many" "$MANY_DIR" --clean
+mcp_text() {
+    call_mcp "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+        | jq -r '.result.content[0].text'
+}
+for raw in 1000.0 18446744073709551615; do
+    TEXT=$(mcp_text search_hybrid_context "{\"query\":\"func_\",\"repo_name\":\"scope_many\",\"detail\":\"brief\",\"max_results\":$raw}")
+    RESULTS=$(echo "$TEXT" | grep -c '`func_' || true)
+    if echo "$TEXT" | grep -qF "\`max_results\` was clamped from ${raw%.0} to the advertised maximum of 100" \
+        && [ "$RESULTS" -gt 5 ]; then
+        pass "H3. max_results $raw is clamped to 100 with a notice ($RESULTS results) (#130)"
+    else
+        fail "H3. max_results $raw: expected the clamp notice and more than 5 results, got $RESULTS results"
+    fi
+done
+CALLERS_DEFAULT=$(mcp_text find_callers '{"entity_name":"func_","repo_name":"scope_many"}')
+CALLERS_FLOAT=$(mcp_text find_callers '{"entity_name":"func_","repo_name":"scope_many","max_targets":500.0}')
+if echo "$CALLERS_DEFAULT" | grep -qF "showing the first 25" && ! echo "$CALLERS_FLOAT" | grep -qF "Truncated"; then
+    pass "H4. max_targets 500.0 lifts the default cap of 25 targets (#130)"
+else
+    fail "H4. max_targets 500.0 still truncated, or the default no longer truncates 30 targets"
+fi
+DEPTH_TEXT=$(mcp_text list_repo_dependencies '{"repo_name":"scope_many","max_depth":1000.0}')
+if echo "$DEPTH_TEXT" | grep -qF '`max_depth` was clamped from 1000.0 to the advertised maximum of'; then
+    pass "H5. max_depth 1000.0 is clamped with a notice (#130)"
+else
+    fail "H5. max_depth 1000.0 got no clamp notice: $DEPTH_TEXT"
+fi
+rm -rf "$MANY_DIR"
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""

@@ -768,6 +768,58 @@ rm -rf "$INIT_SCRATCH"
 echo -e "${GREEN}✓ Outer.Worker(n) calls Outer.Worker.__init__ and Other.Worker() calls Other.Worker.__init__${NC}"
 
 echo ""
+echo "Test 36: models.Outer.Mid.Leaf() calls Outer.Mid.Leaf.__init__, never Other.Mid.Leaf's (#132)..."
+# The receiver models.Outer.Mid names its class by more than its last
+# segment, Mid, which Other declares too. Each module is then re-indexed
+# alone: every run must agree.
+CHAIN_SCRATCH="$(mktemp -d)"
+CHAIN_REPO="python_scratch_module_chain_e2e_repo"
+cat > "$CHAIN_SCRATCH/models.py" <<'PYTHON'
+class Other:
+    class Mid:
+        class Leaf:
+            def __init__(self):
+                pass
+
+
+class Outer:
+    class Mid:
+        class Leaf:
+            def __init__(self, k):
+                self.k = k
+PYTHON
+cat > "$CHAIN_SCRATCH/app.py" <<'PYTHON'
+import models
+from models import Outer
+
+
+def via_module():
+    return models.Outer.Mid.Leaf(3)
+
+
+def via_import():
+    return Outer.Mid.Leaf(3)
+
+
+def via_module_other():
+    return models.Other.Mid.Leaf()
+PYTHON
+CHAIN_EXPECTED="via_import,via_module|via_module_other"
+chain_init_callers() {
+    echo "$(scratch_callers Outer.Mid.Leaf.__init__ "$CHAIN_REPO")|$(scratch_callers Other.Mid.Leaf.__init__ "$CHAIN_REPO")"
+}
+scratch_index "$CHAIN_SCRATCH" "$CHAIN_REPO" --clean
+scratch_expect "$(chain_init_callers)" "$CHAIN_EXPECTED" "callers of Outer.Mid.Leaf.__init__|Other.Mid.Leaf.__init__ after a full index"
+printf '\n# touched\n' >> "$CHAIN_SCRATCH/models.py"
+scratch_index "$CHAIN_SCRATCH" "$CHAIN_REPO"
+scratch_expect "$(chain_init_callers)" "$CHAIN_EXPECTED" "callers of Outer.Mid.Leaf.__init__|Other.Mid.Leaf.__init__ after re-indexing models.py alone"
+printf '\n# touched\n' >> "$CHAIN_SCRATCH/app.py"
+scratch_index "$CHAIN_SCRATCH" "$CHAIN_REPO"
+scratch_expect "$(chain_init_callers)" "$CHAIN_EXPECTED" "callers of Outer.Mid.Leaf.__init__|Other.Mid.Leaf.__init__ after re-indexing app.py alone"
+rm -rf "$CHAIN_SCRATCH"
+echo -e "${GREEN}✓ models.Outer.Mid.Leaf(3) calls Outer.Mid.Leaf.__init__ and models.Other.Mid.Leaf() calls Other.Mid.Leaf.__init__${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Python E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"

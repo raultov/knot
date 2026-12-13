@@ -20,7 +20,9 @@
 #    inside it (issue #69)
 # 10. explore/files resolve an absolute path under a symlinked KNOT_REPO_PATH
 #     from an ancestor directory, and a filename with an apostrophe gets its
-#     "did you mean" candidate (issue #71)
+#     "did you mean" candidate (issue #71); with KNOT_REPO_PATH unset, an
+#     absolute glob under the CWD and the absolute path of a file deleted
+#     since it was indexed resolve against the CWD (issue #128)
 # 11. An unreadable source file is skipped with a warning: the incremental
 #     run indexes the other changes and exits 0 (issue #73), and the next
 #     run, with nothing else changed, has nothing to do (issue #82)
@@ -472,7 +474,20 @@ FILES=$(cd "$BASE" && KNOT_REPO_PATH="$BASE/link" indexed_files "$REPO_NAME" --p
 QUOTED=$(cd "$BASE" && "$KNOT_CLI_BIN" explore "it's_util.py" -r "$REPO_NAME" -o json 2>/dev/null || true)
 echo "$QUOTED" | jq -e '[.ambiguous_path_candidates[]?.file_path] | index("src/pkg/it'"'"'s_util.py")' >/dev/null \
     || fail "explore of a filename with an apostrophe offered no candidate" "$QUOTED"
-echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate${NC}"
+# Issue #128: with KNOT_REPO_PATH unset, an absolute glob under the CWD, or
+# the absolute path of a file deleted since it was indexed, never exists on
+# disk; it resolves against the CWD like an existing path, through the
+# symlinked directory as well.
+for dir in real link; do
+    FILES=$(cd "$BASE/$dir" && unset KNOT_REPO_PATH && indexed_files "$REPO_NAME" --path "$BASE/$dir/src/pkg/*.py")
+    [ "$FILES" = "src/pkg/it's_util.py,src/pkg/mod.py" ] \
+        || fail "files --path $BASE/$dir/src/pkg/*.py from $dir expected [src/pkg/it's_util.py,src/pkg/mod.py], got [$FILES] (#128)"
+done
+rm "$BASE/real/src/pkg/mod.py"
+DELETED=$(cd "$BASE/real" && unset KNOT_REPO_PATH && "$KNOT_CLI_BIN" explore "$BASE/real/src/pkg/mod.py" -r "$REPO_NAME" -o json 2>/dev/null || true)
+echo "$DELETED" | grep -q path_probe_fn \
+    || fail "explore of the absolute path of an indexed file deleted on disk found nothing (#128)" "$DELETED"
+echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate; absolute globs and deleted files resolve against the CWD${NC}"
 
 echo ""
 echo "Test 11: an unreadable source file is skipped, the run indexes the other changes (#73) and the next has nothing to do (#82)..."
@@ -894,6 +909,7 @@ echo "  ✓ Files deleted or edited during a run are handled on the next one (#6
 echo "  ✓ An unreadable state file leads to a full index (#70)"
 echo "  ✓ --watch follows moved and renamed directories (#69)"
 echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
+echo "  ✓ Absolute globs and deleted files resolve against the CWD (#128)"
 echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73), and not re-run while unreadable (#82)"
 echo "  ✓ --watch indexes a file saved during its initial run (#77)"
 echo "  ✓ Nothing from a gitignored file reaches the index (#85)"
