@@ -275,7 +275,7 @@ Enable `knot` to index C#/.NET codebases with the same fidelity already provided
 ### Objective
 Enable `knot` to target multiple repositories in a single query across `search_hybrid_context`, `find_callers`, and `explore_file` MCP tools and CLI commands (`knot search`, `knot callers`, `knot explore`), allowing agents and users to specify a single repository, a union of repositories, or target all indexed repositories.
 
-**Closes** [issue #19](https://github.com/anomalyco/knot/issues/19).
+**Closes** [issue #19](https://github.com/raultov/knot/issues/19).
 
 ### Delivered
 - [x] **Repository Scope Model**: Added `RepoScope` enum (`All`, `One(String)`, `Many(Vec<String>)`) to parse single repo names, comma-separated lists (`"repo-a,repo-b"`), sentinels (`all`, `*`), and JSON string arrays in MCP `repo_name`.
