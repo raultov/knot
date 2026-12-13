@@ -17,6 +17,31 @@ pub(crate) fn repo_scope_from_args(args: &serde_json::Map<String, serde_json::Va
     RepoScope::from_json(args.get("repo_name"))
 }
 
+/// An argument the schema declares `integer`, read as the caller wrote it:
+/// any JSON integer, `u64::MAX` included, or a float without a fractional
+/// part (`1000.0` is an integer to JSON Schema). An out-of-range request is
+/// then clamped with a notice like any other instead of being taken for an
+/// absent one (issue #130). `None` when absent, `null` or not an integer.
+pub(crate) fn integer_arg(value: Option<&serde_json::Value>) -> Option<i128> {
+    let number = value?.as_number()?;
+    if let Some(n) = number.as_i64() {
+        return Some(n.into());
+    }
+    if let Some(n) = number.as_u64() {
+        return Some(n.into());
+    }
+    // `as` saturates: 1e30 reads as i128::MAX.
+    number
+        .as_f64()
+        .filter(|f| f.fract() == 0.0)
+        .map(|f| f as i128)
+}
+
+/// An [`integer_arg`] as a count: negative → 0, beyond `usize` → `usize::MAX`.
+pub(crate) fn count_arg(value: Option<&serde_json::Value>) -> Option<usize> {
+    integer_arg(value).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +82,24 @@ mod tests {
             repo_scope_from_args(&args),
             RepoScope::Many(vec!["a".to_string(), "b".to_string()])
         );
+    }
+
+    /// Issue #130: integral floats and integers beyond `i64` are integers.
+    #[test]
+    fn integer_args_accept_integral_floats_and_huge_integers() {
+        use serde_json::json;
+        assert_eq!(integer_arg(Some(&json!(7))), Some(7));
+        assert_eq!(integer_arg(Some(&json!(-7))), Some(-7));
+        assert_eq!(integer_arg(Some(&json!(7.0))), Some(7));
+        assert_eq!(integer_arg(Some(&json!(u64::MAX))), Some(u64::MAX.into()));
+        assert_eq!(integer_arg(Some(&json!(1e40))), Some(i128::MAX));
+        for not_an_integer in [json!(2.5), json!("5"), json!(true), json!(null)] {
+            assert_eq!(integer_arg(Some(&not_an_integer)), None, "{not_an_integer}");
+        }
+        assert_eq!(integer_arg(None), None);
+        assert_eq!(count_arg(Some(&json!(-5))), Some(0));
+        assert_eq!(count_arg(Some(&json!(u64::MAX))), Some(usize::MAX));
+        assert_eq!(count_arg(Some(&json!(1e40))), Some(usize::MAX));
     }
 
     #[test]

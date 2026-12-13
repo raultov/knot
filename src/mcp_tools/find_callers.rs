@@ -108,10 +108,7 @@ impl FindCallersTool {
 
         let repo = repo_scope_from_args(&args);
 
-        let max_targets = args
-            .get("max_targets")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.max(1) as usize);
+        let max_targets = parse_max_targets(&args);
         let kinds = args.get("kinds").and_then(|v| v.as_str());
         let format = cli_tools::CallersFormat {
             include_tests: args
@@ -150,6 +147,14 @@ impl FindCallersTool {
             structured_content: None,
         })
     }
+}
+
+/// `max_targets` from the call arguments: absent → `None` (the shared core
+/// applies the default of 25), at least 1, an integral float or an integer
+/// beyond `i64` taken as a request like any other (issue #130); the db
+/// layer clamps to [`crate::db::graph::MAX_TARGETS_CEILING`].
+fn parse_max_targets(args: &serde_json::Map<String, serde_json::Value>) -> Option<usize> {
+    crate::mcp_tools::count_arg(args.get("max_targets")).map(|n| n.max(1))
 }
 
 #[cfg(test)]
@@ -225,16 +230,18 @@ mod tests {
         assert!(desc.contains("Raise 'max_targets' (up to 500)"));
     }
 
+    fn max_targets_of(args: serde_json::Value) -> Option<usize> {
+        parse_max_targets(args.as_object().unwrap())
+    }
+
     #[test]
     fn test_max_targets_defaults_to_none_when_absent() {
-        // Mirrors the parse in `handle`: absent parameter → None → the shared
-        // core applies DEFAULT_MAX_TARGETS (25).
-        let args = serde_json::json!({"entity_name": "delete"});
-        let max_targets = args
-            .get("max_targets")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.max(1) as usize);
-        assert_eq!(max_targets, None);
+        // Absent parameter → None → the shared core applies
+        // DEFAULT_MAX_TARGETS (25).
+        assert_eq!(
+            max_targets_of(serde_json::json!({"entity_name": "delete"})),
+            None
+        );
     }
 
     #[test]
@@ -243,11 +250,19 @@ mod tests {
         // "no targets at all"); clamped to >= 1 here and to the ceiling in
         // the db layer.
         let args = serde_json::json!({"entity_name": "delete", "max_targets": 0});
-        let max_targets = args
-            .get("max_targets")
-            .and_then(|v| v.as_i64())
-            .map(|v| v.max(1) as usize);
-        assert_eq!(max_targets, Some(1));
+        assert_eq!(max_targets_of(args), Some(1));
+    }
+
+    /// Issue #130: `500.0` and an integer beyond `i64` used to fall back to
+    /// the default of 25 targets.
+    #[test]
+    fn test_max_targets_reads_floats_and_huge_integers() {
+        let args = serde_json::json!({"entity_name": "delete", "max_targets": 500.0});
+        assert_eq!(max_targets_of(args), Some(500));
+        let args = serde_json::json!({"entity_name": "delete", "max_targets": u64::MAX});
+        assert_eq!(max_targets_of(args), Some(usize::MAX));
+        let args = serde_json::json!({"entity_name": "delete", "max_targets": -3.0});
+        assert_eq!(max_targets_of(args), Some(1));
     }
 
     #[test]

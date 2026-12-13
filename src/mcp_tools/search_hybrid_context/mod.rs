@@ -121,16 +121,14 @@ pub(crate) fn parse_search_format(
 /// ([`cli_tools::resolve_max_results`]).
 ///
 /// Absent parameter → [`DEFAULT_MAX_RESULTS`]; a negative request floors at
-/// 1; a request above [`MAX_RESULTS_CEILING`] clamps to it — check
+/// 1; a request above [`MAX_RESULTS_CEILING`] clamps to it, `1000.0` and
+/// integers beyond `i64` included (issue #130) — check
 /// [`ResolvedLimit::was_clamped`] / [`ResolvedLimit::notice`] and tell the
 /// caller, never silently.
 pub(crate) fn parse_max_results(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> cli_tools::ResolvedLimit {
-    let requested = args
-        .get("max_results")
-        .and_then(|v| v.as_i64())
-        .map(|v| v.max(0) as usize);
+    let requested = crate::mcp_tools::count_arg(args.get("max_results"));
     match requested {
         Some(n) => cli_tools::resolve_max_results(n),
         None => cli_tools::resolve_max_results(DEFAULT_MAX_RESULTS),
@@ -287,6 +285,35 @@ mod tests {
         assert_eq!(limit.value, MAX_RESULTS_CEILING);
         assert!(limit.was_clamped());
         assert!(limit.notice().is_some());
+    }
+
+    /// Issue #130: an integral float and an integer beyond `i64` are
+    /// requests like any other, clamped with the notice.
+    #[test]
+    fn parse_max_results_clamps_floats_and_huge_integers() {
+        for (raw, shown) in [
+            (serde_json::json!(1000.0), "1000"),
+            (serde_json::json!(u64::MAX), "18446744073709551615"),
+        ] {
+            let args = serde_json::json!({"query": "x", "max_results": raw});
+            let limit = parse_max_results(args.as_object().unwrap());
+            assert_eq!(limit.value, MAX_RESULTS_CEILING, "max_results {raw}");
+            let notice = limit.notice().expect("a clamp notice");
+            assert!(
+                notice.contains(&format!("clamped from {shown} ")),
+                "{notice}"
+            );
+        }
+        let args = serde_json::json!({"query": "x", "max_results": 20.0});
+        let limit = parse_max_results(args.as_object().unwrap());
+        assert_eq!(limit.value, 20);
+        assert!(!limit.was_clamped());
+        // Not an integer: the default applies, as for an absent value.
+        let args = serde_json::json!({"query": "x", "max_results": 2.5});
+        assert_eq!(
+            parse_max_results(args.as_object().unwrap()).value,
+            DEFAULT_MAX_RESULTS
+        );
     }
 
     #[test]

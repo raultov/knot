@@ -176,19 +176,19 @@ impl ListRepoDependenciesTool {
 
 /// The traversal depth for a `max_depth` argument, and the notice explaining
 /// any adjustment. An absent argument, or one that is not an integer, takes
-/// the default; any integer, negative ones included (issue #72), is enforced
-/// through the shared resolver, so the handler can never drift from the
-/// schema. A depth of 0 would also compile into invalid Cypher (`*1..0`).
+/// the default; any integer, negative ones (issue #72) and integral floats
+/// (issue #130) included, is enforced through the shared resolver, so the
+/// handler can never drift from the schema. A depth of 0 would also compile
+/// into invalid Cypher (`*1..0`).
 fn resolve_requested_depth(value: Option<&serde_json::Value>) -> (u32, Option<String>) {
     use crate::cli_tools;
 
-    let Some(number) = value.filter(|v| v.is_i64() || v.is_u64()) else {
+    let (Some(number), Some(requested)) = (value, crate::mcp_tools::integer_arg(value)) else {
         return (cli_tools::DEFAULT_MAX_DEPTH, None);
     };
-    let requested = number.as_i64().unwrap_or(i64::MAX);
     let max_depth =
         cli_tools::resolve_max_depth(u32::try_from(requested.max(0)).unwrap_or(u32::MAX));
-    let notice = if i64::from(max_depth) == requested {
+    let notice = if i128::from(max_depth) == requested {
         None
     } else if requested < 1 {
         Some(format!(
@@ -256,6 +256,22 @@ mod tests {
             notice
                 .unwrap()
                 .contains(&format!("clamped from {}", u64::MAX))
+        );
+    }
+
+    /// Issue #130: an integral float is a depth like any other.
+    #[test]
+    fn integral_float_depths_are_enforced() {
+        assert_eq!(resolve_requested_depth(Some(&json!(2.0))), (2, None));
+        let (depth, notice) = resolve_requested_depth(Some(&json!(1000.0)));
+        assert_eq!(depth, MAX_DEPTH_CEILING);
+        assert!(notice.unwrap().contains("clamped from 1000.0"));
+        let (depth, notice) = resolve_requested_depth(Some(&json!(-1.0)));
+        assert_eq!(depth, 1);
+        assert!(notice.unwrap().contains("floored from -1.0"));
+        assert_eq!(
+            resolve_requested_depth(Some(&json!(2.5))),
+            (DEFAULT_MAX_DEPTH, None)
         );
     }
 
