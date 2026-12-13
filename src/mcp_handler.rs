@@ -162,7 +162,7 @@ pub fn build_server_details() -> InitializeResult {
                     .into(),
             ),
             icons: vec![],
-            website_url: Some("https://github.com/anomalyco/knot".into()),
+            website_url: Some(env!("CARGO_PKG_REPOSITORY").into()),
         },
         capabilities: ServerCapabilities {
             tools: Some(ServerCapabilitiesTools { list_changed: None }),
@@ -218,17 +218,17 @@ mod tests {
         assert!(desc.contains("Rust"));
     }
 
+    /// Issue #129: the website is the package repository, not a stale fork.
     #[test]
     fn test_build_server_details_has_website() {
         let details = build_server_details();
-        assert!(details.server_info.website_url.is_some());
-        assert!(
-            details
-                .server_info
-                .website_url
-                .as_ref()
-                .unwrap()
-                .contains("github.com")
+        assert_eq!(
+            details.server_info.website_url.as_deref(),
+            Some("https://github.com/raultov/knot")
+        );
+        assert_eq!(
+            details.server_info.website_url.as_deref(),
+            Some(env!("CARGO_PKG_REPOSITORY"))
         );
     }
 
