@@ -1212,9 +1212,9 @@ echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls Worker
 
 # Test 80: a receiver typed Outer.Zeta binds within the member type of the
 # Outer the caller imports, never a same-named Outer.Zeta of another package
-# (issue #126): a field, a var initialized by `new Outer.Zeta()`, a call on
-# `new Outer.Zeta()` itself (knot-server#55), and a method only the other
-# package's Zeta declares; `extends Outer.Zeta` likewise. The caller, then the imported Outer, are re-indexed alone:
+# (issue #126): a field, a var initialized by `new Outer.Zeta()`, a call
+# on `new Outer.Zeta()` itself (knot-server#55), and a method only the
+# other package's Zeta declares; `extends Outer.Zeta` likewise. The caller, then the imported Outer, are re-indexed alone:
 # every run must agree.
 echo ""
 echo "Test 80: a receiver typed Outer.Zeta binds through the imported Outer (#126)..."

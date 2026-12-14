@@ -2,7 +2,7 @@ mod scope;
 
 use crate::models::{CallIntent, ImportScope, ReferenceIntent};
 use crate::pipeline::parser::utils::{extract_new_expression_name, node_text};
-use scope::{created_type, resolve_receiver_type_if_declared};
+use scope::{call_receiver_of_new, resolve_receiver_type_if_declared};
 use tree_sitter::Node;
 
 /// Recursively extract all call intents from Java.
@@ -282,7 +282,7 @@ fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent>
             // Outer.Zeta(); z.ping()`: by the type it creates.
             let created = node
                 .child_by_field_name("object")
-                .and_then(|object| created_type(object, source));
+                .and_then(|object| call_receiver_of_new(object, source));
             let resolved_receiver = created
                 .or_else(|| receiver.map(|r| resolve_receiver_type_if_declared(node, &r, source)));
             return Some(CallIntent {
@@ -1085,12 +1085,8 @@ mod tests {
                 "Outer.Zeta",
             ),
             (
-                "class A { int m() { return new qa.zed.Outer.Zeta().ping(); } }",
+                "class A { int m() { return new Outer.Zeta<String>().ping(); } }",
                 "Outer.Zeta",
-            ),
-            (
-                "class A { int m() { return new java.util.TreeMap<String, Integer>().ping(); } }",
-                "TreeMap",
             ),
             ("class A { int m() { return new Foo<>(1).ping(); } }", "Foo"),
             (
@@ -1112,6 +1108,14 @@ mod tests {
         let code = "class A { int m() { return new Foo().make().ping(); } }";
         assert_eq!(receiver_of(code, "make"), Some("Foo".to_string()));
         assert_eq!(receiver_of(code, "ping"), None);
+        // A package written out may name another Outer than the imported
+        // one: the call keeps no receiver, as before.
+        for code in [
+            "class A { int m() { return new qa.alpha.Outer.Zeta().ping(); } }",
+            "class A { int m() { return new java.util.TreeMap<String, Integer>().ping(); } }",
+        ] {
+            assert_eq!(receiver_of(code, "ping"), None, "{code}");
+        }
     }
 
     #[test]

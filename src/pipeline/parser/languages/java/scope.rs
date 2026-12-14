@@ -176,17 +176,32 @@ fn var_initializer_type(declarator: Node<'_>, source: &[u8]) -> Option<String> {
     created_type(declarator.child_by_field_name("value")?, source)
 }
 
-/// The type an `object_creation_expression` creates, parenthesized or not,
-/// as a declared receiver type ([`base_type_name`]): `new Outer.Zeta<>()` →
-/// `Outer.Zeta`. `None` for any other expression.
-pub(super) fn created_type(mut expr: Node<'_>, source: &[u8]) -> Option<String> {
-    while expr.kind() == "parenthesized_expression" {
-        expr = expr.named_child(0)?;
-    }
+/// The type an `object_creation_expression` creates, as a declared receiver
+/// type ([`base_type_name`]): `new Outer.Zeta<>()` → `Outer.Zeta`. `None` for
+/// any other expression.
+fn created_type(expr: Node<'_>, source: &[u8]) -> Option<String> {
     if expr.kind() != "object_creation_expression" {
         return None;
     }
     typed_binding(expr.child_by_field_name("type"), source)
+}
+
+/// The receiver type of a call on a `new` expression, parenthesized or not:
+/// the type it creates (knot-server#55). `None` when the type is written with
+/// its package (`new qa.alpha.Outer.Zeta()`): without it, the type would be
+/// pinned through the `Outer` the file imports, which a package written out
+/// usually says is another one.
+pub(super) fn call_receiver_of_new(mut object: Node<'_>, source: &[u8]) -> Option<String> {
+    while object.kind() == "parenthesized_expression" {
+        object = object.named_child(0)?;
+    }
+    let type_node = object.child_by_field_name("type")?;
+    let written = node_text(type_node, source);
+    let path = written.split('<').next()?.split_whitespace().last()?;
+    if !path.starts_with(char::is_uppercase) {
+        return None;
+    }
+    created_type(object, source)
 }
 
 /// Locals declared by the statements of a block before `pos`.
