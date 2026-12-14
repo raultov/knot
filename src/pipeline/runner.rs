@@ -95,6 +95,7 @@ async fn run_pipeline_inner(
     index_state: &mut IndexState,
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
+    ensure_positive_run_limits(cfg)?;
     if forget_state_of_other_repo(index_state, &cfg.repo_name) {
         log_state_of_other_repo(&cfg.repo_name);
     }
@@ -234,6 +235,22 @@ async fn run_pipeline_inner(
         print_run_summary(&metrics);
     }
     Ok(metrics)
+}
+
+/// `knot-indexer` rejects these values at startup; a caller building its own
+/// `Config` gets the same refusal before anything is deleted (issue #134): a
+/// batch size of 0 panicked creating the channels, an ingestion concurrency
+/// of 0 never granted a permit.
+fn ensure_positive_run_limits(cfg: &Config) -> Result<()> {
+    if cfg.batch_size == 0 {
+        anyhow::bail!("batch_size (--batch-size / KNOT_BATCH_SIZE) must be at least 1");
+    }
+    if cfg.ingest_concurrency == 0 {
+        anyhow::bail!(
+            "ingest_concurrency (--ingest-concurrency / KNOT_INGEST_CONCURRENCY) must be at least 1"
+        );
+    }
+    Ok(())
 }
 
 /// Edges from unchanged files into the re-indexed ones (issue #53): their
@@ -1070,5 +1087,32 @@ mod tests {
         assert!(clean.added_files.is_empty());
         assert!(clean.modified_files.is_empty());
         assert!(clean.deleted_files.is_empty());
+    }
+
+    /// Issue #134: a caller building its own `Config` with a batch size or
+    /// an ingestion concurrency of 0 is refused before the run starts.
+    #[test]
+    fn zero_batch_size_or_ingest_concurrency_is_refused() {
+        let cfg = config_for("/tmp/repo", false);
+        assert!(ensure_positive_run_limits(&cfg).is_ok());
+        for (cfg, option) in [
+            (
+                Config {
+                    batch_size: 0,
+                    ..cfg.clone()
+                },
+                "KNOT_BATCH_SIZE",
+            ),
+            (
+                Config {
+                    ingest_concurrency: 0,
+                    ..cfg.clone()
+                },
+                "KNOT_INGEST_CONCURRENCY",
+            ),
+        ] {
+            let error = ensure_positive_run_limits(&cfg).unwrap_err().to_string();
+            assert!(error.contains(option), "{error}");
+        }
     }
 }

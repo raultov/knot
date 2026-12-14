@@ -92,7 +92,7 @@ pub struct IndexerCli {
     pub embedder_reset_interval: usize,
 
     /// Number of files to process in each rayon parallel batch.
-    #[arg(long, env = "KNOT_BATCH_SIZE", default_value_t = 128)]
+    #[arg(long, env = "KNOT_BATCH_SIZE", default_value_t = 128, value_parser = positive_count)]
     pub batch_size: usize,
 
     /// Force a full re-index by deleting all existing data for this repository.
@@ -121,7 +121,12 @@ pub struct IndexerCli {
     /// Maximum number of concurrent ingestion tasks.
     /// Controls how many batches are ingested into Qdrant + Neo4j simultaneously.
     /// Higher values increase throughput but also database load.
-    #[arg(long, env = "KNOT_INGEST_CONCURRENCY", default_value_t = 4)]
+    #[arg(
+        long,
+        env = "KNOT_INGEST_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = positive_count
+    )]
     pub ingest_concurrency: usize,
 
     /// Number of threads for the Rayon parallel parsing thread pool.
@@ -240,6 +245,17 @@ pub struct Config {
     pub ingest_concurrency: usize,
     pub rayon_threads: Option<usize>,
     pub include_config_files: bool,
+}
+
+/// A count of at least 1: a batch size of 0 panicked creating the pipeline's
+/// channels and an ingestion concurrency of 0 never granted a permit, both
+/// after the run had deleted the modified files' entities (issue #134).
+fn positive_count(value: &str) -> std::result::Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_string()),
+        Ok(count) => Ok(count),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// clap `default_value_t` cannot interpolate a const `&str` from another
@@ -1318,6 +1334,41 @@ mod tests {
             let cli = IndexerCli::try_parse_from(args).expect("Failed to parse CLI args");
             assert_eq!(cli.ingest_concurrency, 16);
         });
+    }
+
+    /// Issue #134: a batch size or an ingestion concurrency of 0, given as a
+    /// flag or through the environment, is rejected naming the option.
+    #[test]
+    fn test_zero_batch_size_and_ingest_concurrency_are_rejected() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let base = ["knot-indexer", "--repo-path", "/tmp/repo"];
+        for flag in ["--batch-size", "--ingest-concurrency"] {
+            let error = IndexerCli::try_parse_from(base.iter().copied().chain([flag, "0"]))
+                .expect_err("0 must be rejected");
+            let message = error.to_string();
+            assert!(message.contains(flag), "{message}");
+            assert!(message.contains("must be at least 1"), "{message}");
+            let error = IndexerCli::try_parse_from(base.iter().copied().chain([flag, "x"]))
+                .expect_err("a non-number must be rejected");
+            assert!(error.to_string().contains(flag), "{error}");
+        }
+        for var in ["KNOT_BATCH_SIZE", "KNOT_INGEST_CONCURRENCY"] {
+            temp_env::with_var(var, Some("0"), || {
+                let error = IndexerCli::try_parse_from(base).expect_err("0 must be rejected");
+                assert!(
+                    error.to_string().contains("must be at least 1"),
+                    "{var}: {error}"
+                );
+            });
+        }
+        let cli = IndexerCli::try_parse_from(base.iter().copied().chain([
+            "--batch-size",
+            "1",
+            "--ingest-concurrency",
+            "1",
+        ]))
+        .expect("1 is accepted");
+        assert_eq!((cli.batch_size, cli.ingest_concurrency), (1, 1));
     }
 
     #[test]
