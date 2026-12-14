@@ -41,7 +41,7 @@ pub use http_links::{
 };
 pub use incoming::{IncomingEdge, IncomingEdgeExt};
 pub use query::QueryExt;
-pub use query_repo::{RepoIdentity, RepoQueryExt};
+pub use query_repo::{ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::SupertypeContextExt;
 pub use upsert::{

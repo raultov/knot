@@ -4,7 +4,9 @@ use anyhow::Result;
 use tracing::info;
 
 use crate::config::Config;
-use crate::db::graph::{DeleteExt, GraphDb, RepoIdentity, RepoQueryExt, UpsertExt};
+use crate::db::graph::{
+    DeleteExt, GraphDb, ProjectIdentityRow, RepoIdentity, RepoQueryExt, UpsertExt,
+};
 use crate::models::{EntityKind, ResolutionEntity};
 
 pub async fn link_cross_repo_dependencies(
@@ -12,10 +14,10 @@ pub async fn link_cross_repo_dependencies(
     graph_db: &GraphDb,
     cfg: &Config,
 ) -> Result<()> {
-    let project_identities: Vec<&ResolutionEntity> = entities
-        .iter()
-        .filter(|e| e.kind == EntityKind::ProjectIdentity)
-        .collect();
+    let project_identities = identity_candidates(
+        entities,
+        graph_db.find_project_identities(&cfg.repo_name).await?,
+    );
 
     let identity = match select_primary_identity(&project_identities, &cfg.repo_path) {
         Some(primary) => {
@@ -41,9 +43,9 @@ pub async fn link_cross_repo_dependencies(
             })
         }
         None => {
-            // No ProjectIdentity in this batch: an incremental run that did
-            // not re-parse the build manifest, or a repo without one. The
-            // full `upsert_repository` would wipe the previously stored
+            // No ProjectIdentity in the batch nor in the graph: a repo
+            // without a manifest, or one indexed before they were stored.
+            // The full `upsert_repository` would wipe the previously stored
             // identity (its `SET` is unconditional), leaving the repository
             // unmatchable by `find_repository_by_artifact` — so ensure the
             // node instead and read the persisted identity back for the
@@ -106,6 +108,29 @@ pub async fn link_cross_repo_dependencies(
     Ok(())
 }
 
+/// The `ProjectIdentity` candidates of a run: the batch's and those the
+/// graph holds for the manifests it did not re-parse. Ranking them together
+/// makes an incremental run pick what a full run picks: a nested module's
+/// manifest edited alone used to become the repository's identity (issue
+/// #135). The batch was ingested before linking, so its entities are in
+/// `stored` too; a duplicate does not change the pick.
+fn identity_candidates(
+    entities: &[ResolutionEntity],
+    stored: Vec<ProjectIdentityRow>,
+) -> Vec<ProjectIdentityRow> {
+    let mut candidates: Vec<ProjectIdentityRow> = entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::ProjectIdentity)
+        .map(|e| ProjectIdentityRow {
+            fqn: e.fqn.clone(),
+            file_path: e.file_path.clone(),
+            signature: e.signature.clone(),
+        })
+        .collect();
+    candidates.extend(stored);
+    candidates
+}
+
 /// Pick the primary `ProjectIdentity` for a repository.
 ///
 /// The candidates are ranked by a total order, so the pick never depends on
@@ -120,26 +145,23 @@ pub async fn link_cross_repo_dependencies(
 ///    repository root used to tie on depth and the first one parsed won, so
 ///    the repository's identity flipped between indexing runs.
 fn select_primary_identity<'a>(
-    project_identities: &[&'a ResolutionEntity],
+    project_identities: &'a [ProjectIdentityRow],
     repo_path: &str,
-) -> Option<&'a ResolutionEntity> {
-    project_identities
-        .iter()
-        .min_by_key(|e| {
-            let p = std::path::Path::new(&e.file_path);
-            let rel_path = if p.is_absolute() {
-                p.strip_prefix(std::path::Path::new(repo_path)).unwrap_or(p)
-            } else {
-                p
-            };
-            (
-                !has_package_id_marker(&e.signature),
-                rel_path.components().count(),
-                rel_path.to_path_buf(),
-                e.fqn.as_str(),
-            )
-        })
-        .copied()
+) -> Option<&'a ProjectIdentityRow> {
+    project_identities.iter().min_by_key(|e| {
+        let p = std::path::Path::new(&e.file_path);
+        let rel_path = if p.is_absolute() {
+            p.strip_prefix(std::path::Path::new(repo_path)).unwrap_or(p)
+        } else {
+            p
+        };
+        (
+            !has_package_id_marker(&e.signature),
+            rel_path.components().count(),
+            rel_path.to_path_buf(),
+            e.fqn.as_str(),
+        )
+    })
 }
 
 /// Marker string emitted by the MSBuild parser when a project's identity
@@ -541,46 +563,18 @@ mod tests {
         // Three NuGet identities at depth 2 — one carries the marker.
         // Marker-aware selection picks the marked one regardless of
         // alphabetical order or depth ties.
-        use crate::models::{EntityKind, ResolutionEntity};
-        use uuid::Uuid;
-
-        let marked = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            name: "codemap-mcp".to_string(),
-            fqn: "nuget:codemap-mcp".to_string(),
-            file_path: "src/CodeMap.Daemon/CodeMap.Daemon.csproj".to_string(),
-            kind: EntityKind::ProjectIdentity,
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: Some(
-                "version: 2.8.1, build_system: nuget, identity: package_id".to_string(),
+        let identities = [
+            project_identity(
+                "nuget:CodeMap",
+                "src/CodeMap.Core/Core.csproj",
+                "version: 1.0.0, build_system: nuget",
             ),
-            reference_intents: vec![],
-            relationships: vec![],
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
-        let unmarked_shallow = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            name: "CodeMap".to_string(),
-            fqn: "nuget:CodeMap".to_string(),
-            file_path: "src/CodeMap.Core/Core.csproj".to_string(),
-            kind: EntityKind::ProjectIdentity,
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: Some("version: 1.0.0, build_system: nuget".to_string()),
-            reference_intents: vec![],
-            relationships: vec![],
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
-        let identities = vec![&unmarked_shallow, &marked];
+            project_identity(
+                "nuget:codemap-mcp",
+                "src/CodeMap.Daemon/CodeMap.Daemon.csproj",
+                "version: 2.8.1, build_system: nuget, identity: package_id",
+            ),
+        ];
         let primary = select_primary_identity(&identities, "/repo");
         assert_eq!(
             primary.map(|e| e.fqn.as_str()),
@@ -594,44 +588,18 @@ mod tests {
         // No marker → falls back to shallowest-path rule (the existing
         // min_by_key behavior cross-repo e2e Test 8 pins for
         // Maven/Gradle/Cargo/npm).
-        use crate::models::{EntityKind, ResolutionEntity};
-        use uuid::Uuid;
-
-        let root = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            name: "root-app".to_string(),
-            fqn: "nuget:root-app".to_string(),
-            file_path: "App.csproj".to_string(),
-            kind: EntityKind::ProjectIdentity,
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: Some("version: 1.0.0, build_system: nuget".to_string()),
-            reference_intents: vec![],
-            relationships: vec![],
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
-        let nested = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            name: "nested-app".to_string(),
-            fqn: "nuget:nested-app".to_string(),
-            file_path: "src/Nested/Nested.csproj".to_string(),
-            kind: EntityKind::ProjectIdentity,
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: Some("version: 1.0.0, build_system: nuget".to_string()),
-            reference_intents: vec![],
-            relationships: vec![],
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
-        let identities = vec![&nested, &root];
+        let identities = [
+            project_identity(
+                "nuget:nested-app",
+                "src/Nested/Nested.csproj",
+                "version: 1.0.0, build_system: nuget",
+            ),
+            project_identity(
+                "nuget:root-app",
+                "App.csproj",
+                "version: 1.0.0, build_system: nuget",
+            ),
+        ];
         let primary = select_primary_identity(&identities, "/repo");
         assert_eq!(
             primary.map(|e| e.fqn.as_str()),
@@ -640,16 +608,30 @@ mod tests {
         );
     }
 
-    fn project_identity(fqn: &str, file_path: &str, signature: &str) -> ResolutionEntity {
-        ResolutionEntity {
-            uuid: uuid::Uuid::new_v4(),
-            name: fqn.rsplit(':').next().unwrap_or(fqn).to_string(),
+    fn project_identity(fqn: &str, file_path: &str, signature: &str) -> ProjectIdentityRow {
+        ProjectIdentityRow {
             fqn: fqn.to_string(),
             file_path: file_path.to_string(),
+            signature: Some(signature.to_string()),
+        }
+    }
+
+    /// Issue #135: an incremental run re-parsing a module's `pom.xml` alone
+    /// ranks it with the root `pom.xml` the graph holds, and the root stays
+    /// the identity, as on a full run.
+    #[test]
+    fn test_primary_selection_ranks_the_batch_with_the_stored_manifests() {
+        use crate::models::{EntityKind, ResolutionEntity};
+
+        let core = ResolutionEntity {
+            uuid: uuid::Uuid::new_v4(),
+            name: "qa-ident-core".to_string(),
+            fqn: "maven:qa.ident:qa-ident-core".to_string(),
+            file_path: "/repo/core/pom.xml".to_string(),
             kind: EntityKind::ProjectIdentity,
             enclosing_class: None,
             enclosing_class_fqn: None,
-            signature: Some(signature.to_string()),
+            signature: Some("version: 1.0.1, build_system: maven".to_string()),
             reference_intents: vec![],
             relationships: vec![],
             alias_module_path: None,
@@ -657,18 +639,50 @@ mod tests {
             default_export: None,
             is_test_context: false,
             import_scope: None,
-        }
+        };
+        let not_an_identity = ResolutionEntity {
+            kind: EntityKind::BuildDependency,
+            fqn: "maven:qa.ident:qa-ident-other".to_string(),
+            file_path: "pom.xml".to_string(),
+            ..core.clone()
+        };
+        let stored = vec![
+            project_identity(
+                "maven:qa.ident:qa-ident-root",
+                "pom.xml",
+                "version: 1.0.0, build_system: maven",
+            ),
+            project_identity(
+                "maven:qa.ident:qa-ident-core",
+                "core/pom.xml",
+                "version: 1.0.1, build_system: maven",
+            ),
+        ];
+        let candidates = identity_candidates(&[core.clone(), not_an_identity.clone()], stored);
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(
+            select_primary_identity(&candidates, "/repo").map(|e| e.fqn.as_str()),
+            Some("maven:qa.ident:qa-ident-root")
+        );
+        // Without the stored manifests, the batch's module alone is picked:
+        // what an incremental run did before.
+        let batch_only = identity_candidates(&[core, not_an_identity], Vec::new());
+        assert_eq!(
+            select_primary_identity(&batch_only, "/repo").map(|e| e.fqn.as_str()),
+            Some("maven:qa.ident:qa-ident-core")
+        );
     }
 
     /// Every permutation of `identities` must select the same FQN.
-    fn assert_order_independent(identities: &[ResolutionEntity], expected: &str) {
-        let refs: Vec<&ResolutionEntity> = identities.iter().collect();
+    fn assert_order_independent(identities: &[ProjectIdentityRow], expected: &str) {
+        let refs: Vec<&ProjectIdentityRow> = identities.iter().collect();
         let n = refs.len();
         // Heap's algorithm over the indices.
         let mut order: Vec<usize> = (0..n).collect();
         let mut counters = vec![0; n];
         let check = |order: &[usize]| {
-            let permuted: Vec<&ResolutionEntity> = order.iter().map(|&i| refs[i]).collect();
+            let permuted: Vec<ProjectIdentityRow> =
+                order.iter().map(|&i| refs[i].clone()).collect();
             assert_eq!(
                 select_primary_identity(&permuted, "/repo").map(|e| e.fqn.as_str()),
                 Some(expected),

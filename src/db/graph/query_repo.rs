@@ -60,6 +60,7 @@ pub trait RepoQueryExt {
     ) -> Result<Option<String>>;
     async fn find_build_dependency_names(&self, repo_name: &str) -> Result<Vec<String>>;
     async fn find_repository_identity(&self, repo_name: &str) -> Result<Option<RepoIdentity>>;
+    async fn find_project_identities(&self, repo_name: &str) -> Result<Vec<ProjectIdentityRow>>;
     async fn find_dependency_candidates(
         &self,
         needle: &str,
@@ -94,6 +95,14 @@ pub struct RepoIdentity {
     pub group_id: String,
     pub artifact_id: String,
     pub version: String,
+}
+
+/// A `project_identity` entity: what one manifest declares the project to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectIdentityRow {
+    pub fqn: String,
+    pub file_path: String,
+    pub signature: Option<String>,
 }
 
 impl RepoQueryExt for GraphDb {
@@ -189,6 +198,39 @@ impl RepoQueryExt for GraphDb {
             }));
         }
         Ok(None)
+    }
+
+    /// The `project_identity` entities of a repository, the manifests an
+    /// incremental batch did not re-parse included (issue #135).
+    async fn find_project_identities(&self, repo_name: &str) -> Result<Vec<ProjectIdentityRow>> {
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Entity {kind: 'project_identity', repo_name: $repo_name})
+                     RETURN e.fqn AS fqn, coalesce(e.file_path, '') AS file_path,
+                            e.signature AS signature",
+                )
+                .param("repo_name", repo_name),
+            )
+            .await
+            .context("Failed to query persisted project identities")?;
+        let mut identities = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .context("Failed to fetch a project identity")?
+        {
+            let Ok(fqn) = row.get::<String>("fqn") else {
+                continue;
+            };
+            identities.push(ProjectIdentityRow {
+                fqn,
+                file_path: row.get("file_path").unwrap_or_default(),
+                signature: row.get::<Option<String>>("signature").ok().flatten(),
+            });
+        }
+        Ok(identities)
     }
 
     /// Graph-wide candidates for the reverse dependency sweep: every
