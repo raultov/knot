@@ -40,6 +40,13 @@
 #     with an error naming it, the index left as it was (issue #121)
 # 21. knot and knot-mcp report a configuration error as "Error: ..." with
 #     exit code 1, not a panic (issue #120)
+# 23. A ':' in a repository name or a file path never gives two
+#     repositories the same entities: indexing or cleaning one leaves the
+#     other's in Neo4j and Qdrant (issue #133)
+# 24. A batch size or an ingestion concurrency of 0 stops the run at
+#     startup, naming the option, with the index left as it was (issue #134)
+# 25. A run with no file changed records the model marker of a legacy
+#     index, and leaves the marker of another model as it is (issue #137)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -891,6 +898,81 @@ ALL_COUNTED=$(grep -nF "] entities ██████████ 100.0% — $N/
     || fail "the last entities were counted (line ${ALL_COUNTED:-none}) before the last write (line $LAST_WRITE)" \
         "$(grep -nE 'Upserted|\] entities ' "$DEBUG_LOG")"
 echo -e "${GREEN}✓ parsing, entities ($N in $BATCHES batches) and relationships ($T) each reach 100.0%; the writes log at DEBUG, before they are counted${NC}"
+
+echo ""
+echo "Test 23: a ':' in a repository name or a path never gives two repositories one entity (#133)..."
+COLON_REPO="lifecycle_rcol_e2e"
+ONE=$(new_dir)
+TWO=$(new_dir)
+printf 'int collide_fn(void) { return 1; }\nint other_fn(void) { return collide_fn(); }\n' > "$ONE/x:a.c"
+cp "$ONE/x:a.c" "$TWO/a.c"
+# qdrant_count <repo>: the repository's points in Qdrant.
+qdrant_count() {
+    curl -s -X POST -H 'Content-Type: application/json' \
+        -d "{\"exact\":true,\"filter\":{\"must\":[{\"key\":\"repo_name\",\"match\":{\"value\":\"$1\"}}]}}" \
+        "http://localhost:16333/collections/$QDRANT_COLLECTION/points/count" | jq -r '.result.count'
+}
+index "$ONE" "$COLON_REPO" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+N=$(entity_count "$COLON_REPO")
+[ "$N" -ge 2 ] || fail "expected the two functions of x:a.c, got $N entities"
+[ "$(qdrant_count "$COLON_REPO")" = "$N" ] || fail "expected $N points in Qdrant, got $(qdrant_count "$COLON_REPO")"
+for run in "the first run" "a --clean run"; do
+    index "$TWO" "$COLON_REPO:x" --clean || fail "indexer failed on $COLON_REPO:x" "$(cat "$INDEX_LOG")"
+    [ "$(entity_count "$COLON_REPO")|$(qdrant_count "$COLON_REPO")" = "$N|$N" ] \
+        || fail "$run of $COLON_REPO:x left $COLON_REPO with $(entity_count "$COLON_REPO") entities and $(qdrant_count "$COLON_REPO") points instead of $N"
+    [ "$(entity_count "$COLON_REPO:x")|$(qdrant_count "$COLON_REPO:x")" = "$N|$N" ] \
+        || fail "$run of $COLON_REPO:x gave it $(entity_count "$COLON_REPO:x") entities and $(qdrant_count "$COLON_REPO:x") points instead of $N"
+done
+echo -e "${GREEN}✓ $COLON_REPO (x:a.c) and $COLON_REPO:x (a.c) keep $N entities each, through a --clean of the second${NC}"
+
+echo ""
+echo "Test 24: a batch size or an ingestion concurrency of 0 stops the run at startup (#134)..."
+REPO_NAME="lifecycle_zero_limits_e2e"
+REPO=$(new_dir)
+printf 'def kept_zero():\n    return 1\n' > "$REPO/a.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+# Modified: a run going on would delete its entities before failing.
+printf 'def kept_zero():\n    return 2\n' > "$REPO/a.py"
+for zero in "--ingest-concurrency 0" "--batch-size 0" KNOT_INGEST_CONCURRENCY=0 KNOT_BATCH_SIZE=0; do
+    rc=0
+    case "$zero" in
+        # shellcheck disable=SC2086
+        --*) within_seconds 30 index "$REPO" "$REPO_NAME" $zero || rc=$? ;;
+        *)
+            export "${zero?}"
+            within_seconds 30 index "$REPO" "$REPO_NAME" || rc=$?
+            unset "${zero%=0}"
+            ;;
+    esac
+    [ "$rc" != "124" ] || fail "$zero: the run still runs after 30 s" "$(tail -5 "$INDEX_LOG")"
+    [ "$rc" != "0" ] || fail "$zero: the run exited 0" "$(tail -5 "$INDEX_LOG")"
+    ! grep -q "panicked" "$INDEX_LOG" || fail "$zero: panicked" "$(cat "$INDEX_LOG")"
+    option=$(echo "${zero% 0}" | sed -e 's/=0$//' -e 's/^KNOT_/--/' -e 's/_/-/g' | tr 'A-Z' 'a-z')
+    grep -qF "invalid value '0' for '$option" "$INDEX_LOG" && grep -qF "must be at least 1" "$INDEX_LOG" \
+        || fail "$zero: expected '$option' to be named" "$(cat "$INDEX_LOG")"
+done
+[ "$(entity_count "$REPO_NAME" "e.name = 'kept_zero'")" = "1" ] || fail "the index of the repository changed"
+echo -e "${GREEN}✓ Each run exits at startup naming the option; the index is left as it was${NC}"
+
+echo ""
+echo "Test 25: an unchanged run records a legacy index's model marker, and leaves another model's (#137)..."
+REPO_NAME="lifecycle_marker_e2e"
+REPO=$(new_dir)
+printf 'def legacy_one():\n    return 1\n' > "$REPO/l.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+marker() {
+    neo4j_query_value "MATCH (r:Repository {name: '$REPO_NAME'}) RETURN coalesce(r.embed_model, 'NONE') + '|' + coalesce(toString(r.embed_dim), 'NONE') + '|' + coalesce(r.qdrant_collection, 'NONE')"
+}
+[ "$(marker)" = "AllMiniLML6V2|384|$QDRANT_COLLECTION" ] || fail "unexpected marker after the first run: $(marker)"
+# An index written before markers existed.
+neo4j_query_rows "MATCH (r:Repository {name: '$REPO_NAME'}) REMOVE r.embed_model, r.embed_dim, r.qdrant_collection" > /dev/null
+index "$REPO" "$REPO_NAME" || fail "the unchanged run failed" "$(cat "$INDEX_LOG")"
+grep -q "No files changed" "$INDEX_LOG" || fail "expected no file to have changed" "$(cat "$INDEX_LOG")"
+[ "$(marker)" = "AllMiniLML6V2|384|$QDRANT_COLLECTION" ] || fail "the unchanged run left the marker $(marker)"
+neo4j_query_rows "MATCH (r:Repository {name: '$REPO_NAME'}) SET r.embed_model = 'BGEBaseENV15', r.embed_dim = 768" > /dev/null
+index "$REPO" "$REPO_NAME" || fail "the unchanged run failed on another model's marker" "$(cat "$INDEX_LOG")"
+[ "$(marker)" = "BGEBaseENV15|768|$QDRANT_COLLECTION" ] || fail "the unchanged run replaced another model's marker: $(marker)"
+echo -e "${GREEN}✓ The legacy marker is written back; another model's is left as it was${NC}"
 
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""

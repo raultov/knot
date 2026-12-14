@@ -13,6 +13,8 @@
 # Test 11: a dependency removed from a manifest loses its edge (issue #68)
 # Test 12: a negative list_repo_dependencies max_depth floors to 1 (issue #72)
 # Test 13: a full run of a library keeps its consumers' CALLS into it (issue #125)
+# Test 14: editing a module's pom.xml alone keeps the root pom as the
+#          repository identity (issue #135)
 #
 # Usage: ./tests/run_cross_repo_dep_e2e.sh
 # Requirements: docker, docker-compose
@@ -695,11 +697,34 @@ else
     exit 1
 fi
 
-# Restore the edge for the remaining tests by re-indexing the consumer
-# (linking is idempotent).
+# Test 7j: the re-index the hint asks for creates the edge, from either
+# side, with no file changed (issue #136).
+echo ""
+echo "Test 7j: Re-indexing either unchanged side recreates the missing edge (#136)..."
+cargo_edge_count() {
+    neo4j_query_value "MATCH (:Repository {name: '$CARGO_BIN_NAME'})-[d:DEPENDS_ON]->(:Repository {name: '$CARGO_LIB_NAME'}) RETURN count(d)"
+}
+for side in consumer library; do
+    if [ "$side" = consumer ]; then
+        SIDE_DIR="$TMP_CARGO_BIN_DIR" SIDE_NAME="$CARGO_BIN_NAME"
+    else
+        neo4j_query_rows \
+            "MATCH (:Repository {name: '$CARGO_BIN_NAME'})-[d:DEPENDS_ON]->(:Repository {name: '$CARGO_LIB_NAME'}) DELETE d" \
+            >/dev/null
+        SIDE_DIR="$TMP_CARGO_LIB_DIR" SIDE_NAME="$CARGO_LIB_NAME"
+    fi
+    [ "$(cargo_edge_count)" = "0" ] || scratch_fail "the edge was not deleted before re-indexing the $side"
+    SIDE_LOG=$(KNOT_REPO_PATH="$SIDE_DIR" KNOT_REPO_NAME="$SIDE_NAME" "$KNOT_INDEXER_BIN" 2>&1) \
+        || scratch_fail "re-indexing the $side failed"
+    echo "$SIDE_LOG" | grep -q "No files changed" || scratch_fail "expected the $side to be unchanged: $SIDE_LOG"
+    scratch_expect "$(cargo_edge_count)" "1" "DEPENDS_ON edges after re-indexing the unchanged $side"
+done
+! "$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 1 2>/dev/null | grep -q "The graph is stale" \
+    || scratch_fail "knot deps still reports a stale graph"
+echo -e "${GREEN}✓ An unchanged re-index of the consumer, then of the library, recreates the edge${NC}"
+
 export KNOT_REPO_PATH="$TMP_CARGO_BIN_DIR"
 export KNOT_REPO_NAME="$CARGO_BIN_NAME"
-"$KNOT_INDEXER_BIN" >/dev/null 2>&1
 
 # Test 7g: transitive reverse traversal — --depth applies to --reverse too.
 # Chain: rust-chain-base <- rust-lib-a <- rust-bin-b (indexed in that order).
@@ -1492,6 +1517,55 @@ scratch_expect "$(scratch_rows "MATCH (:Entity {repo_name: '$KEEP_APP'})-[:CALLS
     "src/Util.java" "the file of the app's CALLS target"
 rm -rf "$KEEP_DIR"
 echo -e "${GREEN}✓ App.go keeps calling Util.run through --clean, a full index and a move; App.halt loses Util.stop${NC}"
+
+# Test 14: a multi-module Maven repository is identified by its root pom.
+# Editing a module's pom.xml alone re-parses only that manifest; the
+# incremental run must still rank it below the root pom the graph holds,
+# as a full run does, and the consumer of the root artifact keeps its edge
+# (issue #135).
+echo ""
+echo "Test 14: editing a module's pom.xml alone keeps the root pom as the identity (#135)..."
+IDENT_DIR=$(mktemp -d)
+IDENT_LIB="ident-multi-lib"
+IDENT_APP="ident-multi-app"
+mkdir -p "$IDENT_DIR/lib/core" "$IDENT_DIR/app"
+pom() {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<project xmlns="http://maven.apache.org/POM/4.0.0">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>qa.ident</groupId>\n  <artifactId>%s</artifactId>\n  <version>%s</version>\n%s</project>\n' "$@"
+}
+pom qa-ident-root 1.0.0 '  <packaging>pom</packaging>
+  <modules>
+    <module>core</module>
+  </modules>
+' > "$IDENT_DIR/lib/pom.xml"
+pom qa-ident-core 1.0.0 '' > "$IDENT_DIR/lib/core/pom.xml"
+pom qa-ident-app 1.0.0 '  <dependencies>
+    <dependency>
+      <groupId>qa.ident</groupId>
+      <artifactId>qa-ident-root</artifactId>
+      <version>1.0.0</version>
+    </dependency>
+  </dependencies>
+' > "$IDENT_DIR/app/pom.xml"
+ident_of_lib() {
+    neo4j_query_value "MATCH (r:Repository {name: '$IDENT_LIB'}) RETURN r.artifact_id + '|' + r.version"
+}
+ident_edges() {
+    neo4j_query_value "MATCH (:Repository {name: '$IDENT_APP'})-[d:DEPENDS_ON]->(:Repository {name: '$IDENT_LIB'}) RETURN count(d)"
+}
+scratch_index "$IDENT_DIR/lib" "$IDENT_LIB" --clean
+scratch_index "$IDENT_DIR/app" "$IDENT_APP" --clean
+scratch_expect "$(ident_of_lib)" "qa-ident-root|1.0.0" "the identity after a full run"
+scratch_expect "$(ident_edges)" "1" "DEPENDS_ON edges after indexing the app"
+sed -i 's#<version>1.0.0</version>#<version>1.0.1</version>#' "$IDENT_DIR/lib/core/pom.xml"
+IDENT_LOG=$(KNOT_REPO_PATH="$IDENT_DIR/lib" KNOT_REPO_NAME="$IDENT_LIB" "$KNOT_INDEXER_BIN" 2>&1) \
+    || scratch_fail "the incremental run failed"
+echo "$IDENT_LOG" | grep -q "1 unchanged, 1 modified, 0 added, 0 deleted" \
+    || scratch_fail "expected core/pom.xml alone to be re-parsed: $IDENT_LOG"
+scratch_expect "$(ident_of_lib)" "qa-ident-root|1.0.0" "the identity after editing core/pom.xml"
+scratch_index "$IDENT_DIR/app" "$IDENT_APP"
+scratch_expect "$(ident_edges)" "1" "DEPENDS_ON edges after re-indexing the app"
+rm -rf "$IDENT_DIR"
+echo -e "${GREEN}✓ The root pom stays the identity, and the app keeps its edge${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"
