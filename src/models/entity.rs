@@ -12,6 +12,58 @@ pub const NAMESPACE_KNOT: Uuid = Uuid::from_bytes([
     0x6b, 0x6e, 0x6f, 0x74, 0x2d, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x65, 0x72, 0x2d, 0x76, 0x35, 0x00,
 ]);
 
+/// Namespace of the entity UUIDs whose identity is length-prefixed (see
+/// [`EntityIdentity`]), apart from [`NAMESPACE_KNOT`] so that no text of one
+/// form can give the UUID of a text of the other.
+const NAMESPACE_KNOT_DELIMITED: Uuid = Uuid::from_bytes([
+    0x6b, 0x6e, 0x6f, 0x74, 0x2d, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x65, 0x72, 0x2d, 0x76, 0x35, 0x01,
+]);
+
+/// The text an entity's UUID is derived from, and its namespace.
+///
+/// `{repo_name}:{file_path}:{fqn}:{start_line}` tells entities apart only
+/// while neither the repository name nor the file path holds a `:`:
+/// repository `a` with file `x:f.c` and repository `a:x` with file `f.c` gave
+/// the same text, so indexing one took over, and its `--clean` deleted, the
+/// other's entities (issue #133). Such an entity has each part
+/// length-prefixed instead, under its own namespace. Every other entity keeps
+/// the UUID it always had, so the existing indexes stay valid.
+pub(crate) struct EntityIdentity {
+    namespace: Uuid,
+    text: String,
+}
+
+impl EntityIdentity {
+    pub(crate) fn new(repo_name: &str, file_path: &str, fqn: &str, start_line: usize) -> Self {
+        if !repo_name.contains(':') && !file_path.contains(':') {
+            return Self {
+                namespace: NAMESPACE_KNOT,
+                text: format!("{repo_name}:{file_path}:{fqn}:{start_line}"),
+            };
+        }
+        let line = start_line.to_string();
+        let text = [repo_name, file_path, fqn, &line]
+            .iter()
+            .map(|part| format!("{}:{part}", part.len()))
+            .collect();
+        Self {
+            namespace: NAMESPACE_KNOT_DELIMITED,
+            text,
+        }
+    }
+
+    pub(crate) fn uuid(&self) -> Uuid {
+        Uuid::new_v5(&self.namespace, self.text.as_bytes())
+    }
+
+    /// The UUID of the `n`th entity of kind `kind_label` named `name` among
+    /// those sharing this identity (`disambiguate_entity_uuids`).
+    pub(crate) fn disambiguated_uuid(&self, kind_label: &str, name: &str, n: usize) -> Uuid {
+        let text = format!("{}:{kind_label}:{name}#{n}", self.text);
+        Uuid::new_v5(&self.namespace, text.as_bytes())
+    }
+}
+
 /// The kind of code entity extracted from the AST.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -525,7 +577,8 @@ impl From<&EmbeddedEntity> for ResolutionEntity {
 impl ParsedEntity {
     /// Create a new entity with a deterministic UUID v5.
     ///
-    /// The base UUID is derived from the entity's unique identity (`{repo_name}:{file_path}:{fqn}:{start_line}`)
+    /// The base UUID is derived from the entity's unique identity (`{repo_name}:{file_path}:{fqn}:{start_line}`,
+    /// each part length-prefixed when the name or the path holds a `:`, see [`EntityIdentity`])
     /// to ensure the same entity receives the same UUID across indexing runs.
     ///
     /// If multiple entities within a single file share the same base UUID identity,
@@ -556,8 +609,7 @@ impl ParsedEntity {
         let repo_name = repo_name.into();
 
         // Generate deterministic UUID from unique identity
-        let identity = format!("{}:{}:{}:{}", repo_name, file_path, fqn, start_line);
-        let uuid = Uuid::new_v5(&NAMESPACE_KNOT, identity.as_bytes());
+        let uuid = EntityIdentity::new(&repo_name, &file_path, &fqn, start_line).uuid();
 
         Self {
             uuid,
@@ -721,6 +773,53 @@ mod tests {
         assert_ne!(
             c.uuid, d.uuid,
             "different absolute prefixes must yield different UUIDs (regression marker)"
+        );
+    }
+
+    /// Issue #133: a `:` in the repository name or the file path no longer
+    /// lets two repositories' entities share a UUID; a `:` in the FQN alone
+    /// keeps the legacy UUID.
+    #[test]
+    fn test_uuid_tells_apart_colons_in_repo_names_and_paths() {
+        let uuid =
+            |repo: &str, path: &str, fqn: &str| EntityIdentity::new(repo, path, fqn, 1).uuid();
+        let colliding = [
+            ("qa-rcol", "x:a.c", "collide_fn"),
+            ("qa-rcol:x", "a.c", "collide_fn"),
+            ("qa-rcol:x:a.c", "", "collide_fn"),
+            ("qa-rcol", "x", "a.c:collide_fn"),
+            ("qa-rcol", "x:a.c:collide_fn", ""),
+        ];
+        for (i, a) in colliding.iter().enumerate() {
+            for b in &colliding[i + 1..] {
+                assert_ne!(uuid(a.0, a.1, a.2), uuid(b.0, b.1, b.2), "{a:?} vs {b:?}");
+                assert_ne!(
+                    EntityIdentity::new(a.0, a.1, a.2, 1).disambiguated_uuid("function", "f", 1),
+                    EntityIdentity::new(b.0, b.1, b.2, 1).disambiguated_uuid("function", "f", 1),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+        assert_eq!(
+            uuid("qa-rcol", "x", "a.c:collide_fn"),
+            Uuid::new_v5(&NAMESPACE_KNOT, b"qa-rcol:x:a.c:collide_fn:1")
+        );
+        assert_eq!(
+            EntityIdentity::new("mycrate", "src/lib.rs", "mycrate::f", 3)
+                .disambiguated_uuid("function", "f", 2),
+            Uuid::new_v5(
+                &NAMESPACE_KNOT,
+                b"mycrate:src/lib.rs:mycrate::f:3:function:f#2"
+            )
+        );
+        // Pins the length-prefixed text, so these UUIDs stay the same from
+        // one release to the next.
+        assert_eq!(
+            uuid("qa-rcol:x", "a.c", "collide_fn"),
+            Uuid::new_v5(
+                &NAMESPACE_KNOT_DELIMITED,
+                b"9:qa-rcol:x3:a.c10:collide_fn1:1"
+            )
         );
     }
 }

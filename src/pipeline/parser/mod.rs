@@ -785,9 +785,10 @@ fn dispatch_yaml(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
 /// The first entity retains its base UUID identity.
 /// Subsequence members sharing a base identity receive:
 /// `Uuid::new_v5(&NAMESPACE_KNOT, "{base identity}:{kind label}:{name}#{n}")`,
-/// where `n` is its 1-based rank among the members sharing that same `(kind, name)`.
+/// where `n` is its 1-based rank among the members sharing that same `(kind, name)`
+/// (the namespace and base identity of [`EntityIdentity`](crate::models::EntityIdentity)).
 pub(crate) fn disambiguate_entity_uuids(entities: &mut [ParsedEntity]) {
-    use crate::models::NAMESPACE_KNOT;
+    use crate::models::EntityIdentity;
     use std::collections::HashMap;
     use uuid::Uuid;
 
@@ -819,11 +820,13 @@ pub(crate) fn disambiguate_entity_uuids(entities: &mut [ParsedEntity]) {
                 .then_with(|| a.cmp(&b))
         });
 
-        // Base identity string from any entity in group
+        // Base identity from any entity in group
         let first = &entities[indices[0]];
-        let base_identity = format!(
-            "{}:{}:{}:{}",
-            first.repo_name, first.file_path, first.fqn, first.start_line
+        let base_identity = EntityIdentity::new(
+            &first.repo_name,
+            &first.file_path,
+            &first.fqn,
+            first.start_line,
         );
 
         let mut kind_name_counts: HashMap<(String, String), usize> = HashMap::new();
@@ -840,11 +843,7 @@ pub(crate) fn disambiguate_entity_uuids(entities: &mut [ParsedEntity]) {
                 // First entity in sorted group keeps base UUID derived at creation
                 debug_assert_eq!(entities[idx].uuid, base_uuid);
             } else {
-                let n = *count;
-                let disambiguated_identity =
-                    format!("{}:{}:{}#{}", base_identity, kind_label, name, n);
-                entities[idx].uuid =
-                    Uuid::new_v5(&NAMESPACE_KNOT, disambiguated_identity.as_bytes());
+                entities[idx].uuid = base_identity.disambiguated_uuid(&kind_label, &name, *count);
             }
         }
     }

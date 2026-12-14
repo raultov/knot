@@ -14,6 +14,7 @@ mod repo_scope;
 mod subgraph;
 
 pub use cli_args::{Cli, Commands};
+pub(crate) use entity::EntityIdentity;
 pub use entity::{EmbeddedEntity, EntityKind, NAMESPACE_KNOT, ParsedEntity, ResolutionEntity};
 pub use imports::ImportScope;
 pub use relationship::{CallIntent, ReferenceIntent, RelationshipType};
