@@ -2,7 +2,7 @@ mod scope;
 
 use crate::models::{CallIntent, ImportScope, ReferenceIntent};
 use crate::pipeline::parser::utils::{extract_new_expression_name, node_text};
-use scope::resolve_receiver_type_if_declared;
+use scope::{created_type, resolve_receiver_type_if_declared};
 use tree_sitter::Node;
 
 /// Recursively extract all call intents from Java.
@@ -239,6 +239,79 @@ fn argument_count(invocation: Node<'_>) -> Option<usize> {
     Some(count)
 }
 
+/// The call intent of a `method_invocation`.
+fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent> {
+    let mut method_name: Option<String> = None;
+    let mut receiver: Option<String> = None;
+    let line = node.start_position().row + 1;
+    let arg_count = argument_count(node);
+
+    // Parse method_invocation structure:
+    // - Has optional receiver (identifier or "this")
+    // - Has "." separator if receiver exists
+    // - Has identifier for method name
+    let mut child = node.child(0);
+    let mut found_dot = false;
+    while let Some(c) = child {
+        let kind = c.kind();
+        match kind {
+            "identifier" | "field_access" => {
+                if found_dot {
+                    // After a dot, this is the method name
+                    method_name = Some(node_text(c, source));
+                } else if receiver.is_none() {
+                    // Before a dot (or if no dot), could be receiver or method name
+                    receiver = Some(node_text(c, source));
+                }
+            }
+            "this" => {
+                receiver = Some("this".to_string());
+            }
+            "." => {
+                found_dot = true;
+            }
+            _ => {}
+        }
+        child = c.next_sibling();
+    }
+
+    // If we found a dot, we know the last identifier is the method
+    if found_dot {
+        if let Some(method) = method_name {
+            // `new Outer.Zeta().ping()` is typed like `var z = new
+            // Outer.Zeta(); z.ping()`: by the type it creates.
+            let created = node
+                .child_by_field_name("object")
+                .and_then(|object| created_type(object, source));
+            let resolved_receiver = created
+                .or_else(|| receiver.map(|r| resolve_receiver_type_if_declared(node, &r, source)));
+            return Some(CallIntent {
+                method,
+                receiver: resolved_receiver,
+                line,
+                arg_count,
+            });
+        }
+        None
+    } else if let Some(method) = method_name {
+        // No dot found, so receiver is actually a method name (local call)
+        Some(CallIntent {
+            method,
+            receiver: None,
+            line,
+            arg_count,
+        })
+    } else {
+        // Single identifier - treat as local call
+        receiver.map(|receiver_val| CallIntent {
+            method: receiver_val,
+            receiver: None,
+            line,
+            arg_count,
+        })
+    }
+}
+
 /// Extract call intents from a SINGLE Java node without recursive descent.
 ///
 /// This is the non-recursive version of `extract_call_intents_java`,
@@ -251,70 +324,7 @@ pub(crate) fn extract_single_call_intent_java(node: Node<'_>, source: &[u8]) -> 
     let mut intents = Vec::new();
 
     if node.kind() == "method_invocation" {
-        let mut method_name: Option<String> = None;
-        let mut receiver: Option<String> = None;
-        let line = node.start_position().row + 1;
-        let arg_count = argument_count(node);
-
-        // Parse method_invocation structure:
-        // - Has optional receiver (identifier or "this")
-        // - Has "." separator if receiver exists
-        // - Has identifier for method name
-        let mut child = node.child(0);
-        let mut found_dot = false;
-        while let Some(c) = child {
-            let kind = c.kind();
-            match kind {
-                "identifier" | "field_access" => {
-                    if found_dot {
-                        // After a dot, this is the method name
-                        method_name = Some(node_text(c, source));
-                    } else if receiver.is_none() {
-                        // Before a dot (or if no dot), could be receiver or method name
-                        receiver = Some(node_text(c, source));
-                    }
-                }
-                "this" => {
-                    receiver = Some("this".to_string());
-                }
-                "." => {
-                    found_dot = true;
-                }
-                _ => {}
-            }
-            child = c.next_sibling();
-        }
-
-        // If we found a dot, we know the last identifier is the method
-        if found_dot {
-            if let Some(method) = method_name {
-                let resolved_receiver =
-                    receiver.map(|r| resolve_receiver_type_if_declared(node, &r, source));
-                intents.push(CallIntent {
-                    method,
-                    receiver: resolved_receiver,
-                    line,
-                    arg_count,
-                });
-            }
-        } else if let Some(method) = method_name {
-            // No dot found, so receiver is actually a method name (local call)
-            intents.push(CallIntent {
-                method,
-                receiver: None,
-                line,
-                arg_count,
-            });
-            // Revert receiver since it's not a receiver
-        } else if let Some(receiver_val) = receiver {
-            // Single identifier - treat as local call
-            intents.push(CallIntent {
-                method: receiver_val,
-                receiver: None,
-                line,
-                arg_count,
-            });
-        }
+        intents.extend(method_invocation_intent(node, source));
     } else if node.kind() == "method_reference" {
         let line = node.start_position().row + 1;
         let mut receiver_text: Option<String> = None;
@@ -1062,6 +1072,46 @@ mod tests {
         assert_eq!(receiver_of(code, "getKey"), Some("Map.Entry".to_string()));
         let code = "class A { void m(Outer.inner x) { x.run(); } }";
         assert_eq!(receiver_of(code, "run"), Some("x".to_string()));
+    }
+
+    /// knot-server#55: a call on a new expression is typed by the type it
+    /// creates, as through a `var` it initializes; it had no receiver, so a
+    /// homonym in another package left it unbound.
+    #[test]
+    fn test_call_on_a_new_expression_is_typed_by_the_created_type() {
+        for (code, receiver) in [
+            (
+                "class A { int m() { return new Outer.Zeta().ping(); } }",
+                "Outer.Zeta",
+            ),
+            (
+                "class A { int m() { return new qa.zed.Outer.Zeta().ping(); } }",
+                "Outer.Zeta",
+            ),
+            (
+                "class A { int m() { return new java.util.TreeMap<String, Integer>().ping(); } }",
+                "TreeMap",
+            ),
+            ("class A { int m() { return new Foo<>(1).ping(); } }", "Foo"),
+            (
+                "class A { int m() { return new Foo() { }.ping(); } }",
+                "Foo",
+            ),
+            (
+                "class A { private Bar Foo; int m() { return new Foo().ping(); } }",
+                "Foo",
+            ),
+            ("class A { int m() { return (new Foo()).ping(); } }", "Foo"),
+        ] {
+            assert_eq!(
+                receiver_of(code, "ping"),
+                Some(receiver.to_string()),
+                "{code}"
+            );
+        }
+        let code = "class A { int m() { return new Foo().make().ping(); } }";
+        assert_eq!(receiver_of(code, "make"), Some("Foo".to_string()));
+        assert_eq!(receiver_of(code, "ping"), None);
     }
 
     #[test]

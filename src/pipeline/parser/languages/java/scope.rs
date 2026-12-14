@@ -173,11 +173,20 @@ fn binding_in_declaration(decl: Node<'_>, name: &str, source: &[u8]) -> Binding 
 /// without inference (issue #42). Any other initializer (`Foo.create()`,
 /// `a.b()`) leaves the type unknown.
 fn var_initializer_type(declarator: Node<'_>, source: &[u8]) -> Option<String> {
-    let value = declarator.child_by_field_name("value")?;
-    if value.kind() != "object_creation_expression" {
+    created_type(declarator.child_by_field_name("value")?, source)
+}
+
+/// The type an `object_creation_expression` creates, parenthesized or not,
+/// as a declared receiver type ([`base_type_name`]): `new Outer.Zeta<>()` →
+/// `Outer.Zeta`. `None` for any other expression.
+pub(super) fn created_type(mut expr: Node<'_>, source: &[u8]) -> Option<String> {
+    while expr.kind() == "parenthesized_expression" {
+        expr = expr.named_child(0)?;
+    }
+    if expr.kind() != "object_creation_expression" {
         return None;
     }
-    typed_binding(value.child_by_field_name("type"), source)
+    typed_binding(expr.child_by_field_name("type"), source)
 }
 
 /// Locals declared by the statements of a block before `pos`.
