@@ -102,14 +102,18 @@ async fn run_pipeline_inner(
     forget_state_if_repo_missing_from_graph(graph_db, cfg, index_state).await?;
     index_state.repo_name = Some(cfg.repo_name.clone());
 
-    let Some(PipelineInputs {
+    let PipelineInputs {
         modified_files,
         added_files,
         deleted_files,
         repo_root,
-    }) = classify_pipeline_inputs(cfg, index_state, progress)?
-    else {
-        return Ok(RunMetrics::new(0));
+    } = match classify_pipeline_inputs(cfg, index_state, progress)? {
+        RunInputs::Changed(inputs) => inputs,
+        RunInputs::Unchanged => {
+            refresh_unchanged_repository(graph_db, cfg).await?;
+            return Ok(RunMetrics::new(0));
+        }
+        RunInputs::Nothing => return Ok(RunMetrics::new(0)),
     };
 
     // Index-time model guard (§F4.4): refuse to mix models inside one
@@ -189,14 +193,7 @@ async fn run_pipeline_inner(
     // `:Repository` node. `MERGE ... SET` ⇒ idempotent, self-heals a legacy
     // index on its next run. Deliberately its own step so the marker does
     // not depend on cross-repo linking succeeding.
-    graph_db
-        .upsert_repo_embed_marker(
-            &cfg.repo_name,
-            &cfg.embed_model,
-            cfg.embed_dim,
-            &cfg.qdrant_collection,
-        )
-        .await?;
+    record_embed_marker(graph_db, cfg).await?;
 
     // Stage 7b: HTTP client calls → endpoints (issue #46). Every run, empty
     // batches included: the links span every indexed repository, so a newly
@@ -253,6 +250,35 @@ fn ensure_positive_run_limits(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+async fn record_embed_marker(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
+    graph_db
+        .upsert_repo_embed_marker(
+            &cfg.repo_name,
+            &cfg.embed_model,
+            cfg.embed_dim,
+            &cfg.qdrant_collection,
+        )
+        .await
+}
+
+/// A run with no file changed still does what every run does from the
+/// graph alone: link the repository's dependencies, both ways, from the
+/// identity and declarations stored (issue #136), and record the model
+/// marker of an index written before markers existed (issue #137). A marker
+/// naming another model is left as it is: this run embedded nothing.
+async fn refresh_unchanged_repository(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
+    link_cross_repo_dependencies(&[], graph_db, cfg).await?;
+    let markers = graph_db
+        .repo_embed_markers(std::slice::from_ref(&cfg.repo_name))
+        .await
+        .context("Failed to read this repository's embed-model marker")?;
+    let recorded = markers.first().and_then(|m| m.embed_model.as_deref());
+    if recorded.is_none_or(|model| model == cfg.embed_model) {
+        record_embed_marker(graph_db, cfg).await?;
+    }
+    Ok(())
+}
+
 /// Edges from unchanged files into the re-indexed ones (issue #53): their
 /// targets were deleted and re-created, the files pointing at them were not
 /// re-parsed. Edges into a deleted file follow an entity it moved to another
@@ -279,6 +305,15 @@ async fn restore_edges_into_reindexed(
         incoming_edges.len()
     );
     Ok(())
+}
+
+/// What stage 1 found for one indexing run.
+enum RunInputs {
+    /// No supported file, and none tracked: nothing was ever indexed.
+    Nothing,
+    /// No file changed since the last run.
+    Unchanged,
+    Changed(PipelineInputs),
 }
 
 /// Files to process for one indexing run, as classified against the
@@ -401,20 +436,19 @@ fn log_file_classification(unchanged_count: usize, modified: usize, added: usize
     );
 }
 
-/// Stage 1: file discovery + classification. Returns `None` when there is
-/// nothing to do (no supported files, or nothing changed since the last run).
+/// Stage 1: file discovery + classification.
 fn classify_pipeline_inputs(
     cfg: &Config,
     index_state: &IndexState,
     progress: &Arc<ProgressTracker>,
-) -> Result<Option<PipelineInputs>> {
+) -> Result<RunInputs> {
     let all_files = discover_files(&cfg.repo_path, cfg.include_config_files)?;
     // A state that still tracks files has their deletion to apply, even when
     // none is left (issue #62), and `--clean` its wipe (issue #117).
     if all_files.is_empty() && index_state.file_hashes.is_empty() {
         log_nothing_to_index("No supported source files found.");
         if !cfg.clean {
-            return Ok(None);
+            return Ok(RunInputs::Nothing);
         }
     }
 
@@ -433,10 +467,10 @@ fn classify_pipeline_inputs(
     if !cfg.clean && modified_files.is_empty() && added_files.is_empty() && deleted_files.is_empty()
     {
         log_nothing_to_index("No files changed — index is up to date!");
-        return Ok(None);
+        return Ok(RunInputs::Unchanged);
     }
 
-    Ok(Some(PipelineInputs {
+    Ok(RunInputs::Changed(PipelineInputs {
         modified_files,
         added_files,
         deleted_files,
@@ -1079,14 +1113,44 @@ mod tests {
 
         let incremental =
             classify_pipeline_inputs(&config_for(repo_path, false), &state, &progress);
-        assert!(incremental.unwrap().is_none());
+        assert!(matches!(incremental.unwrap(), RunInputs::Nothing));
 
-        let clean = classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress)
-            .unwrap()
-            .expect("a --clean run goes on to its wipe");
+        let RunInputs::Changed(clean) =
+            classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress).unwrap()
+        else {
+            panic!("a --clean run goes on to its wipe");
+        };
         assert!(clean.added_files.is_empty());
         assert!(clean.modified_files.is_empty());
         assert!(clean.deleted_files.is_empty());
+    }
+
+    /// A run with no file changed is told apart from one with nothing to
+    /// index: it still links dependencies and records the marker (issues
+    /// #136, #137). `--clean` always re-indexes.
+    #[test]
+    fn unchanged_tree_is_classified_as_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let file = dir.path().join("a.py");
+        std::fs::write(&file, "def f():\n    return 1\n").unwrap();
+        let progress = Arc::new(ProgressTracker::new());
+        let mut state = IndexState::default();
+        state.file_hashes.insert(
+            "a.py".to_string(),
+            IndexState::compute_file_hash(&file).unwrap(),
+        );
+
+        let incremental =
+            classify_pipeline_inputs(&config_for(repo_path, false), &state, &progress);
+        assert!(matches!(incremental.unwrap(), RunInputs::Unchanged));
+
+        let RunInputs::Changed(clean) =
+            classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress).unwrap()
+        else {
+            panic!("a --clean run re-indexes every file");
+        };
+        assert_eq!(clean.added_files, vec![file]);
     }
 
     /// Issue #134: a caller building its own `Config` with a batch size or
