@@ -188,7 +188,8 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   creates the `DEPENDS_ON` edge. Index the consumer and it links to already
   indexed libraries; index a library *after* its consumer and the reverse
   sweep links every already-indexed consumer without re-indexing them. The
-  edge appears on whichever run notices the match — no `--clean` required.
+  edge appears on whichever run notices the match, also one with no file
+  changed — no `--clean` required.
 - **One identity per repository**: Only the root build manifest registers the
   repository identity. For npm workspaces, sub-package manifests are *not*
   matchable dependency targets — only the workspace root's `package.json`
