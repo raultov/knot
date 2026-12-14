@@ -1212,9 +1212,9 @@ echo -e "${GREEN}✓ Outer.Worker.execute is enclosed by Worker and calls Worker
 
 # Test 80: a receiver typed Outer.Zeta binds within the member type of the
 # Outer the caller imports, never a same-named Outer.Zeta of another package
-# (issue #126): a field, a var initialized by `new Outer.Zeta()`, and a
-# method only the other package's Zeta declares; `extends Outer.Zeta`
-# likewise. The caller, then the imported Outer, are re-indexed alone:
+# (issue #126): a field, a var initialized by `new Outer.Zeta()`, a call on
+# `new Outer.Zeta()` itself (knot-server#55), and a method only the other
+# package's Zeta declares; `extends Outer.Zeta` likewise. The caller, then the imported Outer, are re-indexed alone:
 # every run must agree.
 echo ""
 echo "Test 80: a receiver typed Outer.Zeta binds through the imported Outer (#126)..."
@@ -1238,11 +1238,13 @@ public class Client {
         z.execute();
     }
 
+    public void viaNew() { new Outer.Zeta().execute(); }
+
     public void viaMissing() { zeta.stop(); }
 }
 JAVA
 printf 'package qa.client;\n\nimport qa.zed.Outer;\n\npublic class Sub extends Outer.Zeta {\n}\n' > "$MEMBER_SCRATCH/qa/client/Sub.java"
-MEMBER_EXPECTED="qa.client.Client.viaField CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta.execute,qa.client.Sub EXTENDS qa.zed.Outer.Zeta"
+MEMBER_EXPECTED="qa.client.Client.viaField CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaNew CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta.execute,qa.client.Sub EXTENDS qa.zed.Outer.Zeta"
 member_calls() {
     scratch_edges "$MEMBER_REPO" "CALLS|EXTENDS" "a.file_path STARTS WITH 'qa/client/'"
 }
@@ -1254,10 +1256,10 @@ scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/c
 printf '\n// touched\n' >> "$MEMBER_SCRATCH/qa/zed/Outer.java"
 scratch_index "$MEMBER_SCRATCH" "$MEMBER_REPO"
 scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/client after re-indexing qa/zed/Outer.java alone"
-scratch_expect "$(scratch_callers qa.zed.Outer.Zeta.execute "$MEMBER_REPO")" "viaField,viaVar" "callers of qa.zed.Outer.Zeta.execute"
+scratch_expect "$(scratch_callers qa.zed.Outer.Zeta.execute "$MEMBER_REPO")" "viaField,viaNew,viaVar" "callers of qa.zed.Outer.Zeta.execute"
 scratch_expect "$(scratch_callers qa.alpha.Outer.Zeta.execute "$MEMBER_REPO")" "" "callers of qa.alpha.Outer.Zeta.execute"
 rm -rf "$MEMBER_SCRATCH"
-echo -e "${GREEN}✓ zeta.execute() calls qa.zed.Outer.Zeta.execute, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
+echo -e "${GREEN}✓ zeta.execute() and new Outer.Zeta().execute() call qa.zed.Outer.Zeta.execute, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
 
 # Step 5: Summarize
 echo ""
