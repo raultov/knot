@@ -69,8 +69,8 @@ Every edge type the pipeline produces is consulted:
 | Macro calls | `MACRO_CALLS` | Rust macro invocation sites |
 | DOM references | `REFERENCES_DOM` | JS → HTML element id |
 | CSS class usage | `USES_CSS_CLASS` | JS → CSS class |
-| Script imports | `IMPORTS_SCRIPT` | HTML → JS file |
-| Stylesheet imports | `IMPORTS_STYLESHEET` | HTML → CSS file |
+| Script imports | `IMPORTS_SCRIPT` | HTML `<script src>` → the JS file's first entity |
+| Stylesheet imports | `IMPORTS_STYLESHEET` | HTML `<link href>` → the CSS file's first entity |
 | Backend usage | `USES_BACKEND` | VCL → backend |
 | Probe usage | `USES_PROBE` | VCL → probe |
 | ACL usage | `USES_ACL` | VCL → ACL |
