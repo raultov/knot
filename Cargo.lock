@@ -2847,9 +2847,9 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-sdk"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c7cd785069709c362e6c33346cfce022f114a85173a5e5dd27de035eafce3d"
+checksum = "2d157e3a57f5672f3ff5be9040cc50d55d0ab574ac9acb75f26551cc64a888be"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

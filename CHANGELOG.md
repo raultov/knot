@@ -5,6 +5,13 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## Unreleased
+
+- **Fixed(mcp)**: `knot-mcp` left a request sent before `initialize` unanswered when it failed, so the Antigravity CLI (agy 1.5.31), which sends `server/discover` first, waited forever for the server to connect ("MCP: 1 server(s) still connecting"). It now answers with a JSON-RPC `-32601` error and serves `initialize` and `tools/list` on the same connection. The cause was in `rust-mcp-sdk` 1.1.0; the minimum is now 1.1.1.
+- **Test**: `tests/mcp_server_discover.rs` runs `knot-mcp --dry-run` over stdio with agy's sequence (`server/discover`, `initialize`, `notifications/initialized`, `tools/list`). It fails without the fix.
+
+---
+
 ## v1.27.0
 
 - **Fixed(indexer)**: `--batch-size 4611686018427387904` panicked creating the pipeline's channels (`batch_size * 4` wrapped to 0), and `--ingest-concurrency 2305843009213693952` panicked creating its semaphore, both after an incremental run had deleted the modified files' entities (#139). Both options, as flags or `KNOT_` variables, now also have a maximum: what a tokio channel of four batches holds (576460752303423487) and what a tokio semaphore grants (2305843009213693951). A value above it is rejected at startup naming the option (`must be at most N`), and so is a `Config` a library caller builds. A batch also stops reserving room for its full size before it fills.

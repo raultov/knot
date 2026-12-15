@@ -754,7 +754,7 @@ See `tests/KOTLIN_E2E_TESTS.md` for detailed coverage and troubleshooting.
 
 ### Using the MCP Server
 
-The MCP server exposes five tools to any compatible AI client (built on `rust-mcp-sdk 1.1` implementing MCP protocol `2025-11-25` with full tool annotations):
+The MCP server exposes five tools to any compatible AI client (built on `rust-mcp-sdk 1.1.1` implementing MCP protocol `2025-11-25` with full tool annotations). A request it does not implement, such as the `server/discover` that the Antigravity CLI (agy) sends before `initialize`, gets a JSON-RPC `-32601` error, and the handshake continues on the same connection:
 
 **Embedding the tool surface:** library consumers can serve the same five tools
 from their own transport (e.g. an HTTP `/mcp` endpoint) without going through

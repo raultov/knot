@@ -135,7 +135,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Pinned to the 1.x LTS line: it implements MCP 2025-11-25. The 2.x line
 # migrated to MCP 2026-07-28 (stateless, no `initialize`), which not every
 # MCP client speaks yet — see README "MCP protocol version".
-rust-mcp-sdk = "1.1"
+# 1.1.1 at least: earlier versions leave a request sent before `initialize`
+# unanswered when it fails (agy's `server/discover`).
+rust-mcp-sdk = "1.1.1"
 async-trait = "0.1"
 
 [dev-dependencies]
