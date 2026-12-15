@@ -25,6 +25,8 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/javascript"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_javascript_data"
@@ -260,6 +262,44 @@ else
     exit 1
 fi
 
+# Test 7: a bare call to an imported function binds into the imported module
+echo ""
+echo "Test 7: a bare call to an imported function binds into its module, never to a same-named function of another file (#140)..."
+JSVIS_DIR=$(mktemp -d)
+mkdir -p "$JSVIS_DIR/lib"
+printf 'export function helper() {\n  return "a";\n}\n' > "$JSVIS_DIR/a.js"
+printf 'function helper() {\n  return "b";\n}\nmodule.exports = { helper };\n' > "$JSVIS_DIR/b.js"
+printf 'export function helper() {\n  return "impl";\n}\n' > "$JSVIS_DIR/lib/impl.js"
+printf 'export { helper } from "./impl.js";\n' > "$JSVIS_DIR/lib/index.js"
+printf 'function helper() {\n  return "l";\n}\n' > "$JSVIS_DIR/local.js"
+printf 'function helper() {\n  return "z";\n}\n' > "$JSVIS_DIR/zz.js"
+printf 'import { helper } from "./a.js";\n\nexport function useA() {\n  return helper();\n}\n' > "$JSVIS_DIR/esm.js"
+printf 'import { helper } from "./a";\n\nexport function useNoExt() {\n  return helper();\n}\n' > "$JSVIS_DIR/noext.js"
+printf 'const { helper } = require("./b.js");\n\nfunction useB() {\n  return helper();\n}\nmodule.exports = { useB };\n' > "$JSVIS_DIR/cjs.js"
+printf 'import { helper } from "./lib";\n\nexport function useLib() {\n  return helper();\n}\n' > "$JSVIS_DIR/barrel.js"
+jsvis_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-jsvis'})-[:CALLS]->(t:Entity {repo_name: 'qa-jsvis', name: 'helper'}) WITH c.name + '->' + t.file_path AS x RETURN x ORDER BY x"
+}
+JSVIS_EXPECTED="useA->a.js,useB->b.js,useLib->lib/impl.js,useNoExt->a.js"
+scratch_index "$JSVIS_DIR" qa-jsvis --clean
+scratch_expect "$(jsvis_calls)" "$JSVIS_EXPECTED" "helper callers after a full index"
+# Incremental runs: the callee alone, an unrelated homonym alone, then the
+# caller alone switching its import to the CommonJS module.
+printf '// edited\n' >> "$JSVIS_DIR/a.js"
+scratch_index "$JSVIS_DIR" qa-jsvis
+scratch_expect "$(jsvis_calls)" "$JSVIS_EXPECTED" "helper callers after re-indexing a.js alone"
+printf '// edited\n' >> "$JSVIS_DIR/local.js"
+scratch_index "$JSVIS_DIR" qa-jsvis
+scratch_expect "$(jsvis_calls)" "$JSVIS_EXPECTED" "helper callers after re-indexing local.js alone"
+printf 'import { helper } from "./b.js";\n\nexport function useA() {\n  return helper();\n}\n' > "$JSVIS_DIR/esm.js"
+scratch_index "$JSVIS_DIR" qa-jsvis
+JSVIS_SWITCHED="useA->b.js,useB->b.js,useLib->lib/impl.js,useNoExt->a.js"
+scratch_expect "$(jsvis_calls)" "$JSVIS_SWITCHED" "helper callers after esm.js imports ./b.js"
+scratch_index "$JSVIS_DIR" qa-jsvis --clean
+scratch_expect "$(jsvis_calls)" "$JSVIS_SWITCHED" "helper callers after a full index of the edited tree"
+rm -rf "$JSVIS_DIR"
+echo -e "${GREEN}✓ ESM with and without extension, CommonJS and a barrel bind into their module; local.js and zz.js get no caller${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -273,6 +313,7 @@ echo "  ✓ JS cross-file caller relationship preservation (callerInB → CycleA
 echo "  ✓ JS import capture (JsImportFoo via import)"
 echo "  ✓ JS require destructuring (JsImportQux via require)"
 echo "  ✓ JS explore_file shows Imports / Referenced Types section"
+echo "  ✓ JS bare calls to imported functions bind into the imported module"
 echo ""
 
 exit 0

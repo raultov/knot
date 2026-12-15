@@ -26,6 +26,8 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/web"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_web_data"
@@ -416,6 +418,40 @@ else
     echo -e "${RED}✗ MCP parity missing for btn-disabled CSS bucket${NC}"
     exit 1
 fi
+
+# Test 8d: <script src> and <link rel="stylesheet"> import edges (#142)
+echo ""
+echo "Test 8d: <script src> and <link rel=stylesheet> link the page to the files they load (#142)..."
+SPA_IMPORTS=$(scratch_rows "MATCH (:Entity {repo_name: '$REPO_NAME', file_path: 'spa_app.html'})-[r:IMPORTS_SCRIPT|IMPORTS_STYLESHEET]->(t:Entity) WITH type(r) + ' ' + t.file_path AS x RETURN x ORDER BY x")
+scratch_expect "$SPA_IMPORTS" "IMPORTS_SCRIPT spa_app.js,IMPORTS_STYLESHEET spa_app.css" "import edges of spa_app.html"
+HTMLIMP_DIR=$(mktemp -d)
+mkdir -p "$HTMLIMP_DIR/js" "$HTMLIMP_DIR/css" "$HTMLIMP_DIR/about"
+printf '<html>\n<head>\n<link rel="stylesheet" href="css/site.css">\n<script src="js/app.js"></script>\n<script src="https://cdn.example.com/x.js"></script>\n</head>\n<body><div id="qa-root" class="qa-x"></div></body>\n</html>\n' > "$HTMLIMP_DIR/index.html"
+# Root-relative, and a script that does not exist yet.
+printf '<html>\n<head>\n<script src="/js/app.js?v=2"></script>\n<script src="../js/late.js"></script>\n</head>\n</html>\n' > "$HTMLIMP_DIR/about/index.html"
+printf 'function boot() {\n  return document.getElementById("qa-root");\n}\n' > "$HTMLIMP_DIR/js/app.js"
+printf '.qa-x { color: red; }\n' > "$HTMLIMP_DIR/css/site.css"
+htmlimp_edges() {
+    scratch_rows "MATCH (h:Entity {repo_name: 'qa-htmlimp'})-[r:IMPORTS_SCRIPT|IMPORTS_STYLESHEET]->(t:Entity) WITH h.file_path + ' ' + type(r) + ' ' + t.file_path + ':' + t.name AS x RETURN x ORDER BY x"
+}
+scratch_index "$HTMLIMP_DIR" qa-htmlimp --clean
+HTMLIMP_FIRST="about/index.html IMPORTS_SCRIPT js/app.js:boot,index.html IMPORTS_SCRIPT js/app.js:boot,index.html IMPORTS_STYLESHEET css/site.css:qa-x"
+scratch_expect "$(htmlimp_edges)" "$HTMLIMP_FIRST" "import edges after a full index"
+# Incremental runs re-parse the pages with the files they import: the
+# script added later, a declaration added above boot, the stylesheet deleted.
+printf 'function late() {\n  return 1;\n}\n' > "$HTMLIMP_DIR/js/late.js"
+scratch_index "$HTMLIMP_DIR" qa-htmlimp
+scratch_expect "$(htmlimp_edges)" "about/index.html IMPORTS_SCRIPT js/app.js:boot,about/index.html IMPORTS_SCRIPT js/late.js:late,$(echo "$HTMLIMP_FIRST" | cut -d, -f2-)" \
+    "import edges after js/late.js is added"
+printf 'function first() {\n  return 0;\n}\n' | cat - "$HTMLIMP_DIR/js/app.js" > "$HTMLIMP_DIR/app.tmp" && mv "$HTMLIMP_DIR/app.tmp" "$HTMLIMP_DIR/js/app.js"
+rm "$HTMLIMP_DIR/css/site.css"
+scratch_index "$HTMLIMP_DIR" qa-htmlimp
+HTMLIMP_LAST="about/index.html IMPORTS_SCRIPT js/app.js:first,about/index.html IMPORTS_SCRIPT js/late.js:late,index.html IMPORTS_SCRIPT js/app.js:first"
+scratch_expect "$(htmlimp_edges)" "$HTMLIMP_LAST" "import edges after editing js/app.js and deleting css/site.css"
+scratch_index "$HTMLIMP_DIR" qa-htmlimp --clean
+scratch_expect "$(htmlimp_edges)" "$HTMLIMP_LAST" "import edges after a full index of the edited tree"
+rm -rf "$HTMLIMP_DIR"
+echo -e "${GREEN}✓ Relative and root-relative imports link to the first entity of the file; the edges follow the files as they change${NC}"
 
 # Step 5: Regression Test for Entity Identity (Bug 1 & Bug 2)
 echo ""

@@ -926,30 +926,39 @@ done
 echo -e "${GREEN}✓ $COLON_REPO (x:a.c) and $COLON_REPO:x (a.c) keep $N entities each, through a --clean of the second${NC}"
 
 echo ""
-echo "Test 24: a batch size or an ingestion concurrency of 0 stops the run at startup (#134)..."
+echo "Test 24: a batch size or an ingestion concurrency out of range stops the run at startup (#134, #139)..."
 REPO_NAME="lifecycle_zero_limits_e2e"
 REPO=$(new_dir)
 printf 'def kept_zero():\n    return 1\n' > "$REPO/a.py"
 index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
 # Modified: a run going on would delete its entities before failing.
 printf 'def kept_zero():\n    return 2\n' > "$REPO/a.py"
-for zero in "--ingest-concurrency 0" "--batch-size 0" KNOT_INGEST_CONCURRENCY=0 KNOT_BATCH_SIZE=0; do
+# 0 (#134), and 2^61 and 2^62: more than a tokio semaphore grants or a tokio
+# channel of four batches holds (#139).
+for limit in "--ingest-concurrency 0" "--batch-size 0" KNOT_INGEST_CONCURRENCY=0 KNOT_BATCH_SIZE=0 \
+    "--ingest-concurrency 2305843009213693952" "--batch-size 4611686018427387904" \
+    KNOT_INGEST_CONCURRENCY=2305843009213693952 KNOT_BATCH_SIZE=4611686018427387904; do
     rc=0
-    case "$zero" in
+    case "$limit" in
         # shellcheck disable=SC2086
-        --*) within_seconds 30 index "$REPO" "$REPO_NAME" $zero || rc=$? ;;
+        --*) within_seconds 30 index "$REPO" "$REPO_NAME" $limit || rc=$? ;;
         *)
-            export "${zero?}"
+            export "${limit?}"
             within_seconds 30 index "$REPO" "$REPO_NAME" || rc=$?
-            unset "${zero%=0}"
+            unset "${limit%%=*}"
             ;;
     esac
-    [ "$rc" != "124" ] || fail "$zero: the run still runs after 30 s" "$(tail -5 "$INDEX_LOG")"
-    [ "$rc" != "0" ] || fail "$zero: the run exited 0" "$(tail -5 "$INDEX_LOG")"
-    ! grep -q "panicked" "$INDEX_LOG" || fail "$zero: panicked" "$(cat "$INDEX_LOG")"
-    option=$(echo "${zero% 0}" | sed -e 's/=0$//' -e 's/^KNOT_/--/' -e 's/_/-/g' | tr 'A-Z' 'a-z')
-    grep -qF "invalid value '0' for '$option" "$INDEX_LOG" && grep -qF "must be at least 1" "$INDEX_LOG" \
-        || fail "$zero: expected '$option' to be named" "$(cat "$INDEX_LOG")"
+    [ "$rc" != "124" ] || fail "$limit: the run still runs after 30 s" "$(tail -5 "$INDEX_LOG")"
+    [ "$rc" != "0" ] || fail "$limit: the run exited 0" "$(tail -5 "$INDEX_LOG")"
+    ! grep -q "panicked" "$INDEX_LOG" || fail "$limit: panicked" "$(cat "$INDEX_LOG")"
+    value=${limit##*[ =]}
+    option=$(echo "${limit%%[ =]*}" | sed -e 's/^KNOT_/--/' -e 's/_/-/g' | tr 'A-Z' 'a-z')
+    case "$value" in
+        0) bound="must be at least 1" ;;
+        *) bound="must be at most" ;;
+    esac
+    grep -qF "invalid value '$value' for '$option" "$INDEX_LOG" && grep -qF "$bound" "$INDEX_LOG" \
+        || fail "$limit: expected '$option' to be named with '$bound'" "$(cat "$INDEX_LOG")"
 done
 [ "$(entity_count "$REPO_NAME" "e.name = 'kept_zero'")" = "1" ] || fail "the index of the repository changed"
 echo -e "${GREEN}✓ Each run exits at startup naming the option; the index is left as it was${NC}"

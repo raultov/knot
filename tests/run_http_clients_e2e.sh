@@ -13,6 +13,7 @@
 # 4. Verifies ambiguous and unrelated endpoints get no HTTP caller
 # 5. Re-indexes the client (no changes) and verifies the links are stable
 # 6. Re-indexes the three repositories concurrently and verifies the links converge
+# 7. Edits only a server's application.yml and verifies an unchanged run relinks
 #
 # Usage: ./tests/run_http_clients_e2e.sh
 # Requirements: docker, docker-compose
@@ -29,6 +30,8 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURES_DIR="$SCRIPT_DIR/testing_files/http_clients"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_http_clients_data"
@@ -278,6 +281,50 @@ done
 run_link_assertions 3
 
 echo ""
+echo "Test 403: an unchanged run relinks the calls after a server's application.yml changes its context path (#141)..."
+EPU_DIR=$(mktemp -d)
+mkdir -p "$EPU_DIR/srv/src/main/java/qa/inv" "$EPU_DIR/srv/src/main/resources" "$EPU_DIR/cli/src/main/java/qa/shop"
+EPU_YML="$EPU_DIR/srv/src/main/resources/application.yml"
+EPU_NAME='spring:\n  application:\n    name: qa-epu-inv\n'
+# shellcheck disable=SC2059
+printf "$EPU_NAME" > "$EPU_YML"
+printf 'package qa.inv;\n\n@RestController\n@RequestMapping("/qa-epu/items")\npublic class ItemsController {\n    @GetMapping("/{id}")\n    public String read(@PathVariable long id) {\n        return "x";\n    }\n}\n' \
+    > "$EPU_DIR/srv/src/main/java/qa/inv/ItemsController.java"
+printf 'package qa.shop;\n\n@FeignClient(name = "qa-epu-inv", path = "/edge/qa-epu/items")\npublic interface ItemsClient {\n    @GetMapping("/{id}")\n    String fetch(@PathVariable("id") long id);\n}\n' \
+    > "$EPU_DIR/cli/src/main/java/qa/shop/ItemsClient.java"
+scratch_index "$EPU_DIR/srv" qa-epu-srv --clean
+scratch_index "$EPU_DIR/cli" qa-epu-cli --clean
+epu_links() {
+    scratch_rows "MATCH (:Entity {repo_name: 'qa-epu-cli'})-[h:HTTP_CALLS]->(:Entity {repo_name: 'qa-epu-srv'}) RETURN count(h)"
+}
+# A run of the server in which no indexed file changed.
+epu_unchanged_run() {
+    KNOT_REPO_PATH="$EPU_DIR/srv" KNOT_REPO_NAME=qa-epu-srv "$KNOT_INDEXER_BIN" > "$EPU_DIR/run.log" 2>&1 \
+        || scratch_fail "indexer failed on qa-epu-srv: $(cat "$EPU_DIR/run.log")"
+    grep -q "No files changed" "$EPU_DIR/run.log" \
+        || scratch_fail "the run of qa-epu-srv re-indexed files: $(cat "$EPU_DIR/run.log")"
+}
+scratch_expect "$(epu_links)" "0" "HTTP_CALLS before the server serves under /edge"
+# shellcheck disable=SC2059
+printf "${EPU_NAME}server:\n  servlet:\n    context-path: /edge\n" > "$EPU_YML"
+epu_unchanged_run
+grep -q "Linked .* HTTP client call" "$EPU_DIR/run.log" \
+    || scratch_fail "the unchanged run did not relink the calls: $(cat "$EPU_DIR/run.log")"
+scratch_expect "$(epu_links)" "1" "HTTP_CALLS after an unchanged run of the server gains context-path /edge"
+# Nothing changed since: the links are left as they are, not recomputed.
+epu_unchanged_run
+if grep -q "Linked .* HTTP client call" "$EPU_DIR/run.log"; then
+    scratch_fail "an unchanged run with the same HTTP facts recomputed the links: $(cat "$EPU_DIR/run.log")"
+fi
+scratch_expect "$(epu_links)" "1" "HTTP_CALLS after a second unchanged run"
+# shellcheck disable=SC2059
+printf "$EPU_NAME" > "$EPU_YML"
+epu_unchanged_run
+scratch_expect "$(epu_links)" "0" "HTTP_CALLS after an unchanged run of the server drops the context path"
+rm -rf "$EPU_DIR"
+echo -e "${GREEN}✓ The unchanged run that follows each edit of application.yml relinks the call; one with no edit leaves the links${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -290,6 +337,7 @@ echo "  ✓ Context paths read from the server configuration (optional in the cl
 echo "  ✓ Service-name narrowing; ambiguous calls are not linked"
 echo "  ✓ Links independent of indexing order and stable on re-index"
 echo "  ✓ Concurrent indexer runs converge to the same links"
+echo "  ✓ An unchanged run relinks after a server's configuration changes"
 echo ""
 
 exit 0
