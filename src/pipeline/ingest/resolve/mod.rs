@@ -27,7 +27,7 @@ use crate::pipeline::progress::{ProgressEvent, ProgressTracker};
 
 pub use context::{ResolutionContext, RunMetrics};
 pub use cross_repo::link_cross_repo_dependencies;
-pub use http_calls::link_http_calls;
+pub use http_calls::{link_http_calls, link_http_calls_if_facts_changed};
 
 pub async fn resolve_and_save_relationships(
     entities: &mut [ResolutionEntity],

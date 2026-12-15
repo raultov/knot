@@ -69,6 +69,9 @@ const RELINK_ATTEMPTS: u32 = 3;
 pub trait HttpLinkExt {
     /// The decorators of the repository's `@ApplicationPath` types.
     async fn application_path_decorators(&self, repo_name: &str) -> Result<Vec<Vec<String>>>;
+    /// The facts the last relink pass recorded on the repository's
+    /// `:Repository` node; `None` when none did.
+    async fn stored_http_facts(&self, repo_name: &str) -> Result<Option<RepoHttpFacts>>;
     /// Record `facts` on their `:Repository` node, then replace every
     /// `HTTP_CALLS` edge with the links `link` computes (client call UUID,
     /// endpoint UUID) from the endpoints, client calls and repository facts
@@ -103,6 +106,31 @@ impl HttpLinkExt for GraphDb {
             result.push(row.get::<Vec<String>>("decorators").unwrap_or_default());
         }
         Ok(result)
+    }
+
+    async fn stored_http_facts(&self, repo_name: &str) -> Result<Option<RepoHttpFacts>> {
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (r:Repository {name: $repo_name})
+                     WHERE r.http_service_names IS NOT NULL
+                       AND r.http_context_paths IS NOT NULL
+                     RETURN r.http_service_names AS service_names,
+                            r.http_context_paths AS context_paths",
+                )
+                .param("repo_name", repo_name),
+            )
+            .await
+            .context("Failed to query the repository HTTP facts")?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(RepoHttpFacts {
+            repo_name: repo_name.to_string(),
+            service_names: row.get::<Vec<String>>("service_names").unwrap_or_default(),
+            context_paths: row.get::<Vec<String>>("context_paths").unwrap_or_default(),
+        }))
     }
 
     async fn relink_http_calls<F>(&self, facts: &RepoHttpFacts, link: F) -> Result<RelinkSummary>

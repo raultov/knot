@@ -55,10 +55,32 @@ const SERVICE_PREFIX: &str = "service: ";
 /// Record the HTTP facts of `cfg`'s repository, then recompute every
 /// `HTTP_CALLS` edge of the graph.
 pub async fn link_http_calls(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
+    let facts = current_http_facts(graph_db, cfg).await?;
+    relink(graph_db, &facts).await
+}
+
+/// [`link_http_calls`] on a run with no file changed: the links change only
+/// when the repository's HTTP facts do. Its configuration files are read,
+/// not indexed, so editing one alone (a context path, the application name)
+/// leaves every file unchanged (issue #141).
+pub async fn link_http_calls_if_facts_changed(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
+    let facts = current_http_facts(graph_db, cfg).await?;
+    if graph_db.stored_http_facts(&cfg.repo_name).await?.as_ref() == Some(&facts) {
+        return Ok(());
+    }
+    relink(graph_db, &facts).await
+}
+
+/// The HTTP facts of `cfg`'s repository, from its configuration files and
+/// its `@ApplicationPath` types.
+async fn current_http_facts(graph_db: &GraphDb, cfg: &Config) -> Result<RepoHttpFacts> {
     let config = AppConfig::load(Path::new(&cfg.repo_path));
     let decorators = graph_db.application_path_decorators(&cfg.repo_name).await?;
-    let facts = repo_http_facts(&cfg.repo_name, &config, &decorators);
-    let summary = graph_db.relink_http_calls(&facts, match_http_calls).await?;
+    Ok(repo_http_facts(&cfg.repo_name, &config, &decorators))
+}
+
+async fn relink(graph_db: &GraphDb, facts: &RepoHttpFacts) -> Result<()> {
+    let summary = graph_db.relink_http_calls(facts, match_http_calls).await?;
     if summary.calls > 0 {
         info!(
             "Linked {} of {} HTTP client call(s) to endpoints",

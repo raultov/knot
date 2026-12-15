@@ -25,7 +25,8 @@ use crate::pipeline::{
         classify_files_for_indexing, to_repo_relative, update_index_state,
     },
     ingest::{
-        RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls, print_run_summary,
+        RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls,
+        link_http_calls_if_facts_changed, print_run_summary,
         resolve_and_save_relationships_with_progress,
     },
     input::discover_files,
@@ -263,11 +264,14 @@ async fn record_embed_marker(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
 
 /// A run with no file changed still does what every run does from the
 /// graph alone: link the repository's dependencies, both ways, from the
-/// identity and declarations stored (issue #136), and record the model
-/// marker of an index written before markers existed (issue #137). A marker
+/// identity and declarations stored (issue #136), record the model marker
+/// of an index written before markers existed (issue #137), and relink the
+/// HTTP client calls when an edited configuration file changed the
+/// repository's context paths or service names (issue #141). A marker
 /// naming another model is left as it is: this run embedded nothing.
 async fn refresh_unchanged_repository(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
     link_cross_repo_dependencies(&[], graph_db, cfg).await?;
+    link_http_calls_if_facts_changed(graph_db, cfg).await?;
     let markers = graph_db
         .repo_embed_markers(std::slice::from_ref(&cfg.repo_name))
         .await

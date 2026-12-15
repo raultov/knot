@@ -11,7 +11,8 @@ pub use batch::ingest_batch;
 pub(crate) use resolve::cross_repo::{find_declaring_consumers, resolve_declared_dependencies};
 pub(crate) use resolve::overrides::{overload_params, params_address};
 pub use resolve::{
-    RunMetrics, link_cross_repo_dependencies, link_http_calls, print_run_summary,
-    resolve_and_save_relationships, resolve_and_save_relationships_with_progress,
-    resolve_reference_intents, resolve_reference_intents_with_context,
+    RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,
+    print_run_summary, resolve_and_save_relationships,
+    resolve_and_save_relationships_with_progress, resolve_reference_intents,
+    resolve_reference_intents_with_context,
 };
