@@ -224,19 +224,26 @@ pub(crate) fn scan_module_exports_target(root: Node<'_>, source: &[u8]) -> Optio
 }
 
 /// Local names bound by CommonJS `require(...)` declarators, including object
-/// destructuring (`const { helper, raw: alias } = require('./m')`).
-pub(crate) fn collect_require_binding_names(root: Node<'_>, source: &[u8]) -> Vec<String> {
+/// destructuring (`const { helper, raw: alias } = require('./m')`), each
+/// with the module specifier it is required from.
+pub(crate) fn collect_require_bindings(root: Node<'_>, source: &[u8]) -> Vec<(String, String)> {
     let mut bindings = Vec::new();
     collect_require_bindings_recursive(root, source, &mut bindings);
     bindings
 }
 
-fn collect_require_bindings_recursive(node: Node<'_>, source: &[u8], bindings: &mut Vec<String>) {
+fn collect_require_bindings_recursive(
+    node: Node<'_>,
+    source: &[u8],
+    bindings: &mut Vec<(String, String)>,
+) {
     if node.kind() == "variable_declarator"
-        && extract_require_module_path(node, source).is_some()
+        && let Some(module_path) = extract_require_module_path(node, source)
         && let Some(name_node) = node.child_by_field_name("name")
     {
-        collect_require_pattern_bindings(name_node, source, bindings);
+        let mut names = Vec::new();
+        collect_require_pattern_bindings(name_node, source, &mut names);
+        bindings.extend(names.into_iter().map(|name| (name, module_path.clone())));
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {

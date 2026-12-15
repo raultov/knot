@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 use super::context::{ResolutionContext, simple_type_name};
-use crate::models::{CallIntent, EntityKind};
+use super::module_paths;
+use crate::models::{CallIntent, EntityKind, ImportScope};
 
 /// Re-pick the overload of an already resolved method when its arity does
 /// not match the call's argument count.
@@ -980,6 +981,51 @@ fn javascript_bare_call_candidate(
     callable || (same_file && ctx.alias_map.contains_key(uuid))
 }
 
+/// The `candidates` of a JavaScript/TypeScript bare call to `name` that the
+/// modules `caller_file` imports `name` from may declare (issue #140):
+/// those of the module file a relative specifier names, else, when it
+/// declares none, those under the directory of that name, which the module
+/// may re-export (`./lib` → `lib/index.js` → `lib/impl.js`). The caller's
+/// own declarations stay, so a renamed import's alias keeps its redirect.
+/// With no relative specifier (a package, a path alias) the candidates are
+/// left as they are; a module outside the repository declares none of them.
+fn within_imported_modules(
+    candidates: Vec<Uuid>,
+    name: &str,
+    caller_file: &str,
+    scope: &ImportScope,
+    ctx: &ResolutionContext,
+) -> Vec<Uuid> {
+    let specifiers: Vec<&str> = scope
+        .module_sources_of(name)
+        .filter(|specifier| module_paths::is_relative_specifier(specifier))
+        .collect();
+    if specifiers.is_empty() {
+        return candidates;
+    }
+    let modules: Vec<String> = specifiers
+        .iter()
+        .filter_map(|specifier| module_paths::relative_module_path(caller_file, specifier))
+        .collect();
+    // `None`: the caller's own file; `Some(match)`: a file of a module.
+    let placement = |uuid: &Uuid| -> Option<Option<module_paths::ModuleMatch>> {
+        let file = ctx.uuid_to_file.get(uuid)?;
+        if file == caller_file {
+            return Some(None);
+        }
+        modules
+            .iter()
+            .filter_map(|module| module_paths::module_match(module, file))
+            .min()
+            .map(Some)
+    };
+    let best = candidates.iter().filter_map(|uuid| placement(uuid)?).min();
+    candidates
+        .into_iter()
+        .filter(|uuid| placement(uuid).is_some_and(|p| p.is_none() || p == best))
+        .collect()
+}
+
 fn resolve_bare_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
@@ -991,20 +1037,24 @@ fn resolve_bare_call(
     let caller_file_path = caller.file_path;
     let uuids = ctx.name_to_uuids.get(&intent.method)?;
     if caller.is_javascript {
-        let imported = ctx
-            .import_scopes
-            .get(caller_file_path)
-            .is_some_and(|scope| {
-                scope
-                    .module_bindings
-                    .iter()
-                    .any(|binding| binding == &intent.method)
-            });
+        let scope = ctx.import_scopes.get(caller_file_path);
+        let imported = scope.is_some_and(|scope| {
+            scope
+                .module_bindings
+                .iter()
+                .any(|binding| binding == &intent.method)
+        });
         let candidates: Vec<Uuid> = uuids
             .iter()
             .copied()
             .filter(|uuid| javascript_bare_call_candidate(uuid, caller_file_path, imported, ctx))
             .collect();
+        let candidates = match scope {
+            Some(scope) => {
+                within_imported_modules(candidates, &intent.method, caller_file_path, scope, ctx)
+            }
+            None => candidates,
+        };
         return resolve_homonym_fallback(
             &candidates,
             intent.arg_count,
@@ -2755,6 +2805,112 @@ mod tests {
             .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
             .map(|e| e.fqn.clone())
             .collect()
+    }
+
+    /// The files of the `helper` functions a bare `helper()` call of
+    /// `caller_file` binds to, `caller_file` importing `helper` from each
+    /// specifier of `specifiers` and every file of `declared_in` declaring a
+    /// `helper` function.
+    fn imported_helper_targets(
+        caller_file: &str,
+        specifiers: &[&str],
+        declared_in: &[&str],
+    ) -> Vec<String> {
+        let mut caller = mock_resolution_entity_with_kind(
+            "useA",
+            "useA",
+            None,
+            caller_file,
+            EntityKind::Function,
+        );
+        caller.import_scope = Some(std::sync::Arc::new(ImportScope {
+            module_bindings: vec!["helper".to_string()],
+            module_sources: specifiers
+                .iter()
+                .map(|specifier| ("helper".to_string(), specifier.to_string()))
+                .collect(),
+            ..ImportScope::default()
+        }));
+        caller.reference_intents.push(ReferenceIntent::Call {
+            method: "helper".to_string(),
+            receiver: None,
+            line: 1,
+            arg_count: Some(0),
+        });
+        let mut entities = vec![caller];
+        entities.extend(declared_in.iter().map(|file| {
+            mock_resolution_entity_with_kind("helper", "helper", None, file, EntityKind::Function)
+        }));
+        resolve_reference_intents(&mut entities);
+        let mut files: Vec<String> = entities[0]
+            .relationships
+            .iter()
+            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+            .map(|e| e.file_path.clone())
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Issue #140: a bare call to an imported function binds into the module
+    /// the import names, never to a same-named function of an unrelated file,
+    /// whichever file sorts first and however the module is written.
+    #[test]
+    fn test_js_bare_call_binds_into_the_imported_module() {
+        for _ in 0..20 {
+            for specifier in ["./a.js", "./a"] {
+                for unrelated in ["local.js", "zz.js"] {
+                    assert_eq!(
+                        imported_helper_targets("esm.js", &[specifier], &["a.js", unrelated]),
+                        vec!["a.js"],
+                        "{specifier} beside {unrelated}"
+                    );
+                }
+            }
+            // CommonJS, a parent directory, a TypeScript source imported as `.js`.
+            assert_eq!(
+                imported_helper_targets("src/cjs.js", &["./b.js"], &["src/local.js", "src/b.js"]),
+                vec!["src/b.js"]
+            );
+            assert_eq!(
+                imported_helper_targets(
+                    "src/app/main.ts",
+                    &["../lib/util.js"],
+                    &["src/app/helper.ts", "src/lib/util.ts"]
+                ),
+                vec!["src/lib/util.ts"]
+            );
+        }
+    }
+
+    /// Issue #140: a module that does not declare the function may re-export
+    /// it from its directory (`./lib` → `lib/index.js` → `lib/impl.js`); one
+    /// that neither declares it nor has such a directory binds nothing.
+    #[test]
+    fn test_js_bare_call_through_a_barrel_stays_in_its_directory() {
+        assert_eq!(
+            imported_helper_targets("main.js", &["./lib"], &["lib/impl.js", "local.js"]),
+            vec!["lib/impl.js"]
+        );
+        assert_eq!(
+            imported_helper_targets("main.js", &["./lib"], &["lib/index.js", "lib/impl.js"]),
+            vec!["lib/index.js"]
+        );
+        assert!(imported_helper_targets("main.js", &["./a.js"], &["local.js"]).is_empty());
+        assert!(imported_helper_targets("main.js", &["../out.js"], &["local.js"]).is_empty());
+    }
+
+    /// A package or a path alias names no file: the imported name keeps
+    /// binding by name, as before issue #140.
+    #[test]
+    fn test_js_bare_call_from_a_package_keeps_the_name_lookup() {
+        for specifier in ["@/lib/a", "lodash"] {
+            assert_eq!(
+                imported_helper_targets("main.js", &[specifier], &["src/lib/a.js"]),
+                vec!["src/lib/a.js"],
+                "{specifier}"
+            );
+        }
     }
 
     /// Issue #38: JavaScript never enforces arity, so neither a JS caller's

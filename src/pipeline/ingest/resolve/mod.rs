@@ -3,6 +3,7 @@ pub mod calls;
 pub mod context;
 pub mod cross_repo;
 pub mod http_calls;
+mod module_paths;
 pub mod non_calls;
 pub mod overrides;
 

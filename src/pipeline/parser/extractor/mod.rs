@@ -20,28 +20,35 @@ fn entity_richness(e: &ParsedEntity) -> usize {
         + usize::from(!e.embed_text.is_empty())
 }
 
-/// Local names an ES module or CommonJS file imports. Receiverless call
-/// resolution uses these to keep unrelated modules isolated (issue #48).
+/// Local names an ES module or CommonJS file imports, and the modules it
+/// imports them from. Receiverless call resolution uses these to keep
+/// unrelated modules isolated (issues #48, #140).
 fn javascript_import_scope(
     root: Node<'_>,
     source: &[u8],
     entities: &[ParsedEntity],
 ) -> ImportScope {
-    let mut module_bindings: Vec<String> = typescript::scan_import_module_aliases(root, source)
-        .into_iter()
-        .map(|(local_name, _, _, _)| local_name)
+    let mut module_sources: Vec<(String, String)> =
+        typescript::scan_import_module_aliases(root, source)
+            .into_iter()
+            .map(|(local_name, module_path, _, _)| (local_name, module_path))
+            .collect();
+    module_sources.extend(javascript::collect_require_bindings(root, source));
+    module_sources.extend(entities.iter().filter_map(|entity| {
+        let module_path = entity.alias_module_path.as_ref()?;
+        Some((entity.name.clone(), module_path.clone()))
+    }));
+    module_sources.sort();
+    module_sources.dedup();
+    let mut module_bindings: Vec<String> = module_sources
+        .iter()
+        .map(|(local_name, _)| local_name.clone())
         .collect();
-    module_bindings.extend(javascript::collect_require_binding_names(root, source));
-    module_bindings.extend(
-        entities
-            .iter()
-            .filter(|entity| entity.alias_module_path.is_some())
-            .map(|entity| entity.name.clone()),
-    );
-    module_bindings.sort();
     module_bindings.dedup();
+    module_sources.retain(|(_, module_path)| !module_path.is_empty());
     ImportScope {
         module_bindings,
+        module_sources,
         ..ImportScope::default()
     }
 }

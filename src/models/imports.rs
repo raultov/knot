@@ -14,6 +14,10 @@ pub struct ImportScope {
     /// Local names imported by a JavaScript/TypeScript module, including
     /// CommonJS `require` aliases. Empty for JVM files.
     pub module_bindings: Vec<String>,
+    /// Local name → the specifier of the module it is imported from
+    /// (`./a.js`, `lodash`), for the bindings of `module_bindings` whose
+    /// module is written out. A binding may appear more than once.
+    pub module_sources: Vec<(String, String)>,
     /// Java single static imports: member name → member FQN
     /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which
     /// name types.
@@ -24,6 +28,15 @@ pub struct ImportScope {
 }
 
 impl ImportScope {
+    /// The specifiers of the modules a JavaScript/TypeScript file imports
+    /// `local_name` from.
+    pub fn module_sources_of<'a>(&'a self, local_name: &str) -> impl Iterator<Item = &'a str> {
+        self.module_sources
+            .iter()
+            .filter(move |(local, _)| local == local_name)
+            .map(|(_, specifier)| specifier.as_str())
+    }
+
     /// The FQN a single-type import binds `local_name` to.
     pub fn imported(&self, local_name: &str) -> Option<&str> {
         self.imports

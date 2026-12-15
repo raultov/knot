@@ -2859,6 +2859,43 @@ fn test_extract_entities_typescript_module_import_scope() {
     );
     assert!(scope.imports.is_empty());
     assert!(scope.wildcards.is_empty());
+    assert_eq!(
+        scope.module_sources_of("run").collect::<Vec<_>>(),
+        ["./helpers"]
+    );
+    assert_eq!(
+        scope.module_sources_of("DefaultTool").collect::<Vec<_>>(),
+        ["./tool"]
+    );
+}
+
+/// Each module binding of an ES module or a CommonJS file keeps the module
+/// it is imported from, so a bare call binds into that module (issue #140).
+#[test]
+fn test_extract_entities_javascript_module_sources() {
+    let entities = extract_entities(
+        "import { helper } from \"./a.js\";\nconst { other, raw: alias } = require('./b');\nconst whole = require('../c.js');\nexport function useA() {\n  return helper() + other() + alias() + whole();\n}\n",
+        tree_sitter_javascript::LANGUAGE.into(),
+        include_str!("../../../../queries/javascript.scm"),
+        "javascript",
+        "src/esm.js",
+        "test-repo",
+    )
+    .unwrap();
+    let scope = entities
+        .iter()
+        .find(|entity| entity.name == "useA")
+        .and_then(|entity| entity.import_scope.clone())
+        .expect("JavaScript module import scope");
+    let sources = |name: &str| scope.module_sources_of(name).collect::<Vec<_>>();
+    assert_eq!(sources("helper"), ["./a.js"]);
+    assert_eq!(sources("other"), ["./b"]);
+    assert_eq!(sources("alias"), ["./b"]);
+    assert_eq!(sources("whole"), ["../c.js"]);
+    assert_eq!(
+        scope.module_bindings,
+        ["alias", "helper", "other", "whole"].map(String::from)
+    );
 }
 
 /// tree-sitter-kotlin-ng parses the annotations of some top-level classes
