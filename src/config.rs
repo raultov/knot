@@ -92,7 +92,7 @@ pub struct IndexerCli {
     pub embedder_reset_interval: usize,
 
     /// Number of files to process in each rayon parallel batch.
-    #[arg(long, env = "KNOT_BATCH_SIZE", default_value_t = 128, value_parser = positive_count)]
+    #[arg(long, env = "KNOT_BATCH_SIZE", default_value_t = 128, value_parser = batch_size_count)]
     pub batch_size: usize,
 
     /// Force a full re-index by deleting all existing data for this repository.
@@ -125,7 +125,7 @@ pub struct IndexerCli {
         long,
         env = "KNOT_INGEST_CONCURRENCY",
         default_value_t = 4,
-        value_parser = positive_count
+        value_parser = ingest_concurrency_count
     )]
     pub ingest_concurrency: usize,
 
@@ -247,15 +247,43 @@ pub struct Config {
     pub include_config_files: bool,
 }
 
-/// A count of at least 1: a batch size of 0 panicked creating the pipeline's
-/// channels and an ingestion concurrency of 0 never granted a permit, both
-/// after the run had deleted the modified files' entities (issue #134).
-fn positive_count(value: &str) -> std::result::Result<usize, String> {
-    match value.parse::<usize>() {
-        Ok(0) => Err("must be at least 1".to_string()),
-        Ok(count) => Ok(count),
-        Err(error) => Err(error.to_string()),
+/// The pipeline's channels hold this many batches of entities.
+pub const CHANNEL_BATCHES: usize = 4;
+
+/// The largest batch size: a tokio channel holds at most
+/// `Semaphore::MAX_PERMITS` items, and the pipeline's hold
+/// [`CHANNEL_BATCHES`] batches (issue #139).
+pub const MAX_BATCH_SIZE: usize = tokio::sync::Semaphore::MAX_PERMITS / CHANNEL_BATCHES;
+
+/// The largest ingestion concurrency, the most permits a tokio semaphore
+/// holds (issue #139).
+pub const MAX_INGEST_CONCURRENCY: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
+/// `count` if it lies in `1..=max`. A batch size or an ingestion concurrency
+/// outside it panicked or hung the pipeline after the run had deleted the
+/// modified files' entities: 0 (issue #134), or more than the tokio channel
+/// and semaphore hold (issue #139).
+pub(crate) fn bounded_count(count: usize, max: usize) -> std::result::Result<usize, String> {
+    match count {
+        0 => Err("must be at least 1".to_string()),
+        count if count > max => Err(format!("must be at most {max}")),
+        count => Ok(count),
     }
+}
+
+fn parse_bounded_count(value: &str, max: usize) -> std::result::Result<usize, String> {
+    value
+        .parse::<usize>()
+        .map_err(|error| error.to_string())
+        .and_then(|count| bounded_count(count, max))
+}
+
+fn batch_size_count(value: &str) -> std::result::Result<usize, String> {
+    parse_bounded_count(value, MAX_BATCH_SIZE)
+}
+
+fn ingest_concurrency_count(value: &str) -> std::result::Result<usize, String> {
+    parse_bounded_count(value, MAX_INGEST_CONCURRENCY)
 }
 
 /// clap `default_value_t` cannot interpolate a const `&str` from another
@@ -1369,6 +1397,58 @@ mod tests {
         ]))
         .expect("1 is accepted");
         assert_eq!((cli.batch_size, cli.ingest_concurrency), (1, 1));
+    }
+
+    /// Issue #139: a batch size whose channels a tokio channel cannot hold,
+    /// or an ingestion concurrency a tokio semaphore cannot grant, given as a
+    /// flag or through the environment, is rejected naming the option and
+    /// its maximum; the maximum itself is accepted.
+    #[test]
+    fn test_huge_batch_size_and_ingest_concurrency_are_rejected() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let base = ["knot-indexer", "--repo-path", "/tmp/repo"];
+        let cases = [
+            ("--batch-size", "KNOT_BATCH_SIZE", MAX_BATCH_SIZE),
+            (
+                "--ingest-concurrency",
+                "KNOT_INGEST_CONCURRENCY",
+                MAX_INGEST_CONCURRENCY,
+            ),
+        ];
+        for (flag, var, max) in cases {
+            let expected = format!("must be at most {max}");
+            for value in [max + 1, usize::MAX] {
+                let value = value.to_string();
+                let error =
+                    IndexerCli::try_parse_from(base.iter().copied().chain([flag, value.as_str()]))
+                        .expect_err("a value above the maximum must be rejected");
+                let message = error.to_string();
+                assert!(message.contains(flag), "{message}");
+                assert!(message.contains(&expected), "{message}");
+                temp_env::with_var(var, Some(value.as_str()), || {
+                    let error = IndexerCli::try_parse_from(base).expect_err("rejected");
+                    assert!(error.to_string().contains(&expected), "{var}: {error}");
+                });
+            }
+            let value = max.to_string();
+            IndexerCli::try_parse_from(base.iter().copied().chain([flag, value.as_str()]))
+                .expect("the maximum is accepted");
+        }
+        // The values of the issue: 2^62 and 2^61.
+        for (flag, value) in [
+            ("--batch-size", "4611686018427387904"),
+            ("--ingest-concurrency", "2305843009213693952"),
+        ] {
+            assert!(IndexerCli::try_parse_from(base.iter().copied().chain([flag, value])).is_err());
+        }
+    }
+
+    /// The maxima fit what the pipeline builds from them: channels of
+    /// [`CHANNEL_BATCHES`] batches and a semaphore of the concurrency.
+    #[tokio::test]
+    async fn test_maximum_run_limits_build_the_pipeline_primitives() {
+        let (_tx, _rx) = tokio::sync::mpsc::channel::<u8>(MAX_BATCH_SIZE * CHANNEL_BATCHES);
+        let _semaphore = tokio::sync::Semaphore::new(MAX_INGEST_CONCURRENCY);
     }
 
     #[test]

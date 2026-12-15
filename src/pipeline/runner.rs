@@ -10,7 +10,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{info, warn};
 
-use crate::config::Config;
+use crate::config::{
+    CHANNEL_BATCHES, Config, MAX_BATCH_SIZE, MAX_INGEST_CONCURRENCY, bounded_count,
+};
 use crate::db::{
     graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::RepoQueryExt,
     graph::UpsertExt, vector::VectorDb,
@@ -95,7 +97,7 @@ async fn run_pipeline_inner(
     index_state: &mut IndexState,
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
-    ensure_positive_run_limits(cfg)?;
+    ensure_run_limits_in_range(cfg)?;
     if forget_state_of_other_repo(index_state, &cfg.repo_name) {
         log_state_of_other_repo(&cfg.repo_name);
     }
@@ -235,18 +237,16 @@ async fn run_pipeline_inner(
 }
 
 /// `knot-indexer` rejects these values at startup; a caller building its own
-/// `Config` gets the same refusal before anything is deleted (issue #134): a
-/// batch size of 0 panicked creating the channels, an ingestion concurrency
-/// of 0 never granted a permit.
-fn ensure_positive_run_limits(cfg: &Config) -> Result<()> {
-    if cfg.batch_size == 0 {
-        anyhow::bail!("batch_size (--batch-size / KNOT_BATCH_SIZE) must be at least 1");
-    }
-    if cfg.ingest_concurrency == 0 {
-        anyhow::bail!(
-            "ingest_concurrency (--ingest-concurrency / KNOT_INGEST_CONCURRENCY) must be at least 1"
-        );
-    }
+/// `Config` gets the same refusal before anything is deleted. A batch size of
+/// 0 panicked creating the channels, an ingestion concurrency of 0 never
+/// granted a permit (issue #134), and values above what a tokio channel or
+/// semaphore holds panicked creating them (issue #139).
+fn ensure_run_limits_in_range(cfg: &Config) -> Result<()> {
+    bounded_count(cfg.batch_size, MAX_BATCH_SIZE)
+        .map_err(|e| anyhow::anyhow!("batch_size (--batch-size / KNOT_BATCH_SIZE) {e}"))?;
+    bounded_count(cfg.ingest_concurrency, MAX_INGEST_CONCURRENCY).map_err(|e| {
+        anyhow::anyhow!("ingest_concurrency (--ingest-concurrency / KNOT_INGEST_CONCURRENCY) {e}")
+    })?;
     Ok(())
 }
 
@@ -501,10 +501,13 @@ async fn run_streaming_ingest(
 ) -> Result<StreamingOutput> {
     // --- STREAMING PIPELINE ---
     // Bounded channels provide backpressure: capacity = batch_size * 4
-    // limits worst-case memory to ~1.3MB (256 entities * ~5KB each).
-    let (parse_tx, parse_rx) = mpsc::channel::<ParsedEntity>(cfg.batch_size * 4);
+    // limits worst-case memory to ~1.3MB (256 entities * ~5KB each). The
+    // batch size is at most `MAX_BATCH_SIZE`, so the capacity fits a tokio
+    // channel (issue #139).
+    let capacity = cfg.batch_size * CHANNEL_BATCHES;
+    let (parse_tx, parse_rx) = mpsc::channel::<ParsedEntity>(capacity);
     let (embed_tx, embed_rx) = mpsc::channel::<Vec<EmbeddedEntity>>(16);
-    let (res_tx, mut res_rx) = mpsc::channel::<ResolutionEntity>(cfg.batch_size * 4);
+    let (res_tx, mut res_rx) = mpsc::channel::<ResolutionEntity>(capacity);
 
     // Stage 2: Parallel Parsing (std::thread::scope OS threads)
     info!(
@@ -663,6 +666,9 @@ fn spawn_parse_stage(
     });
 }
 
+/// The most entities a batch reserves room for before it fills.
+const MAX_PREALLOCATED_BATCH: usize = 1024;
+
 /// Shared environment for the background embedding task.
 struct EmbedTaskEnv {
     embedder: Arc<tokio::sync::Mutex<Embedder>>,
@@ -688,14 +694,16 @@ fn spawn_embed_task(
     };
 
     Ok(tokio::spawn(async move {
-        let mut current_batch = Vec::with_capacity(env.batch_size);
+        // A batch fills as entities arrive: a huge batch size reserves no
+        // memory up front (issue #139).
+        let preallocated = env.batch_size.min(MAX_PREALLOCATED_BATCH);
+        let mut current_batch = Vec::with_capacity(preallocated);
         let mut batch_count = 0;
         while let Some(entity) = parse_rx.recv().await {
             current_batch.push(entity);
             if current_batch.len() >= env.batch_size {
                 batch_count += 1;
-                let batch =
-                    std::mem::replace(&mut current_batch, Vec::with_capacity(env.batch_size));
+                let batch = std::mem::replace(&mut current_batch, Vec::with_capacity(preallocated));
                 embed_and_forward(&env, batch, batch_count, false).await?;
             }
         }
@@ -1153,30 +1161,39 @@ mod tests {
         assert_eq!(clean.added_files, vec![file]);
     }
 
-    /// Issue #134: a caller building its own `Config` with a batch size or
-    /// an ingestion concurrency of 0 is refused before the run starts.
+    /// Issues #134 and #139: a caller building its own `Config` with a batch
+    /// size or an ingestion concurrency of 0, or above what the pipeline's
+    /// channels and semaphore hold, is refused before the run starts.
     #[test]
-    fn zero_batch_size_or_ingest_concurrency_is_refused() {
+    fn out_of_range_batch_size_or_ingest_concurrency_is_refused() {
         let cfg = config_for("/tmp/repo", false);
-        assert!(ensure_positive_run_limits(&cfg).is_ok());
-        for (cfg, option) in [
+        assert!(ensure_run_limits_in_range(&cfg).is_ok());
+        let maxima = Config {
+            batch_size: MAX_BATCH_SIZE,
+            ingest_concurrency: MAX_INGEST_CONCURRENCY,
+            ..cfg.clone()
+        };
+        assert!(ensure_run_limits_in_range(&maxima).is_ok());
+        for (batch_size, ingest_concurrency, option, expected) in [
+            (0, 4, "KNOT_BATCH_SIZE", "at least 1"),
+            (128, 0, "KNOT_INGEST_CONCURRENCY", "at least 1"),
+            (MAX_BATCH_SIZE + 1, 4, "KNOT_BATCH_SIZE", "at most"),
+            (usize::MAX, 4, "KNOT_BATCH_SIZE", "at most"),
             (
-                Config {
-                    batch_size: 0,
-                    ..cfg.clone()
-                },
-                "KNOT_BATCH_SIZE",
-            ),
-            (
-                Config {
-                    ingest_concurrency: 0,
-                    ..cfg.clone()
-                },
+                128,
+                MAX_INGEST_CONCURRENCY + 1,
                 "KNOT_INGEST_CONCURRENCY",
+                "at most",
             ),
         ] {
-            let error = ensure_positive_run_limits(&cfg).unwrap_err().to_string();
+            let cfg = Config {
+                batch_size,
+                ingest_concurrency,
+                ..cfg.clone()
+            };
+            let error = ensure_run_limits_in_range(&cfg).unwrap_err().to_string();
             assert!(error.contains(option), "{error}");
+            assert!(error.contains(expected), "{error}");
         }
     }
 }
