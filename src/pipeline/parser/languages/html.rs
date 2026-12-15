@@ -378,9 +378,151 @@ fn extract_html_file_imports(
     }
 }
 
+/// The repo-relative paths the `src` of a `<script>` or the `href` of a
+/// stylesheet `<link>` of `html_file` (repo-relative) may name, in the order
+/// they are tried (issue #142). A relative reference is taken from the HTML
+/// file's directory; a root-relative one (`/js/app.js`) from that directory
+/// and each one above it up to the repository root, since the site's root
+/// may be any of them. A URL with a scheme or a host (`https://…`,
+/// `//cdn…`, `data:…`) names no file of the repository, nor does a
+/// reference leaving it. The query and the fragment are dropped.
+pub(crate) fn import_target_candidates(html_file: &str, reference: &str) -> Vec<String> {
+    let reference = reference.trim();
+    let reference = reference.split(['?', '#']).next().unwrap_or_default();
+    let has_scheme = reference
+        .split('/')
+        .next()
+        .is_some_and(|first| first.contains(':'));
+    if reference.is_empty() || reference.starts_with("//") || has_scheme {
+        return Vec::new();
+    }
+    let mut directory: Vec<&str> = html_file.split('/').collect();
+    directory.pop();
+    let bases: Vec<&[&str]> = match reference.strip_prefix('/') {
+        Some(_) => (0..=directory.len())
+            .rev()
+            .map(|depth| &directory[..depth])
+            .collect(),
+        None => vec![&directory[..]],
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    for base in bases {
+        if let Some(path) = join_reference(base, reference)
+            && !candidates.contains(&path)
+        {
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
+/// `reference` taken from the directory `base`; `None` when it leaves the
+/// repository or names its root.
+fn join_reference(base: &[&str], reference: &str) -> Option<String> {
+    let mut segments: Vec<&str> = base.to_vec();
+    for segment in reference.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            name => segments.push(name),
+        }
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
+/// The files each HTML file of `entities` imports a script or a stylesheet
+/// from, found or not: a change to one re-parses the HTML file, so its
+/// import edges follow the imported file's first entity, or the file
+/// itself once it is added (issue #142).
+pub(crate) fn import_dependencies(
+    entities: &[ParsedEntity],
+) -> crate::pipeline::state::FileDependencies {
+    let mut dependencies = crate::pipeline::state::FileDependencies::new();
+    for entity in entities {
+        for intent in &entity.reference_intents {
+            let (ReferenceIntent::HtmlFileImport { file_path, .. }
+            | ReferenceIntent::CssFileImport { file_path, .. }) = intent
+            else {
+                continue;
+            };
+            let candidates = import_target_candidates(&entity.file_path, file_path);
+            if !candidates.is_empty() {
+                dependencies
+                    .entry(entity.file_path.clone())
+                    .or_default()
+                    .extend(candidates);
+            }
+        }
+    }
+    dependencies
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_references_are_taken_from_the_html_file() {
+        assert_eq!(
+            import_target_candidates("index.html", "js/app.js"),
+            ["js/app.js"]
+        );
+        assert_eq!(
+            import_target_candidates("site/pages/a.html", "../css/site.css?v=3#top"),
+            ["site/css/site.css"]
+        );
+        assert_eq!(
+            import_target_candidates("site/index.html", "./app.js"),
+            ["site/app.js"]
+        );
+        assert_eq!(
+            import_target_candidates("public/pages/a.html", "/js/app.js"),
+            ["public/pages/js/app.js", "public/js/app.js", "js/app.js"]
+        );
+        assert_eq!(
+            import_target_candidates("index.html", "/js/app.js"),
+            ["js/app.js"]
+        );
+    }
+
+    #[test]
+    fn urls_and_references_leaving_the_repository_name_no_file() {
+        for reference in [
+            "https://cdn.example.com/app.js",
+            "//cdn.example.com/app.js",
+            "data:text/javascript,alert(1)",
+            "",
+            "  ",
+            "?v=1",
+            "../app.js",
+            "/",
+        ] {
+            assert!(
+                import_target_candidates("index.html", reference).is_empty(),
+                "{reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_html_file_depends_on_the_files_it_imports() {
+        let source = "<html><head><link rel=\"stylesheet\" href=\"css/site.css\">\
+                      <script src=\"/js/app.js\"></script>\
+                      <script src=\"https://cdn.example.com/x.js\"></script></head></html>";
+        let tree = parse_html_snippet(source);
+        let entities =
+            extract_entities_html(tree.root_node(), source.as_bytes(), "web/index.html", "r");
+        let dependencies = import_dependencies(&entities);
+        assert_eq!(
+            dependencies
+                .get("web/index.html")
+                .map(|files| files.iter().map(String::as_str).collect::<Vec<_>>()),
+            Some(vec!["js/app.js", "web/css/site.css", "web/js/app.js"])
+        );
+        assert_eq!(dependencies.len(), 1);
+    }
 
     fn parse_html_snippet(source: &str) -> tree_sitter::Tree {
         let mut parser = tree_sitter::Parser::new();

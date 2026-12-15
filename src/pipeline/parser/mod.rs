@@ -219,7 +219,8 @@ pub fn parse_files_stream(
     let other_dependencies = run_files
         .into_dependencies()
         .into_iter()
-        .chain(languages::varnish::aggregator_dependencies(&entities));
+        .chain(languages::varnish::aggregator_dependencies(&entities))
+        .chain(languages::html::import_dependencies(&entities));
     for (file, files) in other_dependencies {
         dependencies.entry(file).or_default().extend(files);
     }

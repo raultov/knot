@@ -23,6 +23,7 @@ use crate::db::graph::{
 };
 use crate::models::{EntityKind, ImportScope, ReferenceIntent, RelationshipType, ResolutionEntity};
 use crate::pipeline::parser::K8S_FQN_PREFIX;
+use crate::pipeline::parser::languages::html::import_target_candidates;
 use crate::pipeline::progress::{ProgressEvent, ProgressTracker};
 
 pub use context::{ResolutionContext, RunMetrics};
@@ -60,8 +61,13 @@ pub async fn resolve_and_save_relationships_with_progress(
         repos_to_load.dedup();
 
         info!("Loading global entity context from Neo4j for relationship resolution...");
-        let mappings = graph_db
+        let mut mappings = graph_db
             .load_entity_mappings(&repos_to_load, &cfg.repo_name)
+            .await?;
+        // The batch is ingested: the graph holds the first entity of every
+        // imported file, the batch's included.
+        mappings.file_representatives = graph_db
+            .first_entities_of_files(&cfg.repo_name, &imported_file_candidates(entities))
             .await?;
 
         if !cfg.dependency_repos.is_empty() || !auto_deps.is_empty() {
@@ -329,6 +335,7 @@ struct LookupMaps {
     dependency_uuids: HashSet<Uuid>,
     local_type_names: HashSet<String>,
     import_scopes: HashMap<String, Arc<ImportScope>>,
+    file_representatives: HashMap<String, Uuid>,
 }
 
 impl LookupMaps {
@@ -341,6 +348,7 @@ impl LookupMaps {
             target_kinds,
             extends_map: stored_extends,
             local_entities,
+            file_representatives,
         } = mappings;
         let DeclarationMaps {
             uuid_to_file,
@@ -420,6 +428,7 @@ impl LookupMaps {
             dependency_uuids,
             local_type_names,
             import_scopes,
+            file_representatives,
         };
         let batch_extends = maps.qualify_batch_parents(entities);
         maps.extends_map.extend(batch_extends);
@@ -456,6 +465,7 @@ impl LookupMaps {
             local_type_names: &self.local_type_names,
             import_scopes: &self.import_scopes,
             alias_map: &self.alias_map,
+            file_representatives: &self.file_representatives,
         }
     }
 }
@@ -644,11 +654,11 @@ fn resolve_intent(
             RelationshipType::UsesCSSClass,
         ),
         ReferenceIntent::HtmlFileImport { file_path, .. } => (
-            ctx.fqn_to_uuid.get(file_path).copied(),
+            resolve_file_import(file_path, entity, ctx),
             RelationshipType::ImportsScript,
         ),
         ReferenceIntent::CssFileImport { file_path, .. } => (
-            ctx.fqn_to_uuid.get(file_path).copied(),
+            resolve_file_import(file_path, entity, ctx),
             RelationshipType::ImportsStylesheet,
         ),
         ReferenceIntent::RustMacroCall { macro_name, .. } => (
@@ -694,6 +704,42 @@ fn resolve_intent(
         ),
         ReferenceIntent::RoutesTo { handler, .. } => (Some(*handler), RelationshipType::RoutesTo),
     }
+}
+
+/// The first entity of the file an HTML script or stylesheet import names
+/// (`<script src>`, `<link rel="stylesheet" href>`), taken from the HTML
+/// file's directory (issue #142).
+fn resolve_file_import(
+    reference: &str,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    import_target_candidates(&entity.file_path, reference)
+        .iter()
+        .find_map(|path| ctx.file_representatives.get(path).copied())
+}
+
+/// Every file the HTML script and stylesheet imports of `entities` may name.
+fn imported_file_candidates(entities: &[ResolutionEntity]) -> Vec<String> {
+    let mut files: Vec<String> = entities
+        .iter()
+        .flat_map(|entity| {
+            entity
+                .reference_intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    ReferenceIntent::HtmlFileImport { file_path, .. }
+                    | ReferenceIntent::CssFileImport { file_path, .. } => {
+                        Some(import_target_candidates(&entity.file_path, file_path))
+                    }
+                    _ => None,
+                })
+        })
+        .flatten()
+        .collect();
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn resolve_call(
@@ -901,6 +947,66 @@ mod tests {
     use super::test_utils::*;
     use super::*;
     use crate::models::{ReferenceIntent, RelationshipType, ResolutionEntity};
+
+    /// Issue #142: a `<script src>` / `<link rel="stylesheet" href>` links
+    /// the import to the first entity of the file it names from the HTML
+    /// file's directory, never by looking the raw path up as an FQN.
+    #[test]
+    fn test_html_imports_link_to_the_imported_files() {
+        let mut page = mock_resolution_entity_with_kind(
+            "import(js/app.js)",
+            "web/index.html::import(js/app.js)",
+            None,
+            "web/index.html",
+            EntityKind::Function,
+        );
+        page.reference_intents = vec![
+            ReferenceIntent::HtmlFileImport {
+                file_path: "js/app.js".to_string(),
+                line: 3,
+            },
+            ReferenceIntent::CssFileImport {
+                file_path: "/css/site.css?v=2".to_string(),
+                line: 4,
+            },
+            ReferenceIntent::HtmlFileImport {
+                file_path: "https://cdn.example.com/lib.js".to_string(),
+                line: 5,
+            },
+            ReferenceIntent::HtmlFileImport {
+                file_path: "js/missing.js".to_string(),
+                line: 6,
+            },
+        ];
+        let mut entities = vec![page];
+        assert_eq!(
+            imported_file_candidates(&entities),
+            [
+                "css/site.css",
+                "web/css/site.css",
+                "web/js/app.js",
+                "web/js/missing.js"
+            ]
+        );
+        let (script, stylesheet, decoy) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mappings = EntityMappings {
+            // The raw paths as FQNs must not be what links them.
+            fqn_to_uuid: HashMap::from([("js/app.js".to_string(), decoy)]),
+            file_representatives: HashMap::from([
+                ("web/js/app.js".to_string(), script),
+                ("css/site.css".to_string(), stylesheet),
+            ]),
+            ..EntityMappings::default()
+        };
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+        assert_eq!(
+            entities[0].relationships,
+            vec![
+                (script, RelationshipType::ImportsScript),
+                (stylesheet, RelationshipType::ImportsStylesheet)
+            ]
+        );
+    }
 
     /// Issue #118: a simple type name resolves in the scopes enclosing the
     /// referencing entity first — its enclosing types, then its package or

@@ -32,6 +32,10 @@ pub struct EntityMappings {
     /// read: FQN, file and signature. An overload outside the batch is then
     /// told apart by arity as one of the batch is (issue #112).
     pub local_entities: HashMap<Uuid, StoredEntity>,
+    /// The first entity of each file the batch's HTML files import a script
+    /// or a stylesheet from (`UpsertExt::first_entities_of_files`), keyed by
+    /// repo-relative path (issue #142).
+    pub file_representatives: HashMap<String, Uuid>,
 }
 
 impl EntityMappings {
@@ -62,6 +66,15 @@ const EXTENDS_QUERY: &str = "MATCH (c:Entity)-[:EXTENDS]->(p:Entity)
      WHERE c.repo_name IN $repo_names
      RETURN c.name AS name, COALESCE(c.fqn, c.name) AS fqn,
             COALESCE(p.fqn, p.name) AS parent";
+
+/// The first entity of each file of `$file_paths` in `$repo_name`, by start
+/// line; at a tie the `<module>` entity, which spans the file, then by name.
+const FIRST_ENTITIES_QUERY: &str = "MATCH (e:Entity {repo_name: $repo_name})
+     WHERE e.file_path IN $file_paths
+     WITH e
+     ORDER BY e.start_line, CASE e.name WHEN '<module>' THEN 0 ELSE 1 END, e.name, e.uuid
+     WITH e.file_path AS file_path, collect(e.uuid)[0] AS uuid
+     RETURN file_path, uuid";
 
 /// Record that the type `name` / `fqn` extends `parent`.
 fn add_extends_edge(
@@ -219,6 +232,15 @@ pub trait UpsertExt {
         repo_names: &[String],
         local_repo: &str,
     ) -> Result<EntityMappings>;
+    /// The first entity, in source order, of each of `file_paths` holding
+    /// one in `repo_name`: its `<module>` entity, which spans the file, when
+    /// it has one. An HTML script or stylesheet import links to it (issue
+    /// #142).
+    async fn first_entities_of_files(
+        &self,
+        repo_name: &str,
+        file_paths: &[String],
+    ) -> Result<HashMap<String, Uuid>>;
     async fn upsert_entities(&self, entities: &[EmbeddedEntity]) -> Result<()>;
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()>;
     /// `upsert_relationships`, calling `on_chunk` after each chunk written.
@@ -356,6 +378,37 @@ impl UpsertExt for GraphDb {
             repo_names.len()
         );
         Ok(mappings)
+    }
+    async fn first_entities_of_files(
+        &self,
+        repo_name: &str,
+        file_paths: &[String],
+    ) -> Result<HashMap<String, Uuid>> {
+        let mut firsts = HashMap::new();
+        if file_paths.is_empty() {
+            return Ok(firsts);
+        }
+        let mut stream = self
+            .graph
+            .execute(
+                query(FIRST_ENTITIES_QUERY)
+                    .param("repo_name", repo_name)
+                    .param("file_paths", file_paths.to_vec()),
+            )
+            .await
+            .context("Failed to query the first entities of the imported files")?;
+        while let Some(row) = stream
+            .next()
+            .await
+            .context("Failed to fetch row from Neo4j")?
+        {
+            let file_path: String = row.get("file_path").context("Missing 'file_path' field")?;
+            let uuid: String = row.get("uuid").context("Missing 'uuid' field")?;
+            let uuid =
+                Uuid::parse_str(&uuid).with_context(|| format!("Invalid UUID string: {}", uuid))?;
+            firsts.insert(file_path, uuid);
+        }
+        Ok(firsts)
     }
     /// Upsert a batch of entity nodes into Neo4j.
     ///
