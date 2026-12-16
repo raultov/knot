@@ -1,0 +1,56 @@
+version: 2
+# Major versions are never proposed: an upgrade such as the MCP SDK's 2.x
+# (MCP 2026-07-28) changes what users get, and is studied and decided by the
+# maintainer first, then made by hand. Dependabot alerts still report any
+# version.
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # The parsers and queries/*.scm match the grammars' node kinds, which
+      # change between minors: bumped by hand, with the parser tests and the
+      # E2E suites.
+      - dependency-name: "tree-sitter*"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # fastembed, ort and tokenizers move together (one ort, one ONNX
+      # Runtime API level, see Cargo.toml), and the stored vectors depend on
+      # them: bumped by hand.
+      - dependency-name: "fastembed"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "ort"
+      - dependency-name: "tokenizers"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # A release candidate: its next one may change the API.
+      - dependency-name: "neo4rs"
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # The toolchain is pinned in rust-toolchain.toml, the workflows and the
+      # Dockerfile, and bumped in all three by hand.
+      - dependency-name: "dtolnay/rust-toolchain"
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # The build stage follows rust-toolchain.toml (see above).
+      - dependency-name: "rust"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]

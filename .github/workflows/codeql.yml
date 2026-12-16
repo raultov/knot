@@ -1,0 +1,44 @@
+# CodeQL code scanning of knot's own code: the Rust sources and the
+# workflows. The test fixtures (Java, Kotlin, C#, JavaScript, TypeScript,
+# Python and Rust samples the parsers index) are not knot's code and are left
+# out. GitHub's default setup cannot leave folders out, hence this advanced
+# setup.
+
+name: CodeQL
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+  schedule:
+    - cron: "27 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ actions, rust ]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config: |
+            paths-ignore:
+              - tests/testing_files
+              - tests/fixtures
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:${{ matrix.language }}"
