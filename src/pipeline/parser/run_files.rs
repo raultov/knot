@@ -21,7 +21,7 @@ use super::languages::msbuild::CpmCache;
 use super::languages::rust::RustRepo;
 use crate::pipeline::input::list_repo_relative;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
-use crate::pipeline::state::FileDependencies;
+use crate::pipeline::state::{FileDependencies, RUST_CRATE_DEPENDENCY};
 
 pub(crate) struct RunFiles {
     /// [`ParseConfig::repo_root`].
@@ -94,6 +94,28 @@ impl RunFiles {
             .extend(paths);
     }
 
+    /// Record the crate the Rust `file` (repo-relative) is qualified
+    /// against, as a [`RUST_CRATE_DEPENDENCY`] entry: a rename of the crate,
+    /// or a manifest taking the file over, re-parses it (issue #147).
+    pub(crate) fn record_rust_crate(&self, file: &str) {
+        let Some(repo) = self.rust_repo() else {
+            return;
+        };
+        let entry = match repo.crates.crate_for_file(&repo.root.join(file)) {
+            Some(root) => match self.relative(&root.root_dir.join("Cargo.toml")) {
+                Some(manifest) => format!("{RUST_CRATE_DEPENDENCY}{manifest}={}", root.crate_name),
+                None => return,
+            },
+            None => RUST_CRATE_DEPENDENCY.to_string(),
+        };
+        self.dependencies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(file.to_string())
+            .or_default()
+            .insert(entry);
+    }
+
     /// The dependencies the run's files recorded.
     pub(crate) fn into_dependencies(self) -> FileDependencies {
         self.dependencies
@@ -151,6 +173,48 @@ mod tests {
             .crate_for_file(&root.path().join("nested/src/lib.rs"))
             .expect("the root crate");
         assert_eq!(owner.crate_name, "once");
+    }
+
+    /// Issue #147: a Rust file records its crate's manifest and name, the
+    /// innermost crate taking it; a file of no crate records none.
+    #[test]
+    fn rust_files_record_their_crate() {
+        let root = tempfile::tempdir().expect("tempdir");
+        write_crate(root.path(), "outer-crate");
+        write_crate(&root.path().join("crates/inner"), "inner");
+        let cfg = ParseConfig {
+            repo_root: root.path().to_path_buf(),
+            repo_path: root.path().to_str().map(str::to_string),
+            ..ParseConfig::default()
+        };
+        let files = RunFiles::new(&cfg);
+        for file in ["src/lib.rs", "crates/inner/src/lib.rs"] {
+            files.record_rust_crate(file);
+        }
+        let crate_of = |entry: &str| BTreeSet::from([format!("{RUST_CRATE_DEPENDENCY}{entry}")]);
+        assert_eq!(
+            files.into_dependencies(),
+            FileDependencies::from([
+                (
+                    "crates/inner/src/lib.rs".to_string(),
+                    crate_of("crates/inner/Cargo.toml=inner")
+                ),
+                ("src/lib.rs".to_string(), crate_of("Cargo.toml=outer_crate")),
+            ])
+        );
+
+        let loose = tempfile::tempdir().expect("tempdir");
+        let cfg = ParseConfig {
+            repo_root: loose.path().to_path_buf(),
+            repo_path: loose.path().to_str().map(str::to_string),
+            ..ParseConfig::default()
+        };
+        let files = RunFiles::new(&cfg);
+        files.record_rust_crate("tool.rs");
+        assert_eq!(
+            files.into_dependencies(),
+            FileDependencies::from([("tool.rs".to_string(), crate_of(""))])
+        );
     }
 
     /// Issue #94: only the files discovery lists may be read: neither a

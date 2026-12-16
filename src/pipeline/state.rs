@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 use crate::pipeline::files::to_repo_relative;
+use crate::pipeline::rust_crate_discovery::{CrateDiscovery, is_crate_manifest};
 
 /// State directory name within the repository.
 pub(crate) const STATE_DIR: &str = ".knot";
@@ -94,13 +95,24 @@ pub type ReadHashes = HashMap<PathBuf, String>;
 /// with `.ext`, those added later included (issue #81), and `**/*.ext` for
 /// those of every directory (issue #114). A dependency
 /// `jvm-package:<package>` ([`PACKAGE_DEPENDENCY`]) stands for the Java and
-/// Kotlin files declaring that package, wherever they are (issue #105).
+/// Kotlin files declaring that package, wherever they are (issue #105), and
+/// `rust-crate:<manifest>=<crate>` ([`RUST_CRATE_DEPENDENCY`]) for the
+/// crate a Rust file was qualified against (issue #147).
 pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
 
 /// Prefix of a [`FileDependencies`] entry naming a Java/Kotlin package
 /// rather than a path: a constant resolved nowhere may be declared later by
 /// any file of its package, whatever its directory (issue #105).
 pub(crate) const PACKAGE_DEPENDENCY: &str = "jvm-package:";
+
+/// Prefix of a [`FileDependencies`] entry naming the crate a Rust file's
+/// FQNs are anchored at: `rust-crate:<manifest>=<crate name>`, or
+/// `rust-crate:` for a file of no crate. The file is re-parsed when that
+/// manifest declares another crate name or is deleted, and when a manifest
+/// is added (or gains a name) between the file and that manifest's
+/// directory, or anywhere above a file of no crate (issue #147). An edit
+/// keeping the name (a version or dependency bump) re-parses nothing.
+pub(crate) const RUST_CRATE_DEPENDENCY: &str = "rust-crate:";
 
 /// Persistent index state tracking file hashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -402,17 +414,32 @@ impl IndexState {
                 .get_or_init(|| declared_packages(modified.iter().chain(&added)))
                 .contains(package)
         };
+        // The changed manifests, read only when a Rust file depends on its
+        // crate (issue #147).
+        let manifest_changes: std::cell::OnceCell<HashMap<String, Option<String>>> =
+            std::cell::OnceCell::new();
+        let crate_changed = |file: &str, entry: &str| {
+            crate_dependency_changed(
+                file,
+                entry,
+                manifest_changes
+                    .get_or_init(|| changed_manifests(&modified, &added, &deleted, repo_root)),
+            )
+        };
         let (dependents, unchanged): (Vec<PathBuf>, Vec<PathBuf>) =
             unchanged.into_iter().partition(|file_path| {
-                self.file_dependencies
-                    .get(&to_repo_relative(file_path, repo_root))
-                    .is_some_and(|deps| {
-                        deps.iter()
-                            .any(|dep| match dep.strip_prefix(PACKAGE_DEPENDENCY) {
-                                Some(package) => declares_package(package),
-                                None => names_changed(dep, &changed_keys),
-                            })
+                let key = to_repo_relative(file_path, repo_root);
+                self.file_dependencies.get(&key).is_some_and(|deps| {
+                    deps.iter().any(|dep| {
+                        if let Some(package) = dep.strip_prefix(PACKAGE_DEPENDENCY) {
+                            declares_package(package)
+                        } else if let Some(entry) = dep.strip_prefix(RUST_CRATE_DEPENDENCY) {
+                            crate_changed(&key, entry)
+                        } else {
+                            names_changed(dep, &changed_keys)
+                        }
                     })
+                })
             });
         if !dependents.is_empty() {
             info!(
@@ -506,6 +533,60 @@ fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
 /// The directory part of a dependency pattern naming the files of every
 /// directory: `**/*.vcl`.
 const ANY_DIRECTORY: &str = "**";
+
+/// The changed `Cargo.toml` files among the modified, added and deleted
+/// ones, by repo-relative path, with the crate name each declares now:
+/// `None` when it declares none or was deleted.
+fn changed_manifests(
+    modified: &[PathBuf],
+    added: &[PathBuf],
+    deleted: &[String],
+    repo_root: &Path,
+) -> HashMap<String, Option<String>> {
+    let present = modified.iter().chain(added).filter_map(|path| {
+        let key = to_repo_relative(path, repo_root);
+        is_crate_manifest(&key).then(|| (key, CrateDiscovery::crate_name_of(path)))
+    });
+    let gone = deleted
+        .iter()
+        .filter(|key| is_crate_manifest(key))
+        .map(|key| (key.clone(), None));
+    present.chain(gone).collect()
+}
+
+/// Whether the crate the Rust `file` was qualified against, recorded as
+/// `entry` (`<manifest>=<crate name>`, or empty for no crate; see
+/// [`RUST_CRATE_DEPENDENCY`]), is no longer the one it belongs to.
+fn crate_dependency_changed(
+    file: &str,
+    entry: &str,
+    changes: &HashMap<String, Option<String>>,
+) -> bool {
+    let (manifest, crate_name) = entry.split_once('=').unwrap_or(("", ""));
+    let owner_dir = (!manifest.is_empty()).then(|| manifest_dir(manifest));
+    if owner_dir.is_some()
+        && let Some(name_now) = changes.get(manifest)
+        && name_now.as_deref() != Some(crate_name)
+    {
+        return true;
+    }
+    // A manifest added, or gaining a name, nearer to the file than its
+    // crate's: crate discovery takes the innermost one declaring a name.
+    changes.iter().any(|(path, name_now)| {
+        let dir = manifest_dir(path);
+        name_now.is_some()
+            && path != manifest
+            && (dir.is_empty() || file.starts_with(&format!("{dir}/")))
+            && owner_dir.is_none_or(|owner| {
+                dir != owner && (owner.is_empty() || dir.starts_with(&format!("{owner}/")))
+            })
+    })
+}
+
+/// The directory of the repo-relative manifest `path`: `""` at the root.
+fn manifest_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
 
 /// The packages the Java and Kotlin files among `files` declare (`""`: the
 /// default package), those that cannot be read aside.
@@ -760,6 +841,109 @@ mod tests {
         assert!(names_changed("**/*.vcl", &changed(&["main.vcl"])));
         assert!(names_changed("**/*.vcl", &changed(&["etc/sub/a.vcl"])));
         assert!(!names_changed("**/*.vcl", &changed(&["etc/a.vtc"])));
+    }
+
+    /// The Rust files re-parsed by a run after `edit` changes the tree of a
+    /// crate `old` (`app/Cargo.toml`, `app/src/lib.rs`, `app/src/inner/x.rs`)
+    /// and a file of no crate (`scripts/tool.rs`), each tracked with the
+    /// crate it was qualified against.
+    fn rust_files_reparsed_after(edit: impl FnOnce(&Path)) -> Vec<String> {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let write = |file: &str, content: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+        };
+        write(
+            "app/Cargo.toml",
+            "[package]\nname = \"old\"\nversion = \"0.1.0\"\n",
+        );
+        let sources = ["app/src/lib.rs", "app/src/inner/x.rs", "scripts/tool.rs"];
+        for file in sources {
+            write(file, "pub fn f() {}\n");
+        }
+        let mut state = IndexState::default();
+        for file in sources.iter().chain(&["app/Cargo.toml"]) {
+            let hash = IndexState::compute_file_hash(&root.join(file)).unwrap();
+            state.file_hashes.insert(file.to_string(), hash);
+        }
+        let crate_of = |entry: &str| -> BTreeSet<String> {
+            [format!("{RUST_CRATE_DEPENDENCY}{entry}")]
+                .into_iter()
+                .collect()
+        };
+        state.file_dependencies = [
+            ("app/src/lib.rs".to_string(), crate_of("app/Cargo.toml=old")),
+            (
+                "app/src/inner/x.rs".to_string(),
+                crate_of("app/Cargo.toml=old"),
+            ),
+            ("scripts/tool.rs".to_string(), crate_of("")),
+        ]
+        .into_iter()
+        .collect();
+
+        edit(root);
+        let current: Vec<PathBuf> = crate::pipeline::input::list_repo_relative(root, false)
+            .into_iter()
+            .map(|file| root.join(file))
+            .collect();
+        let (_, modified, _, _) = state.classify_files(&current, root).unwrap();
+        let mut reparsed: Vec<String> = modified
+            .iter()
+            .map(|path| to_repo_relative(path, root))
+            .filter(|file| file.ends_with(".rs"))
+            .collect();
+        reparsed.sort();
+        reparsed
+    }
+
+    /// Issue #147: a rename of the crate re-parses its files, a version
+    /// bump does not; a manifest added nearer to a file than its crate's,
+    /// or above a file of no crate, re-parses the files it takes over.
+    #[test]
+    fn test_classify_files_reparses_rust_files_whose_crate_changed() {
+        let manifest = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.2.0\"\n");
+        let app_crate = ["app/src/inner/x.rs", "app/src/lib.rs"];
+        assert_eq!(
+            rust_files_reparsed_after(|root| {
+                fs::write(root.join("app/Cargo.toml"), manifest("new")).unwrap();
+            }),
+            app_crate
+        );
+        assert!(
+            rust_files_reparsed_after(|root| {
+                fs::write(root.join("app/Cargo.toml"), manifest("old")).unwrap();
+            })
+            .is_empty()
+        );
+        // Deleted: its files belong to no crate.
+        assert_eq!(
+            rust_files_reparsed_after(|root| {
+                fs::remove_file(root.join("app/Cargo.toml")).unwrap();
+            }),
+            app_crate
+        );
+        // A crate nested in app/src/inner, and one above scripts/.
+        assert_eq!(
+            rust_files_reparsed_after(|root| {
+                fs::write(root.join("app/src/inner/Cargo.toml"), manifest("inner")).unwrap();
+                fs::write(root.join("scripts/Cargo.toml"), manifest("tools")).unwrap();
+            }),
+            ["app/src/inner/x.rs", "scripts/tool.rs"]
+        );
+        // A workspace manifest above the crate takes none of its files.
+        assert!(
+            rust_files_reparsed_after(|root| {
+                fs::write(
+                    root.join("Cargo.toml"),
+                    "[workspace]\nmembers = [\"app\"]\n",
+                )
+                .unwrap();
+            })
+            .is_empty()
+        );
     }
 
     /// Issue #81: an unchanged controller whose lookup listed a package

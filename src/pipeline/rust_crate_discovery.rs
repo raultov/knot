@@ -49,6 +49,12 @@ impl CrateDiscovery {
         Self { crates }
     }
 
+    /// The crate name the manifest at `path` declares (dashes → underscores),
+    /// `None` when it declares none or cannot be read.
+    pub(crate) fn crate_name_of(path: &Path) -> Option<String> {
+        Self::parse_cargo_toml(path).map(|root| root.crate_name)
+    }
+
     fn parse_cargo_toml(path: &Path) -> Option<CrateRoot> {
         let content = std::fs::read_to_string(path).ok()?;
         let mut crate_name: Option<String> = None;
@@ -115,7 +121,7 @@ impl CrateDiscovery {
 
 /// Whether the repo-relative `file` is a `Cargo.toml` outside hidden,
 /// `target/` and `node_modules/` directories.
-fn is_crate_manifest(file: &str) -> bool {
+pub(crate) fn is_crate_manifest(file: &str) -> bool {
     let mut parts = file.split('/').rev();
     parts.next() == Some("Cargo.toml")
         && parts.all(|dir| !dir.starts_with('.') && dir != "target" && dir != "node_modules")

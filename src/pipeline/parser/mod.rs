@@ -563,6 +563,7 @@ fn dispatch_rust(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
         ctx.run_files.rust_repo().as_ref(),
         Some(&ctx.source),
     );
+    ctx.run_files.record_rust_crate(&ctx.file_path);
     Ok(rust_entities)
 }
 
