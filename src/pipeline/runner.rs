@@ -12,6 +12,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     CHANNEL_BATCHES, Config, MAX_BATCH_SIZE, MAX_INGEST_CONCURRENCY, bounded_count,
+    max_rayon_threads,
 };
 use crate::db::{
     graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::RepoQueryExt,
@@ -241,13 +242,19 @@ async fn run_pipeline_inner(
 /// `Config` gets the same refusal before anything is deleted. A batch size of
 /// 0 panicked creating the channels, an ingestion concurrency of 0 never
 /// granted a permit (issue #134), and values above what a tokio channel or
-/// semaphore holds panicked creating them (issue #139).
+/// semaphore holds panicked creating them (issue #139). Rayon threads of 0
+/// never started a parse (issue #145).
 fn ensure_run_limits_in_range(cfg: &Config) -> Result<()> {
     bounded_count(cfg.batch_size, MAX_BATCH_SIZE)
         .map_err(|e| anyhow::anyhow!("batch_size (--batch-size / KNOT_BATCH_SIZE) {e}"))?;
     bounded_count(cfg.ingest_concurrency, MAX_INGEST_CONCURRENCY).map_err(|e| {
         anyhow::anyhow!("ingest_concurrency (--ingest-concurrency / KNOT_INGEST_CONCURRENCY) {e}")
     })?;
+    if let Some(threads) = cfg.rayon_threads {
+        bounded_count(threads, max_rayon_threads()).map_err(|e| {
+            anyhow::anyhow!("rayon_threads (--rayon-threads / KNOT_RAYON_THREADS) {e}")
+        })?;
+    }
     Ok(())
 }
 
@@ -1197,6 +1204,33 @@ mod tests {
             };
             let error = ensure_run_limits_in_range(&cfg).unwrap_err().to_string();
             assert!(error.contains(option), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// Issue #145: rayon threads of 0, or more than a rayon pool runs, are
+    /// refused before the run starts; unset, 1 and the maximum are accepted.
+    #[test]
+    fn out_of_range_rayon_threads_are_refused() {
+        let cfg = config_for("/tmp/repo", false);
+        for threads in [None, Some(1), Some(max_rayon_threads())] {
+            let cfg = Config {
+                rayon_threads: threads,
+                ..cfg.clone()
+            };
+            assert!(ensure_run_limits_in_range(&cfg).is_ok(), "{threads:?}");
+        }
+        for (threads, expected) in [
+            (0, "at least 1"),
+            (max_rayon_threads() + 1, "at most"),
+            (usize::MAX, "at most"),
+        ] {
+            let cfg = Config {
+                rayon_threads: Some(threads),
+                ..cfg.clone()
+            };
+            let error = ensure_run_limits_in_range(&cfg).unwrap_err().to_string();
+            assert!(error.contains("KNOT_RAYON_THREADS"), "{error}");
             assert!(error.contains(expected), "{error}");
         }
     }

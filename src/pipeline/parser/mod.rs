@@ -153,6 +153,9 @@ pub fn parse_files_stream(
 ) {
     use std::sync::{Arc, Condvar, Mutex};
 
+    // 0 would never start a parse (issue #145).
+    let max_concurrent = max_concurrent.max(1);
+
     // Concurrency limiter: Condvar-based semaphore backed by a Mutex.
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
 
@@ -985,6 +988,36 @@ mod tests {
 
         // Verify channel can receive messages (simulated)
         assert!(receiver.try_recv().is_err()); // No data sent
+    }
+
+    /// Issue #145: a concurrency of 0 parses the files one at a time instead
+    /// of waiting forever for a free slot.
+    #[test]
+    fn test_parse_files_with_zero_concurrency_parses_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = ["a.py", "b.py"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, "def keep_me():\n    return 1\n").unwrap();
+                path
+            })
+            .collect();
+        let cfg = ParseConfig {
+            repo_name: "test-repo".to_string(),
+            ..Default::default()
+        };
+        let (sender, mut receiver) = mpsc::channel::<ParsedEntity>(32);
+
+        parse_files_stream(&files, &cfg, sender, 0, None);
+
+        let mut parsed = Vec::new();
+        while let Ok(entity) = receiver.try_recv() {
+            parsed.push(entity.file_path);
+        }
+        parsed.sort();
+        parsed.dedup();
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
     }
 
     #[test]

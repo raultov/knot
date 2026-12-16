@@ -129,10 +129,11 @@ pub struct IndexerCli {
     )]
     pub ingest_concurrency: usize,
 
-    /// Number of threads for the Rayon parallel parsing thread pool.
-    /// When not set, defaults to (logical CPUs - 1), leaving 1 core
-    /// for the Tokio async runtime and OS. Minimum: 2.
-    #[arg(long, env = "KNOT_RAYON_THREADS")]
+    /// Number of threads for the Rayon parallel parsing thread pool, and of
+    /// files parsed at a time. When not set, defaults to (logical CPUs - 1),
+    /// leaving 1 core for the Tokio async runtime and OS, and at least 2.
+    /// A value given must be at least 1 and at most what a Rayon pool runs.
+    #[arg(long, env = "KNOT_RAYON_THREADS", value_parser = rayon_threads_count)]
     pub rayon_threads: Option<usize>,
 
     /// Include configuration files (YAML, JSON, .properties) and Kubernetes/Helm
@@ -284,6 +285,18 @@ fn batch_size_count(value: &str) -> std::result::Result<usize, String> {
 
 fn ingest_concurrency_count(value: &str) -> std::result::Result<usize, String> {
     parse_bounded_count(value, MAX_INGEST_CONCURRENCY)
+}
+
+/// The most threads a rayon pool runs (65535 on 64-bit targets). Rayon
+/// silently lowers a larger request; the parse stage would not.
+pub fn max_rayon_threads() -> usize {
+    rayon::max_num_threads()
+}
+
+/// 0 hung the run, after it had deleted the modified files' entities: the
+/// parse stage runs that many files at a time (issue #145).
+fn rayon_threads_count(value: &str) -> std::result::Result<usize, String> {
+    parse_bounded_count(value, max_rayon_threads())
 }
 
 /// clap `default_value_t` cannot interpolate a const `&str` from another
@@ -1538,6 +1551,49 @@ mod tests {
 
         let cli = IndexerCli::try_parse_from(args).expect("Failed to parse CLI args");
         assert_eq!(cli.rayon_threads, Some(8));
+    }
+
+    /// Issue #145: rayon threads of 0 hung the run. 0, a value above what a
+    /// rayon pool runs or a non-number, given as a flag or through the
+    /// environment, is rejected naming the option; 1 and the maximum are
+    /// accepted.
+    #[test]
+    fn test_out_of_range_rayon_threads_are_rejected() {
+        let _guard = env_guard();
+        let base = ["knot-indexer", "--repo-path", "/tmp/repo"];
+        let max = max_rayon_threads();
+        let at_most = format!("must be at most {max}");
+        let cases = [
+            ("0".to_string(), "must be at least 1"),
+            ((max + 1).to_string(), at_most.as_str()),
+            (usize::MAX.to_string(), at_most.as_str()),
+            ("x".to_string(), "invalid digit"),
+        ];
+        for (value, expected) in &cases {
+            let error = IndexerCli::try_parse_from(
+                base.iter()
+                    .copied()
+                    .chain(["--rayon-threads", value.as_str()]),
+            )
+            .expect_err("rejected");
+            let message = error.to_string();
+            assert!(message.contains("--rayon-threads"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            temp_env::with_var("KNOT_RAYON_THREADS", Some(value.as_str()), || {
+                let error = IndexerCli::try_parse_from(base).expect_err("rejected");
+                assert!(error.to_string().contains(expected), "{value}: {error}");
+            });
+        }
+        for value in [1, max] {
+            let value = value.to_string();
+            let cli = IndexerCli::try_parse_from(
+                base.iter()
+                    .copied()
+                    .chain(["--rayon-threads", value.as_str()]),
+            )
+            .expect("accepted");
+            assert_eq!(cli.rayon_threads.map(|n| n.to_string()), Some(value));
+        }
     }
 
     #[test]
