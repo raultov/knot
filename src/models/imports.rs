@@ -18,6 +18,10 @@ pub struct ImportScope {
     /// (`./a.js`, `lodash`), for the bindings of `module_bindings` whose
     /// module is written out. A binding may appear more than once.
     pub module_sources: Vec<(String, String)>,
+    /// Local name → the name its module exports it as, for the bindings an
+    /// import renames (`import { helper as h }`,
+    /// `const { helper: h } = require(…)`).
+    pub imported_names: Vec<(String, String)>,
     /// Java single static imports: member name → member FQN
     /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which
     /// name types.
@@ -35,6 +39,15 @@ impl ImportScope {
             .iter()
             .filter(move |(local, _)| local == local_name)
             .map(|(_, specifier)| specifier.as_str())
+    }
+
+    /// The name the module exports `local_name` as, when an import renames
+    /// it.
+    pub fn imported_name_of(&self, local_name: &str) -> Option<&str> {
+        self.imported_names
+            .iter()
+            .find(|(local, _)| local == local_name)
+            .map(|(_, original)| original.as_str())
     }
 
     /// The FQN a single-type import binds `local_name` to.

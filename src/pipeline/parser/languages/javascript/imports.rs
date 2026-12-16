@@ -223,10 +223,21 @@ pub(crate) fn scan_module_exports_target(root: Node<'_>, source: &[u8]) -> Optio
     })
 }
 
+/// A local name a CommonJS `require(...)` declarator binds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequireBinding {
+    pub local: String,
+    /// The specifier of the module it is required from.
+    pub module: String,
+    /// The module's property it is read from, when the destructuring
+    /// renames it (`{ helper: h }`).
+    pub exported: Option<String>,
+}
+
 /// Local names bound by CommonJS `require(...)` declarators, including object
 /// destructuring (`const { helper, raw: alias } = require('./m')`), each
 /// with the module specifier it is required from.
-pub(crate) fn collect_require_bindings(root: Node<'_>, source: &[u8]) -> Vec<(String, String)> {
+pub(crate) fn collect_require_bindings(root: Node<'_>, source: &[u8]) -> Vec<RequireBinding> {
     let mut bindings = Vec::new();
     collect_require_bindings_recursive(root, source, &mut bindings);
     bindings
@@ -235,7 +246,7 @@ pub(crate) fn collect_require_bindings(root: Node<'_>, source: &[u8]) -> Vec<(St
 fn collect_require_bindings_recursive(
     node: Node<'_>,
     source: &[u8],
-    bindings: &mut Vec<(String, String)>,
+    bindings: &mut Vec<RequireBinding>,
 ) {
     if node.kind() == "variable_declarator"
         && let Some(module_path) = extract_require_module_path(node, source)
@@ -243,7 +254,11 @@ fn collect_require_bindings_recursive(
     {
         let mut names = Vec::new();
         collect_require_pattern_bindings(name_node, source, &mut names);
-        bindings.extend(names.into_iter().map(|name| (name, module_path.clone())));
+        bindings.extend(names.into_iter().map(|(local, exported)| RequireBinding {
+            local,
+            module: module_path.clone(),
+            exported,
+        }));
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -251,14 +266,51 @@ fn collect_require_bindings_recursive(
     }
 }
 
-fn collect_require_pattern_bindings(node: Node<'_>, source: &[u8], bindings: &mut Vec<String>) {
+/// The property a destructuring pair reads: `helper` in `{ helper: h }`
+/// or `{ 'helper': h }`. A computed key names none.
+fn pattern_property_name(key: Node<'_>, source: &[u8]) -> Option<String> {
+    match key.kind() {
+        "property_identifier" => Some(node_text(key, source)),
+        "string" => Some(
+            node_text(key, source)
+                .trim_matches(|c| c == '\'' || c == '"')
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// Each local name of a `require` pattern, with the module's property it
+/// reads when a pair renames it (issue #149). A nested pattern's names read
+/// properties of a property, not of the module.
+fn collect_require_pattern_bindings(
+    node: Node<'_>,
+    source: &[u8],
+    bindings: &mut Vec<(String, Option<String>)>,
+) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
-            bindings.push(node_text(node, source));
+            bindings.push((node_text(node, source), None));
         }
         "pair_pattern" => {
-            if let Some(value) = node.child_by_field_name("value") {
-                collect_require_pattern_bindings(value, source, bindings);
+            let Some(value) = node.child_by_field_name("value") else {
+                return;
+            };
+            let local = match value.kind() {
+                "identifier" => Some(value),
+                "assignment_pattern" => value
+                    .child_by_field_name("left")
+                    .filter(|left| left.kind() == "identifier"),
+                _ => None,
+            };
+            match local {
+                Some(local) => {
+                    let exported = node
+                        .child_by_field_name("key")
+                        .and_then(|key| pattern_property_name(key, source));
+                    bindings.push((node_text(local, source), exported));
+                }
+                None => collect_require_pattern_bindings(value, source, bindings),
             }
         }
         "assignment_pattern" => {

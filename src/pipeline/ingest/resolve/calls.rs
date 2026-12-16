@@ -1026,6 +1026,34 @@ fn within_imported_modules(
         .collect()
 }
 
+/// A bare call to a name a JavaScript/TypeScript import renames
+/// (`import { helper as h }`, `const { helper: h } = require(…)`) calls what
+/// the module declares under the original name (issue #149). The caller's
+/// own declarations of that name are another binding.
+fn resolve_renamed_import_call(
+    intent: &CallIntent,
+    caller_file_path: &str,
+    scope: &ImportScope,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let exported = scope.imported_name_of(&intent.method)?;
+    let candidates: Vec<Uuid> = ctx
+        .name_to_uuids
+        .get(exported)?
+        .iter()
+        .copied()
+        .filter(|uuid| {
+            ctx.uuid_to_file
+                .get(uuid)
+                .is_some_and(|file| file != caller_file_path)
+                && javascript_bare_call_candidate(uuid, caller_file_path, true, ctx)
+        })
+        .collect();
+    let candidates =
+        within_imported_modules(candidates, &intent.method, caller_file_path, scope, ctx);
+    resolve_homonym_fallback(&candidates, intent.arg_count, None, caller_file_path, ctx)
+}
+
 fn resolve_bare_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
@@ -1035,6 +1063,12 @@ fn resolve_bare_call(
         return None;
     }
     let caller_file_path = caller.file_path;
+    if caller.is_javascript
+        && let Some(scope) = ctx.import_scopes.get(caller_file_path)
+        && let Some(uuid) = resolve_renamed_import_call(intent, caller_file_path, scope, ctx)
+    {
+        return Some(uuid);
+    }
     let uuids = ctx.name_to_uuids.get(&intent.method)?;
     if caller.is_javascript {
         let scope = ctx.import_scopes.get(caller_file_path);
@@ -2898,6 +2932,78 @@ mod tests {
         );
         assert!(imported_helper_targets("main.js", &["./a.js"], &["local.js"]).is_empty());
         assert!(imported_helper_targets("main.js", &["../out.js"], &["local.js"]).is_empty());
+    }
+
+    /// The `file:name` of the functions a bare `h()` call of `main.js` binds
+    /// to, `main.js` importing `helper` as `h` from `specifier` and each
+    /// `(file, name)` of `declared` declaring a function.
+    fn renamed_import_targets(specifier: &str, declared: &[(&str, &str)]) -> Vec<String> {
+        let mut caller = mock_resolution_entity_with_kind(
+            "useAlias",
+            "useAlias",
+            None,
+            "main.js",
+            EntityKind::Function,
+        );
+        caller.import_scope = Some(std::sync::Arc::new(ImportScope {
+            module_bindings: vec!["h".to_string()],
+            module_sources: vec![("h".to_string(), specifier.to_string())],
+            imported_names: vec![("h".to_string(), "helper".to_string())],
+            ..ImportScope::default()
+        }));
+        caller.reference_intents.push(ReferenceIntent::Call {
+            method: "h".to_string(),
+            receiver: None,
+            line: 1,
+            arg_count: Some(0),
+        });
+        let mut entities = vec![caller];
+        entities.extend(declared.iter().map(|(file, name)| {
+            mock_resolution_entity_with_kind(name, name, None, file, EntityKind::Function)
+        }));
+        resolve_reference_intents(&mut entities);
+        entities[0]
+            .relationships
+            .iter()
+            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+            .map(|e| format!("{}:{}", e.file_path, e.name))
+            .collect()
+    }
+
+    /// Issue #149: a call through a renamed import (`import { helper as h }`,
+    /// `const { helper: h } = require(…)`) binds to the module's `helper`:
+    /// not to an `h` the module also declares, nor to the caller's own
+    /// `helper` (the usual reason to rename), nor to an unrelated `helper`.
+    #[test]
+    fn test_js_call_through_a_renamed_import_binds_the_imported_name() {
+        for specifier in ["./a.js", "./a"] {
+            assert_eq!(
+                renamed_import_targets(specifier, &[("a.js", "helper")]),
+                vec!["a.js:helper"]
+            );
+            assert_eq!(
+                renamed_import_targets(
+                    specifier,
+                    &[
+                        ("a.js", "h"),
+                        ("main.js", "helper"),
+                        ("local.js", "helper"),
+                        ("a.js", "helper"),
+                        ("zz.js", "helper"),
+                    ]
+                ),
+                vec!["a.js:helper"],
+                "{specifier}"
+            );
+        }
+        // A barrel re-exporting it from its directory.
+        assert_eq!(
+            renamed_import_targets("./lib", &[("lib/impl.js", "helper"), ("x.js", "helper")]),
+            vec!["lib/impl.js:helper"]
+        );
+        // A module that declares no `helper` binds nothing, an unrelated `h`
+        // included.
+        assert!(renamed_import_targets("./a.js", &[("other.js", "h")]).is_empty());
     }
 
     /// A package or a path alias names no file: the imported name keeps

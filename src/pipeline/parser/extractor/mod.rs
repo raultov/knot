@@ -20,20 +20,34 @@ fn entity_richness(e: &ParsedEntity) -> usize {
         + usize::from(!e.embed_text.is_empty())
 }
 
-/// Local names an ES module or CommonJS file imports, and the modules it
-/// imports them from. Receiverless call resolution uses these to keep
-/// unrelated modules isolated (issues #48, #140).
+/// Local names an ES module or CommonJS file imports, the modules it
+/// imports them from, and the names a renaming import reads. Receiverless
+/// call resolution uses these to keep unrelated modules isolated (issues
+/// #48, #140) and to follow a renamed import (issue #149).
 fn javascript_import_scope(
     root: Node<'_>,
     source: &[u8],
     entities: &[ParsedEntity],
 ) -> ImportScope {
-    let mut module_sources: Vec<(String, String)> =
+    let mut module_sources: Vec<(String, String)> = Vec::new();
+    let mut imported_names: Vec<(String, String)> = Vec::new();
+    for (local_name, module_path, original_name, is_renamed) in
         typescript::scan_import_module_aliases(root, source)
-            .into_iter()
-            .map(|(local_name, module_path, _, _)| (local_name, module_path))
-            .collect();
-    module_sources.extend(javascript::collect_require_bindings(root, source));
+    {
+        if is_renamed && let Some(original_name) = original_name {
+            imported_names.push((local_name.clone(), original_name));
+        }
+        module_sources.push((local_name, module_path));
+    }
+    for binding in javascript::collect_require_bindings(root, source) {
+        if let Some(exported) = binding.exported {
+            imported_names.push((binding.local.clone(), exported));
+        }
+        module_sources.push((binding.local, binding.module));
+    }
+    imported_names.retain(|(local_name, original_name)| local_name != original_name);
+    imported_names.sort();
+    imported_names.dedup();
     module_sources.extend(entities.iter().filter_map(|entity| {
         let module_path = entity.alias_module_path.as_ref()?;
         Some((entity.name.clone(), module_path.clone()))
@@ -49,6 +63,7 @@ fn javascript_import_scope(
     ImportScope {
         module_bindings,
         module_sources,
+        imported_names,
         ..ImportScope::default()
     }
 }

@@ -2898,6 +2898,46 @@ fn test_extract_entities_javascript_module_sources() {
     );
 }
 
+/// A renaming import records the name its module exports the binding as:
+/// ES `as`, a CommonJS destructuring pair, with a default value or a quoted
+/// key (issue #149). A plain, default, namespace, whole-module or nested
+/// binding renames nothing.
+#[test]
+fn test_extract_entities_javascript_renamed_imports() {
+    let entities = extract_entities(
+        "import { helper as h, plain, same as same } from \"./a.js\";\nimport def from './d.js';\nimport * as ns from './n.js';\nconst { helper: hh, 'quoted': q, withDefault: wd = null, nested: { inner } } = require('./a');\nconst whole = require('./w');\nexport function useAll() {\n  return h() + plain() + hh() + q() + wd() + inner() + def() + ns.x() + whole() + same();\n}\n",
+        tree_sitter_javascript::LANGUAGE.into(),
+        include_str!("../../../../queries/javascript.scm"),
+        "javascript",
+        "src/alias.js",
+        "test-repo",
+    )
+    .unwrap();
+    let scope = entities
+        .iter()
+        .find(|entity| entity.name == "useAll")
+        .and_then(|entity| entity.import_scope.clone())
+        .expect("JavaScript module import scope");
+    assert_eq!(
+        scope.imported_names,
+        [
+            ("h", "helper"),
+            ("hh", "helper"),
+            ("q", "quoted"),
+            ("wd", "withDefault")
+        ]
+        .map(|(local, original)| (local.to_string(), original.to_string()))
+    );
+    for local in ["plain", "same", "def", "ns", "inner", "whole"] {
+        assert_eq!(scope.imported_name_of(local), None, "{local}");
+    }
+    assert_eq!(scope.module_sources_of("hh").collect::<Vec<_>>(), ["./a"]);
+    assert_eq!(
+        scope.module_sources_of("inner").collect::<Vec<_>>(),
+        ["./a"]
+    );
+}
+
 /// tree-sitter-kotlin-ng parses the annotations of some top-level classes
 /// as an expression before the class; they are still the class's
 /// decorators, arguments included (issue #33).
