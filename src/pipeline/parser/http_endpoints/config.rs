@@ -39,13 +39,10 @@ impl AppConfig {
         let mut files: Vec<(u8, String, std::path::PathBuf)> = listed
             .into_iter()
             .filter_map(|path| {
-                let name = path.file_name()?.to_str()?.to_string();
-                let rank = file_rank(&name)?;
                 let relative = path.strip_prefix(repo_root).ok()?;
                 let relative = relative.to_str()?.replace('\\', "/");
-                let in_skipped_dir = relative.split('/').rev().skip(1).any(is_skipped_dir);
-                (!in_skipped_dir && !relative.contains("src/test/"))
-                    .then_some((rank, relative, path))
+                let rank = app_config_rank(&relative)?;
+                Some((rank, relative, path))
             })
             .collect();
         files.sort();
@@ -128,6 +125,23 @@ impl AppConfig {
 
 fn is_skipped_dir(name: &str) -> bool {
     name.starts_with('.') || SKIPPED_DIRS.contains(&name)
+}
+
+/// The priority of the file at `relative` (repo-relative, `/`-separated)
+/// among the configuration files [`AppConfig::load`] reads; `None` for any
+/// other file. Test sources and build or hidden directories hold none.
+fn app_config_rank(relative: &str) -> Option<u8> {
+    let name = relative.rsplit('/').next()?;
+    let rank = file_rank(name)?;
+    let in_skipped_dir = relative.split('/').rev().skip(1).any(is_skipped_dir);
+    (!in_skipped_dir && !relative.contains("src/test/")).then_some(rank)
+}
+
+/// Whether [`AppConfig::load`] reads the file at `relative` (repo-relative,
+/// `/`-separated), indexed or not: editing it alone can change the HTTP
+/// links (issue #148).
+pub(crate) fn is_app_config_file(relative: &str) -> bool {
+    app_config_rank(relative).is_some()
 }
 
 /// Priority of a configuration file by name; `None` for other files.

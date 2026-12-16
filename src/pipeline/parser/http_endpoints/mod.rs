@@ -22,7 +22,7 @@ mod repo_files;
 mod tests;
 
 pub(crate) use clients::{extract_http_client_calls, resolve_http_client_calls};
-pub(crate) use config::AppConfig;
+pub(crate) use config::{AppConfig, is_app_config_file};
 pub(crate) use constants::extract_string_constants;
 pub(crate) use cross_file::resolve_cross_file_constants;
 pub(crate) use imperative::extract_imperative_calls;

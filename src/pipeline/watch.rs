@@ -17,6 +17,7 @@ use crate::db::{graph::GraphDb, vector::VectorDb};
 use crate::pipeline::{
     files::is_supported_file,
     input::discover_files,
+    parser::http_endpoints::is_app_config_file,
     progress::ProgressTracker,
     runner::run_indexing_pipeline_with_progress,
     state::{IndexState, STATE_DIR},
@@ -201,6 +202,9 @@ fn is_content_event(kind: &notify::EventKind) -> bool {
 
 /// Whether a filesystem event on `path` can change what is indexed:
 /// - a supported file;
+/// - a configuration file the HTTP links are computed from
+///   (`application*.yml`, indexed or not), which a run with no indexed file
+///   changed still reads (issue #148);
 /// - an existing directory holding supported files (moved into the
 ///   repository, or the new name of a renamed one);
 /// - a path the index state tracks files under (a directory moved out of
@@ -220,6 +224,9 @@ fn is_relevant_change(
         return false;
     }
     if is_supported_file(path, include_config_files) {
+        return true;
+    }
+    if rel.is_some_and(|rel| is_app_config_file(&rel.to_string_lossy().replace('\\', "/"))) {
         return true;
     }
     if path.is_dir() && holds_supported_files(path, include_config_files) {
@@ -365,6 +372,39 @@ mod tests {
             &state,
             false
         ));
+    }
+
+    /// Issue #148: a configuration file the HTTP links are computed from
+    /// counts even when configuration files are not indexed; a test, build
+    /// or hidden copy of it, or another YAML file, does not.
+    #[test]
+    fn test_application_config_counts_without_indexed_config_files() {
+        let (dir, state) = watched_repo();
+        let root = dir.path();
+        for relevant in [
+            "src/main/resources/application.yml",
+            "src/main/resources/application-k8s.yaml",
+            "application.properties",
+            "srv/src/main/resources/bootstrap.yml",
+            "src/main/resources/META-INF/microprofile-config.properties",
+        ] {
+            assert!(
+                is_relevant_change(&root.join(relevant), root, &state, false),
+                "{relevant}"
+            );
+        }
+        for irrelevant in [
+            "src/test/resources/application.yml",
+            "target/classes/application.yml",
+            ".idea/application.yml",
+            "src/main/resources/logback.yml",
+            "src/main/resources/application.json",
+        ] {
+            assert!(
+                !is_relevant_change(&root.join(irrelevant), root, &state, false),
+                "{irrelevant}"
+            );
+        }
     }
 
     #[test]
