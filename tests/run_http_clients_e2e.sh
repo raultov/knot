@@ -59,6 +59,11 @@ echo ""
 cleanup() {
     local exit_code=$?
 
+    # The watcher of Test 404, when a check stopped the suite.
+    if [ -n "${EPW_WATCH_PID:-}" ]; then
+        kill "$EPW_WATCH_PID" 2>/dev/null || true
+    fi
+
     if [ $exit_code -ne 0 ]; then
         echo -e "\n${RED}HTTP client E2E tests failed!${NC}"
         echo -e "${YELLOW}To clean up manually:${NC}"
@@ -325,6 +330,58 @@ rm -rf "$EPU_DIR"
 echo -e "${GREEN}✓ The unchanged run that follows each edit of application.yml relinks the call; one with no edit leaves the links${NC}"
 
 echo ""
+echo "Test 404: --watch relinks the calls when only the server's application.yml is saved (#148)..."
+EPW_DIR=$(mktemp -d)
+mkdir -p "$EPW_DIR/srv/src/main/java/qa/inv" "$EPW_DIR/srv/src/main/resources" "$EPW_DIR/cli/src/main/java/qa/shop"
+EPW_YML="$EPW_DIR/srv/src/main/resources/application.yml"
+EPW_NAME='spring:\n  application:\n    name: qa-epw-inv\n'
+# shellcheck disable=SC2059
+printf "$EPW_NAME" > "$EPW_YML"
+printf 'package qa.inv;\n\n@RestController\n@RequestMapping("/qa-epw/items")\npublic class ItemsController {\n    @GetMapping("/{id}")\n    public String read(@PathVariable long id) {\n        return "x";\n    }\n}\n' \
+    > "$EPW_DIR/srv/src/main/java/qa/inv/ItemsController.java"
+printf 'package qa.shop;\n\n@FeignClient(name = "qa-epw-inv", path = "/edge/qa-epw/items")\npublic interface ItemsClient {\n    @GetMapping("/{id}")\n    String fetch(@PathVariable("id") long id);\n}\n' \
+    > "$EPW_DIR/cli/src/main/java/qa/shop/ItemsClient.java"
+scratch_index "$EPW_DIR/srv" qa-epw-srv --clean
+scratch_index "$EPW_DIR/cli" qa-epw-cli --clean
+epw_links() {
+    scratch_rows "MATCH (:Entity {repo_name: 'qa-epw-cli'})-[h:HTTP_CALLS]->(:Entity {repo_name: 'qa-epw-srv'}) RETURN count(h)"
+}
+# Waits up to 60 s for the server's watcher to bring the links to $1.
+epw_wait_links() {
+    local links=""
+    for _ in $(seq 1 120); do
+        links=$(epw_links)
+        [ "$links" = "$1" ] && return 0
+        kill -0 "$EPW_WATCH_PID" 2>/dev/null || scratch_fail "the watcher exited: $(cat "$EPW_DIR/watch.log")"
+        sleep 0.5
+    done
+    scratch_fail "$2: expected $1 HTTP_CALLS within 60 s, got $links: $(grep -E 'Change|changed|Linked' "$EPW_DIR/watch.log")"
+}
+scratch_expect "$(epw_links)" "0" "HTTP_CALLS before the server serves under /edge"
+RUST_LOG=info KNOT_REPO_PATH="$EPW_DIR/srv" KNOT_REPO_NAME=qa-epw-srv "$KNOT_INDEXER_BIN" --watch > "$EPW_DIR/watch.log" 2>&1 &
+EPW_WATCH_PID=$!
+for _ in $(seq 1 120); do
+    grep -q "Watch mode enabled" "$EPW_DIR/watch.log" && break
+    kill -0 "$EPW_WATCH_PID" 2>/dev/null || scratch_fail "the watcher exited: $(cat "$EPW_DIR/watch.log")"
+    sleep 0.5
+done
+grep -q "Watch mode enabled" "$EPW_DIR/watch.log" || scratch_fail "the watcher did not start: $(cat "$EPW_DIR/watch.log")"
+sleep 2
+# shellcheck disable=SC2059
+printf "${EPW_NAME}server:\n  servlet:\n    context-path: /edge\n" > "$EPW_YML"
+epw_wait_links 1 "after saving context-path /edge"
+grep -qE "Change detected in: .*application.yml|Changes detected in" "$EPW_DIR/watch.log" \
+    || scratch_fail "the watcher did not report the save: $(cat "$EPW_DIR/watch.log")"
+# shellcheck disable=SC2059
+printf "$EPW_NAME" > "$EPW_YML"
+epw_wait_links 0 "after saving application.yml without the context path"
+kill "$EPW_WATCH_PID" 2>/dev/null || true
+wait "$EPW_WATCH_PID" 2>/dev/null || true
+EPW_WATCH_PID=""
+rm -rf "$EPW_DIR"
+echo -e "${GREEN}✓ Each save of application.yml starts a watch run that relinks the call${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -338,6 +395,7 @@ echo "  ✓ Service-name narrowing; ambiguous calls are not linked"
 echo "  ✓ Links independent of indexing order and stable on re-index"
 echo "  ✓ Concurrent indexer runs converge to the same links"
 echo "  ✓ An unchanged run relinks after a server's configuration changes"
+echo "  ✓ --watch relinks when only a server's application.yml is saved"
 echo ""
 
 exit 0

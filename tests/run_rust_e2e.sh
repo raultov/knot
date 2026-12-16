@@ -26,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/rust"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_rust_data"
@@ -894,6 +895,108 @@ fi
 echo -e "${GREEN}✓ widest and lowest are methods of split_impl::gauge::Gauge${NC}"
 
 echo ""
+echo "Test 51: a use or a path naming a type of one module never stops at its homonym of another (#146)..."
+RUSE_DIR=$(mktemp -d)
+mkdir -p "$RUSE_DIR/src"
+printf '[package]\nname = "qa-ruse"\nversion = "0.1.0"\nedition = "2021"\n' > "$RUSE_DIR/Cargo.toml"
+printf 'pub mod alpha;\npub mod beta;\npub mod braced;\npub mod flat;\npub mod nested;\npub mod param;\npub mod renamed;\n' > "$RUSE_DIR/src/lib.rs"
+printf 'pub struct Config {\n    pub a: u32,\n}\n\npub struct Error;\n' > "$RUSE_DIR/src/alpha.rs"
+printf 'pub struct Config {\n    pub b: u32,\n}\n\nimpl Config {\n    pub fn new() -> Self {\n        Config { b: 0 }\n    }\n}\n\npub struct Error;\n' > "$RUSE_DIR/src/beta.rs"
+printf 'use crate::beta::{Config, Error};\n\npub fn anchor_braced() -> u32 {\n    0\n}\n' > "$RUSE_DIR/src/braced.rs"
+printf 'use crate::beta::Config;\n\npub fn anchor_flat() -> u32 {\n    0\n}\n' > "$RUSE_DIR/src/flat.rs"
+printf 'use crate::{beta::{Config}};\n\npub fn anchor_nested() -> u32 {\n    0\n}\n' > "$RUSE_DIR/src/nested.rs"
+printf 'pub fn takes(c: crate::beta::Config) -> u32 {\n    c.b\n}\n' > "$RUSE_DIR/src/param.rs"
+printf 'use super::beta::Error as BetaError;\n\npub fn fails() -> BetaError {\n    BetaError\n}\n' > "$RUSE_DIR/src/renamed.rs"
+ruse_refs() {
+    scratch_rows "MATCH (a:Entity {repo_name: 'qa-ruse'})-[:REFERENCES]->(b:Entity {repo_name: 'qa-ruse'}) WHERE b.name IN ['Config', 'Error'] AND a.file_path <> b.file_path WITH DISTINCT a.file_path + '->' + b.fqn + ':' + b.kind AS x RETURN x ORDER BY x"
+}
+RUSE_EXPECTED="src/braced.rs->qa_ruse::beta::Config:rust_struct,src/braced.rs->qa_ruse::beta::Error:rust_struct,src/flat.rs->qa_ruse::beta::Config:rust_struct,src/nested.rs->qa_ruse::beta::Config:rust_struct,src/param.rs->qa_ruse::beta::Config:rust_struct,src/renamed.rs->qa_ruse::beta::Error:rust_struct"
+scratch_index "$RUSE_DIR" qa-ruse --clean
+scratch_expect "$(ruse_refs)" "$RUSE_EXPECTED" "Config/Error references after a full index"
+# Incremental runs: the homonym's module alone, then an importing file alone.
+printf '// edited\n' >> "$RUSE_DIR/src/alpha.rs"
+scratch_index "$RUSE_DIR" qa-ruse
+scratch_expect "$(ruse_refs)" "$RUSE_EXPECTED" "Config/Error references after re-indexing alpha.rs alone"
+printf '// edited\n' >> "$RUSE_DIR/src/braced.rs"
+scratch_index "$RUSE_DIR" qa-ruse
+scratch_expect "$(ruse_refs)" "$RUSE_EXPECTED" "Config/Error references after re-indexing braced.rs alone"
+rm -rf "$RUSE_DIR"
+echo -e "${GREEN}✓ Braced, flat, nested and renamed uses and a path-typed parameter reference beta's structs, never alpha's nor the impl block${NC}"
+
+echo ""
+echo "Test 52: a call through a crate or module path binds to that module's function beside homonyms (#150)..."
+RWS_DIR=$(mktemp -d)
+printf '[workspace]\nmembers = ["crates/*"]\n' > "$RWS_DIR/Cargo.toml"
+for c in corea coreb; do
+    mkdir -p "$RWS_DIR/crates/$c/src"
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$c" > "$RWS_DIR/crates/$c/Cargo.toml"
+    printf 'pub mod util;\n' > "$RWS_DIR/crates/$c/src/lib.rs"
+    printf 'pub fn helper() -> u32 {\n    7\n}\n' > "$RWS_DIR/crates/$c/src/util.rs"
+done
+mkdir -p "$RWS_DIR/crates/app/src"
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ncorea = { path = "../corea" }\ncoreb = { path = "../coreb" }\n' > "$RWS_DIR/crates/app/Cargo.toml"
+printf 'pub mod local;\n\npub fn via_path() -> u32 {\n    coreb::util::helper()\n}\n\npub fn via_a() -> u32 {\n    corea::util::helper()\n}\n\npub fn via_local() -> u32 {\n    local::helper() + crate::local::helper()\n}\n\npub fn via_macro() {\n    assert_eq!(coreb::util::helper(), 7);\n}\n' > "$RWS_DIR/crates/app/src/lib.rs"
+printf 'pub fn helper() -> u32 {\n    1\n}\n' > "$RWS_DIR/crates/app/src/local.rs"
+rws_calls() {
+    scratch_rows "MATCH (a:Entity {repo_name: 'qa-rws'})-[:CALLS]->(b:Entity {repo_name: 'qa-rws', name: 'helper'}) WITH DISTINCT a.fqn + '->' + b.fqn AS x RETURN x ORDER BY x"
+}
+RWS_EXPECTED="app::via_a->corea::util::helper,app::via_local->app::local::helper,app::via_macro->coreb::util::helper,app::via_path->coreb::util::helper"
+scratch_index "$RWS_DIR" qa-rws --clean
+scratch_expect "$(rws_calls)" "$RWS_EXPECTED" "helper calls after a full index"
+# Incremental runs: a callee alone, then the caller alone.
+printf '// edited\n' >> "$RWS_DIR/crates/coreb/src/util.rs"
+scratch_index "$RWS_DIR" qa-rws
+scratch_expect "$(rws_calls)" "$RWS_EXPECTED" "helper calls after re-indexing coreb/src/util.rs alone"
+printf '// edited\n' >> "$RWS_DIR/crates/app/src/lib.rs"
+scratch_index "$RWS_DIR" qa-rws
+scratch_expect "$(rws_calls)" "$RWS_EXPECTED" "helper calls after re-indexing app/src/lib.rs alone"
+rm -rf "$RWS_DIR"
+echo -e "${GREEN}✓ coreb::util::helper(), corea::util::helper(), local:: and crate:: paths, inside a macro too, bind to their own helper${NC}"
+
+echo ""
+echo "Test 53: an incremental run follows a renamed crate and a manifest added over existing files (#147)..."
+RC_DIR=$(mktemp -d)
+mkdir -p "$RC_DIR/src" "$RC_DIR/nested/src"
+printf '[package]\nname = "qa-rc-old"\nversion = "0.1.0"\nedition = "2021"\n' > "$RC_DIR/Cargo.toml"
+printf 'pub mod util;\n\npub fn entry() -> u32 {\n    util::helper()\n}\n' > "$RC_DIR/src/lib.rs"
+printf 'pub fn helper() -> u32 {\n    1\n}\n' > "$RC_DIR/src/util.rs"
+printf 'pub fn nested_fn() -> u32 {\n    2\n}\n' > "$RC_DIR/nested/src/lib.rs"
+rc_fqns() {
+    scratch_rows "MATCH (e:Entity {repo_name: 'qa-rcrename'}) WHERE e.name IN ['entry', 'helper', 'nested_fn'] WITH e.name + '=' + e.fqn AS x RETURN x ORDER BY x"
+}
+# An incremental run of the scratch crate, its log kept.
+rc_run() {
+    KNOT_REPO_PATH="$RC_DIR" KNOT_REPO_NAME=qa-rcrename "$KNOT_INDEXER_BIN" "$@" > "$RC_DIR.log" 2>&1 \
+        || scratch_fail "indexer failed on qa-rcrename: $(cat "$RC_DIR.log")"
+}
+rc_run --clean
+RC_NESTED=$(rc_fqns | tr ',' '\n' | grep '^nested_fn=')
+scratch_expect "$(rc_fqns)" "entry=qa_rc_old::entry,helper=qa_rc_old::util::helper,$RC_NESTED" "FQNs after a full index"
+# A version bump keeps the crate name: only Cargo.toml is re-indexed.
+printf '[package]\nname = "qa-rc-old"\nversion = "0.2.0"\nedition = "2021"\n' > "$RC_DIR/Cargo.toml"
+rc_run
+grep -q "3 unchanged, 1 modified" "$RC_DIR.log" \
+    || scratch_fail "a version bump re-indexed Rust files: $(grep -E 'unchanged|modified' "$RC_DIR.log")"
+scratch_expect "$(rc_fqns)" "entry=qa_rc_old::entry,helper=qa_rc_old::util::helper,$RC_NESTED" "FQNs after a version bump"
+# The rename of the issue: the crate's files are re-indexed under the new name.
+printf '[package]\nname = "qa-rc-new"\nversion = "0.2.0"\nedition = "2021"\n' > "$RC_DIR/Cargo.toml"
+rc_run
+scratch_expect "$(rc_fqns)" "entry=qa_rc_new::entry,helper=qa_rc_new::util::helper,$RC_NESTED" "FQNs after renaming the crate"
+[ "$(scratch_callers qa_rc_new::util::helper qa-rcrename)" = "entry" ] \
+    || scratch_fail "qa_rc_new::util::helper has no caller entry"
+rc_run
+grep -q "No files changed" "$RC_DIR.log" || scratch_fail "the next run re-indexed files: $(grep -E 'unchanged|modified' "$RC_DIR.log")"
+# A manifest added over files the crate held: nested/ becomes its own crate.
+printf '[package]\nname = "qa-nested"\nversion = "0.1.0"\nedition = "2021"\n' > "$RC_DIR/nested/Cargo.toml"
+rc_run
+RC_EXPECTED="entry=qa_rc_new::entry,helper=qa_rc_new::util::helper,nested_fn=qa_nested::nested_fn"
+scratch_expect "$(rc_fqns)" "$RC_EXPECTED" "FQNs after adding nested/Cargo.toml"
+rc_run --clean
+scratch_expect "$(rc_fqns)" "$RC_EXPECTED" "FQNs after a full index of the edited tree"
+rm -rf "$RC_DIR" "$RC_DIR.log"
+echo -e "${GREEN}✓ A rename re-indexes the crate's files, a version bump none; a nested manifest takes its files over${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -925,6 +1028,9 @@ echo "  - Kind-aware ranking (definition outranks prose/tests/helpers) + kinds f
 echo "  - Search caller summary matches find_callers (homonym private helpers)"
 echo "  - self.method(), self.field.method() and call-chain receivers produce CALLS edges"
 echo "  - self.method() in an impl block of a child module binds to the imported type (#91)"
+echo "  - use and path-typed references bind to their module's type beside homonyms (#146)"
+echo "  - calls through a crate or module path bind to that module's function (#150)"
+echo "  - incremental runs follow a renamed crate and a manifest added over files (#147)"
 echo ""
 
 # Step 5: Summarize

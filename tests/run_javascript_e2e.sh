@@ -300,6 +300,39 @@ scratch_expect "$(jsvis_calls)" "$JSVIS_SWITCHED" "helper callers after a full i
 rm -rf "$JSVIS_DIR"
 echo -e "${GREEN}✓ ESM with and without extension, CommonJS and a barrel bind into their module; local.js and zz.js get no caller${NC}"
 
+# Test 8: a call through a renamed import binds to the name it imports
+echo ""
+echo "Test 8: a call through a renamed import (import { helper as h }, { helper: hh } = require) binds to the imported function (#149)..."
+JSREN_DIR=$(mktemp -d)
+printf 'export function helper() {\n  return "a";\n}\n\nexport function h() {\n  return "not helper";\n}\n' > "$JSREN_DIR/a.js"
+printf 'export function helper() {\n  return "b";\n}\n' > "$JSREN_DIR/b.js"
+printf 'function helper() {\n  return "l";\n}\n' > "$JSREN_DIR/local.js"
+printf 'import { helper as h } from "./a.js";\n\nexport function useAlias() {\n  return h();\n}\n' > "$JSREN_DIR/alias.js"
+printf 'const { helper: hh } = require("./a");\n\nfunction useRequireAlias() {\n  return hh();\n}\n\nmodule.exports = { useRequireAlias };\n' > "$JSREN_DIR/reqalias.js"
+printf 'import { helper } from "./a.js";\n\nexport function usePlain() {\n  return helper();\n}\n' > "$JSREN_DIR/plain.js"
+# The usual reason to rename: the file declares a helper of its own.
+printf 'import { helper as fromB } from "./b.js";\n\nfunction helper() {\n  return "own";\n}\n\nexport function useShadow() {\n  return fromB() + helper();\n}\n' > "$JSREN_DIR/shadow.js"
+printf 'import { helper as th } from "./a";\n\nexport function useTsAlias(): string {\n  return th();\n}\n' > "$JSREN_DIR/tsalias.ts"
+jsren_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-jsren'})-[:CALLS]->(t:Entity {repo_name: 'qa-jsren'}) WHERE t.name IN ['helper', 'h'] WITH c.name + '->' + t.file_path + ':' + t.name AS x RETURN x ORDER BY x"
+}
+JSREN_EXPECTED="useAlias->a.js:helper,usePlain->a.js:helper,useRequireAlias->a.js:helper,useShadow->b.js:helper,useShadow->shadow.js:helper,useTsAlias->a.js:helper"
+scratch_index "$JSREN_DIR" qa-jsren --clean
+scratch_expect "$(jsren_calls)" "$JSREN_EXPECTED" "helper callers after a full index"
+# Incremental runs: the callee alone, then a caller alone switching its
+# renamed import to another module.
+printf '// edited\n' >> "$JSREN_DIR/a.js"
+scratch_index "$JSREN_DIR" qa-jsren
+scratch_expect "$(jsren_calls)" "$JSREN_EXPECTED" "helper callers after re-indexing a.js alone"
+printf 'import { helper as h } from "./b.js";\n\nexport function useAlias() {\n  return h();\n}\n' > "$JSREN_DIR/alias.js"
+scratch_index "$JSREN_DIR" qa-jsren
+JSREN_SWITCHED="useAlias->b.js:helper,usePlain->a.js:helper,useRequireAlias->a.js:helper,useShadow->b.js:helper,useShadow->shadow.js:helper,useTsAlias->a.js:helper"
+scratch_expect "$(jsren_calls)" "$JSREN_SWITCHED" "helper callers after alias.js imports ./b.js"
+scratch_index "$JSREN_DIR" qa-jsren --clean
+scratch_expect "$(jsren_calls)" "$JSREN_SWITCHED" "helper callers after a full index of the edited tree"
+rm -rf "$JSREN_DIR"
+echo -e "${GREEN}✓ ES and CommonJS renamed imports bind to the module's helper; a.js's h, local.js and the caller's own helper are told apart${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -314,6 +347,7 @@ echo "  ✓ JS import capture (JsImportFoo via import)"
 echo "  ✓ JS require destructuring (JsImportQux via require)"
 echo "  ✓ JS explore_file shows Imports / Referenced Types section"
 echo "  ✓ JS bare calls to imported functions bind into the imported module"
+echo "  ✓ JS calls through renamed imports bind to the imported function"
 echo ""
 
 exit 0

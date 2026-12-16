@@ -222,6 +222,8 @@ within_seconds() {
     local pid=$! ticks=0
     while kill -0 "$pid" 2>/dev/null; do
         if [ "$ticks" -ge $((limit * 10)) ]; then
+            # A shell function runs in a subshell: its indexer is a child.
+            pkill -P "$pid" 2>/dev/null || true
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             return 124
@@ -926,18 +928,21 @@ done
 echo -e "${GREEN}✓ $COLON_REPO (x:a.c) and $COLON_REPO:x (a.c) keep $N entities each, through a --clean of the second${NC}"
 
 echo ""
-echo "Test 24: a batch size or an ingestion concurrency out of range stops the run at startup (#134, #139)..."
+echo "Test 24: a batch size, an ingestion concurrency or rayon threads out of range stop the run at startup (#134, #139, #145)..."
 REPO_NAME="lifecycle_zero_limits_e2e"
 REPO=$(new_dir)
 printf 'def kept_zero():\n    return 1\n' > "$REPO/a.py"
 index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
 # Modified: a run going on would delete its entities before failing.
 printf 'def kept_zero():\n    return 2\n' > "$REPO/a.py"
-# 0 (#134), and 2^61 and 2^62: more than a tokio semaphore grants or a tokio
-# channel of four batches holds (#139).
+# 0 (#134, #145), 2^61 and 2^62: more than a tokio semaphore grants or a tokio
+# channel of four batches holds (#139), and more threads than a rayon pool
+# runs (65535 on 64-bit targets).
 for limit in "--ingest-concurrency 0" "--batch-size 0" KNOT_INGEST_CONCURRENCY=0 KNOT_BATCH_SIZE=0 \
     "--ingest-concurrency 2305843009213693952" "--batch-size 4611686018427387904" \
-    KNOT_INGEST_CONCURRENCY=2305843009213693952 KNOT_BATCH_SIZE=4611686018427387904; do
+    KNOT_INGEST_CONCURRENCY=2305843009213693952 KNOT_BATCH_SIZE=4611686018427387904 \
+    "--rayon-threads 0" KNOT_RAYON_THREADS=0 "--rayon-threads 65536" \
+    KNOT_RAYON_THREADS=18446744073709551615; do
     rc=0
     case "$limit" in
         # shellcheck disable=SC2086
@@ -961,7 +966,12 @@ for limit in "--ingest-concurrency 0" "--batch-size 0" KNOT_INGEST_CONCURRENCY=0
         || fail "$limit: expected '$option' to be named with '$bound'" "$(cat "$INDEX_LOG")"
 done
 [ "$(entity_count "$REPO_NAME" "e.name = 'kept_zero'")" = "1" ] || fail "the index of the repository changed"
-echo -e "${GREEN}✓ Each run exits at startup naming the option; the index is left as it was${NC}"
+# The smallest values accepted run to the end.
+within_seconds 60 index "$REPO" "$REPO_NAME" --rayon-threads 1 --batch-size 1 --ingest-concurrency 1 \
+    || fail "--rayon-threads 1 --batch-size 1 --ingest-concurrency 1: the run failed" "$(tail -5 "$INDEX_LOG")"
+grep -q "1 modified" "$INDEX_LOG" || fail "the run did not re-index a.py" "$(cat "$INDEX_LOG")"
+[ "$(entity_count "$REPO_NAME" "e.name = 'kept_zero'")" = "1" ] || fail "kept_zero is not indexed once"
+echo -e "${GREEN}✓ Each run exits at startup naming the option; the index is left as it was; 1 runs to the end${NC}"
 
 echo ""
 echo "Test 25: an unchanged run records a legacy index's model marker, and leaves another model's (#137)..."
