@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn qdrant_collection_value_source_distinguishes_default_from_explicit_pin() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         // Default parse → not supplied → the derived collection applies.
         temp_env::with_var("KNOT_QDRANT_COLLECTION", None::<&str>, || {
             let matches = IndexerCli::command()
@@ -812,6 +812,15 @@ mod tests {
 
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
+    /// Serialises the tests that read or write `KNOT_*` variables: clap reads
+    /// them while parsing, so a parse that runs while another test has set one
+    /// sees that value. A panicking test must not poison the rest.
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn test_repo_name_auto_detection() {
         assert_eq!(resolve_repo_name(None, "/path/to/my-project"), "my-project");
@@ -827,6 +836,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_parsing_basic() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -843,6 +853,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_parsing_full() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -882,7 +893,7 @@ mod tests {
 
     #[test]
     fn embed_dim_flag_still_parses() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         // `knot-indexer --embed-dim 384` must keep parsing (D4): removing the
         // flag outright would break existing scripts.
         temp_env::with_var("KNOT_EMBED_DIM", None::<&str>, || {
@@ -939,6 +950,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_with_watch() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -954,6 +966,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_without_watch() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -968,6 +981,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_repo_path_optional() {
+        let _guard = env_guard();
         let args = vec!["knot-indexer", "--neo4j-password", "secret"];
 
         let cli = IndexerCli::try_parse_from(args).expect("Failed to parse CLI args");
@@ -977,6 +991,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_parsing_basic() {
+        let _guard = env_guard();
         let args = vec![
             "knot-mcp",
             "--repo-path",
@@ -989,7 +1004,6 @@ mod tests {
         assert_eq!(cli.repo_path, Some("/tmp/repo".to_string()));
         assert_eq!(cli.neo4j_password, Some("secret".to_string()));
         assert_eq!(cli.qdrant_url, "http://localhost:6334"); // default
-        let _guard = ENV_MUTEX.lock().unwrap();
         temp_env::with_var("KNOT_EMBED_DIM", None::<&str>, || {
             let cli = McpCli::try_parse_from(["knot-mcp", "--neo4j-password", "secret"])
                 .expect("Failed to parse CLI args");
@@ -999,6 +1013,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_repo_path_optional() {
+        let _guard = env_guard();
         let args = vec!["knot-mcp", "--neo4j-password", "secret"];
 
         let cli = McpCli::try_parse_from(args).expect("Failed to parse CLI args");
@@ -1008,6 +1023,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_parsing_full() {
+        let _guard = env_guard();
         let args = vec![
             "knot-mcp",
             "--repo-path",
@@ -1041,6 +1057,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_no_indexer_specific_options() {
+        let _guard = env_guard();
         // Verify that McpCli doesn't accept indexer-specific options
         let args = vec![
             "knot-mcp",
@@ -1057,6 +1074,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_accepts_all_options() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -1151,6 +1169,7 @@ mod tests {
 
     #[test]
     fn test_knot_cli_parsing_from_empty_args() {
+        let _guard = env_guard();
         // Test that McpCli can parse from empty args (used by load_knot_cli)
         let args = vec!["knot"];
         let cli = McpCli::try_parse_from(args).expect("Failed to parse from empty args");
@@ -1165,6 +1184,7 @@ mod tests {
 
     #[test]
     fn test_knot_cli_no_subcommand_interference() {
+        let _guard = env_guard();
         // Verify that McpCli parsing doesn't interfere with CLI subcommands
         // (knot uses separate Cli with subcommands: search, callers, explore)
         let args = vec!["knot"];
@@ -1174,6 +1194,7 @@ mod tests {
 
     #[test]
     fn test_knot_cli_env_var_precedence() {
+        let _guard = env_guard();
         // Test that environment variables can be read (simple test, doesn't modify env)
         // Just verify that parsing works and values are not empty
         let args = vec!["knot"];
@@ -1186,6 +1207,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_with_custom_ca_certs() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -1205,6 +1227,7 @@ mod tests {
 
     #[test]
     fn test_indexer_cli_without_custom_ca_certs() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -1219,6 +1242,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_with_custom_ca_certs() {
+        let _guard = env_guard();
         let args = vec![
             "knot-mcp",
             "--repo-path",
@@ -1238,6 +1262,7 @@ mod tests {
 
     #[test]
     fn test_mcp_cli_without_custom_ca_certs() {
+        let _guard = env_guard();
         let args = vec![
             "knot-mcp",
             "--repo-path",
@@ -1316,7 +1341,7 @@ mod tests {
 
     #[test]
     fn test_ingest_concurrency_default() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         temp_env::with_var("KNOT_INGEST_CONCURRENCY", None::<&str>, || {
             let args = vec![
                 "knot-indexer",
@@ -1333,6 +1358,7 @@ mod tests {
 
     #[test]
     fn test_ingest_concurrency_explicit() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
@@ -1349,7 +1375,7 @@ mod tests {
 
     #[test]
     fn test_ingest_concurrency_env_var() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         temp_env::with_var("KNOT_INGEST_CONCURRENCY", Some("16"), || {
             let args = vec![
                 "knot-indexer",
@@ -1368,7 +1394,7 @@ mod tests {
     /// flag or through the environment, is rejected naming the option.
     #[test]
     fn test_zero_batch_size_and_ingest_concurrency_are_rejected() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         let base = ["knot-indexer", "--repo-path", "/tmp/repo"];
         for flag in ["--batch-size", "--ingest-concurrency"] {
             let error = IndexerCli::try_parse_from(base.iter().copied().chain([flag, "0"]))
@@ -1405,7 +1431,7 @@ mod tests {
     /// its maximum; the maximum itself is accepted.
     #[test]
     fn test_huge_batch_size_and_ingest_concurrency_are_rejected() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         let base = ["knot-indexer", "--repo-path", "/tmp/repo"];
         let cases = [
             ("--batch-size", "KNOT_BATCH_SIZE", MAX_BATCH_SIZE),
@@ -1482,7 +1508,7 @@ mod tests {
 
     #[test]
     fn test_rayon_threads_default() {
-        let _guard = ENV_MUTEX.lock().unwrap();
+        let _guard = env_guard();
         temp_env::with_var("KNOT_RAYON_THREADS", None::<&str>, || {
             let args = vec![
                 "knot-indexer",
@@ -1499,6 +1525,7 @@ mod tests {
 
     #[test]
     fn test_rayon_threads_explicit() {
+        let _guard = env_guard();
         let args = vec![
             "knot-indexer",
             "--repo-path",
