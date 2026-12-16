@@ -629,7 +629,7 @@ fn resolve_intent(
             RelationshipType::Implements,
         ),
         ReferenceIntent::TypeReference { type_name, .. } => (
-            resolve_typed(type_name, entity, ctx, metrics),
+            resolve_type_reference(type_name, entity, ctx, metrics),
             RelationshipType::References,
         ),
         // A Kubernetes resource is named by its FQN (issue #113).
@@ -831,6 +831,51 @@ fn resolve_web_reference(
     )
 }
 
+/// A type reference of a Rust file names the FQN the parser qualified it to
+/// (`qa::beta::Config`, issue #146): the type of that FQN, not the `impl`
+/// block sharing it. When no type has it (a re-export, a crate outside the
+/// index) the simple name is resolved as before.
+fn resolve_type_reference(
+    name: &str,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+    metrics: &RunMetrics,
+) -> Option<Uuid> {
+    let Some((_, simple)) = name
+        .rsplit_once("::")
+        .filter(|_| entity.file_path.ends_with(".rs"))
+    else {
+        return resolve_typed(name, entity, ctx, metrics);
+    };
+    let named: Vec<Uuid> = ctx
+        .name_to_uuids
+        .get(simple)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|uuid| {
+            ctx.uuid_to_fqn
+                .and_then(|fqns| fqns.get(uuid))
+                .is_some_and(|fqn| fqn == name)
+        })
+        .collect();
+    let exact = match ctx.uuid_to_kind {
+        Some(kinds) => named
+            .into_iter()
+            .find(|uuid| kinds.get(uuid).is_some_and(EntityKind::is_type_like)),
+        None => ctx.fqn_to_uuid.get(name).copied(),
+    };
+    match exact {
+        Some(uuid) => {
+            metrics
+                .references_resolved
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(uuid)
+        }
+        None => resolve_typed(simple, entity, ctx, metrics),
+    }
+}
+
 /// Non-call reference resolution with kind/FQN disambiguation.
 fn resolve_typed(
     name: &str,
@@ -947,6 +992,97 @@ mod tests {
     use super::test_utils::*;
     use super::*;
     use crate::models::{ReferenceIntent, RelationshipType, ResolutionEntity};
+
+    /// The `fqn (kind)` of each type a Rust function of `src/braced.rs`
+    /// references through `type_names`, among `declared` entities
+    /// `(name, fqn, file, kind)`.
+    fn rust_type_reference_targets(
+        type_names: &[&str],
+        declared: &[(&str, &str, &str, EntityKind)],
+    ) -> Vec<String> {
+        let mut user = mock_resolution_entity_with_kind(
+            "anchor",
+            "qa::braced::anchor",
+            None,
+            "src/braced.rs",
+            EntityKind::RustFunction,
+        );
+        user.reference_intents = type_names
+            .iter()
+            .map(|type_name| ReferenceIntent::TypeReference {
+                type_name: type_name.to_string(),
+                line: 1,
+            })
+            .collect();
+        let mut entities = vec![user];
+        entities.extend(declared.iter().map(|(name, fqn, file, kind)| {
+            mock_resolution_entity_with_kind(name, fqn, None, file, kind.clone())
+        }));
+        resolve_reference_intents(&mut entities);
+        entities[0]
+            .relationships
+            .iter()
+            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+            .map(|e| format!("{} ({:?})", e.fqn, e.kind))
+            .collect()
+    }
+
+    /// Issue #146: a Rust type reference the parser qualified binds to the
+    /// type of that FQN, beside a same-named type of another module and the
+    /// `impl` block sharing its FQN. One no type has (a re-export) falls
+    /// back to the simple name, as before.
+    #[test]
+    fn test_rust_qualified_type_reference_binds_its_fqn() {
+        let declared = [
+            (
+                "Config",
+                "qa::alpha::Config",
+                "src/alpha.rs",
+                EntityKind::RustStruct,
+            ),
+            (
+                "Config",
+                "qa::beta::Config",
+                "src/beta.rs",
+                EntityKind::RustImpl,
+            ),
+            (
+                "Config",
+                "qa::beta::Config",
+                "src/beta.rs",
+                EntityKind::RustStruct,
+            ),
+            (
+                "Only",
+                "qa::inner::Only",
+                "src/inner.rs",
+                EntityKind::RustStruct,
+            ),
+            (
+                "helper",
+                "qa::util::helper",
+                "src/util.rs",
+                EntityKind::RustFunction,
+            ),
+        ];
+        assert_eq!(
+            rust_type_reference_targets(&["qa::beta::Config"], &declared),
+            ["qa::beta::Config (RustStruct)"]
+        );
+        // A re-export: the simple name, unique.
+        assert_eq!(
+            rust_type_reference_targets(&["qa::Only"], &declared),
+            ["qa::inner::Only (RustStruct)"]
+        );
+        // A re-export of an ambiguous name, a function, another crate.
+        assert!(
+            rust_type_reference_targets(
+                &["qa::Config", "qa::util::helper", "serde::Serialize"],
+                &declared
+            )
+            .is_empty()
+        );
+    }
 
     /// Issue #142: a `<script src>` / `<link rel="stylesheet" href>` links
     /// the import to the first entity of the file it names from the HTML

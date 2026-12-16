@@ -7,10 +7,11 @@
 //! the bare name, and lets consumers tell `#[cfg(test)]`-gated code apart from
 //! production code.
 
+use super::calls::MODULE_PATH_END;
 use super::uses::{
     GLOB, ImplPath, UseBinding, collect_impl_paths, collect_use_bindings, crate_relative_path,
 };
-use crate::models::{EntityKind, ParsedEntity};
+use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::context::RustFileKind;
 use crate::pipeline::parser::utils::node_text;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
@@ -176,6 +177,164 @@ pub(crate) fn qualify_rust_fqns(
                 );
             entity.enclosing_class_fqn = Some(class_fqn);
         }
+    }
+
+    qualify_rust_references(entities, &file_kind, crate_name, &scopes, &local_types);
+}
+
+/// Anchor at their crate the paths the reference intents of the file's Rust
+/// entities name (issues #146, #150):
+///
+/// - a type a `use` binds, or written as a path, becomes its FQN: `Config`
+///   with `use crate::beta::{Config}`, or `crate::beta::Config`, is
+///   `qa::beta::Config`;
+/// - the module path of a call does too: `crate::util::helper()` calls
+///   `qa::util::helper`.
+///
+/// A path into another crate stays as written, its FQNs being anchored at
+/// that crate's name; a type the module declares itself is left to the
+/// resolver.
+fn qualify_rust_references(
+    entities: &mut [ParsedEntity],
+    file_kind: &RustFileKind,
+    crate_name: &str,
+    scopes: &RustScopes,
+    local_types: &HashSet<(String, String)>,
+) {
+    let RustFileKind::CrateSrc { module_path } = file_kind else {
+        return;
+    };
+    // The modules each module of the file declares (`mod util;`).
+    let local_modules: HashSet<(String, String)> = entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::RustModule)
+        .map(|e| {
+            let (module, _) = inline_module_path_for_entity(&scopes.modules, e.start_line);
+            (module, e.name.clone())
+        })
+        .collect();
+    for entity in entities.iter_mut().filter(|e| e.language == "rust") {
+        for intent in &mut entity.reference_intents {
+            let (written, line) = match intent {
+                ReferenceIntent::TypeReference { type_name, line } => (type_name, *line),
+                ReferenceIntent::Call {
+                    receiver: Some(receiver),
+                    line,
+                    ..
+                } if receiver.ends_with(MODULE_PATH_END) => (receiver, *line),
+                _ => continue,
+            };
+            let (inline_path, _) = inline_module_path_for_entity(&scopes.modules, line);
+            let paths = PathScope {
+                crate_name,
+                current: module_path
+                    .split("::")
+                    .chain(inline_path.split("::"))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                inline_path: &inline_path,
+                uses: &scopes.uses,
+                local_types,
+                local_modules: &local_modules,
+            };
+            let qualified = match written.strip_suffix(MODULE_PATH_END) {
+                Some(module) => paths
+                    .anchor(&segments_of(module))
+                    .map(|path| format!("{path}{MODULE_PATH_END}")),
+                None => paths.type_fqn(written),
+            };
+            if let Some(qualified) = qualified {
+                *written = qualified;
+            }
+        }
+    }
+}
+
+fn segments_of(path: &str) -> Vec<String> {
+    path.split("::").map(str::to_string).collect()
+}
+
+/// Where a path is written: the inline module `inline_path` of a file of
+/// the crate `crate_name`.
+struct PathScope<'a> {
+    crate_name: &'a str,
+    /// The crate-relative segments of that module.
+    current: Vec<String>,
+    inline_path: &'a str,
+    uses: &'a [UseBinding],
+    /// `(inline module, name)` of the types the file declares.
+    local_types: &'a HashSet<(String, String)>,
+    /// `(inline module, name)` of the modules the file declares.
+    local_modules: &'a HashSet<(String, String)>,
+}
+
+impl PathScope<'_> {
+    /// The `use` of the module binding `name`, a glob excepted.
+    fn binding(&self, name: &str) -> Option<&UseBinding> {
+        self.uses
+            .iter()
+            .find(|b| b.module == self.inline_path && b.name == name && name != GLOB)
+    }
+
+    /// The crate-anchored path `written` names, through `crate`, `self` or
+    /// `super`, a `use` of its first segment, or a module the file declares.
+    /// `None` when it names none of them: another crate, as written.
+    fn anchor(&self, written: &[String]) -> Option<String> {
+        let (first, rest) = written.split_first()?;
+        let written: Vec<String> = match self.binding(first) {
+            Some(binding) => binding.path.iter().chain(rest).cloned().collect(),
+            None => written.to_vec(),
+        };
+        let first = written.first()?;
+        let path = if let Some(path) = crate_relative_path(&written, &self.current) {
+            path
+        } else if self
+            .local_modules
+            .contains(&(self.inline_path.to_string(), first.clone()))
+        {
+            self.current.iter().chain(&written).cloned().collect()
+        } else {
+            return (written.len() > 1).then(|| written.join("::"));
+        };
+        Some(
+            std::iter::once(self.crate_name)
+                .chain(path.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("::"),
+        )
+    }
+
+    /// The FQN a type reference `name` denotes: a path, or a name a `use`
+    /// binds. `Config` is also the path of `use crate::beta::Config as Cfg`,
+    /// whose reference names the imported type. `None` for a type the
+    /// module declares, or a name no `use` binds.
+    fn type_fqn(&self, name: &str) -> Option<String> {
+        let segments = segments_of(name);
+        if segments.len() > 1 {
+            return self.anchor(&segments);
+        }
+        if self
+            .local_types
+            .contains(&(self.inline_path.to_string(), name.to_string()))
+        {
+            return None;
+        }
+        let path = match self.binding(name) {
+            Some(binding) => &binding.path,
+            None => {
+                let mut renamed = self.uses.iter().filter(|b| {
+                    b.module == self.inline_path
+                        && b.name != GLOB
+                        && b.path.last().is_some_and(|last| last == name)
+                });
+                match (renamed.next(), renamed.next()) {
+                    (Some(binding), None) => &binding.path,
+                    _ => return None,
+                }
+            }
+        };
+        self.anchor(path)
     }
 }
 

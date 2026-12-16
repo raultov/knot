@@ -4,6 +4,7 @@ use uuid::Uuid;
 use super::context::{ResolutionContext, simple_type_name};
 use super::module_paths;
 use crate::models::{CallIntent, EntityKind, ImportScope};
+use crate::pipeline::parser::languages::rust::MODULE_PATH_END;
 
 /// Re-pick the overload of an already resolved method when its arity does
 /// not match the call's argument count.
@@ -548,6 +549,46 @@ fn parents_of<'a>(class: &str, ctx: &'a ResolutionContext) -> &'a [String] {
 /// A plain identifier (`sku`) or type (`Repo`) is not compound.
 fn is_rust_compound_receiver(receiver: &str) -> bool {
     receiver == "self" || receiver.contains(['.', '(', '[', '!'])
+}
+
+/// A Rust call through a module path (`coreb::util::helper()`): the parser
+/// keeps the path as the receiver, `<path>::`, anchored at the crate when
+/// it names a module of the caller's crate (issue #150). The function of
+/// that FQN wins. Otherwise (a re-export, a crate outside the index) the
+/// name lookup runs as for a bare call, narrowed to the entities of the
+/// crate the path starts with when it declares any.
+fn resolve_rust_module_path_call(
+    intent: &CallIntent,
+    module_path: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    if let Some(&uuid) = ctx
+        .fqn_to_uuid
+        .get(&format!("{module_path}{}", intent.method))
+    {
+        return Some(uuid);
+    }
+    let uuids = ctx.name_to_uuids.get(&intent.method)?;
+    let crate_prefix = module_path
+        .split_once(MODULE_PATH_END)
+        .map_or(module_path, |(first, _)| first);
+    let crate_prefix = format!("{crate_prefix}{MODULE_PATH_END}");
+    let in_crate: Vec<Uuid> = uuids
+        .iter()
+        .copied()
+        .filter(|uuid| {
+            ctx.uuid_to_fqn
+                .and_then(|fqns| fqns.get(uuid))
+                .is_some_and(|fqn| fqn.starts_with(&crate_prefix))
+        })
+        .collect();
+    let candidates = if in_crate.is_empty() {
+        uuids.as_slice()
+    } else {
+        in_crate.as_slice()
+    };
+    resolve_homonym_fallback(candidates, intent.arg_count, None, caller.file_path, ctx)
 }
 
 /// `price_rules` → `PriceRules`.
@@ -1110,6 +1151,13 @@ pub(crate) fn resolve_single_call_intent(
     // through to the bare-name fallback (it would be misattributed to self).
     if intent.receiver.as_deref().is_some_and(is_super_receiver) {
         return resolve_super_call(intent, caller, ctx);
+    }
+    if let Some(module_path) = intent
+        .receiver
+        .as_deref()
+        .filter(|receiver| receiver.ends_with(MODULE_PATH_END) && caller.file_path.ends_with(".rs"))
+    {
+        return resolve_rust_module_path_call(intent, module_path, caller, ctx);
     }
     if caller.is_rust
         && let Some(receiver) = intent.receiver.as_deref()
@@ -2932,6 +2980,65 @@ mod tests {
         );
         assert!(imported_helper_targets("main.js", &["./a.js"], &["local.js"]).is_empty());
         assert!(imported_helper_targets("main.js", &["../out.js"], &["local.js"]).is_empty());
+    }
+
+    /// The FQNs a Rust call to `helper` through `module_path` (the receiver
+    /// the parser keeps, `<path>::`) binds to, among `declared` functions.
+    fn rust_module_path_call_targets(module_path: &str, declared: &[&str]) -> Vec<String> {
+        let mut caller = mock_resolution_entity_with_kind(
+            "via_path",
+            "app::via_path",
+            None,
+            "crates/app/src/lib.rs",
+            EntityKind::RustFunction,
+        );
+        caller.reference_intents.push(ReferenceIntent::Call {
+            method: "helper".to_string(),
+            receiver: Some(module_path.to_string()),
+            line: 2,
+            arg_count: None,
+        });
+        let mut entities = vec![caller];
+        entities.extend(declared.iter().map(|fqn| {
+            let file = format!("crates/{}/src/lib.rs", fqn.split("::").next().unwrap());
+            mock_resolution_entity_with_kind("helper", fqn, None, &file, EntityKind::RustFunction)
+        }));
+        resolve_reference_intents(&mut entities);
+        entities[0]
+            .relationships
+            .iter()
+            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
+            .map(|e| e.fqn.clone())
+            .collect()
+    }
+
+    /// Issue #150: a call through a module path binds to the function of
+    /// that FQN beside a homonym of another crate; a re-export binds within
+    /// the crate the path names; a module outside the index keeps the name
+    /// lookup.
+    #[test]
+    fn test_rust_call_through_a_module_path_binds_its_fqn() {
+        let homonyms = ["corea::util::helper", "coreb::util::helper"];
+        assert_eq!(
+            rust_module_path_call_targets("coreb::util::", &homonyms),
+            ["coreb::util::helper"]
+        );
+        assert_eq!(
+            rust_module_path_call_targets("corea::util::", &homonyms),
+            ["corea::util::helper"]
+        );
+        // `pub use util::helper;` at the root of coreb.
+        assert_eq!(
+            rust_module_path_call_targets("coreb::", &homonyms),
+            ["coreb::util::helper"]
+        );
+        // Neither crate is the module's: the homonyms stay ambiguous; a
+        // single function keeps binding by name.
+        assert!(rust_module_path_call_targets("std::mem::", &homonyms).is_empty());
+        assert_eq!(
+            rust_module_path_call_targets("other::", &["coreb::util::helper"]),
+            ["coreb::util::helper"]
+        );
     }
 
     /// The `file:name` of the functions a bare `h()` call of `main.js` binds

@@ -153,9 +153,30 @@ fn capture_type_identifier(node: &Node<'_>, source: &[u8], type_refs: &mut Vec<(
 
     if should_capture {
         let line = node.start_position().row + 1;
-        let type_name = node_text(*node, source).to_string();
+        let type_name =
+            written_type_path(node, source).unwrap_or_else(|| node_text(*node, source).to_string());
         type_refs.push((line, type_name));
     }
+}
+
+/// The path a type is written with (`crate::beta::Config`), which
+/// `qualify_rust_fqns` anchors at its crate (issue #146). `None` for a type
+/// written by its name alone, or behind a path that is not plain segments
+/// (`<T as Trait>::Output`).
+fn written_type_path(node: &Node<'_>, source: &[u8]) -> Option<String> {
+    let parent = node.parent()?;
+    if parent.kind() != "scoped_type_identifier" {
+        return None;
+    }
+    let path: String = node_text(parent, source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    path.split("::")
+        .all(|segment| {
+            !segment.is_empty() && segment.chars().all(|c| c.is_alphanumeric() || c == '_')
+        })
+        .then_some(path)
 }
 
 /// CASE 2: struct_expression like Config { field: value }.

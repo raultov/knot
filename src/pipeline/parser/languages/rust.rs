@@ -21,7 +21,7 @@ mod types;
 mod uses;
 mod utils;
 
-pub(crate) use calls::collect_rust_call_references;
+pub(crate) use calls::{MODULE_PATH_END, collect_rust_call_references};
 pub(crate) use capture::handle_rust_capture;
 pub(crate) use fqn::{RustRepo, qualify_rust_fqns};
 pub(crate) use impls::{

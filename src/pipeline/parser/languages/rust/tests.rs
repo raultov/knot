@@ -1176,11 +1176,11 @@ fn test_extract_scoped_call_multi_segment_uppercase() {
 }
 
 #[test]
-fn test_extract_scoped_call_lowercase_module_drops_receiver() {
-    // `std::env::set_var(...)` — penultimate segment is `env` (lowercase)
-    // so we drop the receiver. The call then falls through to Strategy 4
-    // (name uniqueness) just like before the fix.
-    let code = "fn main() { std::env::set_var(\"FOO\", \"1\"); }";
+fn test_extract_scoped_call_lowercase_module_keeps_its_path() {
+    // `std::env::set_var(...)` — penultimate segment is `env` (lowercase):
+    // the receiver is the module path, ending with `::`, keywords included
+    // (issue #150).
+    let code = "fn main() { std::env::set_var(\"FOO\", \"1\"); crate::util::helper(); super::up(); assert!(coreb::util::helper()); }";
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -1190,13 +1190,21 @@ fn test_extract_scoped_call_lowercase_module_drops_receiver() {
     let mut calls: Vec<(usize, String, Option<String>)> = Vec::new();
     collect_call_nodes(&tree.root_node(), code.as_bytes(), &mut calls);
 
-    let entry = find_call_with_name(&calls, "set_var")
-        .expect("expected a call to `set_var` from std::env::set_var");
-    assert!(
-        entry.2.is_none(),
-        "lowercase module should not produce a receiver, got {:?}",
-        entry.2
-    );
+    let receivers: Vec<(String, Option<String>)> = calls
+        .into_iter()
+        .map(|(_, name, receiver)| (name, receiver))
+        .collect();
+    for (name, receiver) in [
+        ("set_var", "std::env::"),
+        ("helper", "crate::util::"),
+        ("up", "super::"),
+        ("helper", "coreb::util::"),
+    ] {
+        assert!(
+            receivers.contains(&(name.to_string(), Some(receiver.to_string()))),
+            "{name} {receiver}: {receivers:?}"
+        );
+    }
 }
 
 #[test]
@@ -2105,6 +2113,99 @@ impl serde::Value {
     let mut entities = vec![method("run", "Model", 5)];
     qualify_in_repo(&mut entities, &file, repo, Some(two_globs));
     assert_eq!(entities[0].fqn, "splitvar::model::ops::Model::run");
+}
+
+/// Issues #146, #150: the types a file names through a `use` or a path, and
+/// the module paths of its calls, are anchored at the crate; a type the
+/// module declares, and a path into another crate, are left as written.
+#[test]
+fn test_qualify_rust_references_anchors_paths_at_the_crate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa-ruse");
+    let file = repo.join("src/braced.rs").to_string_lossy().into_owned();
+    let source = "\
+use crate::beta::{Config, Error};
+use crate::{gamma::{Nested}};
+use crate::delta::Thing as Renamed;
+use other_crate::Other;
+use crate::util;
+mod local;
+
+pub struct Mine;
+
+pub fn anchor(cfg: crate::beta::Config, r: Renamed, m: Mine, o: Other, e: std::fmt::Error) -> u32 {
+    util::helper();
+    crate::util::helper();
+    local::inner();
+    super::up();
+    coreb::util::helper();
+    std::mem::drop(m);
+    0
+}
+";
+    let mut entities = crate::pipeline::parser::extractor::extract_entities(
+        source,
+        tree_sitter_rust::LANGUAGE.into(),
+        include_str!("../../../../../queries/rust.scm"),
+        "rust",
+        &file,
+        "test_repo",
+    )
+    .unwrap();
+    qualify_in_repo(&mut entities, &file, repo, Some(source));
+
+    let intents: Vec<&ReferenceIntent> = entities
+        .iter()
+        .flat_map(|e| e.reference_intents.iter())
+        .collect();
+    let types: Vec<&str> = intents
+        .iter()
+        .filter_map(|intent| match intent {
+            ReferenceIntent::TypeReference { type_name, .. } => Some(type_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "qa_ruse::beta::Config",
+        "qa_ruse::beta::Error",
+        "qa_ruse::gamma::Nested",
+        "qa_ruse::delta::Thing",
+        "other_crate::Other",
+        "std::fmt::Error",
+        "Mine",
+    ] {
+        assert!(types.contains(&expected), "{expected}: {types:?}");
+    }
+    for unqualified in ["Config", "Error", "Thing", "Renamed", "crate::beta::Config"] {
+        assert!(!types.contains(&unqualified), "{unqualified}: {types:?}");
+    }
+    let calls: Vec<(&str, Option<&str>)> = intents
+        .iter()
+        .filter_map(|intent| match intent {
+            ReferenceIntent::Call {
+                method, receiver, ..
+            } => Some((method.as_str(), receiver.as_deref())),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        ("helper", Some("qa_ruse::util::")),
+        ("inner", Some("qa_ruse::braced::local::")),
+        ("up", Some("qa_ruse::")),
+        ("helper", Some("coreb::util::")),
+        ("drop", Some("std::mem::")),
+    ] {
+        assert!(calls.contains(&expected), "{expected:?}: {calls:?}");
+    }
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| **call == ("helper", Some("qa_ruse::util::")))
+            .count(),
+        2,
+        "{calls:?}"
+    );
 }
 
 /// Parse `body` as the body of `impl Foo { fn caller(&self) { <body> } }`

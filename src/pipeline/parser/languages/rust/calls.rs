@@ -74,28 +74,8 @@ pub(crate) fn collect_call_nodes(
         // immediately followed by a `token_tree` that starts with `(` or `[`.
         let mut child = node.child(0);
         while let Some(c) = child {
-            if c.kind() == "identifier" {
-                if let Some(next) = c.next_sibling()
-                    && next.kind() == "token_tree"
-                {
-                    let next_text = node_text(next, source);
-                    if next_text.starts_with('(') || next_text.starts_with('[') {
-                        let line = c.start_position().row + 1;
-                        let func_name = node_text(c, source).to_string();
-                        calls.push((line, func_name, None));
-                    }
-                }
-            } else if c.kind() == "scoped_identifier"
-                && let Some(next) = c.next_sibling()
-                && next.kind() == "token_tree"
-            {
-                let next_text = node_text(next, source);
-                if next_text.starts_with('(') || next_text.starts_with('[') {
-                    let line = c.start_position().row + 1;
-                    if let Some((func_name, receiver)) = extract_from_scoped_identifier(c, source) {
-                        calls.push((line, func_name, receiver));
-                    }
-                }
+            if let Some(call) = token_tree_call(c, source) {
+                calls.push((c.start_position().row + 1, call.0, call.1));
             }
             child = c.next_sibling();
         }
@@ -106,6 +86,26 @@ pub(crate) fn collect_call_nodes(
     while let Some(c) = child {
         collect_call_nodes(&c, source, calls);
         child = c.next_sibling();
+    }
+}
+
+/// The call a token of a macro body starts: an `identifier` (after the
+/// `seg::` tokens of its path, if any) or a `scoped_identifier` followed by
+/// a `token_tree` opening with `(` or `[`.
+fn token_tree_call(token: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
+    let arguments = token.next_sibling().filter(|n| n.kind() == "token_tree")?;
+    let arguments = node_text(arguments, source);
+    if !(arguments.starts_with('(') || arguments.starts_with('[')) {
+        return None;
+    }
+    match token.kind() {
+        "identifier" => {
+            let mut segments = token_path_before(token, source);
+            segments.push(node_text(token, source).to_string());
+            path_call(segments)
+        }
+        "scoped_identifier" => extract_from_scoped_identifier(token, source),
+        _ => None,
     }
 }
 
@@ -212,47 +212,72 @@ fn render_receiver(node: Node<'_>, source: &[u8]) -> Option<String> {
 ///
 /// Examples:
 ///
-/// - `module::function` → `("function", None)` — lowercase module, no receiver.
+/// - `module::function` → `("function", Some("module::"))` — a lowercase
+///   module: the receiver is the module path followed by `::`, which
+///   `qualify_rust_fqns` anchors at the crate (issue #150).
 /// - `Type::method` → `("method", Some("Type"))` — uppercase type, receiver set.
 /// - `crate::mcp_handler::KnotMcpHandler::new` → `("new", Some("KnotMcpHandler"))`
-///   — only the penultimate segment is used as a receiver; we walk all
+///   — a type receiver is the segment before the method alone; we walk all
 ///   `identifier` children (recursing into nested `scoped_identifier` nodes)
-///   and pick the last one as the method name, then treat the segment
-///   immediately before it as the receiver (only if its first character is
-///   uppercase ASCII, so modules like `std` or `crate::mcp_handler` are
-///   ignored).
+///   and pick the last one as the method name, then take the segment
+///   immediately before it as the receiver when its first character is
+///   uppercase ASCII.
 fn extract_from_scoped_identifier(
     node: Node<'_>,
     source: &[u8],
 ) -> Option<(String, Option<String>)> {
     let mut identifiers: Vec<String> = Vec::new();
     collect_scoped_identifiers(node, source, &mut identifiers);
+    path_call(identifiers)
+}
 
-    let last = identifiers.pop()?;
-    let method_name = last;
-    let receiver = if let Some(prev) = identifiers.last() {
-        let first = prev.chars().next();
-        if first.is_some_and(|c| c.is_ascii_uppercase()) {
-            Some(prev.clone())
+/// The function and receiver of a call through the path `segments`: the
+/// segment before the function when it is a type, else the module path.
+fn path_call(mut segments: Vec<String>) -> Option<(String, Option<String>)> {
+    let method_name = segments.pop()?;
+    let receiver = segments.last().map(|prev| {
+        if prev.starts_with(|c: char| c.is_ascii_uppercase()) {
+            prev.clone()
         } else {
-            None
+            format!("{}{MODULE_PATH_END}", segments.join("::"))
         }
-    } else {
-        None
-    };
-
+    });
     Some((method_name, receiver))
 }
 
+/// The path segments written before `name` in a macro body, where
+/// tree-sitter leaves raw tokens: `coreb`, `util` before `helper` in
+/// `assert!(coreb::util::helper())`.
+fn token_path_before(name: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = name;
+    while let Some(separator) = current.prev_sibling().filter(|s| s.kind() == "::")
+        && let Some(segment) = separator.prev_sibling().filter(|s| {
+            matches!(
+                s.kind(),
+                "identifier" | "type_identifier" | "crate" | "self" | "super"
+            )
+        })
+    {
+        segments.push(node_text(segment, source).to_string());
+        current = segment;
+    }
+    segments.reverse();
+    segments
+}
+
+/// The end of a receiver that is a module path (`coreb::util::`), told
+/// apart from a value or a type receiver.
+pub(crate) const MODULE_PATH_END: &str = "::";
+
 /// Recursively walk a `scoped_identifier` (and its nested children) to
-/// collect every `identifier` in left-to-right order. `crate`, `::`, and
-/// `super` are treated like ordinary identifiers; if `super` appears it will
-/// be lowercase and dropped at the receiver-selection step.
+/// collect every path segment in left-to-right order, the `crate`, `self`
+/// and `super` keywords included.
 fn collect_scoped_identifiers(node: Node<'_>, source: &[u8], out: &mut Vec<String>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "identifier" | "type_identifier" => {
+            "identifier" | "type_identifier" | "crate" | "self" | "super" => {
                 out.push(node_text(child, source).to_string());
             }
             "scoped_identifier" => {
