@@ -891,6 +891,66 @@ fn test_override_csharp_interface_impl() {
     );
 }
 
+/// Issue #158: an explicit interface implementation implements only the
+/// interface it names, generic or not; a public method of the same name
+/// beside it implements the other interfaces only.
+#[test]
+fn test_override_csharp_explicit_interface_implementation() {
+    let entities = resolve_together(&[(
+        "Store.cs",
+        "namespace Qa;\n\
+         public interface IStore { void Save(int x); }\n\
+         public interface IAudit { void Save(int x) { } }\n\
+         public class Store : IStore, IAudit\n\
+         {\n\
+             void IStore.Save(int x) { }\n\
+         }\n\
+         public class Both : IStore, IAudit\n\
+         {\n\
+             public void Save(int x) { }\n\
+             void IAudit.Save(int x) { }\n\
+         }\n\
+         public interface IRepo<T> { void Put(T item, bool flush); }\n\
+         public interface ILog<T> { void Put(T item, bool flush); }\n\
+         public class User { }\n\
+         public class Repo : IRepo<User>, ILog<User>\n\
+         {\n\
+             void Qa.IRepo<Qa.User>.Put(User item, bool flush) { }\n\
+         }\n",
+    )]);
+    let targets_of = |fqn: &str, signature: &str| -> Vec<String> {
+        let method = entities
+            .iter()
+            .find(|e| e.fqn == fqn && e.signature.as_deref() == Some(signature))
+            .unwrap_or_else(|| panic!("`{fqn}` with signature `{signature}` not found"));
+        let mut targets: Vec<String> = method
+            .relationships
+            .iter()
+            .filter(|(_, r)| *r == RelationshipType::Overrides)
+            .filter_map(|(uuid, _)| entities.iter().find(|t| t.uuid == *uuid))
+            .map(|t| t.fqn.clone())
+            .collect();
+        targets.sort();
+        targets
+    };
+    assert_eq!(
+        targets_of("Qa.Store.Save", "IStore.Save(int x)"),
+        ["Qa.IStore.Save"]
+    );
+    assert_eq!(
+        targets_of("Qa.Both.Save", "IAudit.Save(int x)"),
+        ["Qa.IAudit.Save"]
+    );
+    assert_eq!(targets_of("Qa.Both.Save", "(int x)"), ["Qa.IStore.Save"]);
+    assert_eq!(
+        targets_of(
+            "Qa.Repo.Put",
+            "Qa.IRepo<Qa.User>.Put(User item, bool flush)"
+        ),
+        ["Qa.IRepo.Put"]
+    );
+}
+
 #[test]
 fn test_override_csharp_class_virtual() {
     let entities = resolve_together(&[

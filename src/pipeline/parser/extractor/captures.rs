@@ -653,7 +653,11 @@ fn handle_csharp_capture<'a>(
     // Signature capture rides along with the name capture in the
     // same match; it does not introduce an entity.
     if name_or_intent == "csharp.signature" {
-        state.signature = Some(text.to_string());
+        state.signature = Some(csharp::signature_with_explicit_interface(
+            ctx.node,
+            text,
+            ctx.source_bytes,
+        ));
     } else if let Some(capture) =
         csharp::handle_csharp_capture(name_or_intent, ctx.node, ctx.source_bytes)
     {

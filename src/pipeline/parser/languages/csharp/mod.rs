@@ -24,7 +24,7 @@ mod tests;
 
 pub(crate) mod refs;
 
-pub(crate) use capture::handle_csharp_capture;
+pub(crate) use capture::{handle_csharp_capture, signature_with_explicit_interface};
 pub(crate) use fqn::{
     build_csharp_fqn_prefix, extract_file_scoped_namespace, innermost_enclosing_type,
 };

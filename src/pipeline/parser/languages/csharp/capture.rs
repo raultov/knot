@@ -161,6 +161,38 @@ pub(crate) fn handle_csharp_capture<'a>(
     Some(capture_from(name, kind, entity_node))
 }
 
+/// The signature of the method whose parameter list is `params` (text
+/// `params_text`): the parameter list, prefixed with the interface and the
+/// name an explicit interface implementation is written with
+/// (`void IStore.Save(int x)` → `IStore.Save(int x)`), so OVERRIDES linking
+/// can keep it to that interface (issue #158).
+pub(crate) fn signature_with_explicit_interface(
+    params: Node<'_>,
+    params_text: &str,
+    source: &[u8],
+) -> String {
+    let explicit = params
+        .parent()
+        .filter(|decl| decl.kind() == "method_declaration")
+        .and_then(|decl| {
+            let mut cursor = decl.walk();
+            let spec = decl
+                .children(&mut cursor)
+                .find(|c| c.kind() == "explicit_interface_specifier")?;
+            let interface = spec.named_child(0)?;
+            let name = decl.child_by_field_name("name")?;
+            Some(format!(
+                "{}.{}",
+                node_text(interface, source),
+                node_text(name, source)
+            ))
+        });
+    match explicit {
+        Some(prefix) => format!("{prefix}{params_text}"),
+        None => params_text.to_string(),
+    }
+}
+
 /// Wrap a resolved capture: the 1-based start line comes from the full
 /// declaration node (attributes/modifiers included).
 fn capture_from(name: String, kind: EntityKind, entity_node: Node) -> CsharpCapture {

@@ -51,6 +51,41 @@ struct MethodEntry<'a> {
     idx: usize,
     /// Parsed parameter list; `None` when the signature is absent or unreadable.
     params: Option<ParamList>,
+    /// The simple name of the interface a C# explicit implementation names
+    /// (`void IStore.Save(int x)` → `IStore`), the only one it implements.
+    explicit_interface: Option<String>,
+}
+
+/// The simple name of the interface a C# explicit implementation is written
+/// with, as its signature carries it (`IStore.Save(int x)`,
+/// `Qa.IStore<Qa.User>.Save(Qa.User u)` → `IStore`); `None` for a signature
+/// starting at its parameter list (issue #158).
+fn explicit_interface(signature: &str, method_name: &str) -> Option<String> {
+    let (qualifier, _) = signature.split_once(&format!(".{method_name}("))?;
+    if qualifier.contains('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let unparameterized: String = qualifier
+        .chars()
+        .filter(|&c| match c {
+            '<' => {
+                depth += 1;
+                false
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect();
+    let simple = unparameterized
+        .rsplit(['.', ':'])
+        .next()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    Some(simple.to_string())
 }
 
 /// Source file extensions of override-capable languages. The guard is
@@ -264,6 +299,11 @@ fn collect_hierarchy<'a>(
                 )
                 .map(|list| list.with_kotlin_names(has_extension(&e.file_path, KOTLIN_EXTENSIONS)))
             });
+            let explicit_interface = e
+                .signature
+                .as_deref()
+                .filter(|_| e.file_path.ends_with(".cs"))
+                .and_then(|sig| explicit_interface(sig, &e.name));
             methods_by_type
                 .entry(type_uuid)
                 .or_default()
@@ -272,6 +312,7 @@ fn collect_hierarchy<'a>(
                     uuid: e.uuid,
                     idx,
                     params,
+                    explicit_interface,
                 });
         }
     }
@@ -313,11 +354,16 @@ fn declared_methods(
     if best.is_empty() { uncomparable } else { best }
 }
 
+/// The nearest declarations `method` of type `type_uuid` overrides, walking
+/// its supertypes breadth-first. An explicit interface implementation only
+/// takes the declarations of the interface it names (`type_names` gives
+/// each type's simple name).
 fn nearest_declarations(
     type_uuid: Uuid,
     method: &MethodEntry<'_>,
     supertypes: &HashMap<Uuid, Vec<Uuid>>,
     methods_by_type: &HashMap<Uuid, Vec<MethodEntry<'_>>>,
+    type_names: &HashMap<Uuid, &str>,
 ) -> Vec<Uuid> {
     let mut declarations = Vec::new();
     let mut visited: HashSet<Uuid> = HashSet::new();
@@ -330,7 +376,15 @@ fn nearest_declarations(
             if !visited.insert(s) {
                 continue;
             }
-            let declared = declared_methods(methods_by_type, s, method);
+            let named = method
+                .explicit_interface
+                .as_deref()
+                .is_none_or(|interface| type_names.get(&s) == Some(&interface));
+            let declared = if named {
+                declared_methods(methods_by_type, s, method)
+            } else {
+                Vec::new()
+            };
             if declared.is_empty() {
                 if let Some(parents) = supertypes.get(&s) {
                     next.extend(parents.iter().copied());
@@ -388,14 +442,41 @@ fn override_edges(batch: &[ResolutionEntity], context: &[ResolutionEntity]) -> V
         .collect();
     let (type_fqn_to_uuid, uuid_to_index) = build_type_index(&all, batch.len());
     let (supertypes, methods_by_type) = collect_hierarchy(&all, &type_fqn_to_uuid, &uuid_to_index);
+    let type_names: HashMap<Uuid, &str> = type_fqn_to_uuid
+        .values()
+        .filter_map(|uuid| Some((*uuid, all[*uuid_to_index.get(uuid)?].name.as_str())))
+        .collect();
 
     let mut edges: Vec<(usize, Uuid)> = Vec::new();
     let mut emitted: HashSet<(usize, Uuid)> = HashSet::new();
 
     for (&type_uuid, methods) in &methods_by_type {
-        for method in methods.iter().filter(|m| m.idx < batch.len()) {
-            let decls = nearest_declarations(type_uuid, method, &supertypes, &methods_by_type);
+        let linked: Vec<(&MethodEntry<'_>, Vec<Uuid>)> = methods
+            .iter()
+            .filter(|m| m.idx < batch.len())
+            .map(|method| {
+                let decls = nearest_declarations(
+                    type_uuid,
+                    method,
+                    &supertypes,
+                    &methods_by_type,
+                    &type_names,
+                );
+                (method, decls)
+            })
+            .collect();
+        // A declaration the type implements explicitly is not implemented
+        // by its same-named public method too.
+        let explicit: HashSet<Uuid> = linked
+            .iter()
+            .filter(|(method, _)| method.explicit_interface.is_some())
+            .flat_map(|(_, decls)| decls.iter().copied())
+            .collect();
+        for (method, decls) in linked {
             for decl_uuid in decls {
+                if method.explicit_interface.is_none() && explicit.contains(&decl_uuid) {
+                    continue;
+                }
                 if emitted.insert((method.idx, decl_uuid)) {
                     edges.push((method.idx, decl_uuid));
                 }
@@ -491,6 +572,29 @@ mod tests {
             .iter()
             .filter(|(_, r)| *r == RelationshipType::Overrides)
             .count()
+    }
+
+    /// Issue #158: the interface a C# explicit implementation's signature
+    /// names, by simple name.
+    #[test]
+    fn explicit_interface_reads_the_signature_qualifier() {
+        let cases = [
+            ("IStore.Save(int x)", Some("IStore")),
+            ("Qa.IStore.Save(int x)", Some("IStore")),
+            ("IRepo<User>.Save(User u, bool b)", Some("IRepo")),
+            ("Qa.IRepo<Qa.Pair<int, Qa.User>>.Save(int x)", Some("IRepo")),
+            ("global::IStore.Save(int x)", Some("IStore")),
+            ("(int x)", None),
+            ("(Qa.Save(int) x)", None),
+            ("Other.Find(int x)", None),
+        ];
+        for (signature, expected) in cases {
+            assert_eq!(
+                explicit_interface(signature, "Save").as_deref(),
+                expected,
+                "{signature}"
+            );
+        }
     }
 
     // --- Scenario A — Groovy interface implementation ---------------------
