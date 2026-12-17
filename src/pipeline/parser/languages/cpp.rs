@@ -81,6 +81,21 @@ fn declarator_scope(node: Node<'_>, source: &[u8]) -> Vec<String> {
     scope
 }
 
+/// The name a qualified function declarator declares: its innermost `name`
+/// (`run` for `a::b::C::D::run`, `~Pump` for `Pump::~Pump`), when it names a
+/// function, a method, an operator or a destructor (issue #157).
+pub(crate) fn qualified_declarator_name(qualified: Node<'_>) -> Option<Node<'_>> {
+    let mut name = qualified.child_by_field_name("name")?;
+    while name.kind() == "qualified_identifier" {
+        name = name.child_by_field_name("name")?;
+    }
+    matches!(
+        name.kind(),
+        "identifier" | "field_identifier" | "operator_name" | "destructor_name"
+    )
+    .then_some(name)
+}
+
 pub(crate) fn extract_reference_intents_cpp(
     node: Node<'_>,
     source: &[u8],
@@ -438,6 +453,47 @@ std::vector<int> *eng::Motor::parts() { return nullptr; }
                 ("Gauge", "Gauge"),
                 ("Motor", "eng::Motor"),
                 ("Stack", "Stack")
+            ])
+        );
+    }
+
+    /// Issue #157: a destructor is indexed like a constructor, declared or
+    /// defined in its class or out of it, and a definition is indexed
+    /// however many scopes qualify its name.
+    #[test]
+    fn test_cpp_destructors_and_deeply_qualified_definitions() {
+        use crate::models::EntityKind;
+        let source = "\
+struct Pump {
+    Pump();
+    ~Pump();
+};
+Pump::Pump() {}
+Pump::~Pump() {}
+namespace eng {
+struct Valve { virtual ~Valve() {} };
+struct Gauge { ~Gauge(); };
+Gauge::~Gauge() {}
+}
+void a::b::C::D::run() {}
+int *a::b::C::D::E::ptr() { return 0; }
+char **a::b::C::lines() { return 0; }
+eng::Gauge::~Gauge() {}
+";
+        assert_eq!(
+            extracted(source, true, EntityKind::CppMethod),
+            pairs(&[
+                ("Pump", "Pump::Pump"),
+                ("Pump", "Pump::Pump"),
+                ("lines", "a::b::C::lines"),
+                ("ptr", "a::b::C::D::E::ptr"),
+                ("run", "a::b::C::D::run"),
+                ("~Gauge", "eng::Gauge::~Gauge"),
+                ("~Gauge", "eng::Gauge::~Gauge"),
+                ("~Gauge", "eng::Gauge::~Gauge"),
+                ("~Pump", "Pump::~Pump"),
+                ("~Pump", "Pump::~Pump"),
+                ("~Valve", "eng::Valve::~Valve"),
             ])
         );
     }

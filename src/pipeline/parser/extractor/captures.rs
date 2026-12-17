@@ -685,6 +685,24 @@ fn handle_csharp_capture<'a>(
     }
 }
 
+/// A C++ function or method whose declared name is `name` (text `text`).
+fn record_cpp_method<'a>(
+    name: Node<'a>,
+    text: &str,
+    source_bytes: &[u8],
+    state: &mut CaptureState<'a>,
+) {
+    state.name = Some(text.to_string());
+    state.kind = Some(EntityKind::CppMethod);
+    state.start_line = name.start_position().row + 1;
+    state.entity_node = find_parent_by_kind(name, "function_definition")
+        .or_else(|| find_parent_by_kind(name, "declaration"))
+        .or_else(|| find_parent_by_kind(name, "field_declaration"));
+    if let Some(m_node) = state.entity_node {
+        cpp::extract_reference_intents_cpp(m_node, source_bytes, &mut state.reference_intents);
+    }
+}
+
 /// C/C++ captures: classes, structs, namespaces, methods, functions, macros,
 /// and `#include` directives.
 fn handle_cpp_captures<'a>(
@@ -712,19 +730,13 @@ fn handle_cpp_captures<'a>(
             state.start_line = ctx.node.start_position().row + 1;
             state.entity_node = find_parent_by_kind(ctx.node, "namespace_definition");
         }
-        "cpp_method.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::CppMethod);
-            state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "function_definition")
-                .or_else(|| find_parent_by_kind(ctx.node, "declaration"))
-                .or_else(|| find_parent_by_kind(ctx.node, "field_declaration"));
-            if let Some(m_node) = state.entity_node {
-                cpp::extract_reference_intents_cpp(
-                    m_node,
-                    ctx.source_bytes,
-                    &mut state.reference_intents,
-                );
+        "cpp_method.name" => record_cpp_method(ctx.node, text, ctx.source_bytes, state),
+        // A qualified declarator (`Motor::start`, `a::b::C::D::run`,
+        // `Pump::~Pump`) at any depth: the innermost name (issue #157).
+        "cpp_method.qualified" => {
+            if let Some(name) = cpp::qualified_declarator_name(ctx.node) {
+                let text = node_text(name, ctx.source_bytes);
+                record_cpp_method(name, &text, ctx.source_bytes, state);
             }
         }
         "c_function.name" => {
