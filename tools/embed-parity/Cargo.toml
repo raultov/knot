@@ -1,0 +1,26 @@
+[package]
+name = "embed-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Parity gate and benchmark of knot's embeddings across a fastembed upgrade (issue #160)"
+
+# Its own workspace: never built by knot's `cargo build` / `cargo test`.
+[workspace]
+
+[dependencies]
+# The new side: knot itself, as it loads and runs its models.
+knot = { path = "../.." }
+# The old side: the release knot shipped before, with knot 1.28's features.
+# Both fastembed releases pin `ort` 2.0.0-rc.15, so they share one ONNX
+# Runtime in this binary.
+fastembed7 = { package = "fastembed", version = "=7.8.2", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
+tokenizers023 = { package = "tokenizers", version = "0.23.2", default-features = false }
+# The types of the new side (the features are knot's).
+fastembed = { version = "8.0", default-features = false }
+tokenizers = { version = "1.0", default-features = false }
+# The one ONNX Runtime environment both sides run in.
+ort = { version = "=2.0.0-rc.15", default-features = false }
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
