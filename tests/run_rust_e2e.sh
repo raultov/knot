@@ -997,6 +997,32 @@ rm -rf "$RC_DIR" "$RC_DIR.log"
 echo -e "${GREEN}✓ A rename re-indexes the crate's files, a version bump none; a nested manifest takes its files over${NC}"
 
 echo ""
+echo "Test 54: a crate in a directory whose name holds '=' is followed when renamed or deleted (#159)..."
+EQ_DIR=$(mktemp -d)
+mkdir -p "$EQ_DIR/crates/a=b/src"
+printf 'pub fn eq_fn() -> u32 {\n    4\n}\n' > "$EQ_DIR/crates/a=b/src/lib.rs"
+eq_manifest() {
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$1" > "$EQ_DIR/crates/a=b/Cargo.toml"
+}
+eq_fqn() {
+    scratch_rows "MATCH (e:Entity {repo_name: 'qa-rseq', name: 'eq_fn'}) RETURN e.fqn"
+}
+eq_manifest qa-eq
+scratch_index "$EQ_DIR" qa-rseq --clean
+scratch_expect "$(eq_fqn)" "qa_eq::eq_fn" "FQN after a full index"
+eq_manifest qa-eq-renamed
+scratch_index "$EQ_DIR" qa-rseq
+scratch_expect "$(eq_fqn)" "qa_eq_renamed::eq_fn" "FQN after renaming the crate"
+rm "$EQ_DIR/crates/a=b/Cargo.toml"
+scratch_index "$EQ_DIR" qa-rseq
+EQ_LOOSE="__loose::crates::a=b::src::lib::eq_fn"
+scratch_expect "$(eq_fqn)" "$EQ_LOOSE" "FQN after deleting the manifest"
+scratch_index "$EQ_DIR" qa-rseq --clean
+scratch_expect "$(eq_fqn)" "$EQ_LOOSE" "FQN after a full index of the edited tree"
+rm -rf "$EQ_DIR"
+echo -e "${GREEN}✓ crates/a=b/src/lib.rs follows its crate's rename and the deletion of its manifest${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1031,6 +1057,7 @@ echo "  - self.method() in an impl block of a child module binds to the imported
 echo "  - use and path-typed references bind to their module's type beside homonyms (#146)"
 echo "  - calls through a crate or module path bind to that module's function (#150)"
 echo "  - incremental runs follow a renamed crate and a manifest added over files (#147)"
+echo "  - a crate directory whose name holds '=' is followed too (#159)"
 echo ""
 
 # Step 5: Summarize

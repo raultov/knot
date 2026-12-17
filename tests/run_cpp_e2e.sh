@@ -657,6 +657,62 @@ echo "$DEEP_LOG" | grep -q "Skipping .*deep\.c: syntax nested deeper" \
 scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$DEEP_REPO'}) WITH e.file_path + ':' + e.name AS x RETURN x ORDER BY x")" \
     "ok.c:fine" "entities of the repository"
 echo -e "${GREEN}✓ exit 0, deep.c skipped with a warning, ok.c indexed${NC}"
+
+echo -n "Test 21: destructors and definitions qualified by four scopes are indexed (#157)... "
+DTOR_REPO="cpp_scratch_destructors_e2e"
+mkdir -p "$CPP_SCRATCH/dtor"
+printf 'struct Pump {\n    Pump();\n    ~Pump();\n};\nPump::Pump() {}\nPump::~Pump() {}\n' > "$CPP_SCRATCH/dtor/pump.cpp"
+printf 'namespace eng {\nstruct Valve { virtual ~Valve() {} };\nstruct Gauge { ~Gauge(); };\nGauge::~Gauge() {}\n}\n' > "$CPP_SCRATCH/dtor/eng.cpp"
+printf 'namespace a { namespace b { struct C { struct D { void run(); }; }; } }\nvoid a::b::C::D::run() {}\nint *a::b::C::D::E::ptr() { return 0; }\n' > "$CPP_SCRATCH/dtor/deep.cpp"
+scratch_index "$CPP_SCRATCH/dtor" "$DTOR_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$DTOR_REPO', kind: 'cpp_method'}) WITH e.file_path + '|' + e.fqn + '|' + toString(e.start_line) AS x RETURN x ORDER BY x")" \
+    "deep.cpp|a::b::C::D::E::ptr|3,deep.cpp|a::b::C::D::run|1,deep.cpp|a::b::C::D::run|2,eng.cpp|eng::Gauge::~Gauge|3,eng.cpp|eng::Gauge::~Gauge|4,eng.cpp|eng::Valve::~Valve|2,pump.cpp|Pump::Pump|2,pump.cpp|Pump::Pump|5,pump.cpp|Pump::~Pump|3,pump.cpp|Pump::~Pump|6" \
+    "methods of the repository"
+"$KNOT_CLI_BIN" explore pump.cpp -r "$DTOR_REPO" 2>/dev/null | grep -q 'Pump::~Pump' \
+    || scratch_fail "knot explore pump.cpp does not list Pump::~Pump"
+echo -e "${GREEN}✓ Pump::~Pump, eng::Gauge::~Gauge, eng::Valve::~Valve and a::b::C::D::run${NC}"
+
+echo -n "Test 22: calls with explicit template arguments reach their function (#156)... "
+TMPL_REPO="cpp_scratch_template_calls_e2e"
+mkdir -p "$CPP_SCRATCH/tmpl"
+cat > "$CPP_SCRATCH/tmpl/app.cpp" <<'TMPL'
+template <typename T = int>
+T make() {
+    return T();
+}
+namespace qa {
+template <typename T> T clamp_to(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
+struct Registry {
+    template <typename T> T get(T v) { return v; }
+};
+}
+int use_deduced_style() {
+    return make();
+}
+int use_explicit() {
+    return make<int>();
+}
+int use_qualified() {
+    return qa::clamp_to<int>(5, 0, 3);
+}
+int use_qualified_deduced() {
+    return qa::clamp_to(5, 0, 3);
+}
+int use_member() {
+    qa::Registry r;
+    return r.get<int>(7);
+}
+int use_member_deduced() {
+    qa::Registry r;
+    return r.get(7);
+}
+TMPL
+scratch_index "$CPP_SCRATCH/tmpl" "$TMPL_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: '$TMPL_REPO'})-[:CALLS]->(b:Entity {repo_name: '$TMPL_REPO'}) WHERE b.name IN ['make', 'clamp_to', 'get'] WITH a.name + '->' + b.fqn AS x RETURN x ORDER BY x")" \
+    "use_deduced_style->make,use_explicit->make,use_member->qa::Registry::get,use_member_deduced->qa::Registry::get,use_qualified->qa::clamp_to,use_qualified_deduced->qa::clamp_to" \
+    "calls of app.cpp"
+scratch_expect "$(scratch_callers make "$TMPL_REPO")" "use_deduced_style,use_explicit" "callers of make"
+echo -e "${GREEN}✓ make<int>(), qa::clamp_to<int>() and r.get<int>() bind like their deduced forms${NC}"
 rm -rf "$CPP_SCRATCH"
 
 # Cleanup isolated compose artifacts only when running standalone

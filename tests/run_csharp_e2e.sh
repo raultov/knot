@@ -910,6 +910,90 @@ scratch_expect "$(cs_ns_edges)" "$CS_NS_EXPECTED" "after re-indexing the pages a
 rm -rf "$CS_NS"
 echo -e "${GREEN}✓ Each Page extends and calls the Base of its own namespace${NC}"
 
+# A call through the null-conditional operator (issue #155) binds like the
+# plain call on the same field, `this.`-qualified or as a statement, on a
+# full index and once Service.cs is re-indexed alone.
+echo ""
+echo "Scratch: C# calls through ?. bind to the field type's method (#155)..."
+CS_NC="$(mktemp -d)"
+CS_NC_REPO="csharp_scratch_null_conditional_e2e_repo"
+printf 'namespace Qa;\npublic class Repo\n{\n    public int Find() { return 1; }\n    public int Lookup(int id) { return id; }\n    public void Touch() { }\n}\n' > "$CS_NC/Repo.cs"
+cat > "$CS_NC/Service.cs" <<'CS'
+namespace Qa;
+public class Service
+{
+    private Repo _repo;
+    private Repo? _maybe;
+    public int Plain() { return _repo.Find(); }
+    public int Conditional() { return _repo?.Find() ?? 0; }
+    public int ThisConditional() { return this._maybe?.Lookup(3) ?? 0; }
+    public void Statement() { _maybe?.Touch(); }
+}
+CS
+CS_NC_EXPECTED="Qa.Service.Conditional CALLS Qa.Repo.Find,Qa.Service.Plain CALLS Qa.Repo.Find,Qa.Service.Statement CALLS Qa.Repo.Touch,Qa.Service.ThisConditional CALLS Qa.Repo.Lookup"
+scratch_index "$CS_NC" "$CS_NC_REPO" --clean
+scratch_expect "$(scratch_edges "$CS_NC_REPO" CALLS)" "$CS_NC_EXPECTED" "full index"
+scratch_expect "$(scratch_callers Qa.Repo.Find "$CS_NC_REPO")" "Conditional,Plain" "callers of Qa.Repo.Find"
+printf '\n// touched\n' >> "$CS_NC/Service.cs"
+scratch_index "$CS_NC" "$CS_NC_REPO"
+scratch_expect "$(scratch_edges "$CS_NC_REPO" CALLS)" "$CS_NC_EXPECTED" "after re-indexing Service.cs alone"
+rm -rf "$CS_NC"
+echo -e "${GREEN}✓ _repo?.Find(), this._maybe?.Lookup(3) and _maybe?.Touch() are calls${NC}"
+
+# An explicit interface implementation (issue #158) overrides only the
+# interface it names, generic or not; a public method of the same name
+# beside it implements the other one. Calls through the other interface
+# are not dispatched to it. Checked on a full index and once Store.cs is
+# re-indexed alone, the interfaces then read from the graph.
+echo ""
+echo "Scratch: C# explicit interface implementations override the interface they name (#158)..."
+CS_EX="$(mktemp -d)"
+CS_EX_REPO="csharp_scratch_explicit_impl_e2e_repo"
+cat > "$CS_EX/IStore.cs" <<'CS'
+namespace Qa;
+public interface IStore { void Save(int x); }
+public interface IAudit { void Save(int x) { } }
+public interface IRepo<T> { void Put(T item, bool flush); }
+public interface ILog<T> { void Put(T item, bool flush); }
+public class User { }
+CS
+cat > "$CS_EX/Store.cs" <<'CS'
+namespace Qa;
+public class Store : IStore, IAudit
+{
+    void IStore.Save(int x) { }
+}
+public class Both : IStore, IAudit
+{
+    public void Save(int x) { }
+    void IAudit.Save(int x) { }
+}
+public class Repo : IRepo<User>, ILog<User>
+{
+    void IRepo<User>.Put(User item, bool flush) { }
+}
+public class Client
+{
+    private IAudit _audit;
+    public void Audit() { _audit.Save(1); }
+}
+CS
+cs_ex_overrides() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$CS_EX_REPO'})-[:OVERRIDES]->(b:Entity) WITH a.fqn + ' ' + a.signature + ' -> ' + b.fqn AS x RETURN x ORDER BY x"
+}
+cs_ex_check() {
+    scratch_expect "$(cs_ex_overrides)" "Qa.Both.Save (int x) -> Qa.IStore.Save,Qa.Both.Save IAudit.Save(int x) -> Qa.IAudit.Save,Qa.Repo.Put IRepo<User>.Put(User item, bool flush) -> Qa.IRepo.Put,Qa.Store.Save IStore.Save(int x) -> Qa.IStore.Save" "OVERRIDES edges ($1)"
+    scratch_expect "$("$KNOT_CLI_BIN" callers Qa.Store.Save -r "$CS_EX_REPO" -o json 2>/dev/null | jq -r '[(.overrides[]? | "overrides \(.file_path):\(.start_line)"), (.dispatched_calls[]? | "dispatched \(.name)")] | join(",")')" \
+        "overrides IStore.cs:2" "callers of Qa.Store.Save ($1)"
+}
+scratch_index "$CS_EX" "$CS_EX_REPO" --clean
+cs_ex_check "full index"
+printf '\n// touched\n' >> "$CS_EX/Store.cs"
+scratch_index "$CS_EX" "$CS_EX_REPO"
+cs_ex_check "after re-indexing Store.cs alone"
+rm -rf "$CS_EX"
+echo -e "${GREEN}✓ IStore.Save, IAudit.Save and IRepo<User>.Put each override their own interface only${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
