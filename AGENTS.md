@@ -464,7 +464,7 @@ itself documents the contract).
 
 **Dependabot** (`.github/dependabot.yml`): weekly grouped Cargo and GitHub Actions updates, monthly Docker. Major versions are never proposed. These are bumped by hand, not by Dependabot:
 - the minor versions of the `tree-sitter*` grammars, which change node kinds;
-- the embedding stack (`fastembed`, `ort`, `tokenizers`), which moves together and changes the stored vectors;
+- the embedding stack (`fastembed`, `ort`, `tokenizers`), which moves together and changes the stored vectors. A bump must pass the parity gate of `tools/embed-parity` (`cargo run --release -- parity` there; its own workspace, issue #160): identical token IDs, vectors within 1e-5 and identical top-10 retrieval for both supported models against the previous release. Point the harness's old side at the release being replaced;
 - `neo4rs`, a release candidate;
 - the toolchain pins (`dtolnay/rust-toolchain`, the `rust` image), which follow `rust-toolchain.toml`.
 
