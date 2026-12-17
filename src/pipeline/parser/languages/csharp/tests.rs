@@ -10,8 +10,8 @@
 //! - Orphan handling for top-level statements (§13).
 
 use super::refs::{
-    extract_attribute_references, extract_class_inheritance_csharp,
-    extract_reference_intents_csharp,
+    collect_all_reference_intents_csharp, extract_attribute_references,
+    extract_class_inheritance_csharp, extract_reference_intents_csharp,
 };
 use super::{build_csharp_fqn_prefix, extract_file_scoped_namespace};
 use crate::models::{EntityKind, ReferenceIntent, RelationshipType, ResolutionEntity};
@@ -605,6 +605,90 @@ class UserService
     };
     assert_eq!(receiver_of("FindById").as_deref(), Some("UserRepository"));
     assert_eq!(receiver_of("Touch").as_deref(), Some("this.Other"));
+}
+
+/// Issue #155: a call through the null-conditional operator is the same
+/// call: its receiver is the condition, field-typed or not, and its
+/// arguments count; in the orphan pass too.
+#[test]
+fn test_call_through_null_conditional_operator() {
+    let code = r#"
+class Service
+{
+    private Repo _repo;
+    private Repo? _maybe;
+    int Conditional(Other other)
+    {
+        _maybe?.Touch();
+        other?.Ping(1, 2);
+        Generic?.Make<int>();
+        return (_repo?.Find() ?? 0) + (this._maybe?.Find(3) ?? 0);
+    }
+}
+"#;
+    let tree = parse_csharp_snippet(code).unwrap();
+    let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
+    let mut intents = Vec::new();
+    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    let mut calls: Vec<(String, Option<String>, Option<usize>)> = intents
+        .into_iter()
+        .filter_map(|i| match i {
+            ReferenceIntent::Call {
+                method,
+                receiver,
+                arg_count,
+                ..
+            } => Some((method, receiver, arg_count)),
+            _ => None,
+        })
+        .collect();
+    calls.sort();
+    let call = |m: &str, r: &str, n: usize| (m.to_string(), Some(r.to_string()), Some(n));
+    assert_eq!(
+        calls,
+        [
+            call("Find", "Repo", 0),
+            call("Find", "Repo", 1),
+            call("Make", "Generic", 0),
+            call("Ping", "other", 2),
+            call("Touch", "Repo", 0),
+        ]
+    );
+
+    let mut orphans = Vec::new();
+    collect_all_reference_intents_csharp(tree.root_node(), code.as_bytes(), &mut orphans);
+    assert!(
+        orphans.iter().any(|(i, _)| matches!(i,
+            ReferenceIntent::Call { method, receiver: Some(r), .. }
+                if method == "Ping" && r == "other")),
+        "{orphans:?}"
+    );
+}
+
+/// Issue #155: `_repo?.Find()` binds to the field type's method as
+/// `_repo.Find()` does.
+#[test]
+fn test_null_conditional_call_resolves_to_field_type_method() {
+    let entities = resolve_together(&[
+        (
+            "Repo.cs",
+            "namespace Qa;\npublic class Repo\n{\n    public int Find() { return 1; }\n}",
+        ),
+        (
+            "Service.cs",
+            "namespace Qa;\npublic class Service\n{\n    private Repo _repo;\n    public int Plain() { return _repo.Find(); }\n    public int Conditional() { return _repo?.Find() ?? 0; }\n}",
+        ),
+    ]);
+    let find = by_fqn(&entities, "Qa.Repo.Find");
+    for caller in ["Qa.Service.Plain", "Qa.Service.Conditional"] {
+        let caller = by_fqn(&entities, caller);
+        assert!(
+            has_rel(caller, find.uuid, RelationshipType::Calls),
+            "{} must call Qa.Repo.Find: {:?}",
+            caller.fqn,
+            caller.relationships
+        );
+    }
 }
 
 /// Issue #104: a member of a nested type is enclosed by that type, not by

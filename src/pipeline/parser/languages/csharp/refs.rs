@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `invocation_expression` with `function: (identifier)` | `Call { receiver: None }` |
 //! | `invocation_expression` with `function: (member_access_expression)` | `Call { method: name, receiver: expression }` |
+//! | `invocation_expression` with `function: (conditional_access_expression)` (`a?.M()`) | `Call { method: member_binding name, receiver: condition }` |
 //! | `object_creation_expression type:` | `Call` (redirected to the constructor at resolution) |
 //! | `base_list` on `interface_declaration` | `Extends` for every entry |
 //! | `base_list` on `struct_declaration` / record-struct | `Implements` for every entry |
@@ -334,19 +335,26 @@ fn single_call_intents(
                         });
                     }
                 }
-                "member_access_expression" => {
-                    if let Some(name_node) = function.child_by_field_name("name")
-                        && let Some(method) = base_name_from_type_node(name_node, source)
+                "member_access_expression" => intents.extend(member_call_intent(
+                    node,
+                    function,
+                    function.child_by_field_name("expression"),
+                    source,
+                    field_types,
+                )),
+                // `_repo?.Find()`: the receiver is the condition, the name
+                // sits in the `.Find` member binding (issue #155).
+                "conditional_access_expression" => {
+                    if let Some(binding) =
+                        first_child_of_kind(function, "member_binding_expression")
                     {
-                        let receiver = function
-                            .child_by_field_name("expression")
-                            .map(|expr| receiver_text(expr, source, field_types));
-                        intents.push(CallIntent {
-                            method,
-                            receiver,
-                            line,
-                            arg_count: argument_count(node),
-                        });
+                        intents.extend(member_call_intent(
+                            node,
+                            binding,
+                            function.child_by_field_name("condition"),
+                            source,
+                            field_types,
+                        ));
                     }
                 }
                 _ => {}
@@ -365,6 +373,24 @@ fn single_call_intents(
     }
 
     intents
+}
+
+/// The call `invocation` makes to the `name` of `access` (a member access or
+/// a member binding) on `receiver`.
+fn member_call_intent(
+    invocation: Node<'_>,
+    access: Node<'_>,
+    receiver: Option<Node<'_>>,
+    source: &[u8],
+    field_types: &HashMap<String, String>,
+) -> Option<CallIntent> {
+    let method = base_name_from_type_node(access.child_by_field_name("name")?, source)?;
+    Some(CallIntent {
+        method,
+        receiver: receiver.map(|expr| receiver_text(expr, source, field_types)),
+        line: invocation.start_position().row + 1,
+        arg_count: argument_count(invocation),
+    })
 }
 
 /// Number of named `argument` nodes in the invocation's argument list.
