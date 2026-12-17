@@ -80,14 +80,18 @@ tree-sitter-c-sharp = "0.23"
 tree-sitter-md = "0.5.3"
 
 # --- Local Embeddings ---
-# `fancy-regex`: the pure-Rust tokenizer regex backend instead of the
-# Oniguruma C library (same token IDs for both supported models, issue #65).
+# `fancy-regex`: the pure-Rust tokenizer regex backend (issue #65). Since
+# fastembed 8 it is the only one: `onig` names the same backend and no
+# longer builds the Oniguruma C library.
 # No `image-models`: knot embeds text only, and that feature's AVIF encoder
 # pulls the yanked `core2` crate (issue #84).
-fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
+fastembed = { version = "8.0", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
 ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"] }
-# The tokenizer fastembed loads; knot re-registers special tokens on it.
-tokenizers = { version = "0.23", default-features = false }
+# The tokenizer fastembed loads; knot rebuilds it with special tokens
+# re-registered, through a JSON round trip (`serialize`: `to_json`;
+# `convert`: `from_str` of a legacy 1.0 `tokenizer.json`, as the unit tests
+# use). fastembed enables both already; they are named for knot's own calls.
+tokenizers = { version = "1.0", default-features = false, features = ["serialize", "convert"] }
 
 # --- Vector Database ---
 qdrant-client = "1"

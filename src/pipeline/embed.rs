@@ -20,7 +20,7 @@ use crate::models::{EmbeddedEntity, ParsedEntity};
 use anyhow::Context;
 
 use fastembed::{TextEmbedding, TextInitOptions};
-use tokenizers::AddedToken;
+use tokenizers::Tokenizer;
 
 pub mod model;
 pub mod runtime;
@@ -34,26 +34,70 @@ fn load_model(
     cache_dir: &std::path::Path,
     show_download_progress: bool,
 ) -> Result<TextEmbedding> {
-    let mut model = TextEmbedding::try_new(
-        TextInitOptions::new(choice.model.clone())
-            .with_cache_dir(cache_dir.to_path_buf())
-            .with_show_download_progress(show_download_progress),
-    )
-    .context("Failed to initialise fastembed TextEmbedding model")?;
-    let legacy = choice
-        .legacy_normalized_special_tokens
-        .iter()
-        .map(|content| AddedToken {
-            content: (*content).to_owned(),
-            special: true,
-            // The default flags, `normalized: true` among them.
-            ..AddedToken::default()
-        });
-    model
-        .tokenizer
-        .add_special_tokens(legacy)
-        .map_err(|e| anyhow::anyhow!("Failed to register the special tokens: {e}"))?;
+    let model =
+        TextEmbedding::try_new(text_init_options(choice, cache_dir, show_download_progress))
+            .context("Failed to initialise fastembed TextEmbedding model")?;
+    with_legacy_tokenization(model, choice)
+}
+
+/// The options knot loads `choice` with from `cache_dir`.
+///
+/// Public, as [`with_legacy_tokenization`], for the parity harness of
+/// `tools/embed-parity`, which loads knot's model next to the previous
+/// fastembed release's in one ONNX Runtime environment.
+pub fn text_init_options(
+    choice: &EmbedModelChoice,
+    cache_dir: &std::path::Path,
+    show_download_progress: bool,
+) -> TextInitOptions {
+    TextInitOptions::new(choice.model.clone())
+        .with_cache_dir(cache_dir.to_path_buf())
+        .with_show_download_progress(show_download_progress)
+}
+
+/// `model` with the tokenization the existing indexes of `choice` were
+/// built with: see [`EmbedModelChoice::legacy_normalized_special_tokens`].
+pub fn with_legacy_tokenization(
+    mut model: TextEmbedding,
+    choice: &EmbedModelChoice,
+) -> Result<TextEmbedding> {
+    if !choice.legacy_normalized_special_tokens.is_empty() {
+        model.tokenizer = with_normalized_special_tokens(
+            &model.tokenizer,
+            choice.legacy_normalized_special_tokens,
+        )?;
+    }
     Ok(model)
+}
+
+/// `tokenizer` with the added tokens of `contents` matched on normalized
+/// text (`normalized: true`), as fastembed 6 registered them: BGE's
+/// lowercasing normalizer then makes `[sep]` its `[SEP]` token. A tokenizer
+/// is read-only since tokenizers 1.0, so it is serialized, the flag set on
+/// those entries, and the JSON loaded back; every ID, the padding and the
+/// truncation stay as fastembed set them.
+fn with_normalized_special_tokens(tokenizer: &Tokenizer, contents: &[&str]) -> Result<Tokenizer> {
+    let json = tokenizers::to_json(tokenizer)
+        .map_err(|e| anyhow::anyhow!("Failed to serialize the tokenizer: {e}"))?;
+    let mut json: serde_json::Value =
+        serde_json::from_str(&json).context("Failed to read the serialized tokenizer")?;
+    let mut missing: Vec<&str> = contents.to_vec();
+    for token in json["added_tokens"].as_array_mut().into_iter().flatten() {
+        if let Some(content) = token["content"].as_str()
+            && let Some(at) = missing.iter().position(|wanted| *wanted == content)
+        {
+            missing.remove(at);
+            token["normalized"] = serde_json::Value::Bool(true);
+        }
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "Failed to register the special tokens: the tokenizer has no added token {}",
+            missing.join(", ")
+        );
+    }
+    tokenizers::from_json(&json.to_string())
+        .map_err(|e| anyhow::anyhow!("Failed to register the special tokens: {e}"))
 }
 
 /// Wrapper around the fastembed [`TextEmbedding`] model.
@@ -237,6 +281,71 @@ mod tests {
     use crate::models::{EntityKind, ParsedEntity};
     use std::str::FromStr;
 
+    /// The token IDs `tokenizer` gives `text`, special tokens added, as
+    /// fastembed encodes it.
+    fn encoded_ids(tokenizer: &Tokenizer, text: &str) -> Vec<u32> {
+        let encodings = tokenizer
+            .encode(text, &tokenizers::EncodeOptions::default())
+            .wait()
+            .expect("encode");
+        encodings[0].ids().to_vec()
+    }
+
+    /// A BERT-style tokenizer: lowercasing normalizer, special tokens
+    /// matched on raw text (`normalized: false`), as BGE's `tokenizer.json`.
+    const MINI_BERT: &str = r###"{
+      "version": "1.0", "truncation": null, "padding": null,
+      "added_tokens": [
+        {"id": 0, "content": "[PAD]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 1, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 2, "content": "[CLS]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 3, "content": "[SEP]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 4, "content": "[MASK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+      ],
+      "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": null, "lowercase": true},
+      "pre_tokenizer": {"type": "BertPreTokenizer"},
+      "post_processor": {
+        "type": "TemplateProcessing",
+        "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+        "pair": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}, {"SpecialToken": {"id": "[SEP]", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}, {"SpecialToken": {"id": "[SEP]", "type_id": 1}}],
+        "special_tokens": {
+          "[CLS]": {"id": "[CLS]", "ids": [2], "tokens": ["[CLS]"]},
+          "[SEP]": {"id": "[SEP]", "ids": [3], "tokens": ["[SEP]"]}
+        }
+      },
+      "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
+      "model": {
+        "type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##", "max_input_chars_per_word": 100,
+        "vocab": {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[MASK]": 4, "a": 5, "b": 6, "[": 7, "]": 8, "sep": 9, "mask": 10, "values": 11}
+      }
+    }"###;
+
+    /// Issue #160: on the read-only tokenizers 1.0 tokenizer, BGE's special
+    /// tokens still match in any case once re-registered, under the IDs
+    /// they had; a token the tokenizer lacks is an error, not a silent skip.
+    #[test]
+    fn normalized_special_tokens_match_in_any_case_and_keep_their_ids() {
+        let tokenizer = tokenizers::from_str(MINI_BERT).expect("tokenizer");
+        assert_eq!(encoded_ids(&tokenizer, "a [SEP] b"), [2, 5, 3, 6, 3]);
+        assert_eq!(encoded_ids(&tokenizer, "a [sep] b"), [2, 5, 7, 9, 8, 6, 3]);
+
+        let legacy = with_normalized_special_tokens(
+            &tokenizer,
+            &["[CLS]", "[MASK]", "[PAD]", "[SEP]", "[UNK]"],
+        )
+        .expect("re-registered");
+        for text in ["a [SEP] b", "a [sep] b", "a [Sep] b"] {
+            assert_eq!(encoded_ids(&legacy, text), [2, 5, 3, 6, 3], "{text}");
+        }
+        assert_eq!(encoded_ids(&legacy, "values[Mask]"), [2, 11, 4, 3]);
+        assert_eq!(legacy.get_vocab_size(true), tokenizer.get_vocab_size(true));
+
+        let error = with_normalized_special_tokens(&tokenizer, &["[SEP]", "[NOPE]"])
+            .err()
+            .expect("a missing token is an error");
+        assert!(error.to_string().contains("[NOPE]"), "{error}");
+    }
+
     fn entities(names: &[&str]) -> Vec<ParsedEntity> {
         names
             .iter()
@@ -351,7 +460,7 @@ mod tests {
 
         for _ in 0..2 {
             let tokenizer = &embedder.model.tokenizer;
-            let ids = |text: &str| tokenizer.encode(text, true).unwrap().get_ids().to_vec();
+            let ids = |text: &str| encoded_ids(tokenizer, text);
             let sep = tokenizer.token_to_id("[SEP]").expect("[SEP] id");
             let mask = tokenizer.token_to_id("[MASK]").expect("[MASK] id");
             assert_eq!(ids("a [sep] b"), ids("a [SEP] b"));
