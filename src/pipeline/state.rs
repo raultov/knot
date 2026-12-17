@@ -562,7 +562,8 @@ fn crate_dependency_changed(
     entry: &str,
     changes: &HashMap<String, Option<String>>,
 ) -> bool {
-    let (manifest, crate_name) = entry.split_once('=').unwrap_or(("", ""));
+    // A crate name never holds a `=`, the manifest's path may (issue #159).
+    let (manifest, crate_name) = entry.rsplit_once('=').unwrap_or(("", ""));
     let owner_dir = (!manifest.is_empty()).then(|| manifest_dir(manifest));
     if owner_dir.is_some()
         && let Some(name_now) = changes.get(manifest)
@@ -944,6 +945,28 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    /// Issue #159: a manifest whose path holds a `=` is still the one the
+    /// entry names, deleted or renamed.
+    #[test]
+    fn test_crate_dependency_changed_with_equals_sign_in_manifest_path() {
+        let entry = "crates/a=b/Cargo.toml=qa_eq";
+        let file = "crates/a=b/src/lib.rs";
+        let changes = |name: Option<&str>| {
+            HashMap::from([("crates/a=b/Cargo.toml".to_string(), name.map(String::from))])
+        };
+        assert!(crate_dependency_changed(file, entry, &changes(None)));
+        assert!(crate_dependency_changed(
+            file,
+            entry,
+            &changes(Some("qa_other"))
+        ));
+        assert!(!crate_dependency_changed(
+            file,
+            entry,
+            &changes(Some("qa_eq"))
+        ));
     }
 
     /// Issue #81: an unchanged controller whose lookup listed a package
