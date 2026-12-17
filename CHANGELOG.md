@@ -5,6 +5,20 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.29.0
+
+- **Fixed(csharp)**: A call through the null-conditional operator (`_repo?.Find()`, `this._maybe?.Lookup(3)`, the statement `_maybe?.Touch();`) got no `CALLS` edge, while `_repo.Find()` on the same field did (#155). It is now read the same way: the receiver is the condition, replaced by the field's declared type, so the call binds to the implementation method.
+- **Fixed(cpp)**: A call with explicit template arguments (`make<int>()`, `qa::clamp_to<int>(5, 0, 3)`, `r.get<int>(7)`) got no `CALLS` edge (#156). The template arguments are dropped from the callee, whether bare, qualified or reached through a member. A template scope keeps its name (`std::vector<int>::size()` → receiver `std::vector`).
+- **Fixed(cpp)**: Destructors were not indexed, whether declared in their class (`~Pump();`) or defined out of it (`Pump::~Pump() {}`) (#157). They are now `cpp_method` entities named `~Pump`, FQN `Pump::~Pump`. A definition qualified by four scopes or more (`void a::b::C::D::run() {}`) is indexed too: `queries/cpp.scm` now takes a qualified name at any depth.
+- **Fixed(csharp)**: An explicit interface implementation (`void IStore.Save(int x)`) got an `OVERRIDES` edge to every implemented interface declaring the same method, so `find_callers` also listed the calls dispatched through the other interface (#158). Its signature now carries the interface it names (`IStore.Save(int x)`), and it overrides that interface only, generic (`IRepo<User>.Put`) or not. A public method of the same name beside it overrides only the other interfaces.
+- **Fixed(rust)**: Deleting or renaming the `Cargo.toml` of a crate whose directory name holds a `=` (`crates/a=b`) left its files on the old crate FQNs after an incremental run (#159). The recorded `rust-crate:<manifest>=<name>` dependency is now split at its last `=`: a crate name never holds one.
+- **Chore(deps)**: fastembed 8.0 and tokenizers 1.0 (#160). Token IDs and vectors are identical to 1.28's for both models over a 625-text corpus, and so is every top-10 retrieval, so existing indexes need no re-index. Tokenization is 4.7–7× faster, but it is under 0.2% of embedding time: indexing and search speed are unchanged (`docs/measurements/fastembed8_parity.md`). A tokenizers 1.0 tokenizer is read-only, so BGE's special tokens are re-registered through a JSON round trip. The parity gate and benchmark are committed under `tools/embed-parity`, a workspace of its own.
+- **Chore(deps)**: The grouped Dependabot update (#154: tokio 1.54, qdrant-client 1.20, uuid 1.29, rayon 1.12, clap 4.6.7, toml 1.2 and others), with rustls on 0.23.49 and rustls-webpki on 0.103.17 instead of the older, advisory-affected releases the update had resolved. log4j-core 2.25.4 in a test fixture (#153).
+- **Test**: `run_csharp_e2e.sh` scratch tests for `?.` calls and explicit interface implementations, `run_cpp_e2e.sh` Tests 21–22 (destructors and deep qualifications, calls with template arguments) and `run_rust_e2e.sh` Test 54 (a crate in `crates/a=b`, renamed then deleted). Each fails without its fix.
+- **Upgrade**: The new entities and edges of #155–#158 appear on a `--clean` run, or on the next run that re-parses the file; until then a C# explicit implementation keeps its extra `OVERRIDES` edge. Library callers: `pipeline::embed::text_init_options` and `with_legacy_tokenization` are new, and `tokenizers` is 1.0 for anyone exchanging tokenizer types with knot (`Embedder::init` exposes none).
+
+---
+
 ## v1.28.0
 
 - **Fixed(mcp)**: `knot-mcp` left a request sent before `initialize` unanswered when it failed, so the Antigravity CLI (agy 1.5.31), which sends `server/discover` first, waited forever for the server to connect ("MCP: 3 server(s) still connecting" with knot-mcp among them). It now answers with a JSON-RPC `-32601` error and serves `initialize` and `tools/list` on the same connection. The cause was in `rust-mcp-sdk` 1.1.0; the minimum is now 1.1.1 (#143).
