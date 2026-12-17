@@ -96,6 +96,38 @@ pub(crate) fn qualified_declarator_name(qualified: Node<'_>) -> Option<Node<'_>>
     .then_some(name)
 }
 
+/// The function a callee names without its template arguments: `make` for
+/// `make<int>`, `get` for the `get<int>` of `r.get<int>()` (issue #156).
+fn template_callee_name(callee: Node<'_>, source: &[u8]) -> String {
+    match callee.kind() {
+        "template_function" | "template_method" => callee
+            .child_by_field_name("name")
+            .map_or_else(|| node_text(callee, source), |name| node_text(name, source)),
+        _ => node_text(callee, source),
+    }
+}
+
+/// The method and receiver of a call through a qualified name:
+/// `("clamp_to", "qa")` for `qa::clamp_to<int>`, `("size", "std::vector")`
+/// for `std::vector<int>::size`. Template arguments are dropped
+/// structurally, so `ns::f<std::string>` keeps `ns` as its receiver.
+fn qualified_callee(qualified: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
+    let mut scope = Vec::new();
+    let mut current = qualified;
+    while current.kind() == "qualified_identifier" {
+        if let Some(segment) = current.child_by_field_name("scope") {
+            let segment = match segment.kind() {
+                "template_type" => segment.child_by_field_name("name").unwrap_or(segment),
+                _ => segment,
+            };
+            scope.push(node_text(segment, source));
+        }
+        current = current.child_by_field_name("name")?;
+    }
+    let receiver = (!scope.is_empty()).then(|| scope.join("::"));
+    Some((template_callee_name(current, source), receiver))
+}
+
 pub(crate) fn extract_reference_intents_cpp(
     node: Node<'_>,
     source: &[u8],
@@ -123,9 +155,9 @@ fn extract_call_expr_intent(node: Node<'_>, source: &[u8], intents: &mut Vec<Cal
 
     if let Some(function_node) = node.child_by_field_name("function") {
         let kind = function_node.kind();
-        if kind == "identifier" || kind == "field_identifier" {
+        if kind == "identifier" || kind == "field_identifier" || kind == "template_function" {
             intents.push(CallIntent {
-                method: node_text(function_node, source),
+                method: template_callee_name(function_node, source),
                 receiver: None,
                 line,
                 arg_count,
@@ -142,8 +174,8 @@ fn extract_call_expr_intent(node: Node<'_>, source: &[u8], intents: &mut Vec<Cal
                     } else if method.is_none() {
                         method = Some(node_text(c, source));
                     }
-                } else if c.kind() == "field_identifier" {
-                    method = Some(node_text(c, source));
+                } else if c.kind() == "field_identifier" || c.kind() == "template_method" {
+                    method = Some(template_callee_name(c, source));
                 }
                 child = c.next_sibling();
             }
@@ -156,24 +188,15 @@ fn extract_call_expr_intent(node: Node<'_>, source: &[u8], intents: &mut Vec<Cal
                     arg_count,
                 });
             }
-        } else if kind == "qualified_identifier" {
-            let text = node_text(function_node, source);
-            let mut parts: Vec<&str> = text.split("::").collect();
-
-            if !parts.is_empty() {
-                let method = parts.pop().unwrap().to_string();
-                let receiver = if parts.is_empty() {
-                    None
-                } else {
-                    Some(parts.join("::"))
-                };
-                intents.push(CallIntent {
-                    method,
-                    receiver,
-                    line,
-                    arg_count,
-                });
-            }
+        } else if kind == "qualified_identifier"
+            && let Some((method, receiver)) = qualified_callee(function_node, source)
+        {
+            intents.push(CallIntent {
+                method,
+                receiver,
+                line,
+                arg_count,
+            });
         }
     }
 }
@@ -495,6 +518,45 @@ eng::Gauge::~Gauge() {}
                 ("~Pump", "Pump::~Pump"),
                 ("~Valve", "eng::Valve::~Valve"),
             ])
+        );
+    }
+
+    /// Issue #156: explicit template arguments do not hide the function a
+    /// call names, bare, qualified or through a member.
+    #[test]
+    fn test_cpp_calls_with_explicit_template_arguments() {
+        let code = "\
+int f(qa::Registry r) {
+    make<int>();
+    qa::clamp_to<int>(5, 0, 3);
+    r.get<int>(7);
+    p->peek<long, 2>();
+    ns::wrap<std::string>(s);
+    std::vector<int>::size();
+    ::global_fn();
+    return 0;
+}";
+        let tree = get_parser().parse(code, None).unwrap();
+        let mut intents = Vec::new();
+        extract_call_intents_cpp(tree.root_node(), code.as_bytes(), &mut intents);
+        let calls: Vec<(String, Option<String>, Option<usize>)> = intents
+            .into_iter()
+            .filter(|i| i.arg_count.is_some())
+            .map(|i| (i.method, i.receiver, i.arg_count))
+            .collect();
+        let call =
+            |m: &str, r: Option<&str>, n: usize| (m.to_string(), r.map(String::from), Some(n));
+        assert_eq!(
+            calls,
+            [
+                call("make", None, 0),
+                call("clamp_to", Some("qa"), 3),
+                call("get", Some("r"), 1),
+                call("peek", Some("p"), 0),
+                call("wrap", Some("ns"), 1),
+                call("size", Some("std::vector"), 0),
+                call("global_fn", None, 0),
+            ]
         );
     }
 
