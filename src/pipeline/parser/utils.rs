@@ -118,14 +118,46 @@ pub(crate) fn decorator_nodes(entity_node: Node<'_>) -> Vec<Node<'_>> {
     decorators
 }
 
-/// Extract capitalized identifiers from decorator arguments (likely class references).
+/// Extract the references of a decorator: the function it names, whatever
+/// its case (`@logged`, `@cached(...)`, issue #169), and the capitalized
+/// identifiers of its arguments (likely class references).
 pub(crate) fn extract_identifiers_from_decorator(
     decorator_node: Node<'_>,
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
     line: usize,
 ) {
-    let mut child = decorator_node.child(0);
+    // A lowercase name is a function, never a type: as a value reference it
+    // reaches the function, which a type reference only does when an import
+    // pins a capitalized name.
+    if let Some(value_name) =
+        decorator_function_name(decorator_node, source).filter(|name| !is_capitalized(name))
+    {
+        intents.push(ReferenceIntent::ValueReference { value_name, line });
+    }
+    extract_capitalized_identifiers(decorator_node, source, intents, line);
+}
+
+/// The identifier a decorator names or calls (`logged` in `@logged` and
+/// `@logged(1)`); `None` for a member expression (`@observable.ref`).
+fn decorator_function_name(decorator_node: Node<'_>, source: &[u8]) -> Option<String> {
+    let expression = decorator_node.named_child(0)?;
+    let function = if expression.kind() == "call_expression" {
+        expression.child_by_field_name("function")?
+    } else {
+        expression
+    };
+    (function.kind() == "identifier").then(|| node_text(function, source))
+}
+
+/// Capitalized identifiers under `node`, as TypeReference intents.
+fn extract_capitalized_identifiers(
+    node: Node<'_>,
+    source: &[u8],
+    intents: &mut Vec<ReferenceIntent>,
+    line: usize,
+) {
+    let mut child = node.child(0);
     while let Some(c) = child {
         match c.kind() {
             "identifier" | "type_identifier" => {
@@ -138,7 +170,7 @@ pub(crate) fn extract_identifiers_from_decorator(
                 }
             }
             _ => {
-                extract_identifiers_from_decorator(c, source, intents, line);
+                extract_capitalized_identifiers(c, source, intents, line);
             }
         }
         child = c.next_sibling();
@@ -347,6 +379,41 @@ mod tests {
             let parent = find_parent_by_kind(identifier, "method_declaration");
             assert!(parent.is_some(), "Should find method_declaration parent");
         }
+    }
+
+    /// Issue #169: a decorator references its own function whatever its
+    /// case; the identifiers of its arguments only when capitalized.
+    #[test]
+    fn decorator_references_its_own_name_in_any_case() {
+        let code = "class Svc {\n  @logged\n  a() {}\n  @Logged\n  b() {}\n  @cached(ttl, Store)\n  c() {}\n  @Inject(Token)\n  d() {}\n}\n";
+        let names = |tree: tree_sitter::Tree| {
+            let mut intents = Vec::new();
+            extract_decorator_references(tree.root_node(), code.as_bytes(), &mut intents);
+            intents
+                .into_iter()
+                .filter_map(|intent| match intent {
+                    ReferenceIntent::TypeReference { type_name, .. } => Some(type_name),
+                    ReferenceIntent::ValueReference { value_name, .. } => {
+                        Some(format!("value:{value_name}"))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            "value:logged",
+            "Logged",
+            "value:cached",
+            "Store",
+            "Inject",
+            "Token",
+        ];
+        let typescript = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
+            .expect("Failed to parse TypeScript code");
+        assert_eq!(names(typescript), expected);
+        let javascript = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
+            .expect("Failed to parse JavaScript code");
+        assert_eq!(names(javascript), expected);
     }
 }
 
