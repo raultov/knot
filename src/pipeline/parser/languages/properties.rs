@@ -4,7 +4,7 @@ use crate::pipeline::parser::utils::truncate_string;
 /// Line-by-line parser for Java .properties files.
 /// Supports: key=value, key: value, key value formats.
 /// Comments: lines starting with # or ! are skipped.
-/// Line continuation: trailing \ joins with the next line.
+/// Line continuation: an unescaped trailing \ joins with the next line.
 pub(crate) fn extract_entities_properties(
     source: &str,
     file_path: &str,
@@ -17,8 +17,16 @@ pub(crate) fn extract_entities_properties(
     for raw_line in source.lines() {
         let trimmed = raw_line.trim();
 
+        // A comment line is never continued (issue #170)
+        if current_line.is_empty() && (trimmed.starts_with('#') || trimmed.starts_with('!')) {
+            pending_comments.push(trimmed.to_string());
+            continue;
+        }
+
         // Handle line continuation
-        if let Some(stripped) = trimmed.strip_suffix('\\') {
+        if continues_on_next_line(raw_line)
+            && let Some(stripped) = trimmed.strip_suffix('\\')
+        {
             let continuation = stripped.trim_end();
             if !current_line.is_empty() {
                 current_line.push(' ');
@@ -50,12 +58,6 @@ pub(crate) fn extract_entities_properties(
             continue;
         }
 
-        // Skip comment lines (but accumulate them for docstring)
-        if trimmed.starts_with('#') || trimmed.starts_with('!') {
-            pending_comments.push(trimmed.to_string());
-            continue;
-        }
-
         // Property line
         process_property_line(
             trimmed,
@@ -79,6 +81,13 @@ pub(crate) fn extract_entities_properties(
     }
 
     entities
+}
+
+/// Whether `line` continues on the next one: as `java.util.Properties` reads
+/// it, when it ends in an odd number of backslashes, the last one escaped by
+/// none before it (`C:\\dir\\` ends the line, issue #170).
+fn continues_on_next_line(line: &str) -> bool {
+    line.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 1
 }
 
 fn process_property_line(
@@ -276,6 +285,28 @@ simple=value
         assert_eq!(split_key_value("key = = x"), ("key", "= x"));
         assert_eq!(split_key_value(r"a\:b=c"), (r"a\:b", "c"));
         assert_eq!(split_key_value("lonely"), ("lonely", ""));
+    }
+
+    /// Issue #170: a line continues only when it ends in an odd number of
+    /// backslashes, and a comment line never does.
+    #[test]
+    fn test_escaped_trailing_backslash_ends_the_line() {
+        let source =
+            "win.path=C:\\\\dir\\\\\nafter.path=kept\n# note \\\nnext=1\nodd=a\\\\\\\n  b\n";
+        let entities = extract_entities_properties(source, "app.properties", "test-repo");
+        let props: Vec<_> = entities
+            .iter()
+            .map(|e| (e.fqn.as_str(), e.signature.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            props,
+            [
+                ("test-repo:app.properties:win.path", r"C:\\dir\\"),
+                ("test-repo:app.properties:after.path", "kept"),
+                ("test-repo:app.properties:next", "1"),
+                ("test-repo:app.properties:odd", r"a\\ b"),
+            ]
+        );
     }
 
     #[test]
