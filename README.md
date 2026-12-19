@@ -59,20 +59,22 @@ repositories** across nine realistic exploration tasks:
 
 | Repo | Lang | Task | knot tokens | Read-the-code tokens | Reduction |
 |------|------|------|------------:|---------------------:|----------:|
-| spring-ai | Java | discovery — *how does the chat client run the advisor chain?* | 677 | 12 262 | **94.5%** |
-| spring-ai | Java | callers — *who uses `ToolCallingManager`?* | 3 352 | 43 707 | **92.3%** |
-| spring-ai | Java | explore — *structure of `DefaultChatClient.java`* | 4 033 | 9 675 | **58.3%** |
-| puppeteer | TypeScript | discovery — *how is a CDP session created?* | 389 | 4 706 | **91.7%** |
-| puppeteer | TypeScript | callers — *who calls `createCDPSession`?* | 690 | 42 857 | **98.4%** |
-| puppeteer | TypeScript | explore — *structure of the `Page` API* | 5 447 | 27 522 | **80.2%** |
-| knot | Rust | discovery — *how are call intents resolved?* | 765 | 37 110 | **97.9%** |
-| knot | Rust | callers — *who calls `format_references_result`?* | 152 | 18 929 | **99.2%** |
-| knot | Rust | explore — *structure of the graph query module* | 4 761 | 28 281 | **83.2%** |
-| **TOTAL** | — | **9 tasks** | **20 266** | **225 049** | **91.0%** |
+| spring-ai | Java | discovery — *how does the chat client run the advisor chain?* | 675 | 13 058 | **94.8%** |
+| spring-ai | Java | callers — *who uses `ToolCallingManager`?* | 3 877 | 50 490 | **92.3%** |
+| spring-ai | Java | explore — *structure of `DefaultChatClient.java`* | 4 226 | 10 206 | **58.6%** |
+| puppeteer | TypeScript | discovery — *how is a CDP session created?* | 352 | 5 007 | **93.0%** |
+| puppeteer | TypeScript | callers — *who calls `createCDPSession`?* | 704 | 46 388 | **98.5%** |
+| puppeteer | TypeScript | explore — *structure of the `Page` API* | 5 558 | 28 856 | **80.7%** |
+| knot | Rust | discovery — *how are call intents resolved?* | 747 | 52 878 | **98.6%** |
+| knot | Rust | callers — *who calls `format_references_result`?* | 111 | 19 195 | **99.4%** |
+| knot | Rust | explore — *structure of the graph query module* | 4 911 | 28 855 | **83.0%** |
+| **TOTAL** | — | **9 tasks** | **21 161** | **254 933** | **91.7%** |
 
-**≈ 11× fewer tokens** for the same nine questions — 205 000 tokens saved,
+**≈ 12× fewer tokens** for the same nine questions — 234 000 tokens saved,
 enough to keep a long refactoring session inside a single context window.
-Measured with knot 1.15.1 on 2026-11-01, on a clean index.
+Measured on 2026-12-19 with the knot 1.30.0 CLI, against indexes built by
+knot-server 0.22.0 (knot 1.29.0): spring-ai and puppeteer indexed from
+scratch, knot kept up to date by incremental syncs.
 
 <details>
 <summary><b>Methodology (and how to reproduce it)</b></summary>
@@ -99,9 +101,9 @@ bound:
 Honest caveats: knot's cost scales with the **number of results**, not with repo
 size. `callers` answers list the references made from production code and
 **count** those made from test code (`+N in tests`, issue #52). Listing them too
-(`include_tests`, CLI `--include-tests`) costs 16 422 / 773 / 1 003 tokens for
-the three `callers` rows and brings the total saving to **84.8%**:
-`ToolCallingManager` has 394 references, 320 of them in tests, and
+(`include_tests`, CLI `--include-tests`) costs 18 615 / 868 / 1 154 tokens for
+the three `callers` rows and brings the total saving to **85.4%**:
+`ToolCallingManager` has 444 references, 358 of them in tests, and
 `format_references_result` is called mostly by unit tests. The `explore` rows
 for large files are the least favourable, because signatures plus docstrings
 are a large fraction of a well-documented file.
@@ -112,11 +114,16 @@ knot 1.12.4, 53 806 with 1.14.1 (compact search and explore answers, #50) and
 incrementally that still held the stale entities of #53; 20 266 with 1.15.1
 after a `--clean` re-index. The `callers` rows alone went from 29 772 to 4 194
 tokens. The clean re-index also changed rows of repositories without stale
-entities (re-computed embeddings and edges), by a few hundred tokens.
+entities (re-computed embeddings and edges), by a few hundred tokens. The
+2026-12-19 measurement (21 161 tokens) runs on newer snapshots of the three
+repositories, which grew (entities: spring-ai +33%, knot +13%, puppeteer +5%):
+both sides rose (the
+read-the-code side by 13%, knot's answers by 4%), so it is not a like-for-like
+comparison with the earlier figures.
 
-Repositories measured (as indexed): `spring-ai` 2 490 files / 27 775 entities
-(commit `b6b5767`), `puppeteer` 1 286 files / 11 733 entities (`08e7b1a`),
-`knot` 390 files / 5 956 entities (`421b515`). Raw measurements are stored in
+Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities
+(commit `2d24f3c`), `puppeteer` 1 333 files / 12 354 entities (`8b83d9f`),
+`knot` 432 files / 6 707 entities (`385e6a0`). Raw measurements are stored in
 [`.perf_metrics/token_savings.json`](.perf_metrics/token_savings.json).
 
 ```bash

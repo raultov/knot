@@ -1,18 +1,10 @@
 {
   "tokenizer": "cl100k_base",
-  "measured_at": "2026-11-01",
-  "knot_version": "1.15.1",
-  "index": "clean (--clean re-index)",
-  "snapshots": {
-    "spring-ai": "b6b5767eb62b61ceaaac78ad103a0ad96e8f8272",
-    "puppeteer": "08e7b1aebe60462b6f7834e9dfe0f6c70464247c",
-    "knot": "421b5158ea14c27cd9a5b4e9f131efcea9a9ed07"
-  },
   "totals": {
-    "knot_tokens": 20266,
-    "baseline_tokens": 225049,
-    "reduction_pct": 90.99,
-    "ratio": 11.1
+    "knot_tokens": 21161,
+    "baseline_tokens": 254933,
+    "reduction_pct": 91.7,
+    "ratio": 12.05
   },
   "results": [
     {
@@ -21,12 +13,12 @@
       "task_type": "discovery",
       "question": "How does the chat client execute a request through the advisor chain?",
       "knot_command": "search advisor chain executes chat client request --repo spring-ai --max-results 5 --output markdown",
-      "knot_tokens": 677,
+      "knot_tokens": 675,
       "baseline_description": "`rg -l AdvisorChain` + full read of 3 file(s)",
-      "baseline_tokens": 12262,
+      "baseline_tokens": 13058,
       "baseline_files_read": 3,
-      "reduction_pct": 94.48,
-      "ratio": 18.11
+      "reduction_pct": 94.83,
+      "ratio": 19.35
     },
     {
       "repo": "spring-ai",
@@ -34,12 +26,12 @@
       "task_type": "callers",
       "question": "Who uses ToolCallingManager? (impact analysis)",
       "knot_command": "callers ToolCallingManager --repo spring-ai --output markdown",
-      "knot_tokens": 3352,
+      "knot_tokens": 3877,
       "baseline_description": "`rg -n '\\bToolCallingManager\\b'` + full read of 5 hit file(s)",
-      "baseline_tokens": 43707,
+      "baseline_tokens": 50490,
       "baseline_files_read": 5,
-      "reduction_pct": 92.33,
-      "ratio": 13.04
+      "reduction_pct": 92.32,
+      "ratio": 13.02
     },
     {
       "repo": "spring-ai",
@@ -47,12 +39,12 @@
       "task_type": "explore",
       "question": "What is the structure of DefaultChatClient.java?",
       "knot_command": "explore spring-ai-client-chat/src/main/java/org/springframework/ai/chat/client/DefaultChatClient.java --repo spring-ai --output markdown",
-      "knot_tokens": 4033,
+      "knot_tokens": 4226,
       "baseline_description": "full read of `spring-ai-client-chat/src/main/java/org/springframework/ai/chat/client/DefaultChatClient.java`",
-      "baseline_tokens": 9675,
+      "baseline_tokens": 10206,
       "baseline_files_read": 1,
-      "reduction_pct": 58.32,
-      "ratio": 2.4
+      "reduction_pct": 58.59,
+      "ratio": 2.42
     },
     {
       "repo": "puppeteer",
@@ -60,12 +52,12 @@
       "task_type": "discovery",
       "question": "How is a CDP session created and attached to a target?",
       "knot_command": "search create CDP session attached to a target --repo puppeteer --max-results 5 --output markdown",
-      "knot_tokens": 389,
+      "knot_tokens": 352,
       "baseline_description": "`rg -l CDPSession` + full read of 2 file(s)",
-      "baseline_tokens": 4706,
+      "baseline_tokens": 5007,
       "baseline_files_read": 2,
-      "reduction_pct": 91.73,
-      "ratio": 12.1
+      "reduction_pct": 92.97,
+      "ratio": 14.22
     },
     {
       "repo": "puppeteer",
@@ -73,12 +65,12 @@
       "task_type": "callers",
       "question": "Who calls createCDPSession? (impact analysis)",
       "knot_command": "callers createCDPSession --repo puppeteer --output markdown",
-      "knot_tokens": 690,
+      "knot_tokens": 704,
       "baseline_description": "`rg -n '\\bcreateCDPSession\\b'` + full read of 5 hit file(s)",
-      "baseline_tokens": 42857,
+      "baseline_tokens": 46388,
       "baseline_files_read": 5,
-      "reduction_pct": 98.39,
-      "ratio": 62.11
+      "reduction_pct": 98.48,
+      "ratio": 65.89
     },
     {
       "repo": "puppeteer",
@@ -86,12 +78,12 @@
       "task_type": "explore",
       "question": "What is the structure of the Page API class?",
       "knot_command": "explore packages/puppeteer-core/src/api/Page.ts --repo puppeteer --output markdown",
-      "knot_tokens": 5447,
+      "knot_tokens": 5558,
       "baseline_description": "full read of `packages/puppeteer-core/src/api/Page.ts`",
-      "baseline_tokens": 27522,
+      "baseline_tokens": 28856,
       "baseline_files_read": 1,
-      "reduction_pct": 80.21,
-      "ratio": 5.05
+      "reduction_pct": 80.74,
+      "ratio": 5.19
     },
     {
       "repo": "knot",
@@ -99,12 +91,12 @@
       "task_type": "discovery",
       "question": "How are call reference intents resolved to target entities?",
       "knot_command": "search resolve call reference intents to target entities --repo knot --max-results 5 --output markdown",
-      "knot_tokens": 765,
+      "knot_tokens": 747,
       "baseline_description": "`rg -l ReferenceIntent` + full read of 2 file(s)",
-      "baseline_tokens": 37110,
+      "baseline_tokens": 52878,
       "baseline_files_read": 2,
-      "reduction_pct": 97.94,
-      "ratio": 48.51
+      "reduction_pct": 98.59,
+      "ratio": 70.79
     },
     {
       "repo": "knot",
@@ -112,12 +104,12 @@
       "task_type": "callers",
       "question": "Who calls format_references_result? (impact analysis)",
       "knot_command": "callers format_references_result --repo knot --output markdown",
-      "knot_tokens": 152,
+      "knot_tokens": 111,
       "baseline_description": "`rg -n '\\bformat_references_result\\b'` + full read of 2 hit file(s)",
-      "baseline_tokens": 18929,
+      "baseline_tokens": 19195,
       "baseline_files_read": 2,
-      "reduction_pct": 99.2,
-      "ratio": 124.53
+      "reduction_pct": 99.42,
+      "ratio": 172.93
     },
     {
       "repo": "knot",
@@ -125,12 +117,12 @@
       "task_type": "explore",
       "question": "What is the structure of the graph query module?",
       "knot_command": "explore src/db/graph/query.rs --repo knot --output markdown",
-      "knot_tokens": 4761,
+      "knot_tokens": 4911,
       "baseline_description": "full read of `src/db/graph/query.rs`",
-      "baseline_tokens": 28281,
+      "baseline_tokens": 28855,
       "baseline_files_read": 1,
-      "reduction_pct": 83.17,
-      "ratio": 5.94
+      "reduction_pct": 82.98,
+      "ratio": 5.88
     }
   ]
 }
