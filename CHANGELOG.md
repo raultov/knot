@@ -5,6 +5,20 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.30.0
+
+- **Fixed(callers)**: `knot callers "@Transactional"` and `knot callers "CacheEvict"`, the decorator and annotation examples of `docs/agent-skills/callers.md`, found nothing (#161). A query starting with `@` now resolves the name after it. A Java annotation type (`public @interface CacheEvict`) is indexed as an interface, and the method an annotation or a TypeScript/JavaScript decorator is written on references it (a member decorator sits beside the method in the class body, so only the class did).
+- **Fixed(csharp)**: A class implementing two same-named interfaces of different namespaces (`: Qa.A.IStore, Qa.B.IStore`) got `IMPLEMENTS` and `OVERRIDES` edges for the first only (#162). A base written with its namespace keeps it, so each resolves to its own interface; generic arguments and `global::` are still dropped, and the `IPascalCase` heuristic reads the last segment.
+- **Fixed(indexer)**: Files with the `.markdown` extension were never discovered, although the Markdown parser handles them (#163).
+- **Fixed(varnish)**: VCC `$Event` and `$Restrict` reached nothing in the index (#165). `$Event` is now appended to its module's signature and `$Restrict` to the signature of the function, object or method before it; a `$Restrict` no longer closes the `$Object` its methods belong to.
+- **Fixed(varnish)**: A VCC `$Function`, `$Object` or `$Method` whose parameter list spans several lines kept only its first line, and the rest became the next entity's docstring (#166). The lines are joined until the list closes, and the entity's end line is the last of them.
+- **Fixed(config)**: YAML integer, float, boolean and null mapping keys became `?`, so the leaves under `200:` and `404:` shared one FQN (#167). They keep their text (`codes.200.description`). A `.properties` key now ends at its first unescaped `=`, `:` or whitespace, as `java.util.Properties` reads it, so `url: jdbc:mysql://db:3306/shop?useSSL=false` keeps its whole value.
+- **Docs**: The README said the MCP server exposes five tools; it exposes seven (#164).
+- **Test**: Scratch tests in `run_java_e2e.sh` and `run_typescript_e2e.sh` (callers of an annotation and a decorator), `run_csharp_e2e.sh` (homonym interfaces, full and incremental), `run_markdown_e2e.sh` Test 8, `run_varnish_e2e.sh` Test 27 and `run_config_e2e.sh` Test 7, each on the case its issue reports.
+- **Upgrade**: The new entities, edges and FQNs appear on a `--clean` run, or on the next run that re-parses the file. Configuration properties under non-string YAML keys change FQN.
+
+---
+
 ## v1.29.0
 
 - **Fixed(csharp)**: A call through the null-conditional operator (`_repo?.Find()`, `this._maybe?.Lookup(3)`, the statement `_maybe?.Touch();`) got no `CALLS` edge, while `_repo.Find()` on the same field did (#155). It is now read the same way: the receiver is the condition, replaced by the field's declared type, so the call binds to the implementation method.
