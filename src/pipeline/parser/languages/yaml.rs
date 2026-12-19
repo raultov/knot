@@ -44,7 +44,7 @@ fn walk_yaml(
     match value {
         serde_yaml::Value::Mapping(map) => {
             for (key, val) in map {
-                let key_str = key.as_str().unwrap_or("?");
+                let key_str = key_to_string(key);
                 let new_prefix = if prefix.is_empty() {
                     key_str.to_string()
                 } else {
@@ -83,6 +83,18 @@ fn walk_yaml(
             entity.embed_text = embed_text;
             entities.push(entity);
         }
+    }
+}
+
+/// A mapping key as written: integers, floats, booleans and null keys
+/// (`200:`, `true:`) keep their text, so leaves under them get distinct FQNs
+/// (issue #167); only a sequence, mapping or tagged key becomes `?`.
+fn key_to_string(key: &serde_yaml::Value) -> String {
+    match key {
+        serde_yaml::Value::Sequence(_)
+        | serde_yaml::Value::Mapping(_)
+        | serde_yaml::Value::Tagged(_) => "?".to_string(),
+        scalar => value_to_string(scalar),
     }
 }
 
@@ -212,6 +224,22 @@ doc3_key: value3
         assert!(props.iter().any(|p| p.fqn.contains("doc1_key")));
         assert!(props.iter().any(|p| p.fqn.contains("doc2_key")));
         assert!(props.iter().any(|p| p.fqn.contains("doc3_key")));
+    }
+
+    /// Issue #167: integer and boolean keys keep their text in the FQN.
+    #[test]
+    fn test_parse_non_string_keys() {
+        let source = "codes:\n  200:\n    description: ok\n  404:\n    description: missing\nflags:\n  true: on\n";
+        let entities = extract_entities_yaml(source, "responses.yaml", "test-repo");
+        let fqns: Vec<&str> = entities.iter().map(|e| e.fqn.as_str()).collect();
+        assert_eq!(
+            fqns,
+            vec![
+                "test-repo:responses.yaml:codes.200.description",
+                "test-repo:responses.yaml:codes.404.description",
+                "test-repo:responses.yaml:flags.true",
+            ]
+        );
     }
 
     #[test]
