@@ -294,13 +294,30 @@ fn logical_lines(source: &str) -> Vec<(String, usize, usize)> {
     logical
 }
 
-/// Opening minus closing parentheses of `line`.
+/// Opening minus closing parentheses of `line`, those inside a double-quoted
+/// string aside (`STRING open = "("`, issue #171).
 fn paren_depth(line: &str) -> i64 {
-    line.chars().fold(0, |depth, ch| match ch {
-        '(' => depth + 1,
-        ')' => depth - 1,
-        _ => depth,
-    })
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
 }
 
 pub(crate) fn extract_entities_vcc(
@@ -576,6 +593,27 @@ $Function VOID parse(STRING s)
         let log = entities.iter().find(|e| e.name == "log").unwrap();
         assert_eq!(log.docstring, None);
         assert_eq!(log.start_line, 6);
+    }
+
+    /// Issue #171: a parenthesis inside a quoted default value neither opens
+    /// nor closes the parameter list.
+    #[test]
+    fn test_extract_vcc_paren_in_quoted_default() {
+        let src = "$Module qa 3 \"QA module\"\n\n$Function STRING wrap(STRING s, STRING open = \"(\")\n\n$Function VOID log(STRING s, STRING close = \")\",\n\tSTRING q = \"\\\"(\")\n$Object pool()\n";
+        let entities = extract_entities_vcc(src, "vmod_qa.vcc", "test-repo");
+        let spans: Vec<_> = entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.start_line, e.end_line))
+            .collect();
+        assert_eq!(
+            spans,
+            [("qa", 1, 1), ("wrap", 3, 3), ("log", 5, 6), ("pool", 7, 7)]
+        );
+        let wrap = entities.iter().find(|e| e.name == "wrap").unwrap();
+        assert_eq!(
+            wrap.signature.as_deref(),
+            Some("$Function STRING wrap(STRING s, STRING open = \"(\")")
+        );
     }
 
     /// Issue #165: `$Event` is recorded on its module, `$Restrict` on the
