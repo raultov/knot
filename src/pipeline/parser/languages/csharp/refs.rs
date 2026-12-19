@@ -504,10 +504,11 @@ fn base_type_text(type_node: Node<'_>, source: &[u8]) -> String {
 // base_list heuristic (plan §3.3)
 // ---------------------------------------------------------------------------
 
-/// `true` when the name follows the `IPascalCase` interface prefix
-/// (`^I[A-Z]`), the near-universal .NET convention.
+/// `true` when the name, or the last segment of a qualified one, follows the
+/// `IPascalCase` interface prefix (`^I[A-Z]`), the near-universal .NET
+/// convention.
 fn is_interface_prefix(name: &str) -> bool {
-    let bytes = name.as_bytes();
+    let bytes = name.rsplit('.').next().unwrap_or(name).as_bytes();
     bytes.len() >= 2 && bytes[0] == b'I' && bytes[1].is_ascii_uppercase()
 }
 
@@ -524,13 +525,15 @@ pub(crate) fn record_is_struct(record_node: Node<'_>) -> bool {
     false
 }
 
-/// Extract base names from a `base_list` node, stripping type arguments.
+/// Extract base names from a `base_list` node, stripping type arguments and
+/// keeping the namespace a base is written with (`Qa.A.IStore`), so two
+/// same-named bases of different namespaces stay apart (issue #162).
 fn base_entries(base_list: Node<'_>, source: &[u8]) -> Vec<String> {
     let mut entries = Vec::new();
     let mut child = base_list.child(0);
     while let Some(c) = child {
         if c.is_named()
-            && let Some(name) = base_name_from_type_node(c, source)
+            && let Some(name) = qualified_base_name(c, source)
         {
             entries.push(name);
         }
@@ -558,6 +561,28 @@ fn base_name_from_type_node(node: Node<'_>, source: &[u8]) -> Option<String> {
             .child_by_field_name("type")
             .and_then(|n| base_name_from_type_node(n, source)),
         _ => None,
+    }
+}
+
+/// [`base_name_from_type_node`] keeping the qualifier of a qualified name
+/// (`Qa.A.IRepo<User>` → `Qa.A.IRepo`); an `alias::` prefix such as
+/// `global::` is dropped.
+fn qualified_base_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "qualified_name" => {
+            let name = qualified_base_name(node.child_by_field_name("name")?, source)?;
+            match node
+                .child_by_field_name("qualifier")
+                .and_then(|q| qualified_base_name(q, source))
+            {
+                Some(qualifier) => Some(format!("{qualifier}.{name}")),
+                None => Some(name),
+            }
+        }
+        "nullable_type" | "primary_constructor_base_type" => node
+            .child_by_field_name("type")
+            .and_then(|n| qualified_base_name(n, source)),
+        _ => base_name_from_type_node(node, source),
     }
 }
 

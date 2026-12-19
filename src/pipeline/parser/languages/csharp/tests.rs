@@ -951,6 +951,44 @@ fn test_override_csharp_explicit_interface_implementation() {
     );
 }
 
+/// Issue #162: two same-named interfaces of different namespaces, written
+/// with their namespaces, are both implemented and both overridden.
+#[test]
+fn test_csharp_homonym_interfaces_of_different_namespaces() {
+    let entities = resolve_together(&[(
+        "Store.cs",
+        "namespace Qa.A { public interface IStore { void Save(int x); } }\n\
+         namespace Qa.B { public interface IStore { void Save(int x); } }\n\
+         namespace Qa.C\n\
+         {\n\
+             public class Store : Qa.A.IStore, Qa.B.IStore\n\
+             {\n\
+                 public void Save(int x) { }\n\
+             }\n\
+         }\n",
+    )]);
+    let targets = |fqn: &str, rel: RelationshipType| -> Vec<String> {
+        let source = entities.iter().find(|e| e.fqn == fqn).expect(fqn);
+        let mut targets: Vec<String> = source
+            .relationships
+            .iter()
+            .filter(|(_, r)| *r == rel)
+            .filter_map(|(uuid, _)| entities.iter().find(|t| t.uuid == *uuid))
+            .map(|t| t.fqn.clone())
+            .collect();
+        targets.sort();
+        targets
+    };
+    assert_eq!(
+        targets("Qa.C.Store", RelationshipType::Implements),
+        ["Qa.A.IStore", "Qa.B.IStore"]
+    );
+    assert_eq!(
+        targets("Qa.C.Store.Save", RelationshipType::Overrides),
+        ["Qa.A.IStore.Save", "Qa.B.IStore.Save"]
+    );
+}
+
 #[test]
 fn test_override_csharp_class_virtual() {
     let entities = resolve_together(&[
