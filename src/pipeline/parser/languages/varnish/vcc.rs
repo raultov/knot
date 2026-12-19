@@ -7,14 +7,20 @@ struct VccState<'a> {
     current_module: Option<String>,
     current_object: Option<String>,
     current_object_fqn: Option<String>,
+    /// Index in `entities` of the current `$Module`, which `$Event` extends.
+    module_index: Option<usize>,
+    /// Index in `entities` of the last `$Function`, `$Object` or `$Method`,
+    /// which a following `$Restrict` extends.
+    callable_index: Option<usize>,
     pending_prose: Vec<String>,
     entities: Vec<ParsedEntity>,
 }
 
 impl<'a> VccState<'a> {
-    fn process_line(&mut self, raw_line: &str, line_num: usize) {
+    /// Handles the directive or prose line starting at 1-based `start_line`
+    /// and ending at `end_line` (a directive may span several lines).
+    fn process_line(&mut self, raw_line: &str, start_line: usize, end_line: usize) {
         let line = raw_line.trim();
-        let start_line = line_num + 1;
 
         // Skip RST prose (non-$ lines)
         if !line.starts_with('$') {
@@ -30,14 +36,38 @@ impl<'a> VccState<'a> {
         if directive.starts_with("$Module ") {
             self.handle_module(&directive, start_line, prose);
         } else if directive.starts_with("$Function ") {
-            self.handle_function(&directive, start_line, prose);
+            self.handle_function(&directive, start_line, end_line, prose);
         } else if directive.starts_with("$Object ") {
-            self.handle_object(&directive, start_line, prose);
+            self.handle_object(&directive, start_line, end_line, prose);
         } else if directive.starts_with("$Method ") {
-            self.handle_method(&directive, start_line, prose);
+            self.handle_method(&directive, start_line, end_line, prose);
+        } else if directive.starts_with("$Event") {
+            self.handle_event(&directive);
+        } else if directive.starts_with("$Restrict") {
+            self.append_directive(self.callable_index, &directive);
         } else {
             self.handle_other(&directive);
         }
+    }
+
+    /// `$Event <handler>` names the module's event function: it is recorded
+    /// in the signature of the current `$Module` (issue #165).
+    fn handle_event(&mut self, directive: &str) {
+        self.append_directive(self.module_index, directive);
+        self.handle_other(directive);
+    }
+
+    /// Appends `directive` to the signature of the entity at `index`, so
+    /// `$Event` and `$Restrict` stay searchable on the entity they qualify.
+    fn append_directive(&mut self, index: Option<usize>, directive: &str) {
+        let Some(entity) = index.and_then(|i| self.entities.get_mut(i)) else {
+            return;
+        };
+        let directive = directive.split_whitespace().collect::<Vec<_>>().join(" ");
+        entity.signature = Some(match entity.signature.take() {
+            Some(sig) => format!("{sig} {directive}"),
+            None => directive,
+        });
     }
 
     /// Joins the prose accumulated since the last directive (if any).
@@ -79,10 +109,25 @@ impl<'a> VccState<'a> {
             None,
             self.repo_name,
         );
+        self.module_index = Some(self.entities.len());
+        self.callable_index = None;
         self.entities.push(entity);
     }
 
-    fn handle_function(&mut self, directive: &str, start_line: usize, prose: Option<String>) {
+    /// Pushes a `$Function`, `$Object` or `$Method` entity, which a
+    /// following `$Restrict` qualifies.
+    fn push_callable(&mut self, entity: ParsedEntity) {
+        self.callable_index = Some(self.entities.len());
+        self.entities.push(entity);
+    }
+
+    fn handle_function(
+        &mut self,
+        directive: &str,
+        start_line: usize,
+        end_line: usize,
+        prose: Option<String>,
+    ) {
         let Some(module) = self.current_module.clone() else {
             return;
         };
@@ -110,16 +155,22 @@ impl<'a> VccState<'a> {
             "vcc",
             self.file_path,
             start_line,
-            start_line,
+            end_line,
             None,
             self.repo_name,
         );
-        self.entities.push(entity);
+        self.push_callable(entity);
         self.current_object = None;
         self.current_object_fqn = None;
     }
 
-    fn handle_object(&mut self, directive: &str, start_line: usize, prose: Option<String>) {
+    fn handle_object(
+        &mut self,
+        directive: &str,
+        start_line: usize,
+        end_line: usize,
+        prose: Option<String>,
+    ) {
         let Some(module) = self.current_module.clone() else {
             return;
         };
@@ -143,14 +194,20 @@ impl<'a> VccState<'a> {
             "vcc",
             self.file_path,
             start_line,
-            start_line,
+            end_line,
             None,
             self.repo_name,
         );
-        self.entities.push(entity);
+        self.push_callable(entity);
     }
 
-    fn handle_method(&mut self, directive: &str, start_line: usize, prose: Option<String>) {
+    fn handle_method(
+        &mut self,
+        directive: &str,
+        start_line: usize,
+        end_line: usize,
+        prose: Option<String>,
+    ) {
         // gotcha 14: positional binding to preceding $Object
         let (Some(_obj_name), Some(_module), Some(obj_fqn)) = (
             &self.current_object,
@@ -189,27 +246,61 @@ impl<'a> VccState<'a> {
             "vcc",
             self.file_path,
             start_line,
-            start_line,
+            end_line,
             None,
             self.repo_name,
         );
-        self.entities.push(entity);
+        self.push_callable(entity);
     }
 
-    fn handle_other(&mut self, directive: &str) {
-        // $ABI, $Event, $Restrict, $Alias, $Synopsis, $Prefix — not entities
+    /// `$ABI`, `$Alias`, `$Synopsis`, `$Prefix` and `$Event` are not
+    /// entities, and end the current `$Object`. `$Restrict` is handled apart:
+    /// it qualifies the preceding callable and keeps the object open.
+    fn handle_other(&mut self, _directive: &str) {
         self.current_object = None;
         self.current_object_fqn = None;
-        if !directive.starts_with("$ABI")
-            && !directive.starts_with("$Event")
-            && !directive.starts_with("$Restrict")
-            && !directive.starts_with("$Alias")
-            && !directive.starts_with("$Synopsis")
-            && !directive.starts_with("$Prefix")
-        {
-            // Unknown directive — skip
-        }
+        self.callable_index = None;
     }
+}
+
+/// Splits `source` into its logical lines with their 1-based start and end
+/// line numbers: a `$Function`, `$Object` or `$Method` whose parameter list
+/// is left open continues on the following lines until it closes
+/// (issue #166), its lines joined by a space.
+fn logical_lines(source: &str) -> Vec<(String, usize, usize)> {
+    let mut lines = source.lines().enumerate();
+    let mut logical = Vec::new();
+    while let Some((index, raw_line)) = lines.next() {
+        let mut text = raw_line.to_string();
+        let mut end = index;
+        let head = raw_line.trim_start();
+        if ["$Function ", "$Object ", "$Method "]
+            .iter()
+            .any(|d| head.starts_with(d))
+        {
+            let mut depth = paren_depth(raw_line);
+            while depth > 0 {
+                let Some((next_index, next_line)) = lines.next() else {
+                    break;
+                };
+                text.push(' ');
+                text.push_str(next_line.trim());
+                end = next_index;
+                depth += paren_depth(next_line);
+            }
+        }
+        logical.push((text, index + 1, end + 1));
+    }
+    logical
+}
+
+/// Opening minus closing parentheses of `line`.
+fn paren_depth(line: &str) -> i64 {
+    line.chars().fold(0, |depth, ch| match ch {
+        '(' => depth + 1,
+        ')' => depth - 1,
+        _ => depth,
+    })
 }
 
 pub(crate) fn extract_entities_vcc(
@@ -223,12 +314,14 @@ pub(crate) fn extract_entities_vcc(
         current_module: None,
         current_object: None,
         current_object_fqn: None,
+        module_index: None,
+        callable_index: None,
         pending_prose: Vec::new(),
         entities: Vec::new(),
     };
 
-    for (line_num, raw_line) in source.lines().enumerate() {
-        state.process_line(raw_line, line_num);
+    for (line, start_line, end_line) in logical_lines(source) {
+        state.process_line(&line, start_line, end_line);
     }
 
     state.entities
@@ -466,6 +559,50 @@ $Function VOID parse(STRING s)
             .filter(|e| e.kind == EntityKind::VccFunction)
             .collect();
         assert_eq!(funcs.len(), 1);
+    }
+
+    /// Issue #166: a parameter list spanning several lines is joined, and its
+    /// tail does not leak into the next entity's docstring.
+    #[test]
+    fn test_extract_vcc_multiline_function() {
+        let src = "$Module qastd 3 \"QA\"\n\n$Function INT integer([STRING s], [INT fallback],\n\t[BOOL bool])\n\n$Function VOID log(STRING_LIST s)\n";
+        let entities = extract_entities_vcc(src, "vmod_qastd.vcc", "test-repo");
+        let integer = entities.iter().find(|e| e.name == "integer").unwrap();
+        assert_eq!(
+            integer.signature.as_deref(),
+            Some("$Function INT integer([STRING s], [INT fallback], [BOOL bool])")
+        );
+        assert_eq!((integer.start_line, integer.end_line), (3, 4));
+        let log = entities.iter().find(|e| e.name == "log").unwrap();
+        assert_eq!(log.docstring, None);
+        assert_eq!(log.start_line, 6);
+    }
+
+    /// Issue #165: `$Event` is recorded on its module, `$Restrict` on the
+    /// callable it follows, and `$Restrict` keeps the object open.
+    #[test]
+    fn test_extract_vcc_event_and_restrict() {
+        let src = "$Module qaev 3 \"QA event module\"\n$Event qa_event_handler\n$Function VOID only_client()\n$Restrict client\n$Object box()\n$Method VOID .put()\n$Restrict vcl_recv  vcl_deliver\n$Method VOID .take()\n";
+        let entities = extract_entities_vcc(src, "vmod_qaev.vcc", "test-repo");
+        let sig = |name: &str| {
+            entities
+                .iter()
+                .find(|e| e.name == name)
+                .and_then(|e| e.signature.clone())
+                .unwrap()
+        };
+        assert!(sig("qaev").ends_with(" $Event qa_event_handler"));
+        assert_eq!(
+            sig("only_client"),
+            "$Function VOID only_client() $Restrict client"
+        );
+        assert_eq!(
+            sig("put"),
+            "$Method VOID .put() $Restrict vcl_recv vcl_deliver"
+        );
+        assert_eq!(sig("take"), "$Method VOID .take()");
+        let take = entities.iter().find(|e| e.name == "take").unwrap();
+        assert_eq!(take.fqn, "vcc:qaev::box::take");
     }
 
     #[test]
