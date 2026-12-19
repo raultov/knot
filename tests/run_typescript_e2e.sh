@@ -25,6 +25,7 @@ NC='\033[0m' # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/typescript"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_typescript_data"
@@ -724,6 +725,23 @@ if ! echo "$BAD_DETAIL" | grep -q "Invalid 'detail' value"; then
     exit 1
 fi
 echo -e "${GREEN}✓ MCP: unknown detail value rejected${NC}"
+
+# A method decorator sits beside the method in the class body, outside its
+# node: the method still references the decorator function, and `knot
+# callers` answers for "Transactional" and "@Transactional" alike (#161).
+echo ""
+echo "Scratch: knot callers finds the methods a custom decorator decorates (#161)..."
+DECO_SCRATCH="$(mktemp -d)"
+DECO_REPO="typescript_scratch_decorator_e2e_repo"
+printf 'export function Transactional(target: any, key: string, desc: PropertyDescriptor) {\n  return desc;\n}\n' > "$DECO_SCRATCH/tx.ts"
+printf 'import { Transactional } from "./tx";\n\nexport class OrderService {\n  @Transactional\n  save(id: number): number {\n    return id;\n  }\n\n  load(id: number): number {\n    return id;\n  }\n}\n' > "$DECO_SCRATCH/order.service.ts"
+scratch_index "$DECO_SCRATCH" "$DECO_REPO" --clean
+for query in Transactional @Transactional; do
+    scratch_expect "$("$KNOT_CLI_BIN" callers "$query" -r "$DECO_REPO" -o json 2>/dev/null | jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')" \
+        "save" "methods referencing $query"
+done
+rm -rf "$DECO_SCRATCH"
+echo -e "${GREEN}✓ knot callers Transactional and @Transactional list OrderService.save, not load${NC}"
 
 # Step 5: Summarize
 echo ""

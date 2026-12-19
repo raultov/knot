@@ -994,6 +994,36 @@ cs_ex_check "after re-indexing Store.cs alone"
 rm -rf "$CS_EX"
 echo -e "${GREEN}✓ IStore.Save, IAudit.Save and IRepo<User>.Put each override their own interface only${NC}"
 
+# Two same-named interfaces of different namespaces, written with their
+# namespaces (issue #162), are both implemented and both overridden. Checked
+# on a full index and once Store.cs is re-indexed alone, the interfaces then
+# read from the graph.
+echo ""
+echo "Scratch: C# homonym interfaces of different namespaces are both implemented (#162)..."
+CS_HI="$(mktemp -d)"
+CS_HI_REPO="csharp_scratch_homonym_ifaces_e2e_repo"
+cat > "$CS_HI/IStore.cs" <<'CS'
+namespace Qa.A { public interface IStore { void Save(int x); } }
+namespace Qa.B { public interface IStore { void Save(int x); } }
+CS
+cat > "$CS_HI/Store.cs" <<'CS'
+namespace Qa.C
+{
+    public class Store : Qa.A.IStore, global::Qa.B.IStore
+    {
+        public void Save(int x) { }
+    }
+}
+CS
+CS_HI_EXPECTED="Qa.C.Store IMPLEMENTS Qa.A.IStore,Qa.C.Store IMPLEMENTS Qa.B.IStore,Qa.C.Store.Save OVERRIDES Qa.A.IStore.Save,Qa.C.Store.Save OVERRIDES Qa.B.IStore.Save"
+scratch_index "$CS_HI" "$CS_HI_REPO" --clean
+scratch_expect "$(scratch_edges "$CS_HI_REPO" 'IMPLEMENTS|OVERRIDES')" "$CS_HI_EXPECTED" "full index"
+printf '\n// touched\n' >> "$CS_HI/Store.cs"
+scratch_index "$CS_HI" "$CS_HI_REPO"
+scratch_expect "$(scratch_edges "$CS_HI_REPO" 'IMPLEMENTS|OVERRIDES')" "$CS_HI_EXPECTED" "after re-indexing Store.cs alone"
+rm -rf "$CS_HI"
+echo -e "${GREEN}✓ Qa.C.Store implements and overrides Qa.A.IStore and Qa.B.IStore${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then

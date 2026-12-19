@@ -25,6 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/markdown"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_markdown_data"
@@ -377,6 +378,22 @@ else
     exit 1
 fi
 
+# Test 8: files with the long .markdown extension are discovered and
+# indexed like .md files (issue #163).
+echo ""
+echo "Test 8: .markdown files are indexed (#163)..."
+MD_SCRATCH="$(mktemp -d)"
+MD_SCRATCH_REPO="markdown_scratch_extension_e2e_repo"
+mkdir -p "$MD_SCRATCH/docs"
+printf '# Alpha\n\nqa alpha body text.\n' > "$MD_SCRATCH/docs/guide.md"
+printf '# Beta\n\nqa beta body text.\n' > "$MD_SCRATCH/docs/notes.markdown"
+scratch_index "$MD_SCRATCH" "$MD_SCRATCH_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$MD_SCRATCH_REPO'}) WITH e.kind + ' ' + e.fqn AS x RETURN x ORDER BY x")" \
+    "markdown_document docs/guide.md,markdown_document docs/notes.markdown,markdown_section docs/guide.md::Alpha,markdown_section docs/notes.markdown::Beta" \
+    "entities of guide.md and notes.markdown"
+rm -rf "$MD_SCRATCH"
+echo -e "${GREEN}✓ docs/notes.markdown gives a markdown_document and its Beta section${NC}"
+
 
 # Step 5: Summarize
 echo ""
@@ -392,6 +409,7 @@ echo "  ✓ Headings with special characters (backticks, em-dash) parse correctl
 echo "  ✓ Natural-language query matches semantically correct section"
 echo "  ✓ Deep nesting and within-file FQN disambiguation"
 echo "  ✓  Section line numbers are real, not placeholders"
+echo "  ✓ .markdown files are indexed like .md files (#163)"
 echo ""
 
 exit 0

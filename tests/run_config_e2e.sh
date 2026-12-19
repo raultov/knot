@@ -22,6 +22,8 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/config"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_config_data"
@@ -365,6 +367,21 @@ else
     echo -e "${RED}✗ package.json entities not found${NC}"
     exit 1
 fi
+
+# Test 7: YAML integer keys keep their text in the FQN, and a .properties
+# key ends at its first separator, ':' before a later '=' (issue #167).
+echo ""
+echo "Test 7: YAML integer keys and .properties separators (#167)..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_keys_e2e_repo"
+printf 'codes:\n  200:\n    description: qa-ok-listing\n  404:\n    description: qa-missing-listing\n' > "$CFG_SCRATCH/responses.yaml"
+printf 'spring.datasource.url: jdbc:mysql://db:3306/shop?useSSL=false\n' > "$CFG_SCRATCH/app.properties"
+scratch_index "$CFG_SCRATCH" "$CFG_SCRATCH_REPO" --clean --include-config-files
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO', kind: 'config_property'}) WITH e.fqn + ' = ' + e.signature AS x RETURN x ORDER BY x")" \
+    "$CFG_SCRATCH_REPO:app.properties:spring.datasource.url = jdbc:mysql://db:3306/shop?useSSL=false,$CFG_SCRATCH_REPO:responses.yaml:codes.200.description = qa-ok-listing,$CFG_SCRATCH_REPO:responses.yaml:codes.404.description = qa-missing-listing" \
+    "config properties"
+rm -rf "$CFG_SCRATCH"
+echo -e "${GREEN}✓ codes.200/codes.404 keep their keys; spring.datasource.url keeps its whole URL${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

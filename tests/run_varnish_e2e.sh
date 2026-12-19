@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/varnish"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_varnish_data"
@@ -294,6 +295,34 @@ fi
 # [26] Absolute INCLUDES edge
 assert_cypher_exists "26. Absolute INCLUDES edge" \
     "MATCH (a:Entity)-[r:INCLUDES]->(b:Entity) WHERE b.file_path = 'etc/varnish/language.vcl' AND a.repo_name = '$REPO_NAME' RETURN count(r)"
+
+# [27] VCC: a parameter list spanning several lines is joined (issue #166);
+# $Event is recorded on its module and $Restrict on the callable before it,
+# which keeps its $Object open (issue #165).
+echo ""
+echo "27. VCC multi-line declarations, \$Event and \$Restrict (#165, #166)..."
+VCC_SCRATCH="$(mktemp -d)"
+VCC_SCRATCH_REPO="varnish_scratch_vcc_e2e_repo"
+cat > "$VCC_SCRATCH/vmod_qastd.vcc" <<'VCC'
+$Module qastd 3 "QA"
+$Event qa_event_handler
+
+$Function INT integer([STRING s], [INT fallback],
+	[BOOL bool])
+
+$Function VOID log(STRING_LIST s)
+$Restrict client
+$Object box()
+$Method VOID .put()
+$Restrict vcl_recv vcl_deliver
+$Method VOID .take()
+VCC
+scratch_index "$VCC_SCRATCH" "$VCC_SCRATCH_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$VCC_SCRATCH_REPO'}) WITH e.fqn + ' [' + e.signature + '] ' + coalesce(e.docstring, '') AS x RETURN x ORDER BY x")" \
+    'vcc:qastd [$Module qastd 3 "QA" $Event qa_event_handler] ,vcc:qastd::box [$Object box()] ,vcc:qastd::box::put [$Method VOID .put() $Restrict vcl_recv vcl_deliver] ,vcc:qastd::box::take [$Method VOID .take()] ,vcc:qastd::integer [$Function INT integer([STRING s], [INT fallback], [BOOL bool])] ,vcc:qastd::log [$Function VOID log(STRING_LIST s) $Restrict client] ' \
+    "VCC entities"
+rm -rf "$VCC_SCRATCH"
+echo -e "${GREEN}✓ 27. integer keeps [BOOL bool], \$Event and \$Restrict are on their entities, box keeps take${NC}"
 
 
 # ── Results ───────────────────────────────────────────────────────────────────

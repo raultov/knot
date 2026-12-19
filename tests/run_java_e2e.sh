@@ -1261,6 +1261,25 @@ scratch_expect "$(scratch_callers qa.alpha.Outer.Zeta.execute "$MEMBER_REPO")" "
 rm -rf "$MEMBER_SCRATCH"
 echo -e "${GREEN}✓ zeta.execute() and new Outer.Zeta().execute() call qa.zed.Outer.Zeta.execute, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
 
+# A custom annotation type (`public @interface CacheEvict`) is indexed as an
+# interface, and the method it annotates references it, so `knot callers`
+# answers for "CacheEvict" and "@CacheEvict" alike (issue #161).
+echo ""
+echo "Scratch: knot callers finds the uses of a custom annotation (#161)..."
+ANNOT_SCRATCH="$(mktemp -d)"
+ANNOT_REPO="java_scratch_annotation_e2e_repo"
+mkdir -p "$ANNOT_SCRATCH/qa"
+printf 'package qa;\n\npublic @interface CacheEvict {\n    String value() default "";\n}\n' > "$ANNOT_SCRATCH/qa/CacheEvict.java"
+printf 'package qa;\n\npublic class Repo {\n    @CacheEvict("users")\n    public void clearUsers() {\n    }\n}\n' > "$ANNOT_SCRATCH/qa/Repo.java"
+scratch_index "$ANNOT_SCRATCH" "$ANNOT_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$ANNOT_REPO', name: 'CacheEvict'}) RETURN e.kind + ' ' + e.fqn")" "interface qa.CacheEvict" "the annotation type entity"
+for query in CacheEvict @CacheEvict; do
+    scratch_expect "$("$KNOT_CLI_BIN" callers "$query" -r "$ANNOT_REPO" -o json 2>/dev/null | jq -r '[.references[]? | "\(.kind) \(.name)"] | sort | join(",")')" \
+        "class Repo,method clearUsers" "references of $query"
+done
+rm -rf "$ANNOT_SCRATCH"
+echo -e "${GREEN}✓ knot callers CacheEvict and @CacheEvict list qa.Repo.clearUsers${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
