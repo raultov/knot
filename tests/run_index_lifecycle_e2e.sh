@@ -993,6 +993,19 @@ index "$REPO" "$REPO_NAME" || fail "the unchanged run failed on another model's 
 [ "$(marker)" = "BGEBaseENV15|768|$QDRANT_COLLECTION" ] || fail "the unchanged run replaced another model's marker: $(marker)"
 echo -e "${GREEN}✓ The legacy marker is written back; another model's is left as it was${NC}"
 
+echo ""
+echo "Test 26: knot exits quietly when the reader of its output has gone (#168)..."
+PIPE_ERR="$WORK_ROOT/pipe_err.log"
+PIPE_RC="$WORK_ROOT/pipe_rc"
+for args in "repos" "files --repo $REPO_NAME" "deps $REPO_NAME -o json"; do
+    # The reader exits at once; the sleep lets it go before knot writes.
+    # shellcheck disable=SC2086
+    { sleep 0.5; rc=0; "$KNOT_CLI_BIN" $args 2> "$PIPE_ERR" || rc=$?; echo "$rc" > "$PIPE_RC"; } | true
+    [ "$(cat "$PIPE_RC")" = "0" ] || fail "knot $args: expected exit 0 on a closed pipe, got $(cat "$PIPE_RC")" "$(cat "$PIPE_ERR")"
+    ! grep -q "panicked" "$PIPE_ERR" || fail "knot $args panicked on a closed pipe" "$(cat "$PIPE_ERR")"
+done
+echo -e "${GREEN}✓ knot repos, files and deps -o json exit 0 without a panic${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1023,6 +1036,7 @@ echo "  ✓ --clean empties a repository with no supported file left (#117)"
 echo "  ✓ A missing or non-directory --repo-path stops the run (#121)"
 echo "  ✓ knot and knot-mcp report configuration errors without a panic (#120)"
 echo "  ✓ [Progress] gives each stage its own percentage and counts entities once written (#124)"
+echo "  ✓ knot exits quietly when the reader of its output has gone (#168)"
 echo ""
 
 exit 0

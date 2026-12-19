@@ -383,6 +383,21 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO',
 rm -rf "$CFG_SCRATCH"
 echo -e "${GREEN}✓ codes.200/codes.404 keep their keys; spring.datasource.url keeps its whole URL${NC}"
 
+# Test 8: a .properties line continues only on an odd number of trailing
+# backslashes, and a comment line never does (issue #170).
+echo ""
+echo "Test 8: .properties escaped trailing backslashes and comments (#170)..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_backslash_e2e_repo"
+printf 'win.path=C:\\\\dir\\\\\nafter.path=kept\n# trailing \\\nnext.key=1\n' > "$CFG_SCRATCH/app.properties"
+printf 'def main():\n    return 1\n' > "$CFG_SCRATCH/main.py"
+scratch_index "$CFG_SCRATCH" "$CFG_SCRATCH_REPO" --clean --include-config-files
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO', kind: 'config_property'}) WITH e.name + ' = ' + e.signature AS x RETURN x ORDER BY x")" \
+    'key = 1,path = C:\\dir\\,path = kept' \
+    ".properties after an escaped backslash"
+rm -rf "$CFG_SCRATCH"
+echo -e "${GREEN}✓ after.path and next.key are their own properties${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Config Files E2E tests passed!${NC}"

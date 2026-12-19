@@ -743,6 +743,21 @@ done
 rm -rf "$DECO_SCRATCH"
 echo -e "${GREEN}✓ knot callers Transactional and @Transactional list OrderService.save, not load${NC}"
 
+# A lowercase decorator is referenced like a capitalised one (#169).
+echo ""
+echo "Scratch: knot callers finds the methods a lowercase decorator decorates (#169)..."
+LOWER_SCRATCH="$(mktemp -d)"
+LOWER_REPO="typescript_scratch_lowercase_decorator_e2e_repo"
+printf 'export function logged(t: any, k: string, d: PropertyDescriptor) { return d; }\nexport function Logged(t: any, k: string, d: PropertyDescriptor) { return d; }\n' > "$LOWER_SCRATCH/decorators.ts"
+printf 'import { logged, Logged } from "./decorators";\n\nexport class Svc {\n  @logged\n  audit(): void {}\n\n  @Logged\n  audit2(): void {}\n}\n' > "$LOWER_SCRATCH/svc.ts"
+scratch_index "$LOWER_SCRATCH" "$LOWER_REPO" --clean
+for pair in "@logged:audit" "@Logged:audit2"; do
+    scratch_expect "$("$KNOT_CLI_BIN" callers "${pair%%:*}" -r "$LOWER_REPO" -o json 2>/dev/null | jq -r '[.references[]? | select(.kind == "method") | .name] | sort | join(",")')" \
+        "${pair#*:}" "methods referencing ${pair%%:*}"
+done
+rm -rf "$LOWER_SCRATCH"
+echo -e "${GREEN}✓ knot callers @logged lists audit, @Logged lists audit2${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"

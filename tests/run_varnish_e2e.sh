@@ -324,6 +324,28 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$VCC_SCRATCH_REPO'}
 rm -rf "$VCC_SCRATCH"
 echo -e "${GREEN}✓ 27. integer keeps [BOOL bool], \$Event and \$Restrict are on their entities, box keeps take${NC}"
 
+# [28] VCC: a parenthesis inside a quoted default value neither opens nor
+# closes the parameter list (issue #171).
+echo ""
+echo "28. VCC '(' inside a quoted default value (#171)..."
+VCC_SCRATCH="$(mktemp -d)"
+VCC_SCRATCH_REPO="varnish_scratch_vcc_paren_e2e_repo"
+cat > "$VCC_SCRATCH/vmod_qa.vcc" <<'VCC'
+$Module qa 3 "QA module"
+
+$Function STRING wrap(STRING s, STRING open = "(")
+
+$Function VOID log(STRING s)
+$Object pool()
+$Method VOID .add()
+VCC
+scratch_index "$VCC_SCRATCH" "$VCC_SCRATCH_REPO" --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$VCC_SCRATCH_REPO'}) WITH e.fqn + ' ' + toString(e.start_line) + '-' + toString(e.end_line) AS x RETURN x ORDER BY x")" \
+    'vcc:qa 1-1,vcc:qa::log 5-5,vcc:qa::pool 6-6,vcc:qa::pool::add 7-7,vcc:qa::wrap 3-3' \
+    "VCC entities"
+rm -rf "$VCC_SCRATCH"
+echo -e "${GREEN}✓ 28. wrap spans line 3 only; log, pool and add are extracted${NC}"
+
 
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
