@@ -29,6 +29,11 @@
 (interface_declaration
   name: (identifier) @interface.name)
 
+; --- Annotation type declarations (`public @interface CacheEvict`) ---
+; Indexed as interfaces, which annotation types are.
+(annotation_type_declaration
+  name: (identifier) @interface.name)
+
 ; --- Method declarations ---
 ; Captures name and full declarator (signature). Comments are handled dynamically in Rust.
 (method_declaration

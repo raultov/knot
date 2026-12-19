@@ -186,40 +186,11 @@ fn kotlin_annotations(entity_node: Node<'_>, source: &[u8]) -> Vec<String> {
 }
 
 fn typescript_decorators(entity_node: Node<'_>, source: &[u8]) -> Vec<String> {
-    let mut decorators = Vec::new();
-    let mut child = entity_node.child(0);
-    while let Some(c) = child {
-        if c.kind() == "decorator" {
-            let decorator_text = node_text(c, source);
-            if !decorator_text.is_empty() {
-                decorators.push(decorator_text);
-            }
-        }
-        child = c.next_sibling();
-    }
-
-    if decorators.is_empty() {
-        // tree-sitter-typescript emits member decorators as siblings in
-        // `class_body` (and exported-class decorators before `export`), so
-        // walk backwards from the entity: only the decorators written
-        // directly before it belong to it, never an earlier member's (#47).
-        // Comments and anonymous tokens (`export`, `;`) are skipped; any
-        // other node ends the run.
-        let mut sibling = entity_node.prev_sibling();
-        while let Some(s) = sibling {
-            if s.kind() == "decorator" {
-                let decorator_text = node_text(s, source);
-                if !decorator_text.is_empty() {
-                    decorators.push(decorator_text);
-                }
-            } else if s.is_named() && !s.kind().contains("comment") {
-                break;
-            }
-            sibling = s.prev_sibling();
-        }
-        decorators.reverse();
-    }
-    decorators
+    decorator_nodes(entity_node)
+        .into_iter()
+        .map(|d| node_text(d, source))
+        .filter(|text| !text.is_empty())
+        .collect()
 }
 
 /// **TypeScript:** Looks for `decorator` nodes preceding the entity.
@@ -261,6 +232,7 @@ pub(crate) fn extract_child_entity_nodes<'a>(node: Node<'a>, lang_name: &str) ->
             "method_declaration",
             "class_declaration",
             "interface_declaration",
+            "annotation_type_declaration",
             "record_declaration",
         ]
     } else if lang_name == "csharp" {

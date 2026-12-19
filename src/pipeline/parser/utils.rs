@@ -91,6 +91,33 @@ pub(crate) fn extract_decorator_references(
     }
 }
 
+/// The TypeScript/JavaScript decorators of `entity_node`, in source order:
+/// its `decorator` children or, when it has none, the decorators written
+/// directly before it. tree-sitter-typescript emits member decorators as
+/// siblings in `class_body` (and exported-class decorators before `export`),
+/// so the walk goes backwards from the entity and never reaches an earlier
+/// member's decorators (#47). Comments and anonymous tokens (`export`, `;`)
+/// are skipped; any other node ends the run.
+pub(crate) fn decorator_nodes(entity_node: Node<'_>) -> Vec<Node<'_>> {
+    let mut decorators: Vec<Node<'_>> = entity_node
+        .children(&mut entity_node.walk())
+        .filter(|c| c.kind() == "decorator")
+        .collect();
+    if decorators.is_empty() {
+        let mut sibling = entity_node.prev_sibling();
+        while let Some(s) = sibling {
+            if s.kind() == "decorator" {
+                decorators.push(s);
+            } else if s.is_named() && !s.kind().contains("comment") {
+                break;
+            }
+            sibling = s.prev_sibling();
+        }
+        decorators.reverse();
+    }
+    decorators
+}
+
 /// Extract capitalized identifiers from decorator arguments (likely class references).
 pub(crate) fn extract_identifiers_from_decorator(
     decorator_node: Node<'_>,

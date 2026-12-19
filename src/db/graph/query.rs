@@ -660,6 +660,15 @@ pub fn split_overload_query(name: &str) -> Option<(&str, &str)> {
     (depth == 0).then_some((base, params))
 }
 
+/// `@Transactional` → `Transactional`: a query written as a decorator or an
+/// annotation names the decorator function or annotation type (issue #161).
+/// Anything else, a lone `@` included, is kept as written.
+pub fn strip_decorator_sigil(name: &str) -> &str {
+    name.strip_prefix('@')
+        .filter(|rest| rest.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+        .unwrap_or(name)
+}
+
 /// What a `Foo.bar(int, int)` query resolved to: the parameter list, and —
 /// when no overload of `Foo.bar` takes it — the overloads that exist.
 struct OverloadQuery {
@@ -1320,7 +1329,12 @@ impl QueryExt for GraphDb {
 
         // Stage 1: Resolve targets
         let (resolved, overload) = self
-            .resolve_query_targets(entity_name, repo_names, max_targets, &kind_filter)
+            .resolve_query_targets(
+                strip_decorator_sigil(entity_name),
+                repo_names,
+                max_targets,
+                &kind_filter,
+            )
             .await?;
 
         let target_uuids: Vec<String> = resolved.targets.iter().map(|t| t.uuid.clone()).collect();
@@ -3152,6 +3166,17 @@ mod tests {
         assert_eq!(split_overload_query("Foo.bar"), None);
         assert_eq!(split_overload_query("(int)"), None);
         assert_eq!(split_overload_query("a(b)c(d)"), None);
+    }
+
+    /// Issue #161: `@Name` queries the decorator or annotation `Name`.
+    #[test]
+    fn strip_decorator_sigil_drops_a_leading_at() {
+        use super::strip_decorator_sigil;
+        assert_eq!(strip_decorator_sigil("@Transactional"), "Transactional");
+        assert_eq!(strip_decorator_sigil("@qa.CacheEvict"), "qa.CacheEvict");
+        assert_eq!(strip_decorator_sigil("CacheEvict"), "CacheEvict");
+        assert_eq!(strip_decorator_sigil("@"), "@");
+        assert_eq!(strip_decorator_sigil("@@x"), "@@x");
     }
 
     #[test]

@@ -224,7 +224,11 @@ fn handle_class_captures<'a>(
             state.name = Some(text.to_string());
             state.kind = Some(EntityKind::Interface);
             state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "interface_declaration");
+            // A Java annotation type is an interface too (issue #161).
+            state.entity_node = find_parent_by_kind_any(
+                ctx.node,
+                &["interface_declaration", "annotation_type_declaration"],
+            );
         }
         "kotlin_interface.name" => {
             state.name = Some(text.to_string());
@@ -270,6 +274,24 @@ fn handle_method_captures<'a>(
                         ctx.source_bytes,
                         &mut state.reference_intents,
                     );
+                    // The method's annotations reference their types, so
+                    // `knot callers CacheEvict` lists it (issue #161).
+                    java::extract_annotation_references(
+                        method_node,
+                        ctx.source_bytes,
+                        &mut state.reference_intents,
+                    );
+                } else if matches!(ctx.lang_name, "typescript" | "javascript") {
+                    // Member decorators are siblings of the method in the
+                    // class body, outside its node (issue #161).
+                    for decorator in decorator_nodes(method_node) {
+                        extract_identifiers_from_decorator(
+                            decorator,
+                            ctx.source_bytes,
+                            &mut state.reference_intents,
+                            decorator.start_position().row + 1,
+                        );
+                    }
                 } else if ctx.lang_name == "kotlin" {
                     kotlin::extract_type_references(
                         method_node,

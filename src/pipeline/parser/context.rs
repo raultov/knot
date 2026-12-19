@@ -23,6 +23,7 @@ pub(crate) fn extract_class_contexts(
         node.kind(),
         "class_declaration"
             | "interface_declaration"
+            | "annotation_type_declaration" // Java
             | "abstract_class_declaration"
             | "class_definition" // Python
             | "object_declaration"
