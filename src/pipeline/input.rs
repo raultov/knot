@@ -15,7 +15,7 @@ use crate::pipeline::state::STATE_DIR;
 const CORE_EXTENSIONS: &[&str] = &[
     "java", "ts", "tsx", "cts", "js", "mjs", "cjs", "jsx", "kt", "kts", "py", "pyi", "pyw", "html",
     "htm", "css", "scss", "sass", "rs", "groovy", "gradle", "c", "h", "cpp", "hpp", "cc", "cxx",
-    "hh", "hxx", "cs", "md", "vcl", "vtc", "vcc", "csproj",
+    "hh", "hxx", "cs", "md", "markdown", "vcl", "vtc", "vcc", "csproj",
 ];
 
 /// Configuration / Kubernetes / Helm file extensions — indexed only when
@@ -57,6 +57,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "hxx",
     "cs",
     "md",
+    "markdown",
     "vcl",
     "vtc",
     "vcc",
@@ -277,6 +278,8 @@ mod tests {
         fs::write(dir.path().join("stub.pyi"), "def foo() -> None: ...").unwrap();
         fs::write(dir.path().join("gui.pyw"), "import tkinter").unwrap();
         fs::write(dir.path().join("readme.md"), "# Readme").unwrap();
+        // Issue #163: the long Markdown extension is discovered too.
+        fs::write(dir.path().join("notes.markdown"), "# Notes").unwrap();
 
         // Create unsupported files
         fs::write(dir.path().join("data.xml"), "<root/>").unwrap();
@@ -288,7 +291,7 @@ mod tests {
 
         let files = discover_files(repo_path, true).unwrap();
 
-        assert_eq!(files.len(), 12);
+        assert_eq!(files.len(), 13);
 
         // Verify extensions are in supported list
         for path in files {
