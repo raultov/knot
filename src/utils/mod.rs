@@ -111,7 +111,27 @@ pub fn print_with_pager(content: &str) {
         let _ = child.wait();
         return;
     }
-    println!("{}", content);
+    print_stdout(content);
+}
+
+/// Print `content` and a newline to stdout. When the reader has closed the
+/// pipe (`knot repos | head`) the process ends quietly with status 0, where
+/// `println!` would panic (issue #168); any other write error ends it with
+/// status 1.
+pub fn print_stdout(content: &str) {
+    match write_line(&mut std::io::stdout().lock(), content) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "Error: failed to write to stdout: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn write_line(out: &mut impl Write, content: &str) -> std::io::Result<()> {
+    writeln!(out, "{content}")?;
+    out.flush()
 }
 
 /// Format search results according to the requested output format.
@@ -271,6 +291,29 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+    /// A writer whose reader has gone, like a pipe closed by `head`.
+    struct ClosedPipe;
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Issue #168: a closed pipe surfaces as an error to handle, not a panic.
+    #[test]
+    fn write_line_reports_a_closed_pipe() {
+        let mut out = Vec::new();
+        write_line(&mut out, "repo-a").expect("write");
+        assert_eq!(out, b"repo-a\n");
+        let err = write_line(&mut ClosedPipe, "repo-a").expect_err("closed pipe");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn test_inject_custom_ca_certs_none() {

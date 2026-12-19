@@ -171,12 +171,12 @@ fn print_embed_model(cfg: &Config) -> anyhow::Result<()> {
     use std::str::FromStr as _;
     let choice = knot::pipeline::embed::EmbedModelChoice::from_str(&cfg.embed_model)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!(
+    utils::print_stdout(&format!(
         "{} {} {}",
         cfg.embed_model,
         choice.dim,
         choice.default_collection("knot_entities")
-    );
+    ));
     Ok(())
 }
 
@@ -231,10 +231,7 @@ async fn run_deps_command(
     let json_result = cli_tools::run_deps(repo_name, depth, reverse, graph_db).await?;
     match output {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json_result).unwrap_or_default()
-            );
+            utils::print_stdout(&serde_json::to_string_pretty(&json_result).unwrap_or_default());
         }
         OutputFormat::Table | OutputFormat::Markdown => {
             let diagnostics = if json_result.as_array().is_some_and(|a| a.is_empty()) {
