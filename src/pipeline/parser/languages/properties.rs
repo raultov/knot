@@ -93,17 +93,7 @@ fn process_property_line(
         return;
     }
 
-    // Find first delimiter: =, :, or space (in that order)
-    let (key, value) = if let Some(pos) = trimmed.find('=') {
-        (trimmed[..pos].trim(), trimmed[pos + 1..].trim())
-    } else if let Some(pos) = trimmed.find(':') {
-        (trimmed[..pos].trim(), trimmed[pos + 1..].trim())
-    } else if let Some(pos) = trimmed.find(' ') {
-        (trimmed[..pos].trim(), trimmed[pos + 1..].trim())
-    } else {
-        // Key only, no value
-        (trimmed, "")
-    };
+    let (key, value) = split_key_value(trimmed);
 
     let name = key.rsplit('.').next().unwrap_or(key);
     let fqn = format!("{}:{}:{}", repo_name, file_path, key);
@@ -136,6 +126,35 @@ fn process_property_line(
     );
     entity.embed_text = embed_text;
     entities.push(entity);
+}
+
+/// Splits a property line as `java.util.Properties` does: the key ends at
+/// its first unescaped `=`, `:` or whitespace, whichever comes first, and
+/// the separator is that whitespace followed by at most one `=` or `:`
+/// (issue #167). A line without a separator is a key with no value.
+fn split_key_value(line: &str) -> (&str, &str) {
+    let mut escaped = false;
+    let end = line.char_indices().find_map(|(pos, ch)| {
+        if escaped {
+            escaped = false;
+            return None;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                None
+            }
+            '=' | ':' => Some(pos),
+            c if c.is_whitespace() => Some(pos),
+            _ => None,
+        }
+    });
+    let Some(end) = end else {
+        return (line, "");
+    };
+    let rest = line[end..].trim_start();
+    let rest = rest.strip_prefix(['=', ':']).map_or(rest, str::trim_start);
+    (&line[..end], rest.trim_end())
 }
 
 #[cfg(test)]
@@ -240,6 +259,23 @@ simple=value
                 .unwrap()
                 .contains("serverTimezone=UTC")
         );
+    }
+
+    /// Issue #167: the key ends at its first separator, whichever it is.
+    #[test]
+    fn test_split_key_value_first_separator() {
+        assert_eq!(
+            split_key_value("spring.datasource.url: jdbc:mysql://db:3306/shop?useSSL=false"),
+            (
+                "spring.datasource.url",
+                "jdbc:mysql://db:3306/shop?useSSL=false"
+            )
+        );
+        assert_eq!(split_key_value("key = a=b"), ("key", "a=b"));
+        assert_eq!(split_key_value("key\tvalue x"), ("key", "value x"));
+        assert_eq!(split_key_value("key = = x"), ("key", "= x"));
+        assert_eq!(split_key_value(r"a\:b=c"), (r"a\:b", "c"));
+        assert_eq!(split_key_value("lonely"), ("lonely", ""));
     }
 
     #[test]
