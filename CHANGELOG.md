@@ -5,12 +5,13 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.31.0
 
 - **Fixed(cli)**: `knot` panicked with exit status 101 ("failed printing to stdout: Broken pipe") when the reader of its output quit early, as in `knot repos | head` or `knot deps R -o json | grep -q x` (#168). Output is now written through `utils::print_stdout`, which ends the process quietly with status 0 on a closed pipe.
 - **Fixed(typescript)**: A lowercase decorator (`@logged`, `@cached(60)`) was not referenced by the method or class it decorates, so `knot callers "@logged"` listed nothing; only capitalised ones were (#169). The function a decorator names or calls is now referenced whatever its case; identifiers in its arguments still only when capitalised. JavaScript too.
 - **Fixed(config)**: A `.properties` value ending in an escaped backslash (`win.path=C:\\dir\\`) swallowed the next key as a continuation (#170). As `java.util.Properties` reads it, a line now continues only when it ends in an odd number of backslashes, and a comment line ending in one no longer swallows the next key either.
 - **Fixed(varnish)**: A `(` inside a quoted VCC default value (`STRING open = "("`) left the parameter list open, so every following directive was joined into it and lost (#171). Parentheses inside double-quoted strings are no longer counted.
+- **Docs**: The README's token-efficiency table, measured with knot 1.15.1 on 2026-11-01, is re-measured on current snapshots of spring-ai, puppeteer and knot: 21 161 knot tokens against 254 933 read-the-code tokens for the nine tasks, 91.7% less (≈ 12×). The raw figures are in `.perf_metrics/token_savings.json`.
 - **Test**: `run_index_lifecycle_e2e.sh` Test 26 (`knot repos`, `files` and `deps -o json` on a closed pipe), a scratch test in `run_typescript_e2e.sh` (`@logged` and `@Logged`), `run_config_e2e.sh` Test 8 and `run_varnish_e2e.sh` Test 28, each on the case its issue reports.
 - **Upgrade**: The new edges and entities of #169–#171 appear on a `--clean` run, or on the next run that re-parses the file.
 
