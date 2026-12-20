@@ -85,6 +85,14 @@ pub trait RepoQueryExt {
         max_depth: u32,
         reverse: bool,
     ) -> Result<Vec<String>>;
+    /// The `DEPENDS_ON` edges reached by [`RepoQueryExt::traverse_depends_on`],
+    /// as `(parent, child)` pairs oriented away from `repo_name`.
+    async fn depends_on_edges(
+        &self,
+        repo_name: &str,
+        max_depth: u32,
+        reverse: bool,
+    ) -> Result<Vec<(String, String)>>;
     async fn list_repositories(&self) -> Result<Vec<serde_json::Value>>;
 }
 
@@ -320,22 +328,62 @@ impl RepoQueryExt for GraphDb {
         max_depth: u32,
         reverse: bool,
     ) -> Result<Vec<String>> {
-        let pattern = if reverse {
-            format!(
-                "MATCH (other:Repository)-[:DEPENDS_ON*1..{max_depth}]->(r:Repository {{name: $repo_name}})"
+        let edges = self.depends_on_edges(repo_name, max_depth, reverse).await?;
+        let names: Vec<String> = edges
+            .into_iter()
+            .map(|(_, child)| child)
+            .filter(|child| child != repo_name)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        info!(
+            "Found {} {} of '{repo_name}' (depth {max_depth})",
+            names.len(),
+            if reverse {
+                "dependents"
+            } else {
+                "dependencies"
+            }
+        );
+        Ok(names)
+    }
+
+    /// The `DEPENDS_ON` edges on the paths of at most `max_depth` hops from
+    /// `repo_name`, as `(parent, child)` pairs oriented away from it: forward,
+    /// a repository and one it depends on; reverse, a repository and one
+    /// depending on it. [`crate::cli_tools::run_deps`] builds the tree of
+    /// the answer from them (issue #173).
+    async fn depends_on_edges(
+        &self,
+        repo_name: &str,
+        max_depth: u32,
+        reverse: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let (pattern, parent, child) = if reverse {
+            (
+                format!(
+                    "MATCH p = (:Repository)-[:DEPENDS_ON*1..{max_depth}]->(:Repository {{name: $repo_name}})"
+                ),
+                "endNode(rel)",
+                "startNode(rel)",
             )
         } else {
-            format!(
-                "MATCH (r:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{max_depth}]->(other:Repository)"
+            (
+                format!(
+                    "MATCH p = (:Repository {{name: $repo_name}})-[:DEPENDS_ON*1..{max_depth}]->(:Repository)"
+                ),
+                "startNode(rel)",
+                "endNode(rel)",
             )
         };
         let cypher = format!(
             "{pattern}
-             WHERE other.name <> $repo_name
-             RETURN DISTINCT other.name AS dep_name
-             ORDER BY dep_name"
+             UNWIND relationships(p) AS rel
+             WITH DISTINCT {parent}.name AS parent, {child}.name AS child
+             RETURN parent, child
+             ORDER BY parent, child"
         );
-
         let mut rows = self
             .graph
             .execute(query(&cypher).param("repo_name", repo_name))
@@ -350,19 +398,7 @@ impl RepoQueryExt for GraphDb {
                     }
                 )
             })?;
-
-        let names = collect_column_strings(&mut rows, "dep_name").await;
-
-        info!(
-            "Found {} {} of '{repo_name}' (depth {max_depth})",
-            names.len(),
-            if reverse {
-                "dependents"
-            } else {
-                "dependencies"
-            }
-        );
-        Ok(names)
+        Ok(collect_column_pairs(&mut rows, "parent", "child").await)
     }
 
     /// List all indexed repositories with their entity count, file count, build

@@ -50,7 +50,8 @@ pub struct DeclaringConsumer {
 ///
 /// Populated only when the result set is empty; it never affects the JSON
 /// payload returned by [`run_deps`] (the JSON shape is an API contract and
-/// stays an array of `{ "repo_name": ... }` objects).
+/// stays an array of `{ "repo_name": ... }` objects, which also carry `depth`
+/// and `via`).
 #[derive(Debug, Clone)]
 pub enum DepsDirection {
     /// Forward lookup: each declared `build_dependency` name of the queried
@@ -151,23 +152,87 @@ pub async fn run_deps(
     // can push an unbounded `DEPENDS_ON*` traversal (or a zero depth, which
     // would compile into invalid Cypher).
     let max_depth = resolve_max_depth(max_depth);
-    if reverse {
-        let dependents = graph_db.find_repo_dependents(repo_name, max_depth).await?;
-        let result: Vec<serde_json::Value> = dependents
-            .into_iter()
-            .map(|d| serde_json::json!({ "repo_name": d }))
-            .collect();
-        Ok(serde_json::json!(result))
-    } else {
-        let deps = graph_db
-            .find_repo_dependencies(repo_name, max_depth)
-            .await?;
-        let result: Vec<serde_json::Value> = deps
-            .into_iter()
-            .map(|d| serde_json::json!({ "repo_name": d }))
-            .collect();
-        Ok(serde_json::json!(result))
+    let edges = graph_db
+        .depends_on_edges(repo_name, max_depth, reverse)
+        .await?;
+    Ok(serde_json::json!(dependency_tree(repo_name, &edges)))
+}
+
+/// The repositories `edges` reach from `root`, ordered by name, each with its
+/// `depth` (hops from `root`) and the repository it is reached `via` (`null`
+/// for a direct one), so transitive dependencies are told apart from direct
+/// ones (issue #173). A repository reached by several paths keeps the
+/// shortest, through the first parent in name order.
+fn dependency_tree(root: &str, edges: &[(String, String)]) -> Vec<serde_json::Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut children: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (parent, child) in edges {
+        children.entry(parent).or_default().insert(child);
     }
+    let mut reached: BTreeMap<&str, (usize, Option<&str>)> = BTreeMap::new();
+    let mut level: BTreeSet<&str> = BTreeSet::from([root]);
+    let mut depth = 0;
+    while !level.is_empty() {
+        depth += 1;
+        let mut next = BTreeSet::new();
+        for &parent in &level {
+            for &child in children.get(parent).into_iter().flatten() {
+                if child != root && !reached.contains_key(child) {
+                    let via = (parent != root).then_some(parent);
+                    reached.insert(child, (depth, via));
+                    next.insert(child);
+                }
+            }
+        }
+        level = next;
+    }
+    reached
+        .into_iter()
+        .map(|(name, (depth, via))| {
+            serde_json::json!({ "repo_name": name, "depth": depth, "via": via })
+        })
+        .collect()
+}
+
+/// The rows of a deps answer as an indented tree: each repository under the
+/// one it is reached `via`. Rows without `via` (or whose `via` is not listed)
+/// are at the top.
+fn render_dependency_tree(rows: &[serde_json::Value]) -> String {
+    use std::collections::BTreeMap;
+    fn name_of(row: &serde_json::Value) -> Option<&str> {
+        row.get("repo_name").and_then(|v| v.as_str())
+    }
+    let listed: std::collections::HashSet<&str> = rows.iter().filter_map(name_of).collect();
+    let mut children: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
+    for row in rows {
+        let Some(name) = name_of(row) else { continue };
+        let via = row
+            .get("via")
+            .and_then(|v| v.as_str())
+            .filter(|via| listed.contains(via) && *via != name);
+        children.entry(via).or_default().push(name);
+    }
+    fn render(
+        parent: Option<&str>,
+        prefix: &str,
+        children: &BTreeMap<Option<&str>, Vec<&str>>,
+        out: &mut String,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        let names = children.get(&parent).map(Vec::as_slice).unwrap_or(&[]);
+        for (i, name) in names.iter().enumerate() {
+            if !seen.insert((*name).to_string()) {
+                continue;
+            }
+            out.push_str(&format!("{prefix}+-- {name}\n"));
+            let last = i + 1 == names.len();
+            let child_prefix = format!("{prefix}{}", if last { "    " } else { "|   " });
+            render(Some(name), &child_prefix, children, out, seen);
+        }
+    }
+    let mut out = String::new();
+    render(None, "", &children, &mut out, &mut Default::default());
+    out
 }
 
 pub fn format_deps_output(repo_name: &str, reverse: bool, result: &serde_json::Value) -> String {
@@ -197,11 +262,7 @@ pub fn format_deps_output_with_diagnostics(
         if arr.is_empty() {
             output.push_str(&format_empty_explanation(repo_name, reverse, diagnostics));
         } else {
-            for dep in arr {
-                if let Some(name) = dep.get("repo_name").and_then(|v| v.as_str()) {
-                    output.push_str(&format!("+-- {}\n", name));
-                }
-            }
+            output.push_str(&render_dependency_tree(arr));
         }
     } else {
         output.push_str("No dependencies found.\n");
@@ -409,6 +470,59 @@ fn identity_label(identity: &RepoIdentity) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn edges(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect()
+    }
+
+    /// Issue #173: transitive dependencies carry their depth and the
+    /// repository they come through, and render nested under it.
+    #[test]
+    fn dependency_tree_tells_direct_from_transitive() {
+        let rows = dependency_tree(
+            "app",
+            &edges(&[
+                ("app", "cdp-browser"),
+                ("app", "bidi-browser"),
+                ("cdp-browser", "cdp"),
+                ("bidi-browser", "bidi"),
+                // Reached directly and transitively: the direct path wins.
+                ("app", "cdp"),
+                ("cdp", "app"),
+            ]),
+        );
+        assert_eq!(
+            rows,
+            vec![
+                json!({"repo_name": "bidi", "depth": 2, "via": "bidi-browser"}),
+                json!({"repo_name": "bidi-browser", "depth": 1, "via": null}),
+                json!({"repo_name": "cdp", "depth": 1, "via": null}),
+                json!({"repo_name": "cdp-browser", "depth": 1, "via": null}),
+            ]
+        );
+        let rows = dependency_tree(
+            "app",
+            &edges(&[
+                ("app", "cdp-browser"),
+                ("app", "bidi-browser"),
+                ("cdp-browser", "cdp"),
+                ("bidi-browser", "bidi"),
+                ("cdp", "core"),
+            ]),
+        );
+        assert_eq!(
+            format_deps_output("app", false, &json!(rows)),
+            "# Dependencies of `app`\n\n\
+             +-- bidi-browser\n\
+             |   +-- bidi\n\
+             +-- cdp-browser\n    \
+             +-- cdp\n        \
+             +-- core\n"
+        );
+    }
 
     // --- resolve_max_depth (advertised-bound contract) ---
 
