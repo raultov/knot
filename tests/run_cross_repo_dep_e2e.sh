@@ -781,6 +781,14 @@ else
     exit 1
 fi
 
+# The transitive dependency is told apart from the direct one: nested under
+# it, with its depth and the repository it comes through (#173).
+scratch_expect "$(echo "$CARGO_FWD_DEPTH3" | grep -F -- '+--')" \
+    "$(printf '+-- %s\n    +-- %s' "$CARGO_LIB_NAME" "$CARGO_CHAIN_BASE_NAME")" "deps tree of ${CARGO_BIN_NAME}"
+scratch_expect "$("$KNOT_CLI_BIN" deps "$CARGO_BIN_NAME" --depth 3 -o json 2>/dev/null | jq -r '[.[] | "\(.repo_name):\(.depth):\(.via)"] | join(",")')" \
+    "${CARGO_CHAIN_BASE_NAME}:2:${CARGO_LIB_NAME},${CARGO_LIB_NAME}:1:null" "deps JSON of ${CARGO_BIN_NAME}"
+echo -e "${GREEN}✓ ${CARGO_CHAIN_BASE_NAME} is nested under ${CARGO_LIB_NAME}, depth 2${NC}"
+
 # Reverse transitive: depth 2 from the chain base must reach the binary.
 CARGO_REV_DEPTH2=$("$KNOT_CLI_BIN" deps "$CARGO_CHAIN_BASE_NAME" --reverse --depth 2 2>/dev/null)
 if echo "$CARGO_REV_DEPTH2" | grep -q "$CARGO_BIN_NAME"; then

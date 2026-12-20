@@ -724,6 +724,15 @@ for RESPONSE in MCP CLI; do
         exit 1
     fi
 done
+# A single repository is named once above the table, not on every row (#175).
+if ! echo "$CLI_RESPONSE" | grep -qxF "Files (repo: $REPO_NAME):" \
+    || echo "$CLI_RESPONSE" | grep -qF "| Repository |" \
+    || ! echo "$CLI_RESPONSE" | grep -qE '^\| search_rank/src/lib\.rs \| [0-9]+ \|$'; then
+    echo -e "${RED}✗ CLI: expected the repository once and | File | Entities | rows${NC}"
+    echo "$CLI_RESPONSE"
+    exit 1
+fi
+echo -e "${GREEN}✓ CLI: list_files names $REPO_NAME once${NC}"
 
 # Test 33: path filter on search — restrict results to search_rank/src.
 echo ""

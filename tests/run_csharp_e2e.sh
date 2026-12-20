@@ -1024,6 +1024,33 @@ scratch_expect "$(scratch_edges "$CS_HI_REPO" 'IMPLEMENTS|OVERRIDES')" "$CS_HI_E
 rm -rf "$CS_HI"
 echo -e "${GREEN}✓ Qa.C.Store implements and overrides Qa.A.IStore and Qa.B.IStore${NC}"
 
+# A call through a parameter typed by an interface binds within that
+# interface, never to the same-named method of another interface that one
+# class implements explicitly beside it (#172).
+echo ""
+echo "Scratch: a call through an interface parameter binds to that interface (#172)..."
+CS_IP="$(mktemp -d)"
+CS_IP_REPO="csharp_scratch_interface_param_e2e_repo"
+cat > "$CS_IP/Store.cs" <<'CS'
+namespace Data {
+ public interface IStore { void Save(int x); }
+ public interface IArchive { void Save(int x); }
+ public class FileStore : IStore, IArchive {
+  void IStore.Save(int x) { }
+  void IArchive.Save(int x) { }
+ }
+ public class Users {
+  public void UseStore(IStore s) { s.Save(1); }
+  public void UseArchive(IArchive a) { a.Save(2); }
+ }
+}
+CS
+scratch_index "$CS_IP" "$CS_IP_REPO" --clean
+scratch_expect "$(scratch_edges "$CS_IP_REPO" 'CALLS')" \
+    "Data.Users.UseArchive CALLS Data.IArchive.Save,Data.Users.UseStore CALLS Data.IStore.Save" "CALLS edges"
+rm -rf "$CS_IP"
+echo -e "${GREEN}✓ UseStore calls IStore.Save and UseArchive calls IArchive.Save${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then

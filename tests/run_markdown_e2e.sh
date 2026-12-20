@@ -394,6 +394,24 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$MD_SCRATCH_REPO'})
 rm -rf "$MD_SCRATCH"
 echo -e "${GREEN}✓ docs/notes.markdown gives a markdown_document and its Beta section${NC}"
 
+# Test 9: documentation outnumbering the code never becomes a repository's
+# language: a Cargo crate with one function and 20 Markdown files is Rust,
+# and so is it with vendored C++ (issue #174).
+echo ""
+echo "Test 9: knot repos names the code's language, not the docs' (#174)..."
+MD_SCRATCH="$(mktemp -d)"
+MD_SCRATCH_REPO="markdown_scratch_language_e2e_repo"
+mkdir -p "$MD_SCRATCH/src" "$MD_SCRATCH/vendor"
+printf '[package]\nname = "qa-docs-heavy"\nversion = "0.1.0"\nedition = "2021"\n' > "$MD_SCRATCH/Cargo.toml"
+printf 'pub fn only_code() -> u32 {\n    1\n}\n' > "$MD_SCRATCH/src/lib.rs"
+for i in $(seq 20); do printf '# Doc %s\n\n## Part A\ntext\n\n## Part B\ntext\n' "$i" > "$MD_SCRATCH/doc$i.md"; done
+printf 'int v1() { return 1; }\nint v2() { return 2; }\nint v3() { return 3; }\n' > "$MD_SCRATCH/vendor/lib.cpp"
+scratch_index "$MD_SCRATCH" "$MD_SCRATCH_REPO" --clean
+scratch_expect "$("$KNOT_CLI_BIN" repos --filter "$MD_SCRATCH_REPO" -o json 2>/dev/null | jq -r '.[0].primary_language')" \
+    "rust" "primary language of a Cargo crate full of docs"
+rm -rf "$MD_SCRATCH"
+echo -e "${GREEN}✓ the docs-heavy crate with vendored C++ is reported as rust${NC}"
+
 
 # Step 5: Summarize
 echo ""
