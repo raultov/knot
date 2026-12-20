@@ -15,11 +15,29 @@ The benchmark runs three task types against already-indexed repositories:
   explore    "What is inside this file?"
              knot     -> `knot explore "<file>" --repo <r> --output markdown`
              baseline -> full read of the file
+  files      "Which files make up X, and how much does each hold?"
+             knot     -> `knot files --path <dir|glob> --repo <r> --output markdown`
+             baseline -> `rg --files <dir>` (or `-g <glob>`) piped into `wc -l`
+  endpoints  "Which HTTP endpoints are served, and by which handler?"
+             knot     -> `knot endpoints [--method M] [--path P] --repo <r> --output markdown`
+             baseline -> `rg -n -A1` over the mapping annotations (the line after
+                         one names its handler) + full read of `answer_files`
+  deps       "Which indexed repositories does R depend on / depend on R?"
+             knot     -> `knot deps <r> [--reverse] --output markdown`
+             baseline -> reverse: `rg -l <keyword>` over the build manifests of
+                         every checkout of the workspace; forward: `ls -1` of the
+                         workspace; both + full read of the manifests that
+                         declare the dependencies (`answer_files`)
+  repos      "Which repositories are indexed, and what is each?"
+             knot     -> `knot repos --output markdown`
+             baseline -> `ls -1 <checkout>` and `rg --files <checkout> | wc -l`
+                         for every checkout of the workspace
 
 The baseline greps are restricted to the source files of the repository's
 language (`rg_types` in the config), which is what a competent agent does — no
-changelogs, no generated documentation. Both sides of the comparison are
-measured on the exact bytes an LLM would receive as tool output.
+changelogs, no generated documentation — and run from the repository root, so
+paths are printed relative to it, wherever the checkout lives. Both sides of the
+comparison are measured on the exact bytes an LLM would receive as tool output.
 
 Token counts use tiktoken's `cl100k_base` encoding when available and fall back
 to a chars/4 approximation otherwise (the fallback is reported in the output).
@@ -54,6 +72,12 @@ RG_EXCLUDES = [
     "-g", "!.git",
     "-g", "!dist",
 ]
+# Spring MVC and JAX-RS mapping annotations: what an agent greps for to list
+# the endpoints of a Java/Kotlin service.
+ENDPOINT_ANNOTATIONS = (
+    r"@(Get|Post|Put|Delete|Patch|Request)Mapping\b|@(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Path)\b"
+)
+BUILD_MANIFESTS = ["Cargo.toml", "package.json", "pom.xml", "build.gradle", "build.gradle.kts", "*.csproj"]
 
 
 def build_counter():
@@ -92,10 +116,21 @@ class TaskResult:
         return self.baseline_tokens / self.knot_tokens
 
 
-def run(cmd: list[str], cwd: str | None = None) -> str:
+def run(cmd: list[str], cwd: str | Path | None = None) -> str:
     proc = subprocess.run(
         cmd, cwd=cwd, capture_output=True, text=True, errors="replace"
     )
+    return proc.stdout
+
+
+def run_knot(cmd: list[str], cwd: str) -> str:
+    """The knot answer; a failed or empty one stops the benchmark, since it
+    would otherwise be counted as a near-zero-token answer."""
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise SystemExit(
+            f"error: `{' '.join(cmd)}` exited {proc.returncode} with no answer:\n{proc.stderr.strip()}"
+        )
     return proc.stdout
 
 
@@ -121,7 +156,7 @@ def baseline_discovery(
     root: Path, keyword: str, answer_files: list[str], types: list[str], count
 ) -> tuple[int, int, str]:
     """Candidate file list from ripgrep + full read of the answering files."""
-    listing = run(["rg", "-l", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), keyword, str(root)])
+    listing = run(["rg", "-l", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), keyword, "."], cwd=root)
     tokens = count(listing)
     for rel in answer_files:
         tokens += count(read_text(root / rel))
@@ -134,7 +169,7 @@ def baseline_callers(
 ) -> tuple[int, int, str]:
     """Ripgrep hit list + full read of the first N distinct files with hits."""
     hits = run(
-        ["rg", "-n", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), rf"\b{symbol}\b", str(root)]
+        ["rg", "-n", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), rf"\b{symbol}\b", "."], cwd=root
     )
     tokens = count(hits)
     seen: list[str] = []
@@ -145,7 +180,7 @@ def baseline_callers(
         if len(seen) >= max_files:
             break
     for path in seen:
-        tokens += count(read_text(Path(path)))
+        tokens += count(read_text(root / path))
     desc = f"`rg -n '\\b{symbol}\\b'` + full read of {len(seen)} hit file(s)"
     return tokens, len(seen), desc
 
@@ -155,9 +190,70 @@ def baseline_explore(root: Path, file_rel: str, count) -> tuple[int, int, str]:
     return tokens, 1, f"full read of `{file_rel}`"
 
 
+def is_glob(path: str) -> bool:
+    return any(ch in path for ch in "*?[")
+
+
+def baseline_files(root: Path, path: str, types: list[str], count) -> tuple[int, int, str]:
+    """`rg --files` under the directory (or matching the glob), piped into
+    `wc -l`: one line per file with its size, plus the total."""
+    scope = ["-g", path, "."] if is_glob(path) else [path]
+    files = run(["rg", "--files", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), *scope], cwd=root).splitlines()
+    sizes = run(["wc", "-l", *files], cwd=root) if files else ""
+    return count(sizes), 0, f"`rg --files {path} | xargs wc -l` ({len(files)} files)"
+
+
+def read_answer_files(root: Path, answer_files: list[str], count) -> int:
+    return sum(count(read_text(root / rel)) for rel in answer_files)
+
+
+def baseline_endpoints(root: Path, answer_files: list[str], types: list[str], count) -> tuple[int, int, str]:
+    """The mapping annotations with the line after each one (the handler's
+    signature), + full read of the files the answer needs beyond that."""
+    hits = run(
+        ["rg", "-n", "-A1", "--no-messages", *RG_EXCLUDES, *rg_type_flags(types), ENDPOINT_ANNOTATIONS, "."],
+        cwd=root,
+    )
+    tokens = count(hits) + read_answer_files(root, answer_files, count)
+    reads = f" + full read of {len(answer_files)} file(s)" if answer_files else ""
+    return tokens, len(answer_files), f"`rg -n -A1` over the mapping annotations{reads}"
+
+
+def baseline_deps(
+    workspace: Path, keyword: str | None, answer_files: list[str], count
+) -> tuple[int, int, str]:
+    """Reverse (a keyword): the build manifests of the workspace naming it;
+    forward: the checkouts of the workspace. Both + full read of the
+    manifests that declare the dependencies."""
+    if keyword:
+        manifests = sum([["-g", glob] for glob in BUILD_MANIFESTS], [])
+        listing = run(["rg", "-l", "--no-messages", *RG_EXCLUDES, *manifests, keyword, "."], cwd=workspace)
+        desc = f"`rg -l '{keyword}'` over the build manifests of the workspace"
+    else:
+        listing = run(["ls", "-1"], cwd=workspace)
+        desc = "`ls -1` of the workspace"
+    tokens = count(listing) + read_answer_files(workspace, answer_files, count)
+    return tokens, len(answer_files), f"{desc} + full read of {len(answer_files)} manifest(s)"
+
+
+def baseline_repos(workspace: Path, count) -> tuple[int, int, str]:
+    """`ls -1` of every checkout of the workspace and its file count."""
+    checkouts = sorted(p.name for p in workspace.iterdir() if p.is_dir() and not p.name.startswith("."))
+    tokens = 0
+    for name in checkouts:
+        tokens += count(run(["ls", "-1", name], cwd=workspace))
+        files = run(["rg", "--files", "--no-messages", *RG_EXCLUDES, name], cwd=workspace)
+        tokens += count(f"{len(files.splitlines())}\n")
+    return tokens, 0, f"`ls -1` + `rg --files | wc -l` of {len(checkouts)} checkouts"
+
+
+def expand(path: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(path)))
+
+
 def run_task(task: dict, knot_bin: str, knot_cwd: str, max_files: int, count) -> TaskResult:
     repo = task["repo"]
-    root = Path(os.path.expanduser(os.path.expandvars(task["root"])))
+    root = expand(task.get("root", "."))
     ttype = task["type"]
 
     types = task.get("rg_types", [])
@@ -178,10 +274,31 @@ def run_task(task: dict, knot_bin: str, knot_cwd: str, max_files: int, count) ->
     elif ttype == "explore":
         knot_cmd = [knot_bin, "explore", task["file"], "--repo", repo, "--output", "markdown"]
         base_tokens, files_read, base_desc = baseline_explore(root, task["file"], count)
+    elif ttype == "files":
+        knot_cmd = [knot_bin, "files", "--path", task["path"], "--repo", repo, "--output", "markdown"]
+        base_tokens, files_read, base_desc = baseline_files(root, task["path"], types, count)
+    elif ttype == "endpoints":
+        filters: list[str] = []
+        for flag in ("method", "path"):
+            if task.get(flag):
+                filters += [f"--{flag}", task[flag]]
+        knot_cmd = [knot_bin, "endpoints", *filters, "--repo", repo, "--output", "markdown"]
+        base_tokens, files_read, base_desc = baseline_endpoints(
+            root, task.get("answer_files", []), types, count
+        )
+    elif ttype == "deps":
+        reverse = ["--reverse"] if task.get("reverse") else []
+        knot_cmd = [knot_bin, "deps", repo, *reverse, "--output", "markdown"]
+        base_tokens, files_read, base_desc = baseline_deps(
+            expand(task["workspace"]), task.get("grep_keyword"), task["answer_files"], count
+        )
+    elif ttype == "repos":
+        knot_cmd = [knot_bin, "repos", "--output", "markdown"]
+        base_tokens, files_read, base_desc = baseline_repos(expand(task["workspace"]), count)
     else:
         raise ValueError(f"unknown task type: {ttype}")
 
-    knot_out = run(knot_cmd, cwd=knot_cwd)
+    knot_out = run_knot(knot_cmd, cwd=knot_cwd)
     return TaskResult(
         repo=repo,
         language=task["language"],

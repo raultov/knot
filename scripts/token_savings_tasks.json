@@ -6,7 +6,9 @@
     "`answer_files` lists the files an agent must actually read to answer the",
     "discovery question \u2014 the baseline is given perfect file selection on purpose,",
     "so the measured saving is a lower bound.",
-    "`rg_types` restricts the baseline grep to the source files of the language, which is what a competent agent would do (no changelogs, no generated docs)."
+    "`rg_types` restricts the baseline grep to the source files of the language, which is what a competent agent would do (no changelogs, no generated docs).",
+    "`files`, `endpoints`, `deps` and `repos` tasks cover the listing tools. `workspace` (deps, repos) is the directory holding a checkout of every indexed repository, named after it; `answer_files` of a deps task are relative to it.",
+    "An endpoints task without `answer_files` is answered from the grep alone: the line after each mapping annotation names its handler."
   ],
   "tasks": [
     {
@@ -126,6 +128,96 @@
       "rg_types": [
         "rust"
       ]
+    },
+    {
+      "repo": "spring-ai",
+      "language": "Java",
+      "type": "files",
+      "root": "~/.knot/repos/spring-ai",
+      "question": "Which test classes cover the chat client, and how large is each?",
+      "path": "spring-ai-client-chat/src/test/**/*Tests.java",
+      "rg_types": [
+        "java"
+      ]
+    },
+    {
+      "repo": "puppeteer",
+      "language": "TypeScript",
+      "type": "files",
+      "root": "~/.knot/repos/puppeteer",
+      "question": "Which files make up the CDP layer, and how large is each?",
+      "path": "packages/puppeteer-core/src/cdp",
+      "rg_types": [
+        "ts",
+        "js"
+      ]
+    },
+    {
+      "repo": "knot",
+      "language": "Rust",
+      "type": "files",
+      "root": ".",
+      "question": "Which files make up the reference resolver, and how large is each?",
+      "path": "src/pipeline/ingest/resolve",
+      "rg_types": [
+        "rust"
+      ]
+    },
+    {
+      "repo": "spring-petclinic",
+      "language": "Java",
+      "type": "endpoints",
+      "root": "~/.knot/repos/spring-petclinic",
+      "question": "Which HTTP endpoints does the application serve, and which handler serves each?",
+      "rg_types": [
+        "java",
+        "kotlin"
+      ]
+    },
+    {
+      "repo": "spring-petclinic",
+      "language": "Java",
+      "type": "endpoints",
+      "root": "~/.knot/repos/spring-petclinic",
+      "question": "Which handler serves GET /owners/42/pets/7/edit?",
+      "method": "GET",
+      "path": "/owners/42/pets/7/edit",
+      "rg_types": [
+        "java",
+        "kotlin"
+      ]
+    },
+    {
+      "repo": "knot",
+      "language": "Rust",
+      "type": "deps",
+      "workspace": "~/.knot/repos",
+      "question": "Which indexed repositories depend on knot?",
+      "reverse": true,
+      "grep_keyword": "\\bknot\\b",
+      "answer_files": [
+        "knot-lite/Cargo.toml",
+        "knot-server/Cargo.toml"
+      ]
+    },
+    {
+      "repo": "browser-control-mcp",
+      "language": "Rust",
+      "type": "deps",
+      "workspace": "~/.knot/repos",
+      "question": "Which indexed repositories does browser-control-mcp depend on, directly or transitively?",
+      "answer_files": [
+        "browser-control-mcp/Cargo.toml",
+        "cdp-browser-lite/Cargo.toml",
+        "bidi-browser-lite/Cargo.toml"
+      ]
+    },
+    {
+      "repo": "all",
+      "language": "\u2014",
+      "type": "repos",
+      "workspace": "~/.knot/repos",
+      "question": "Which repositories are indexed, and what build system, language and size does each have?"
     }
   ]
 }
