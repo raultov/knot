@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.32.0
 
 - **Fixed(csharp)**: A call through a parameter or local typed by an interface (`void UseArchive(IArchive a) { a.Save(2); }`) was bound by name, so with two interfaces declaring `Save` it could land on the other one: `knot callers IStore.Save` listed `UseArchive` and `IArchive.Save` listed nothing (#172). Parameters and locals now give a receiver its declared type, as fields already did; a `var` local takes the type its `new T(...)` creates, and either shadows a same-named field.
 - **Changed(deps)**: `knot deps` / `list_repo_dependencies` listed direct and transitive dependencies in one flat list (#173). A transitive dependency is now nested under the repository it comes through, each repository listed once under its shortest path, and every JSON row carries `depth` and `via` (`null` when direct) beside `repo_name`.
