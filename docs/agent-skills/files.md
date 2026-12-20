@@ -28,6 +28,14 @@ the discovery half of "search only in `src/api/**`".
 Rows are ordered by `(repo_name, file_path)` with their entity counts —
 same query, same order, every time.
 
+## Output
+
+When every file belongs to one repository, the Markdown answer names it once
+above a `| File | Entities |` table (`Files (repo: my-app):`); a scope of
+several repositories keeps a `Repository` column. Paths stay full and
+repo-relative, ready for `explore_file`. `-o json` keeps `repo_name` on
+every row.
+
 ## Complementary tools
 
 - `search_hybrid_context` accepts the same `path` value (`--path` for the

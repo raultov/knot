@@ -41,19 +41,27 @@ cross-repository dependencies from build-system files (Maven `pom.xml`, Gradle
 # Dependencies of `my-app`
 
 +-- auth-lib
-+-- common-utils
+|   +-- crypto-core
 +-- billing-api
 ```
+
+A transitive dependency is nested under the repository it comes through:
+here `my-app` declares `auth-lib` and `billing-api`, and `crypto-core` comes
+through `auth-lib`. A repository reached by several paths is listed once,
+under its shortest one (`--depth 1` lists the direct dependencies only).
 
 ### JSON
 
 ```json
 [
-  { "repo_name": "auth-lib" },
-  { "repo_name": "common-utils" },
-  { "repo_name": "billing-api" }
+  { "repo_name": "auth-lib", "depth": 1, "via": null },
+  { "repo_name": "billing-api", "depth": 1, "via": null },
+  { "repo_name": "crypto-core", "depth": 2, "via": "auth-lib" }
 ]
 ```
+
+`depth` counts the hops from the queried repository; `via` names the
+repository a transitive one is reached through (`null` for a direct one).
 
 ### Reverse with `--reverse`
 

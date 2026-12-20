@@ -5,6 +5,17 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## Unreleased
+
+- **Fixed(csharp)**: A call through a parameter or local typed by an interface (`void UseArchive(IArchive a) { a.Save(2); }`) was bound by name, so with two interfaces declaring `Save` it could land on the other one: `knot callers IStore.Save` listed `UseArchive` and `IArchive.Save` listed nothing (#172). Parameters and locals now give a receiver its declared type, as fields already did; a `var` local takes the type its `new T(...)` creates, and either shadows a same-named field.
+- **Changed(deps)**: `knot deps` / `list_repo_dependencies` listed direct and transitive dependencies in one flat list (#173). A transitive dependency is now nested under the repository it comes through, each repository listed once under its shortest path, and every JSON row carries `depth` and `via` (`null` when direct) beside `repo_name`.
+- **Fixed(repos)**: The LANGUAGE of `knot repos` / `list_repositories` was the most common language of all entities, so puppeteer was `markdown`, spring-petclinic `css` and a Rust crate vendoring C++ `cpp` (#174). It is now the most common language of source code, within the family of the build system when present (`cargo` → Rust, `maven`/`gradle` → Java, Kotlin, Groovy, `npm` → TypeScript, JavaScript, `nuget` → C#); documentation, markup and stylesheets count only in a repository without code. A tie goes to the first name alphabetically instead of a random one.
+- **Changed(files)**: The Markdown answer of `knot files` / `list_files` names a single repository once above a `| File | Entities |` table instead of on every row (#175); a scope of several repositories keeps the column. `-o json` is unchanged.
+- **Test**: Scratch tests in `run_csharp_e2e.sh` (#172), `run_cross_repo_dep_e2e.sh` (tree and JSON of a transitive chain, #173), `run_markdown_e2e.sh` Test 9 (#174) and `run_rust_e2e.sh` Test 32 (#175).
+- **Upgrade**: The C# edges of #172 appear on a `--clean` run, or on the next run that re-parses the file. The other changes need no re-index.
+
+---
+
 ## v1.31.1
 
 - **Changed(endpoints)**: The Markdown answer of `knot endpoints` / `list_endpoints` names the repository once, above the table, when every endpoint belongs to one repository, instead of in a column on every row, and prints a handler without its package (`OwnerController.showOwner`), which the Location column already shows and `knot callers` resolves as an FQN suffix. The spring-petclinic catalogue drops from 912 to 725 tokens. With several repositories the `Repository` column stays; `-o json` is unchanged.

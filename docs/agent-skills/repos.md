@@ -46,8 +46,13 @@ Column meanings:
 - **BUILD SYSTEM** — Detected build system: `cargo`, `maven`, `gradle`, `npm`,
   `pip`, etc. Empty when the repository was not yet updated with a
   `ProjectIdentity` (older indexes).
-- **LANGUAGE** — The most common `language` property across the repository's
-  indexed entities. Empty when the repository has no entities.
+- **LANGUAGE** — The most common language of source code among the
+  repository's indexed entities, within the family of its build system when
+  that family is present (`cargo` → Rust; `maven`/`gradle` → Java, Kotlin,
+  Groovy; `npm` → TypeScript, JavaScript; `nuget` → C#), so a crate vendoring
+  C++ is Rust. Documentation, markup, stylesheets and configuration
+  (`markdown`, `html`, `css`, `yaml`, …) count only in a repository without
+  code. Empty when the repository has no entities.
 - **FILES** — Number of distinct `file_path` values among the repository's
   entities.
 - **ENTITIES** — Total number of entity nodes (classes, methods, functions,
