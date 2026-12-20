@@ -650,7 +650,8 @@ class Service
             call("Find", "Repo", 0),
             call("Find", "Repo", 1),
             call("Make", "Generic", 0),
-            call("Ping", "other", 2),
+            // A parameter receiver takes its declared type (issue #172).
+            call("Ping", "Other", 2),
             call("Touch", "Repo", 0),
         ]
     );
@@ -949,6 +950,92 @@ fn test_override_csharp_explicit_interface_implementation() {
         ),
         ["Qa.IRepo.Put"]
     );
+}
+
+/// Issue #172: parameters and locals give a receiver its declared type and
+/// shadow a same-named field; a `var` local takes the type it creates, or
+/// leaves the receiver untyped.
+#[test]
+fn test_csharp_parameter_and_local_receivers_take_their_declared_type() {
+    let code = r#"
+class Service
+{
+    private Repo repo;
+    private Repo cache;
+    void Run(IStore store, Audit repo)
+    {
+        IArchive archive = Open();
+        var made = new Generic<int>();
+        var cache = Lookup();
+        store.Save(1);
+        repo.Log();
+        archive.Save(2);
+        made.Make();
+        cache.Hit();
+    }
+}
+"#;
+    let tree = parse_csharp_snippet(code).unwrap();
+    let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
+    let mut intents = Vec::new();
+    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    let mut calls: Vec<String> = intents
+        .into_iter()
+        .filter_map(|i| match i {
+            ReferenceIntent::Call {
+                method, receiver, ..
+            } => Some(format!("{}.{method}", receiver.unwrap_or_default())),
+            _ => None,
+        })
+        .collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            ".Generic",
+            ".Lookup",
+            ".Open",
+            "Audit.Log",
+            "Generic.Make",
+            "IArchive.Save",
+            "IStore.Save",
+            "cache.Hit",
+        ]
+    );
+}
+
+/// Issue #172: a call through a parameter typed by an interface binds to
+/// that interface's method, never to the same-named method of another
+/// interface or to an explicit implementation of another interface.
+#[test]
+fn test_csharp_call_through_interface_parameter_binds_to_that_interface() {
+    let entities = resolve_together(&[(
+        "Store.cs",
+        "namespace Data {\n\
+          public interface IStore { void Save(int x); }\n\
+          public interface IArchive { void Save(int x); }\n\
+          public class FileStore : IStore, IArchive {\n\
+           void IStore.Save(int x) { }\n\
+           void IArchive.Save(int x) { }\n\
+          }\n\
+          public class Users {\n\
+           public void UseStore(IStore s) { s.Save(1); }\n\
+           public void UseArchive(IArchive a) { a.Save(2); }\n\
+          }\n\
+         }\n",
+    )]);
+    let calls_of = |name: &str| -> Vec<String> {
+        let caller = entities.iter().find(|e| e.name == name).unwrap();
+        caller
+            .relationships
+            .iter()
+            .filter(|(_, r)| *r == RelationshipType::Calls)
+            .filter_map(|(uuid, _)| entities.iter().find(|t| t.uuid == *uuid))
+            .map(|t| format!("{} {}", t.fqn, t.signature.as_deref().unwrap_or("")))
+            .collect()
+    };
+    assert_eq!(calls_of("UseStore"), ["Data.IStore.Save (int x)"]);
+    assert_eq!(calls_of("UseArchive"), ["Data.IArchive.Save (int x)"]);
 }
 
 /// Issue #162: two same-named interfaces of different namespaces, written

@@ -46,7 +46,8 @@ pub(crate) fn extract_reference_intents_csharp(
     source: &[u8],
     out: &mut Vec<ReferenceIntent>,
 ) {
-    let field_types = collect_field_types(node, source);
+    let mut field_types = collect_field_types(node, source);
+    add_parameter_and_local_types(node, source, &mut field_types);
     let mut calls = Vec::new();
     extract_call_intents_csharp(node, source, &field_types, &mut calls);
     for call in calls {
@@ -486,6 +487,81 @@ fn collect_field_types(node: Node<'_>, source: &[u8]) -> HashMap<String, String>
     }
 
     map
+}
+
+/// Add to `types` the declared types of the parameters and local variables
+/// of the method-like `node`, so `s.Save()` on a parameter `IStore s` binds
+/// within `IStore` (issue #172). They shadow a field of the same name: a
+/// `var` local whose type is not a `new T(...)` removes the name, so the
+/// field's type is never applied to another variable.
+fn add_parameter_and_local_types(
+    node: Node<'_>,
+    source: &[u8],
+    types: &mut HashMap<String, String>,
+) {
+    if let Some(parameters) = node.child_by_field_name("parameters") {
+        let mut child = parameters.child(0);
+        while let Some(c) = child {
+            if c.kind() == "parameter"
+                && let Some(name) = c.child_by_field_name("name")
+            {
+                let name = node_text(name, source);
+                match c.child_by_field_name("type") {
+                    Some(declared) => types.insert(name, base_type_text(declared, source)),
+                    None => types.remove(&name),
+                };
+            }
+            child = c.next_sibling();
+        }
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        add_local_types(body, source, types);
+    }
+}
+
+/// The local variables declared under `node`, in source order.
+fn add_local_types(node: Node<'_>, source: &[u8], types: &mut HashMap<String, String>) {
+    if node.kind() == "variable_declaration"
+        && let Some(declared) = node.child_by_field_name("type")
+    {
+        let mut declarator = node.child(0);
+        while let Some(d) = declarator {
+            if d.kind() == "variable_declarator"
+                && let Some(name) = d.child_by_field_name("name")
+            {
+                let name = node_text(name, source);
+                let local_type = if declared.kind() == "implicit_type" {
+                    created_type(d, source)
+                } else {
+                    Some(base_type_text(declared, source))
+                };
+                match local_type {
+                    Some(local_type) => types.insert(name, local_type),
+                    None => types.remove(&name),
+                };
+            }
+            declarator = d.next_sibling();
+        }
+    }
+    let mut child = node.child(0);
+    while let Some(c) = child {
+        add_local_types(c, source, types);
+        child = c.next_sibling();
+    }
+}
+
+/// The type a `var x = new T(...)` declarator creates.
+fn created_type(declarator: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut child = declarator.child(0);
+    while let Some(c) = child {
+        if c.kind() == "object_creation_expression" {
+            return c
+                .child_by_field_name("type")
+                .map(|t| base_type_text(t, source));
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 /// Strip type arguments / array suffixes / nullable markers from a declared
