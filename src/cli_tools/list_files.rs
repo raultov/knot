@@ -196,7 +196,12 @@ pub fn format_list_files_markdown(files: &serde_json::Value) -> String {
     if rows.is_empty() {
         return "No indexed files matched the given path.".to_string();
     }
-    let mut out = String::from("| Repository | File | Entities |\n|---|---|---:|\n");
+    // A single repository is named once, not on every row (issue #175).
+    let sole_repo = super::sole_repository(rows);
+    let mut out = match sole_repo {
+        Some(repo) => format!("Files (repo: {repo}):\n\n| File | Entities |\n|---|---:|\n"),
+        None => String::from("| Repository | File | Entities |\n|---|---|---:|\n"),
+    };
     for row in rows {
         let repo = row.get("repo_name").and_then(|v| v.as_str()).unwrap_or("?");
         let file = row.get("file_path").and_then(|v| v.as_str()).unwrap_or("?");
@@ -204,7 +209,10 @@ pub fn format_list_files_markdown(files: &serde_json::Value) -> String {
             .get("entity_count")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        out.push_str(&format!("| {repo} | {file} | {count} |\n"));
+        match sole_repo {
+            Some(_) => out.push_str(&format!("| {file} | {count} |\n")),
+            None => out.push_str(&format!("| {repo} | {file} | {count} |\n")),
+        }
     }
     let is_truncated = files
         .get("truncated")
@@ -467,10 +475,27 @@ mod tests {
             "truncated": false,
         });
         let md = format_list_files_markdown(&files);
-        assert!(md.contains("| Repository | File | Entities |"));
-        assert!(md.contains("| r | src/a.rs | 3 |"));
-        assert!(md.contains("| r | src/b.rs | 1 |"));
+        assert_eq!(
+            md,
+            "Files (repo: r):\n\n| File | Entities |\n|---|---:|\n| src/a.rs | 3 |\n| src/b.rs | 1 |\n"
+        );
         assert!(!md.contains("(truncated)"));
+    }
+
+    /// Issue #175: files of several repositories keep the column.
+    #[test]
+    fn markdown_table_names_each_repository_of_a_multi_repo_scope() {
+        let files = json!({
+            "files": [
+                {"repo_name": "a", "file_path": "src/a.rs", "entity_count": 3},
+                {"repo_name": "b", "file_path": "src/b.rs", "entity_count": 1},
+            ],
+            "truncated": false,
+        });
+        let md = format_list_files_markdown(&files);
+        assert!(md.starts_with("| Repository | File | Entities |"));
+        assert!(md.contains("| a | src/a.rs | 3 |"));
+        assert!(md.contains("| b | src/b.rs | 1 |"));
     }
 
     #[test]
@@ -485,9 +510,9 @@ mod tests {
             "total_is_lower_bound": false,
         });
         let md = format_list_files_markdown(&files);
-        assert!(md.contains("| Repository | File | Entities |"));
-        assert!(md.contains("| r | src/a.rs | 3 |"));
-        assert!(md.contains("| r | src/b.rs | 1 |"));
+        assert!(md.contains("| File | Entities |"));
+        assert!(md.contains("| src/a.rs | 3 |"));
+        assert!(md.contains("| src/b.rs | 1 |"));
         assert!(md.contains("Showing first 2 of 3471 files (truncated) — narrow the pattern."));
     }
 

@@ -135,9 +135,7 @@ pub fn format_list_endpoints_markdown(result: &serde_json::Value) -> String {
             .unwrap_or("?")
             .to_string()
     };
-    let repos: std::collections::BTreeSet<String> =
-        rows.iter().map(|row| text(row, "repo_name")).collect();
-    let single_repo = (repos.len() == 1).then(|| repos.first()).flatten();
+    let single_repo = super::sole_repository(rows);
     let total = result
         .get("total_matches")
         .and_then(|v| v.as_u64())
@@ -157,7 +155,10 @@ pub fn format_list_endpoints_markdown(result: &serde_json::Value) -> String {
         ),
         None => format!(
             "Found {bound}{total} endpoint(s) across {} repositories:\n\n| Method | Path | Handler | Location | Repository |\n|---|---|---|---|---|\n",
-            repos.len()
+            rows.iter()
+                .map(|row| text(row, "repo_name"))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
         ),
     };
     for row in rows {

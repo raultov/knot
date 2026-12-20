@@ -54,6 +54,16 @@ pub(crate) fn format_json_or_markdown(
     }
 }
 
+/// The repository every row of a listing belongs to, when they all belong to
+/// one: the listing then names it once instead of in a column on every row.
+pub(crate) fn sole_repository(rows: &[serde_json::Value]) -> Option<&str> {
+    let mut repos = rows
+        .iter()
+        .map(|row| row.get("repo_name").and_then(|v| v.as_str()).unwrap_or("?"));
+    let first = repos.next()?;
+    repos.all(|repo| repo == first).then_some(first)
+}
+
 /// Extract the `start_line` field from a JSON entity as a string, defaulting to `"-"`.
 pub(crate) fn json_line_number(entity: &serde_json::Value) -> String {
     entity
