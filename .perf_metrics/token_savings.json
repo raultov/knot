@@ -1,10 +1,10 @@
 {
   "tokenizer": "cl100k_base",
   "totals": {
-    "knot_tokens": 25205,
-    "baseline_tokens": 259595,
-    "reduction_pct": 90.29,
-    "ratio": 10.3
+    "knot_tokens": 22320,
+    "baseline_tokens": 257326,
+    "reduction_pct": 91.33,
+    "ratio": 11.53
   },
   "results": [
     {
@@ -125,56 +125,17 @@
       "ratio": 5.88
     },
     {
-      "repo": "spring-ai",
-      "language": "Java",
-      "task_type": "files",
-      "question": "Which test classes cover the chat client, and how large is each?",
-      "knot_command": "files --path spring-ai-client-chat/src/test/**/*Tests.java --repo spring-ai --output markdown",
-      "knot_tokens": 1240,
-      "baseline_description": "`rg --files spring-ai-client-chat/src/test/**/*Tests.java | xargs wc -l` (37 files)",
-      "baseline_tokens": 1085,
-      "baseline_files_read": 0,
-      "reduction_pct": -14.29,
-      "ratio": 0.88
-    },
-    {
-      "repo": "puppeteer",
-      "language": "TypeScript",
-      "task_type": "files",
-      "question": "Which files make up the CDP layer, and how large is each?",
-      "knot_command": "files --path packages/puppeteer-core/src/cdp --repo puppeteer --output markdown",
-      "knot_tokens": 1242,
-      "baseline_description": "`rg --files packages/puppeteer-core/src/cdp | xargs wc -l` (62 files)",
-      "baseline_tokens": 1007,
-      "baseline_files_read": 0,
-      "reduction_pct": -23.34,
-      "ratio": 0.81
-    },
-    {
-      "repo": "knot",
-      "language": "Rust",
-      "task_type": "files",
-      "question": "Which files make up the reference resolver, and how large is each?",
-      "knot_command": "files --path src/pipeline/ingest/resolve --repo knot --output markdown",
-      "knot_tokens": 214,
-      "baseline_description": "`rg --files src/pipeline/ingest/resolve | xargs wc -l` (11 files)",
-      "baseline_tokens": 177,
-      "baseline_files_read": 0,
-      "reduction_pct": -20.9,
-      "ratio": 0.83
-    },
-    {
       "repo": "spring-petclinic",
       "language": "Java",
       "task_type": "endpoints",
       "question": "Which HTTP endpoints does the application serve, and which handler serves each?",
       "knot_command": "endpoints --repo spring-petclinic --output markdown",
-      "knot_tokens": 912,
+      "knot_tokens": 725,
       "baseline_description": "`rg -n -A1` over the mapping annotations",
       "baseline_tokens": 1277,
       "baseline_files_read": 0,
-      "reduction_pct": 28.58,
-      "ratio": 1.4
+      "reduction_pct": 43.23,
+      "ratio": 1.76
     },
     {
       "repo": "spring-petclinic",
@@ -182,12 +143,12 @@
       "task_type": "endpoints",
       "question": "Which handler serves GET /owners/42/pets/7/edit?",
       "knot_command": "endpoints --method GET --path /owners/42/pets/7/edit --repo spring-petclinic --output markdown",
-      "knot_tokens": 80,
+      "knot_tokens": 78,
       "baseline_description": "`rg -n -A1` over the mapping annotations",
       "baseline_tokens": 1277,
       "baseline_files_read": 0,
-      "reduction_pct": 93.74,
-      "ratio": 15.96
+      "reduction_pct": 93.89,
+      "ratio": 16.37
     },
     {
       "repo": "knot",

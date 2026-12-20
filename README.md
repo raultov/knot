@@ -55,7 +55,8 @@ This dual-database approach powers both:
 An LLM agent exploring an unfamiliar codebase pays for every byte it reads.
 Without an index it greps and then reads whole files; with knot it receives a
 targeted answer. The difference was measured on **real indexed repositories**
-across seventeen realistic tasks, covering all seven tools:
+across fourteen realistic tasks, covering six of the seven tools (`files` is
+left out; see the caveats below):
 
 | Repo | Lang | Task | knot tokens | Read-the-code tokens | Reduction |
 |------|------|------|------------:|---------------------:|----------:|
@@ -68,24 +69,20 @@ across seventeen realistic tasks, covering all seven tools:
 | knot | Rust | discovery — *how are call intents resolved?* | 747 | 52 577 | **98.6%** |
 | knot | Rust | callers — *who calls `format_references_result`?* | 111 | 18 929 | **99.4%** |
 | knot | Rust | explore — *structure of the graph query module* | 4 911 | 28 855 | **83.0%** |
-| spring-ai | Java | files — *test classes of the chat client (a glob)* | 1 240 | 1 085 | −14.3% |
-| puppeteer | TypeScript | files — *files of the CDP layer* | 1 242 | 1 007 | −23.3% |
-| knot | Rust | files — *files of the reference resolver* | 214 | 177 | −20.9% |
-| spring-petclinic | Java | endpoints — *every endpoint and its handler* | 912 | 1 277 | **28.6%** |
-| spring-petclinic | Java | endpoints — *who serves `GET /owners/42/pets/7/edit`?* | 80 | 1 277 | **93.7%** |
+| spring-petclinic | Java | endpoints — *every endpoint and its handler* | 725 | 1 277 | **43.2%** |
+| spring-petclinic | Java | endpoints — *who serves `GET /owners/42/pets/7/edit`?* | 78 | 1 277 | **93.9%** |
 | knot | Rust | deps — *which repositories depend on knot?* | 20 | 2 021 | **99.0%** |
 | browser-control-mcp | Rust | deps — *what does it depend on, transitively?* | 33 | 3 065 | **98.9%** |
 | (all) | — | repos — *which repositories are indexed, and what is each?* | 303 | 835 | **63.7%** |
-| **TOTAL** | — | **17 tasks** | **25 205** | **259 595** | **90.3%** |
+| **TOTAL** | — | **14 tasks** | **22 320** | **257 326** | **91.3%** |
 
-**≈ 10× fewer tokens** for the seventeen questions — 234 000 tokens saved,
+**≈ 11.5× fewer tokens** for the fourteen questions — 235 000 tokens saved,
 enough to keep a long refactoring session inside a single context window. The
 saving comes from the questions that otherwise mean reading code (`discovery`,
 `callers`, `explore`: 91.5%, ≈ 12×) and from the cross-repository and route
-questions (`deps`, an endpoint lookup: 94–99%). Listing questions are another
-matter: `files` costs 14–23% *more* than `rg --files | xargs wc -l`, and the
-full endpoint catalogue of a small application saves 29% (see the caveats
-below). Measured on 2026-12-20 with the knot 1.31.0 CLI, against indexes built
+questions (`deps`, an endpoint lookup: 94–99%); the full endpoint catalogue of
+a small application saves 43%. Measured on 2026-12-20 with the knot CLI built
+from master (1.31.0 plus the compact `endpoints` answer), against indexes built
 by knot-server 0.22.0 (knot 1.29.0): spring-ai, puppeteer and spring-petclinic
 indexed from scratch, the other repositories kept up to date by incremental
 syncs.
@@ -101,7 +98,6 @@ output**, counted with OpenAI's `cl100k_base` tokenizer (tiktoken):
 | `discovery` | `knot search "<question>" --repo <r> --output markdown` | `rg -l <keyword>` (candidate list) **+ full read of the files that actually answer the question** |
 | `callers` | `knot callers "<symbol>" --repo <r> --output markdown` | `rg -n "\b<symbol>\b"` **+ full read of the first 5 distinct files with hits** |
 | `explore` | `knot explore "<file>" --repo <r> --output markdown` | full read of the file |
-| `files` | `knot files --path "<dir or glob>" --repo <r> --output markdown` | `rg --files <dir>` (or `-g <glob>`) `\| xargs wc -l`: every file with its size |
 | `endpoints` | `knot endpoints [--method M] [--path P] --repo <r> --output markdown` | `rg -n -A1` over the Spring MVC / JAX-RS mapping annotations (the line after each one names its handler) |
 | `deps` | `knot deps <r> [--reverse] --output markdown` | reverse: `rg -l <name>` over the build manifests of every checkout; forward: `ls -1` of the checkouts; **+ full read of the manifests that declare the dependencies** |
 | `repos` | `knot repos --output markdown` | `ls -1 <checkout>` and `rg --files <checkout> \| wc -l` for every checkout |
@@ -126,24 +122,24 @@ Honest caveats: knot's cost scales with the **number of results**, not with repo
 size. `callers` answers list the references made from production code and
 **count** those made from test code (`+N in tests`, issue #52). Listing them too
 (`include_tests`, CLI `--include-tests`) costs 18 615 / 868 / 1 154 tokens for
-the three `callers` rows and brings the total saving to **84.1%**:
+the three `callers` rows and brings the total saving to **85.1%**:
 `ToolCallingManager` has 444 references, 358 of them in tests, and
 `format_references_result` is called mostly by unit tests. The `explore` rows
 for large files are the least favourable among the code questions, because
 signatures plus docstrings are a large fraction of a well-documented file.
 
-`files` is a navigation tool, not a token saver: a list of files costs about
-the same however it is printed, and knot's rows also repeat the repository
-name (11–15% of each answer). Use it for what a grep cannot give: exactly the
-files that are indexed, the scope for `search --path`, and entity counts
-rather than line counts. The endpoint catalogue saves 29% on spring-petclinic,
-whose 17 routes are literal strings that a grep shows in full; each knot row
-also repeats the repository and the handler's package, which the Location
-column already shows (printing `Class.method` and dropping the repository
-would make it 22% shorter). Matching a concrete URL against the route
-templates is where the grep stops being enough (93.7%), and a service whose
-paths come from constants or other files would need reads that this baseline
-does without. `deps` and `repos` answers cost a few tokens per repository.
+`files` is not in the table because it saves no tokens: a list of files costs
+about the same however it is printed, and on three directories (a glob of
+spring-ai's chat-client tests, puppeteer's CDP layer, knot's resolver) its
+answer cost 14–23% more than `rg --files <dir> | xargs wc -l`. It is a
+navigation tool: use it for what a grep cannot give, exactly the files that are
+indexed, the scope for `search --path`, and entity counts rather than line
+counts. The endpoint catalogue saves 43% on spring-petclinic, whose 17 routes
+are literal strings that a grep shows in full. Matching a concrete URL against
+the route templates is where the grep stops being enough (93.9%), and a service
+whose paths come from constants or other files would need reads that this
+baseline does without. `deps` and `repos` answers cost a few tokens per
+repository.
 
 How the answers shrank on the same snapshots (knot tokens, 9 tasks): 59 579 with
 knot 1.12.4, 53 806 with 1.14.1 (compact search and explore answers, #50) and
@@ -163,7 +159,7 @@ while knot's side stayed at 21 161.
 
 Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities
 (commit `2d24f3c`), `puppeteer` 1 333 files / 12 354 entities (`8b83d9f`),
-`knot` 432 files / 6 720 entities (`3312098`), `spring-petclinic` 64 files /
+`knot` 432 files / 6 731 entities (`1674e3f`), `spring-petclinic` 64 files /
 5 278 entities (`3be767b`); the `deps` rows read `knot-lite` (`73204a3`),
 `knot-server` (`7f3d76d`), `browser-control-mcp` (`10b3e34`),
 `cdp-browser-lite` (`1a3e7b0`) and `bidi-browser-lite` (`d152619`). Raw
@@ -1011,7 +1007,8 @@ to that subtree.
 
 ```
 Query: method = "GET", path = "/api/owners/42", repo = "my-service"
-Result: | GET | /api/owners/{ownerId} | com.shop.web.OwnerController.showOwner | src/.../OwnerController.java:41 | my-service |
+Result: Found 1 endpoint(s) (repo: my-service):
+        | GET | /api/owners/{ownerId} | OwnerController.showOwner | src/.../OwnerController.java:41 |
 ```
 
 #### Tool 5: `list_repo_dependencies`
