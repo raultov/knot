@@ -897,7 +897,7 @@ echo ""
 echo "Test 60: MCP list_endpoints renders the catalogue..."
 HTTP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"list_endpoints\",\"arguments\":{\"path\":\"/items\",\"repo_name\":\"$REPO_NAME\"}}}"
 HTTP_MCP=$(echo "$HTTP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
-if ! echo "$HTTP_MCP" | grep -qF "| GET | \`/items/{id}\` | \`$HTTP_PKG.ItemsResource.read\` |"; then
+if ! echo "$HTTP_MCP" | grep -qF "| GET | \`/items/{id}\` | \`ItemsResource.read\` |"; then
     echo -e "${RED}✗ MCP: list_endpoints row for GET /items/{id} missing${NC}"
     echo "$HTTP_MCP"
     exit 1

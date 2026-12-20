@@ -597,7 +597,7 @@ echo ""
 echo "Test 32: MCP list_endpoints resolves a concrete URL to its Kotlin handler..."
 KHTTP_REQUEST="{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"list_endpoints\",\"arguments\":{\"method\":\"GET\",\"path\":\"/api/article/hello-kotlin\",\"repo_name\":\"$REPO_NAME\"}}}"
 KHTTP_MCP=$(echo "$KHTTP_REQUEST" | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
-if ! echo "$KHTTP_MCP" | grep -qF "| GET | \`/api/article/{slug}\` | \`$KHTTP_PKG.ArticleController.findOne\` |" \
+if ! echo "$KHTTP_MCP" | grep -qF "| GET | \`/api/article/{slug}\` | \`ArticleController.findOne\` |" \
     || [ "$(echo "$KHTTP_MCP" | grep -c '^| GET')" != "1" ]; then
     echo -e "${RED}✗ MCP: expected only GET /api/article/{slug}${NC}"
     echo "$KHTTP_MCP"

@@ -50,6 +50,14 @@ serves `GET /api/owners/42`?".
   so a concrete URL path (`/api/owners/42`) finds its endpoint.
 - **`--repo <name>`**: repository scope.
 
+## Output
+
+The Markdown answer names the repository once, above the table, when every
+endpoint belongs to one repository (a `Repository` column otherwise), and
+prints a handler without its package (`OwnerController.showOwner`): the
+Location column shows the file, and `knot callers` resolves the short name
+as an FQN suffix. `-o json` keeps `repo_name` and the full `handler_fqn`.
+
 ## Following up
 
 - `knot callers "<handler FQN>"` — callers of the handler inside the

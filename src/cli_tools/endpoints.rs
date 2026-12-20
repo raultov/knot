@@ -116,7 +116,10 @@ pub(crate) fn path_matches(filter: &str, path: &str) -> bool {
             .all(|(want, seg)| want == seg || (seg.starts_with('{') && seg.ends_with('}')))
 }
 
-/// Markdown table of a `list_endpoints` reply.
+/// Markdown table of a `list_endpoints` reply. When every endpoint belongs to
+/// one repository it is named once, above the table, instead of on every row,
+/// and a handler is printed without its package, which the Location column
+/// already shows; the JSON reply keeps `handler_fqn`.
 pub fn format_list_endpoints_markdown(result: &serde_json::Value) -> String {
     let rows = result
         .get("endpoints")
@@ -126,45 +129,77 @@ pub fn format_list_endpoints_markdown(result: &serde_json::Value) -> String {
     if rows.is_empty() {
         return "No HTTP endpoints matched.".to_string();
     }
-    let mut out = String::from(
-        "| Method | Path | Handler | Location | Repository |\n|---|---|---|---|---|\n",
-    );
+    let text = |row: &'_ serde_json::Value, key: &str| -> String {
+        row.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string()
+    };
+    let repos: std::collections::BTreeSet<String> =
+        rows.iter().map(|row| text(row, "repo_name")).collect();
+    let single_repo = (repos.len() == 1).then(|| repos.first()).flatten();
+    let total = result
+        .get("total_matches")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(rows.len() as u64);
+    let bound = if result
+        .get("total_is_lower_bound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        "more than "
+    } else {
+        ""
+    };
+    let mut out = match single_repo {
+        Some(repo) => format!(
+            "Found {bound}{total} endpoint(s) (repo: {repo}):\n\n| Method | Path | Handler | Location |\n|---|---|---|---|\n"
+        ),
+        None => format!(
+            "Found {bound}{total} endpoint(s) across {} repositories:\n\n| Method | Path | Handler | Location | Repository |\n|---|---|---|---|---|\n",
+            repos.len()
+        ),
+    };
     for row in rows {
-        let text = |key: &str| row.get(key).and_then(|v| v.as_str()).unwrap_or("?");
         let line = row.get("start_line").and_then(|v| v.as_i64()).unwrap_or(0);
         out.push_str(&format!(
-            "| {} | `{}` | `{}` | {}:{line} | {} |\n",
-            text("method"),
-            text("path"),
-            text("handler_fqn"),
-            text("file_path"),
-            text("repo_name"),
+            "| {} | `{}` | `{}` | {}:{line} |",
+            text(row, "method"),
+            text(row, "path"),
+            without_package(&text(row, "handler_fqn")),
+            text(row, "file_path"),
         ));
+        if single_repo.is_none() {
+            out.push_str(&format!(" {} |", text(row, "repo_name")));
+        }
+        out.push('\n');
     }
     if result
         .get("truncated")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
     {
-        let total = result
-            .get("total_matches")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let bound = if result
-            .get("total_is_lower_bound")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            "more than "
-        } else {
-            ""
-        };
         out.push_str(&format!(
             "\nShowing first {} of {bound}{total} endpoints (truncated) — narrow with method/path/repo.",
             rows.len()
         ));
     }
     out
+}
+
+/// `org.shop.web.OwnerController.show` → `OwnerController.show`: the leading
+/// package segments, lowercase by JVM convention, are dropped. A name without
+/// a capitalized segment (a Kotlin top-level function, `com.shop.handler`) is
+/// kept whole rather than cut to a misleading `shop.handler`.
+fn without_package(fqn: &str) -> &str {
+    let mut start = 0;
+    for segment in fqn.split('.') {
+        if segment.starts_with(char::is_uppercase) {
+            return &fqn[start..];
+        }
+        start += segment.len() + 1;
+    }
+    fqn
 }
 
 /// Render a `list_endpoints` reply in the requested CLI format.
@@ -257,8 +292,11 @@ mod tests {
     fn test_list_endpoints_markdown_and_truncation() {
         let result = filter_endpoints(&sample(), Some("POST"), None, false);
         let markdown = format_list_endpoints_markdown(&result);
-        assert!(
-            markdown.contains("| POST | `/api/owners` | `a.Owners.save` | src/Api.java:7 | shop |")
+        assert_eq!(
+            markdown,
+            "Found 2 endpoint(s) (repo: shop):\n\n| Method | Path | Handler | Location |\n|---|---|---|---|\n\
+             | POST | `/api/owners` | `Owners.save` | src/Api.java:7 |\n\
+             | ANY | `/api/owners/legacy` | `Owners.legacy` | src/Api.java:7 |\n"
         );
         assert!(!markdown.contains("truncated"));
         let many: Vec<serde_json::Value> = (0..MAX_ENDPOINTS + 1)
@@ -271,5 +309,36 @@ mod tests {
             format_list_endpoints_markdown(&filter_endpoints(&[], None, None, false)),
             "No HTTP endpoints matched."
         );
+    }
+
+    /// Endpoints of several repositories keep the repository on every row.
+    #[test]
+    fn test_list_endpoints_markdown_names_each_repository_of_a_multi_repo_scope() {
+        let rows = vec![
+            row("shop", "GET /api/owners", "com.shop.web.Owners.list"),
+            row("billing", "GET /api/invoices", "com.billing.Invoices.list"),
+        ];
+        let markdown = format_list_endpoints_markdown(&filter_endpoints(&rows, None, None, false));
+        assert!(markdown.starts_with("Found 2 endpoint(s) across 2 repositories:\n\n"));
+        assert!(markdown.contains("| Method | Path | Handler | Location | Repository |"));
+        assert!(
+            markdown
+                .contains("| GET | `/api/invoices` | `Invoices.list` | src/Api.java:7 | billing |")
+        );
+        assert!(
+            markdown.contains("| GET | `/api/owners` | `Owners.list` | src/Api.java:7 | shop |")
+        );
+    }
+
+    #[test]
+    fn test_without_package_keeps_the_types_and_the_method() {
+        assert_eq!(
+            without_package("org.shop.web.OwnerController.show"),
+            "OwnerController.show"
+        );
+        assert_eq!(without_package("a.b.Outer.Inner.run"), "Outer.Inner.run");
+        assert_eq!(without_package("Api.list"), "Api.list");
+        assert_eq!(without_package("com.shop.handler"), "com.shop.handler");
+        assert_eq!(without_package("?"), "?");
     }
 }
