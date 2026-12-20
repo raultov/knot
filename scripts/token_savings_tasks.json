@@ -7,7 +7,7 @@
     "discovery question \u2014 the baseline is given perfect file selection on purpose,",
     "so the measured saving is a lower bound.",
     "`rg_types` restricts the baseline grep to the source files of the language, which is what a competent agent would do (no changelogs, no generated docs).",
-    "`files`, `endpoints`, `deps` and `repos` tasks cover the listing tools. `workspace` (deps, repos) is the directory holding a checkout of every indexed repository, named after it; `answer_files` of a deps task are relative to it.",
+    "`endpoints`, `deps` and `repos` tasks cover the listing tools. `workspace` (deps, repos) is the directory holding a checkout of every indexed repository, named after it; `answer_files` of a deps task are relative to it.",
     "An endpoints task without `answer_files` is answered from the grep alone: the line after each mapping annotation names its handler."
   ],
   "tasks": [
@@ -125,40 +125,6 @@
       "root": ".",
       "question": "What is the structure of the graph query module?",
       "file": "src/db/graph/query.rs",
-      "rg_types": [
-        "rust"
-      ]
-    },
-    {
-      "repo": "spring-ai",
-      "language": "Java",
-      "type": "files",
-      "root": "~/.knot/repos/spring-ai",
-      "question": "Which test classes cover the chat client, and how large is each?",
-      "path": "spring-ai-client-chat/src/test/**/*Tests.java",
-      "rg_types": [
-        "java"
-      ]
-    },
-    {
-      "repo": "puppeteer",
-      "language": "TypeScript",
-      "type": "files",
-      "root": "~/.knot/repos/puppeteer",
-      "question": "Which files make up the CDP layer, and how large is each?",
-      "path": "packages/puppeteer-core/src/cdp",
-      "rg_types": [
-        "ts",
-        "js"
-      ]
-    },
-    {
-      "repo": "knot",
-      "language": "Rust",
-      "type": "files",
-      "root": ".",
-      "question": "Which files make up the reference resolver, and how large is each?",
-      "path": "src/pipeline/ingest/resolve",
       "rg_types": [
         "rust"
       ]
