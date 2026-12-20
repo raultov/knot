@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.31.1
 
 - **Changed(endpoints)**: The Markdown answer of `knot endpoints` / `list_endpoints` names the repository once, above the table, when every endpoint belongs to one repository, instead of in a column on every row, and prints a handler without its package (`OwnerController.showOwner`), which the Location column already shows and `knot callers` resolves as an FQN suffix. The spring-petclinic catalogue drops from 912 to 725 tokens. With several repositories the `Repository` column stays; `-o json` is unchanged.
 - **Docs**: The token-efficiency table covers `endpoints`, `deps` and `repos` too: 14 tasks instead of 9, on spring-ai, puppeteer, knot, spring-petclinic (endpoints) and the knot and browser-control-mcp dependency graphs. 22 320 knot tokens against 257 326 read-the-code tokens, 91.3% less (≈ 11.5×). `deps` and an endpoint lookup save 94–99%, the endpoint catalogue of spring-petclinic 43% and `repos` 64%. `files` is left out of the table: it saves no tokens (its answer cost 14–23% more than `rg --files | xargs wc -l`), and the README says so.
