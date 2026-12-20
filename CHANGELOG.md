@@ -5,6 +5,13 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## Unreleased
+
+- **Docs**: The token-efficiency table covers the four listing tools too: 17 tasks instead of 9, on spring-ai, puppeteer, knot, spring-petclinic (endpoints) and the knot and browser-control-mcp dependency graphs. 25 205 knot tokens against 259 595 read-the-code tokens, 90.3% less (≈ 10×). `deps` and an endpoint lookup save 94–99%, `repos` 64% and the endpoint catalogue of spring-petclinic 29%; `files` costs 14–23% more than `rg --files | xargs wc -l`, and the README says why.
+- **Chore(bench)**: `scripts/token_savings_benchmark.py` gains the `files`, `endpoints`, `deps` and `repos` task types. Its greps run from the repository root, so they print relative paths: absolute ones had added 6 082 tokens to the read-the-code side of the nine original tasks. A knot command that fails or answers nothing now stops the run, where it was counted as a near-zero answer.
+
+---
+
 ## v1.31.0
 
 - **Fixed(cli)**: `knot` panicked with exit status 101 ("failed printing to stdout: Broken pipe") when the reader of its output quit early, as in `knot repos | head` or `knot deps R -o json | grep -q x` (#168). Output is now written through `utils::print_stdout`, which ends the process quietly with status 0 on a closed pipe.

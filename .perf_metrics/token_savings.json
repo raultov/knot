@@ -1,10 +1,10 @@
 {
   "tokenizer": "cl100k_base",
   "totals": {
-    "knot_tokens": 21161,
-    "baseline_tokens": 254933,
-    "reduction_pct": 91.7,
-    "ratio": 12.05
+    "knot_tokens": 25205,
+    "baseline_tokens": 259595,
+    "reduction_pct": 90.29,
+    "ratio": 10.3
   },
   "results": [
     {
@@ -15,10 +15,10 @@
       "knot_command": "search advisor chain executes chat client request --repo spring-ai --max-results 5 --output markdown",
       "knot_tokens": 675,
       "baseline_description": "`rg -l AdvisorChain` + full read of 3 file(s)",
-      "baseline_tokens": 13058,
+      "baseline_tokens": 12582,
       "baseline_files_read": 3,
-      "reduction_pct": 94.83,
-      "ratio": 19.35
+      "reduction_pct": 94.64,
+      "ratio": 18.64
     },
     {
       "repo": "spring-ai",
@@ -28,10 +28,10 @@
       "knot_command": "callers ToolCallingManager --repo spring-ai --output markdown",
       "knot_tokens": 3877,
       "baseline_description": "`rg -n '\\bToolCallingManager\\b'` + full read of 5 hit file(s)",
-      "baseline_tokens": 50490,
+      "baseline_tokens": 46324,
       "baseline_files_read": 5,
-      "reduction_pct": 92.32,
-      "ratio": 13.02
+      "reduction_pct": 91.63,
+      "ratio": 11.95
     },
     {
       "repo": "spring-ai",
@@ -54,10 +54,10 @@
       "knot_command": "search create CDP session attached to a target --repo puppeteer --max-results 5 --output markdown",
       "knot_tokens": 352,
       "baseline_description": "`rg -l CDPSession` + full read of 2 file(s)",
-      "baseline_tokens": 5007,
+      "baseline_tokens": 4462,
       "baseline_files_read": 2,
-      "reduction_pct": 92.97,
-      "ratio": 14.22
+      "reduction_pct": 92.11,
+      "ratio": 12.68
     },
     {
       "repo": "puppeteer",
@@ -67,10 +67,10 @@
       "knot_command": "callers createCDPSession --repo puppeteer --output markdown",
       "knot_tokens": 704,
       "baseline_description": "`rg -n '\\bcreateCDPSession\\b'` + full read of 5 hit file(s)",
-      "baseline_tokens": 46388,
+      "baseline_tokens": 46060,
       "baseline_files_read": 5,
-      "reduction_pct": 98.48,
-      "ratio": 65.89
+      "reduction_pct": 98.47,
+      "ratio": 65.43
     },
     {
       "repo": "puppeteer",
@@ -93,10 +93,10 @@
       "knot_command": "search resolve call reference intents to target entities --repo knot --max-results 5 --output markdown",
       "knot_tokens": 747,
       "baseline_description": "`rg -l ReferenceIntent` + full read of 2 file(s)",
-      "baseline_tokens": 52878,
+      "baseline_tokens": 52577,
       "baseline_files_read": 2,
-      "reduction_pct": 98.59,
-      "ratio": 70.79
+      "reduction_pct": 98.58,
+      "ratio": 70.38
     },
     {
       "repo": "knot",
@@ -106,10 +106,10 @@
       "knot_command": "callers format_references_result --repo knot --output markdown",
       "knot_tokens": 111,
       "baseline_description": "`rg -n '\\bformat_references_result\\b'` + full read of 2 hit file(s)",
-      "baseline_tokens": 19195,
+      "baseline_tokens": 18929,
       "baseline_files_read": 2,
-      "reduction_pct": 99.42,
-      "ratio": 172.93
+      "reduction_pct": 99.41,
+      "ratio": 170.53
     },
     {
       "repo": "knot",
@@ -123,6 +123,110 @@
       "baseline_files_read": 1,
       "reduction_pct": 82.98,
       "ratio": 5.88
+    },
+    {
+      "repo": "spring-ai",
+      "language": "Java",
+      "task_type": "files",
+      "question": "Which test classes cover the chat client, and how large is each?",
+      "knot_command": "files --path spring-ai-client-chat/src/test/**/*Tests.java --repo spring-ai --output markdown",
+      "knot_tokens": 1240,
+      "baseline_description": "`rg --files spring-ai-client-chat/src/test/**/*Tests.java | xargs wc -l` (37 files)",
+      "baseline_tokens": 1085,
+      "baseline_files_read": 0,
+      "reduction_pct": -14.29,
+      "ratio": 0.88
+    },
+    {
+      "repo": "puppeteer",
+      "language": "TypeScript",
+      "task_type": "files",
+      "question": "Which files make up the CDP layer, and how large is each?",
+      "knot_command": "files --path packages/puppeteer-core/src/cdp --repo puppeteer --output markdown",
+      "knot_tokens": 1242,
+      "baseline_description": "`rg --files packages/puppeteer-core/src/cdp | xargs wc -l` (62 files)",
+      "baseline_tokens": 1007,
+      "baseline_files_read": 0,
+      "reduction_pct": -23.34,
+      "ratio": 0.81
+    },
+    {
+      "repo": "knot",
+      "language": "Rust",
+      "task_type": "files",
+      "question": "Which files make up the reference resolver, and how large is each?",
+      "knot_command": "files --path src/pipeline/ingest/resolve --repo knot --output markdown",
+      "knot_tokens": 214,
+      "baseline_description": "`rg --files src/pipeline/ingest/resolve | xargs wc -l` (11 files)",
+      "baseline_tokens": 177,
+      "baseline_files_read": 0,
+      "reduction_pct": -20.9,
+      "ratio": 0.83
+    },
+    {
+      "repo": "spring-petclinic",
+      "language": "Java",
+      "task_type": "endpoints",
+      "question": "Which HTTP endpoints does the application serve, and which handler serves each?",
+      "knot_command": "endpoints --repo spring-petclinic --output markdown",
+      "knot_tokens": 912,
+      "baseline_description": "`rg -n -A1` over the mapping annotations",
+      "baseline_tokens": 1277,
+      "baseline_files_read": 0,
+      "reduction_pct": 28.58,
+      "ratio": 1.4
+    },
+    {
+      "repo": "spring-petclinic",
+      "language": "Java",
+      "task_type": "endpoints",
+      "question": "Which handler serves GET /owners/42/pets/7/edit?",
+      "knot_command": "endpoints --method GET --path /owners/42/pets/7/edit --repo spring-petclinic --output markdown",
+      "knot_tokens": 80,
+      "baseline_description": "`rg -n -A1` over the mapping annotations",
+      "baseline_tokens": 1277,
+      "baseline_files_read": 0,
+      "reduction_pct": 93.74,
+      "ratio": 15.96
+    },
+    {
+      "repo": "knot",
+      "language": "Rust",
+      "task_type": "deps",
+      "question": "Which indexed repositories depend on knot?",
+      "knot_command": "deps knot --reverse --output markdown",
+      "knot_tokens": 20,
+      "baseline_description": "`rg -l '\\bknot\\b'` over the build manifests of the workspace + full read of 2 manifest(s)",
+      "baseline_tokens": 2021,
+      "baseline_files_read": 2,
+      "reduction_pct": 99.01,
+      "ratio": 101.05
+    },
+    {
+      "repo": "browser-control-mcp",
+      "language": "Rust",
+      "task_type": "deps",
+      "question": "Which indexed repositories does browser-control-mcp depend on, directly or transitively?",
+      "knot_command": "deps browser-control-mcp --output markdown",
+      "knot_tokens": 33,
+      "baseline_description": "`ls -1` of the workspace + full read of 3 manifest(s)",
+      "baseline_tokens": 3065,
+      "baseline_files_read": 3,
+      "reduction_pct": 98.92,
+      "ratio": 92.88
+    },
+    {
+      "repo": "all",
+      "language": "\u2014",
+      "task_type": "repos",
+      "question": "Which repositories are indexed, and what build system, language and size does each have?",
+      "knot_command": "repos --output markdown",
+      "knot_tokens": 303,
+      "baseline_description": "`ls -1` + `rg --files | wc -l` of 14 checkouts",
+      "baseline_tokens": 835,
+      "baseline_files_read": 0,
+      "reduction_pct": 63.71,
+      "ratio": 2.76
     }
   ]
 }
