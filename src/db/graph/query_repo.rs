@@ -437,7 +437,7 @@ impl RepoQueryExt for GraphDb {
             let build_system = row.get::<String>("build_system").unwrap_or_default();
             let languages: Vec<String> = row.get::<Vec<String>>("languages").unwrap_or_default();
 
-            let primary_language = most_common_language(&languages);
+            let primary_language = primary_language(&languages, &build_system);
 
             results.push(serde_json::json!({
                 "name": name,
@@ -453,14 +453,67 @@ impl RepoQueryExt for GraphDb {
     }
 }
 
-/// Pick the most common non-empty string from `languages`.
+/// Languages of source code, as the parsers name them. Documentation,
+/// markup, stylesheets and configuration (`markdown`, `html`, `css`, `yaml`,
+/// `json`, `toml`, `xml`, …) are not.
+const CODE_LANGUAGES: &[&str] = &[
+    "c",
+    "cpp",
+    "csharp",
+    "groovy",
+    "java",
+    "javascript",
+    "kotlin",
+    "python",
+    "rust",
+    "typescript",
+    "vcc",
+    "vcl",
+    "vtc",
+];
+
+/// The languages a build system builds.
+fn build_system_languages(build_system: &str) -> &'static [&'static str] {
+    match build_system {
+        "cargo" => &["rust"],
+        "maven" | "gradle" => &["java", "kotlin", "groovy"],
+        "npm" => &["typescript", "javascript"],
+        "nuget" => &["csharp"],
+        _ => &[],
+    }
+}
+
+/// The primary language of a repository whose entities have `languages`
+/// (issue #174): the most common language of source code, within the
+/// family of its build system when that family is present (a Cargo crate
+/// vendoring C++ is a Rust repository), and the most common of all only
+/// when the repository holds no code. Documentation and stylesheets never
+/// outnumber the code.
+fn primary_language(languages: &[String], build_system: &str) -> String {
+    let within = |allowed: &[&str]| -> Vec<String> {
+        languages
+            .iter()
+            .filter(|lang| allowed.contains(&lang.as_str()))
+            .cloned()
+            .collect()
+    };
+    let built = within(build_system_languages(build_system));
+    if !built.is_empty() {
+        return most_common_language(&built);
+    }
+    let code = within(CODE_LANGUAGES);
+    if !code.is_empty() {
+        return most_common_language(&code);
+    }
+    most_common_language(languages)
+}
+
+/// Pick the most common non-empty string from `languages`; a tie goes to the
+/// first name in alphabetical order.
 ///
 /// Returns an empty string when the slice is empty, so callers can safely use
 /// the result as a display value without further null handling.
 fn most_common_language(languages: &[String]) -> String {
-    if languages.is_empty() {
-        return String::new();
-    }
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for lang in languages {
         if lang.is_empty() {
@@ -470,14 +523,41 @@ fn most_common_language(languages: &[String]) -> String {
     }
     counts
         .into_iter()
-        .max_by_key(|&(_, count)| count)
+        .max_by(|(a, count_a), (b, count_b)| count_a.cmp(count_b).then_with(|| b.cmp(a)))
         .map(|(lang, _)| lang.to_string())
         .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::most_common_language;
+    use super::{most_common_language, primary_language};
+
+    fn langs(counts: &[(&str, usize)]) -> Vec<String> {
+        counts
+            .iter()
+            .flat_map(|(lang, n)| std::iter::repeat_n(lang.to_string(), *n))
+            .collect()
+    }
+
+    /// Issue #174: documentation and stylesheets never outnumber the code,
+    /// and the build system's family wins over vendored code.
+    #[test]
+    fn test_primary_language_counts_code_within_the_build_system() {
+        let puppeteer = langs(&[("markdown", 900), ("typescript", 700), ("javascript", 50)]);
+        assert_eq!(primary_language(&puppeteer, "npm"), "typescript");
+        let petclinic = langs(&[("css", 4000), ("html", 600), ("java", 300)]);
+        assert_eq!(primary_language(&petclinic, "gradle"), "java");
+        let vendored = langs(&[("cpp", 9000), ("c", 2000), ("rust", 900)]);
+        assert_eq!(primary_language(&vendored, "cargo"), "rust");
+        // No code of the build system's family: the most common code.
+        let scripts = langs(&[("markdown", 50), ("python", 10), ("javascript", 3)]);
+        assert_eq!(primary_language(&scripts, "npm"), "javascript");
+        assert_eq!(primary_language(&scripts, "none"), "python");
+        // No code at all: the most common of everything.
+        let docs = langs(&[("markdown", 5), ("yaml", 2)]);
+        assert_eq!(primary_language(&docs, "none"), "markdown");
+        assert_eq!(primary_language(&[], "cargo"), "");
+    }
 
     #[test]
     fn test_most_common_language_empty() {
@@ -514,10 +594,9 @@ mod tests {
 
     #[test]
     fn test_most_common_language_tie_keeps_one_deterministically() {
-        // When two languages tie, HashMap iteration order is not stable but
-        // both are valid answers. Verify the result is one of the tied values.
+        // A tie goes to the first name in alphabetical order, whatever the
+        // HashMap iteration order.
         let langs = vec!["rust".to_string(), "java".to_string()];
-        let result = most_common_language(&langs);
-        assert!(result == "rust" || result == "java");
+        assert_eq!(most_common_language(&langs), "java");
     }
 }
