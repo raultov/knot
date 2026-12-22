@@ -120,7 +120,8 @@ Imperative calls:
   `.method(HttpMethod.X)` followed by `.uri(…)`. The generic `put` /
   `delete` count only on a receiver the file declares as `RestTemplate` /
   `RestOperations`. Comments and string literals are ignored.
-- **URL**: literals, `+` concatenation, Kotlin templates, constants,
+- **URL**: literals, `+` concatenation, Kotlin templates, constants (of the
+  same file or, as for endpoints, of another file of the repository),
   `@Value("${…}")` fields and constructor parameters, `URI.create(…)`,
   `String.format(…)` / `.formatted(…)`, and `UriComponentsBuilder` or
   `uriBuilder -> uriBuilder.path(…)` lambdas. An unknown leading part (a
@@ -134,7 +135,7 @@ Imperative calls:
   skipped.
 
 Not covered yet: Java's `HttpClient`, OpenAPI-generated clients, URLs
-that only exist at runtime, and base URLs set in another file (they count
-as unknown). A server's configuration
+that only exist at runtime, and base URLs set by code of another file (they
+count as unknown; a constant holding one is resolved). A server's configuration
 is re-read on every run, but a change to a client's configuration alone
 does not refresh its calls: re-index with `--clean` to apply it.

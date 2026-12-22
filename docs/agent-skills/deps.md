@@ -198,14 +198,16 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   sweep links every already-indexed consumer without re-indexing them. The
   edge appears on whichever run notices the match, also one with no file
   changed — no `--clean` required.
+- **The identity follows the manifest**: deleting, gitignoring or renaming a
+  library's build manifest clears or changes its identity at its next run, and
+  removes the `DEPENDS_ON` edges of the consumers that no longer declare it.
 - **One identity per repository**: Only the root build manifest registers the
   repository identity. For npm workspaces, sub-package manifests are *not*
   matchable dependency targets — only the workspace root's `package.json`
   name participates in linking.
-- **Helm chart dependencies are not linked**: the Helm parser emits chart
-  dependency names without a `helm:` prefix, which the forward matcher cannot
-  resolve back to an indexed Helm repository. This is a known limitation
-  (candidate for a follow-up fix).
+- **Helm chart dependencies are not linked**: no repository is identified by
+  its chart, so a chart dependency resolves to nothing. This is a known
+  limitation (candidate for a follow-up fix).
 
 ## Troubleshooting
 
@@ -294,8 +296,11 @@ always reported separately.
 
 Knot uses the identity declared in the build manifest: the npm package `name`
 field (including `@scope/name`, which is stored split as scope + package),
-Maven's `<groupId>:<artifactId>`, Cargo's `[package].name`, or MSBuild's
-`<PackageId>`. The dashes-to-underscores conversion applies to Rust crates
+Maven's `<groupId>:<artifactId>`, Gradle's `group` with the directory of
+`build.gradle` (at the repository root, the `rootProject.name` of
+`settings.gradle`, else the repository's directory), Cargo's `[package].name`,
+or MSBuild's `<PackageId>`. A declared dependency is matched within its own
+ecosystem: a Maven or Gradle one never links to a crate named like its group. The dashes-to-underscores conversion applies to Rust crates
 picked up without a nearest-crate anchor only — it does not apply to npm,
 Maven, or Gradle names. Use `knot repos` to confirm the canonical name.
 
