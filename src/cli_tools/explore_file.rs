@@ -647,7 +647,7 @@ const OTHERS_HEADER: &str = "Other Entities";
 /// reference targets of REFERENCES_DOM / USES_CSS_CLASS, not file anatomy.
 /// Declaration kinds (`css_class`, `css_id`, `html_element`) are NOT here:
 /// they carry their own sections and keep their line numbers.
-const MARKUP_KINDS: &[&str] = &["html_class", "html_id"];
+pub(crate) const MARKUP_KINDS: &[&str] = &["html_class", "html_id"];
 const MARKUP_HEADER: &str = "Markup References (not code)";
 const MARKUP_PREVIEW_LIMIT: usize = 20;
 

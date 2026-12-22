@@ -455,19 +455,31 @@ impl RepoQueryExt for GraphDb {
     async fn list_repositories(&self) -> Result<Vec<serde_json::Value>> {
         let mut rows = self
             .graph
-            .execute(query(
-                "MATCH (r:Repository)
+            .execute(
+                query(
+                    "MATCH (r:Repository)
                  OPTIONAL MATCH (e:Entity) WHERE e.repo_name = r.name
                  WITH r,
                       [l IN collect(e.language) WHERE l IS NOT NULL] AS languages,
+                      [l IN collect(CASE WHEN e.kind IN $markup_kinds THEN null
+                                         ELSE e.language END)
+                       WHERE l IS NOT NULL] AS non_markup_languages,
                       collect(DISTINCT e.file_path) AS files
                  RETURN r.name AS name,
                         size(languages) AS entity_count,
                         size([f IN files WHERE f IS NOT NULL]) AS file_count,
                         coalesce(r.build_system, '') AS build_system,
-                        languages
+                        languages, non_markup_languages
                  ORDER BY r.name",
-            ))
+                )
+                .param(
+                    "markup_kinds",
+                    crate::cli_tools::explore_file::MARKUP_KINDS
+                        .iter()
+                        .map(|kind| kind.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            )
             .await
             .context("Failed to query repository list from Neo4j")?;
 
@@ -478,8 +490,11 @@ impl RepoQueryExt for GraphDb {
             let file_count = row.get::<i64>("file_count").unwrap_or(0);
             let build_system = row.get::<String>("build_system").unwrap_or_default();
             let languages: Vec<String> = row.get::<Vec<String>>("languages").unwrap_or_default();
+            let non_markup: Vec<String> = row
+                .get::<Vec<String>>("non_markup_languages")
+                .unwrap_or_default();
 
-            let primary_language = primary_language(&languages, &build_system);
+            let primary_language = primary_language(&non_markup, &languages, &build_system);
 
             results.push(serde_json::json!({
                 "name": name,
@@ -525,15 +540,17 @@ fn build_system_languages(build_system: &str) -> &'static [&'static str] {
     }
 }
 
-/// The primary language of a repository whose entities have `languages`
-/// (issue #174): the most common language of source code, within the
-/// family of its build system when that family is present (a Cargo crate
-/// vendoring C++ is a Rust repository), and the most common of all only
-/// when the repository holds no code. Documentation and stylesheets never
-/// outnumber the code.
-fn primary_language(languages: &[String], build_system: &str) -> String {
+/// The primary language of a repository whose entities have `languages`,
+/// `non_markup` being those of the entities that are not HTML ids or CSS
+/// class tokens (issue #174): the most common language of source code,
+/// within the family of its build system when that family is present (a
+/// Cargo crate vendoring C++ is a Rust repository), and the most common of
+/// all only when the repository holds no code. Documentation and stylesheets
+/// never outnumber the code, nor do the `className` tokens of a `.tsx` file,
+/// stored as `javascript` (issue #177).
+fn primary_language(non_markup: &[String], languages: &[String], build_system: &str) -> String {
     let within = |allowed: &[&str]| -> Vec<String> {
-        languages
+        non_markup
             .iter()
             .filter(|lang| allowed.contains(&lang.as_str()))
             .cloned()
@@ -586,19 +603,34 @@ mod tests {
     #[test]
     fn test_primary_language_counts_code_within_the_build_system() {
         let puppeteer = langs(&[("markdown", 900), ("typescript", 700), ("javascript", 50)]);
-        assert_eq!(primary_language(&puppeteer, "npm"), "typescript");
+        assert_eq!(
+            primary_language(&puppeteer, &puppeteer, "npm"),
+            "typescript"
+        );
         let petclinic = langs(&[("css", 4000), ("html", 600), ("java", 300)]);
-        assert_eq!(primary_language(&petclinic, "gradle"), "java");
+        assert_eq!(primary_language(&petclinic, &petclinic, "gradle"), "java");
         let vendored = langs(&[("cpp", 9000), ("c", 2000), ("rust", 900)]);
-        assert_eq!(primary_language(&vendored, "cargo"), "rust");
+        assert_eq!(primary_language(&vendored, &vendored, "cargo"), "rust");
         // No code of the build system's family: the most common code.
         let scripts = langs(&[("markdown", 50), ("python", 10), ("javascript", 3)]);
-        assert_eq!(primary_language(&scripts, "npm"), "javascript");
-        assert_eq!(primary_language(&scripts, "none"), "python");
+        assert_eq!(primary_language(&scripts, &scripts, "npm"), "javascript");
+        assert_eq!(primary_language(&scripts, &scripts, "none"), "python");
         // No code at all: the most common of everything.
         let docs = langs(&[("markdown", 5), ("yaml", 2)]);
-        assert_eq!(primary_language(&docs, "none"), "markdown");
-        assert_eq!(primary_language(&[], "cargo"), "");
+        assert_eq!(primary_language(&docs, &docs, "none"), "markdown");
+        assert_eq!(primary_language(&[], &[], "cargo"), "");
+    }
+
+    /// Issue #177: the `className` tokens of a `.tsx` file never outnumber
+    /// its TypeScript, and count only in a repository without code.
+    #[test]
+    fn test_primary_language_ignores_markup_tokens() {
+        let code = langs(&[("typescript", 1), ("json", 1)]);
+        let all = langs(&[("typescript", 1), ("json", 1), ("javascript", 18)]);
+        assert_eq!(primary_language(&code, &all, "npm"), "typescript");
+        assert_eq!(primary_language(&code, &all, "none"), "typescript");
+        let page = langs(&[("html", 9)]);
+        assert_eq!(primary_language(&[], &page, "none"), "html");
     }
 
     #[test]
