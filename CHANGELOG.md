@@ -5,6 +5,18 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.33.1
+
+- **Fixed(index)**: A caller indexed before its callee, or a class before its superclass, was never linked by incremental runs, only by `--clean` (#192). References were resolved for the files of a run only. A run now compares what its files declared before and after it, parses again (without embedding) the unchanged files mentioning a name that was added, removed or declared otherwise, and creates or deletes the edges that differ. A run that only edits function bodies reads no other file.
+- **Fixed(index)**: Editing a signature dropped the edges of every unchanged caller until a `--clean` run (#193). They are now bound again in the same way, so an overload added or removed also moves the calls it suits better. An edge of another repository, whose files the run does not read, stays on the entity when its parameter types are the same or when it had no overload before nor after the edit.
+- **Fixed(index)**: What an unchanged file inherits follows the other files too: a superclass replaced or deleted, a Python `__init__` added or removed, a homonym declared elsewhere, the default export of a JavaScript or TypeScript module. A run cut short is recorded in the state file (`unfinished_run`), and the next one binds the references it left behind.
+- **Changed(performance)**: A Tree-sitter query is compiled once instead of once per file, and a call through a receiver looks its method up by name instead of scanning every FQN of the repository. The edges are the same; `--clean` runs are faster too.
+- **Limits**: A library declaration added after its consumer was indexed is linked when the consumer is re-indexed: index libraries first.
+- **Test**: `run_incremental_e2e.sh` Tests 25–27, each comparing the edges of an incremental run with those of a `--clean` one.
+- **Upgrade**: Edges missing from an existing index come back when a run changes the declaration they lead to, or on a `--clean` run. Library callers: `IndexState` has a new field `unfinished_run`, and `IncomingEdge` has `source_repo` and `overloads`.
+
+---
+
 ## v1.33.0
 
 - **Fixed(security)**: A tree without a `.git` directory (a release tarball, a `git archive` export, a Docker context) was indexed gitignored files included, secrets and build output among them (#188). Its `.gitignore` files now apply as they do in a git work tree; those of the directories above it do not. Files already indexed that way leave Neo4j and Qdrant on the next run.
