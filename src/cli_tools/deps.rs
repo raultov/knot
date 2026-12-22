@@ -119,12 +119,12 @@ pub async fn collect_deps_diagnostics(
         }
     } else {
         let declared = graph_db
-            .find_build_dependency_names(repo_name)
+            .find_build_dependencies(repo_name)
             .await
             .unwrap_or_default();
         let classified = resolve_declared_dependencies(&declared, graph_db)
             .await
-            .unwrap_or_else(|_| declared.iter().map(|n| (n.clone(), None)).collect());
+            .unwrap_or_else(|_| declared.iter().map(|d| (d.name.clone(), None)).collect());
         DepsDirection::Forward(
             classified
                 .into_iter()

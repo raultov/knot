@@ -44,6 +44,14 @@ async fn collect_column_pairs(
     result
 }
 
+/// The `dep_name` and `language` columns of `row`.
+fn build_dependency_row(row: &neo4rs::Row) -> Option<BuildDependencyRow> {
+    Some(BuildDependencyRow {
+        name: row.get("dep_name").ok()?,
+        language: row.get("language").unwrap_or_default(),
+    })
+}
+
 /// Extension trait for repository dependency query operations.
 #[expect(
     async_fn_in_trait,
@@ -58,14 +66,14 @@ pub trait RepoQueryExt {
         artifact_id: &str,
         build_system: &str,
     ) -> Result<Option<String>>;
-    async fn find_build_dependency_names(&self, repo_name: &str) -> Result<Vec<String>>;
+    async fn find_build_dependencies(&self, repo_name: &str) -> Result<Vec<BuildDependencyRow>>;
     async fn find_repository_identity(&self, repo_name: &str) -> Result<Option<RepoIdentity>>;
     async fn find_project_identities(&self, repo_name: &str) -> Result<Vec<ProjectIdentityRow>>;
     async fn find_dependency_candidates(
         &self,
         needle: &str,
         exclude_repo: &str,
-    ) -> Result<Vec<(String, String)>>;
+    ) -> Result<Vec<(String, BuildDependencyRow)>>;
     /// The embedding-model markers of the requested repositories.
     ///
     /// An empty `repo_names` slice ⇒ every `:Repository` node. Repositories
@@ -105,6 +113,15 @@ pub struct RepoIdentity {
     pub version: String,
 }
 
+/// A `build_dependency` entity: a dependency as one manifest declares it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuildDependencyRow {
+    pub name: String,
+    /// The language of the manifest (`xml` for a `pom.xml`, `gradle`,
+    /// `toml`, …), which tells how to read `name` (issue #186).
+    pub language: String,
+}
+
 /// A `project_identity` entity: what one manifest declares the project to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectIdentityRow {
@@ -125,7 +142,8 @@ impl RepoQueryExt for GraphDb {
         self.traverse_depends_on(repo_name, max_depth, true).await
     }
 
-    /// Find a repository by its build system artifact identity.
+    /// Find a repository by its build system artifact identity: the first by
+    /// name when several declare it.
     async fn find_repository_by_artifact(
         &self,
         group_id: &str,
@@ -140,7 +158,8 @@ impl RepoQueryExt for GraphDb {
                      WHERE r.build_system = $build_system
                        AND r.group_id = $group_id
                        AND r.artifact_id = $artifact_id
-                     RETURN r.name AS repo_name",
+                     RETURN r.name AS repo_name
+                     ORDER BY repo_name LIMIT 1",
                 )
                 .param("build_system", build_system)
                 .param("group_id", group_id)
@@ -158,22 +177,32 @@ impl RepoQueryExt for GraphDb {
         Ok(None)
     }
 
-    /// All persisted `build_dependency` entity names for a repository,
-    /// including those from manifests that the current incremental batch did
-    /// not reparse. Used by cross-repo linking so a consumer whose manifest
-    /// is unchanged still links newly indexed dependencies.
-    async fn find_build_dependency_names(&self, repo_name: &str) -> Result<Vec<String>> {
-        self.column_strings(
-            query(
-                "MATCH (e:Entity {kind: 'build_dependency', repo_name: $repo_name})
-                 RETURN DISTINCT e.name AS dep_name
-                 ORDER BY dep_name",
+    /// All persisted `build_dependency` entities of a repository, including
+    /// those from manifests that the current incremental batch did not
+    /// reparse. Used by cross-repo linking so a consumer whose manifest is
+    /// unchanged still links newly indexed dependencies.
+    async fn find_build_dependencies(&self, repo_name: &str) -> Result<Vec<BuildDependencyRow>> {
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Entity {kind: 'build_dependency', repo_name: $repo_name})
+                     RETURN DISTINCT e.name AS dep_name, coalesce(e.language, '') AS language
+                     ORDER BY dep_name, language",
+                )
+                .param("repo_name", repo_name),
             )
-            .param("repo_name", repo_name),
-            "dep_name",
-            "Failed to query persisted build dependencies",
-        )
-        .await
+            .await
+            .context("Failed to query persisted build dependencies")?;
+        let mut dependencies = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .context("Failed to fetch a build dependency")?
+        {
+            dependencies.extend(build_dependency_row(&row));
+        }
+        Ok(dependencies)
     }
 
     /// The build-system identity recorded on a `:Repository` node, or `None`
@@ -253,7 +282,7 @@ impl RepoQueryExt for GraphDb {
         &self,
         needle: &str,
         exclude_repo: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, BuildDependencyRow)>> {
         let mut rows = self
             .graph
             .execute(
@@ -262,15 +291,28 @@ impl RepoQueryExt for GraphDb {
                      WHERE e.name CONTAINS $needle
                        AND e.kind = 'build_dependency'
                        AND e.repo_name <> $exclude_repo
-                     RETURN DISTINCT e.repo_name AS consumer, e.name AS dep_name
-                     ORDER BY consumer, dep_name",
+                     RETURN DISTINCT e.repo_name AS consumer, e.name AS dep_name,
+                            coalesce(e.language, '') AS language
+                     ORDER BY consumer, dep_name, language",
                 )
                 .param("needle", needle)
                 .param("exclude_repo", exclude_repo),
             )
             .await
             .context("Failed to query dependency candidates for reverse sweep")?;
-        Ok(collect_column_pairs(&mut rows, "consumer", "dep_name").await)
+        let mut candidates = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .context("Failed to fetch a dependency candidate")?
+        {
+            if let (Ok(consumer), Some(dependency)) =
+                (row.get::<String>("consumer"), build_dependency_row(&row))
+            {
+                candidates.push((consumer, dependency));
+            }
+        }
+        Ok(candidates)
     }
 
     async fn repo_embed_markers(

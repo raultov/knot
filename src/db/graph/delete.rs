@@ -20,6 +20,13 @@ pub trait DeleteExt {
         repo_name: &str,
         keep: &[String],
     ) -> Result<Vec<String>>;
+    /// Delete the `DEPENDS_ON` edges to `repo_name` from every repository
+    /// not in `keep`, and return the names of those repositories.
+    async fn delete_stale_repo_dependents(
+        &self,
+        repo_name: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>>;
 }
 
 impl DeleteExt for GraphDb {
@@ -115,17 +122,52 @@ impl DeleteExt for GraphDb {
         repo_name: &str,
         keep: &[String],
     ) -> Result<Vec<String>> {
+        self.delete_depends_on_edges(
+            "(:Repository {name: $repo_name})-[d:DEPENDS_ON]->(other:Repository)",
+            repo_name,
+            keep,
+        )
+        .await
+    }
+
+    /// They follow the identity of the repository they lead to as well: once
+    /// it changed or is gone, its former consumers no longer resolve to it
+    /// (issue #185).
+    async fn delete_stale_repo_dependents(
+        &self,
+        repo_name: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        self.delete_depends_on_edges(
+            "(other:Repository)-[d:DEPENDS_ON]->(:Repository {name: $repo_name})",
+            repo_name,
+            keep,
+        )
+        .await
+    }
+}
+
+impl GraphDb {
+    /// Delete the `DEPENDS_ON` edges `d` of `pattern` whose `other`
+    /// repository is not in `keep`, and return the names of those.
+    async fn delete_depends_on_edges(
+        &self,
+        pattern: &str,
+        repo_name: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        let cypher = format!(
+            "MATCH {pattern}
+             WHERE NOT other.name IN $keep
+             DELETE d
+             RETURN other.name AS other_repo
+             ORDER BY other_repo"
+        );
         self.column_strings(
-            query(
-                "MATCH (:Repository {name: $repo_name})-[d:DEPENDS_ON]->(to:Repository)
-                 WHERE NOT to.name IN $keep
-                 DELETE d
-                 RETURN to.name AS to_repo
-                 ORDER BY to_repo",
-            )
-            .param("repo_name", repo_name)
-            .param("keep", keep.to_vec()),
-            "to_repo",
+            query(&cypher)
+                .param("repo_name", repo_name)
+                .param("keep", keep.to_vec()),
+            "other_repo",
             "Failed to delete stale DEPENDS_ON relationships",
         )
         .await

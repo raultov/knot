@@ -5,7 +5,8 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::db::graph::{
-    DeleteExt, GraphDb, ProjectIdentityRow, RepoIdentity, RepoQueryExt, UpsertExt,
+    BuildDependencyRow, DeleteExt, GraphDb, ProjectIdentityRow, RepoIdentity, RepoQueryExt,
+    UpsertExt,
 };
 use crate::models::{EntityKind, ResolutionEntity};
 
@@ -43,34 +44,23 @@ pub async fn link_cross_repo_dependencies(
             })
         }
         None => {
-            // No ProjectIdentity in the batch nor in the graph: a repo
-            // without a manifest, or one indexed before they were stored.
-            // The full `upsert_repository` would wipe the previously stored
-            // identity (its `SET` is unconditional), leaving the repository
-            // unmatchable by `find_repository_by_artifact` — so ensure the
-            // node instead and read the persisted identity back for the
-            // sweep below.
+            // No manifest declares an identity, in the batch or in the graph,
+            // which holds those of every unchanged file: one stored on the
+            // node comes from a manifest since deleted or gitignored (issue
+            // #185).
             graph_db.upsert_repository_node(&cfg.repo_name).await?;
-            graph_db.find_repository_identity(&cfg.repo_name).await?
+            None
         }
     };
 
-    // Candidate dependency names = this batch ∪ everything already persisted
-    // for the repo. The union is what makes re-indexing a consumer create
-    // edges to a library indexed afterwards, even when the consumer's
-    // manifest is unchanged and therefore absent from the batch.
-    let mut dep_names: Vec<String> = entities
-        .iter()
-        .filter(|e| e.kind == EntityKind::BuildDependency)
-        .map(|e| e.name.clone())
-        .collect();
-    dep_names.extend(graph_db.find_build_dependency_names(&cfg.repo_name).await?);
-    dep_names.sort();
-    dep_names.dedup();
+    // Everything persisted for the repo: the batch, ingested before this
+    // runs, and the unchanged manifests. The latter are what makes
+    // re-indexing a consumer create edges to a library indexed afterwards.
+    let dependencies = graph_db.find_build_dependencies(&cfg.repo_name).await?;
 
     let mut linked: Vec<String> = Vec::new();
-    for dep_name in &dep_names {
-        if let Some(matched_repo) = match_dependency_to_repository(dep_name, graph_db).await?
+    for dependency in &dependencies {
+        if let Some(matched_repo) = match_dependency_to_repository(dependency, graph_db).await?
             && matched_repo != cfg.repo_name
         {
             graph_db
@@ -78,16 +68,16 @@ pub async fn link_cross_repo_dependencies(
                 .await?;
             info!(
                 "Cross-repo link: '{}' -> '{}' (via build dependency: {})",
-                cfg.repo_name, matched_repo, dep_name
+                cfg.repo_name, matched_repo, dependency.name
             );
             linked.push(matched_repo);
         }
     }
 
-    // The declarations above are this repository's complete set (the batch
-    // plus the persisted ones), so an edge they no longer produce belongs to
-    // a dependency removed from its manifests (issue #68). The reverse sweep
-    // of a library only adds edges these same declarations resolve to.
+    // The declarations above are this repository's complete set, so an edge
+    // they no longer produce belongs to a dependency removed from its
+    // manifests (issue #68). The reverse sweep of a library only adds edges
+    // these same declarations resolve to.
     for removed in graph_db
         .delete_stale_repo_dependencies(&cfg.repo_name, &linked)
         .await?
@@ -99,11 +89,10 @@ pub async fn link_cross_repo_dependencies(
     }
 
     // Reverse sweep: indexing the *library* side creates DEPENDS_ON edges
-    // from already-indexed consumers without re-indexing them. Net contract:
-    // re-indexing either side of the relationship creates the edge.
-    if let Some(identity) = &identity {
-        sweep_existing_consumers(&cfg.repo_name, identity, graph_db).await?;
-    }
+    // from already-indexed consumers without re-indexing them, and deletes
+    // those of consumers that no longer resolve to its identity. Net
+    // contract: re-indexing either side of the relationship updates the edge.
+    sweep_existing_consumers(&cfg.repo_name, identity.as_ref(), graph_db).await?;
 
     Ok(())
 }
@@ -230,62 +219,60 @@ pub(crate) fn parse_version_from_signature(signature: &Option<String>) -> &str {
         .unwrap_or("unknown")
 }
 
-/// Order probes for the authoritative matcher: unambiguous prefixed
-/// identities first, then the Maven-style branch, then cargo, npm and helm.
-pub(crate) fn dependency_lookup_probes(dep_name: &str) -> Vec<(&str, &str, &str)> {
-    let mut probes = Vec::new();
-
-    // NuGet arm MUST come before the Maven-style branch because the prefix
-    // `nuget:` contains no dot — `parse_maven_style_dep` would otherwise
-    // strip it and read `nuget:Acme.Auth.Lib:1.0.0` as group="Acme.Auth.Lib",
-    // artifact="1.0.0" (see §10.3 ordering hazard).
-    if let Some(pkg) = dep_name.strip_prefix("nuget:")
-        && let Some(name) = pkg.split(':').next()
-    {
-        probes.push(("nuget", "", name));
+/// The `(build system, group, artifact)` identities a declared dependency may
+/// resolve to, in the order to try them. The language of the manifest says how
+/// its parser wrote the name; guessing it from the name read a Maven group
+/// without a dot as a Gradle configuration or a crate (issue #186).
+pub(crate) fn dependency_lookup_probes(
+    dependency: &BuildDependencyRow,
+) -> Vec<(&'static str, &str, &str)> {
+    let name = dependency.name.as_str();
+    match dependency.language.as_str() {
+        // `group:artifact:version`, published by either build system.
+        "xml" => jvm_probes(name),
+        // `configuration:group:artifact:version`.
+        "gradle" => name
+            .split_once(':')
+            .map(|(_, coordinates)| jvm_probes(coordinates))
+            .unwrap_or_default(),
+        "toml" => vec![("cargo", "", first_segment(name))],
+        "json" => name
+            .strip_prefix("npm:")
+            .map(|package| {
+                let (scope, package) = parse_npm_scoped_name(first_segment(package));
+                vec![("npm", scope, package)]
+            })
+            .unwrap_or_default(),
+        "csproj" => name
+            .strip_prefix("nuget:")
+            .map(|package| vec![("nuget", "", first_segment(package))])
+            .unwrap_or_default(),
+        // No repository is identified by its Helm chart.
+        _ => Vec::new(),
     }
+}
 
-    // Prefixed identities can never be Maven GAVs: the maven-style parse
-    // would strip the prefix and misread the name. Skipping the two probes
-    // also saves two `find_repository_by_artifact` round-trips per
-    // dependency.
-    if !dep_name.starts_with("npm:")
-        && !dep_name.starts_with("nuget:")
-        && !dep_name.starts_with("helm:")
-        && let Some((group_id, artifact_id)) = parse_maven_style_dep(dep_name)
-    {
-        probes.push(("maven", group_id, artifact_id));
-        probes.push(("gradle", group_id, artifact_id));
+/// What precedes the first `:` of `text`: a package name without its version.
+fn first_segment(text: &str) -> &str {
+    text.split(':').next().unwrap_or(text)
+}
+
+/// The probes of the Maven coordinates `group:artifact[:version]`.
+fn jvm_probes(coordinates: &str) -> Vec<(&'static str, &str, &str)> {
+    let mut segments = coordinates.split(':');
+    match (segments.next(), segments.next()) {
+        (Some(group_id), Some(artifact_id)) => ["maven", "gradle"]
+            .map(|build_system| (build_system, group_id, artifact_id))
+            .to_vec(),
+        _ => Vec::new(),
     }
-
-    if let Some(crate_name) = dep_name.split(':').next()
-        && !crate_name.contains('.')
-        && crate_name != "helm"
-        && crate_name != "npm"
-        && crate_name != "nuget"
-    {
-        probes.push(("cargo", "", crate_name));
-    }
-
-    if let Some(pkg) = dep_name.strip_prefix("npm:") {
-        let name = pkg.split(':').next().unwrap_or(pkg);
-        let (group_id, artifact_id) = parse_npm_scoped_name(name);
-        probes.push(("npm", group_id, artifact_id));
-    }
-
-    if let Some(chart) = dep_name.strip_prefix("helm:") {
-        let name = chart.split(':').next().unwrap_or(chart);
-        probes.push(("helm", "", name));
-    }
-
-    probes
 }
 
 async fn match_dependency_to_repository(
-    dep_name: &str,
+    dependency: &BuildDependencyRow,
     graph_db: &GraphDb,
 ) -> Result<Option<String>> {
-    for (build_system, group_id, artifact_id) in dependency_lookup_probes(dep_name) {
+    for (build_system, group_id, artifact_id) in dependency_lookup_probes(dependency) {
         if let Some(repo) = graph_db
             .find_repository_by_artifact(group_id, artifact_id, build_system)
             .await?
@@ -306,8 +293,8 @@ async fn match_dependency_to_repository(
 /// - npm: `npm:dep:version` / `npm:@scope/dep:version`;
 /// - nuget: `nuget:Name:version`.
 ///
-/// Unprefixed helm names are deliberately excluded — the forward matcher
-/// cannot resolve them today (see docs/agent-skills/deps.md limitations).
+/// Helm names are deliberately excluded — the forward matcher cannot resolve
+/// them (see docs/agent-skills/deps.md limitations).
 pub(crate) fn reverse_sweep_needle(
     build_system: &str,
     group_id: &str,
@@ -341,14 +328,6 @@ pub(crate) fn reverse_sweep_needle(
     }
 }
 
-/// Create `DEPENDS_ON` edges from already-indexed consumers to this
-/// repository, so a dependency edge appears the moment the library itself is
-/// indexed. Precision is delegated entirely to
-/// `match_dependency_to_repository`: the Cypher `CONTAINS` filter only
-/// narrows candidates (one `NodeIndexContainsScan` on the name text index),
-/// and an edge is created only when the authoritative matcher resolves the
-/// raw dependency name back to exactly this repository. There is no second
-/// copy of the matching rules.
 /// Resolve declared build-dependency names against the repository registry.
 ///
 /// For each name (in input order — never re-sorted, callers rely on the
@@ -358,13 +337,13 @@ pub(crate) fn reverse_sweep_needle(
 /// [`match_dependency_to_repository`], so the probe precedence is shared
 /// with ingest linking — there is no second copy of the matching rules.
 pub(crate) async fn resolve_declared_dependencies(
-    dep_names: &[String],
+    dependencies: &[BuildDependencyRow],
     graph_db: &GraphDb,
 ) -> Result<Vec<(String, Option<String>)>> {
-    let mut resolved = Vec::with_capacity(dep_names.len());
-    for dep_name in dep_names {
-        let repo = match_dependency_to_repository(dep_name, graph_db).await?;
-        resolved.push((dep_name.clone(), repo));
+    let mut resolved = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        let repo = match_dependency_to_repository(dependency, graph_db).await?;
+        resolved.push((dependency.name.clone(), repo));
     }
     Ok(resolved)
 }
@@ -397,57 +376,56 @@ pub(crate) async fn find_declaring_consumers(
         .await?;
 
     let mut consumers: BTreeMap<String, String> = BTreeMap::new();
-    for (consumer, dep_name) in candidates {
+    for (consumer, dependency) in candidates {
         if consumer == repo_name {
             continue;
         }
-        if match_dependency_to_repository(&dep_name, graph_db)
+        if match_dependency_to_repository(&dependency, graph_db)
             .await?
             .as_deref()
             == Some(repo_name)
             && !consumers.contains_key(&consumer)
         {
-            consumers.insert(consumer, dep_name);
+            consumers.insert(consumer, dependency.name);
         }
     }
     Ok(Some(consumers))
 }
 
+/// Create `DEPENDS_ON` edges from already-indexed consumers to this
+/// repository, so a dependency edge appears the moment the library itself is
+/// indexed. Precision is delegated entirely to
+/// `match_dependency_to_repository`: the Cypher `CONTAINS` filter only
+/// narrows candidates (one `NodeIndexContainsScan` on the name text index),
+/// and an edge is created only when the authoritative matcher resolves the
+/// raw dependency name back to exactly this repository. There is no second
+/// copy of the matching rules. An edge the matcher no longer produces, the
+/// identity having changed or gone, is deleted (issue #185).
 async fn sweep_existing_consumers(
     repo_name: &str,
-    identity: &RepoIdentity,
+    identity: Option<&RepoIdentity>,
     graph_db: &GraphDb,
-) -> Result<usize> {
-    // `None` = no matchable identity ⇒ no consumer can declare this repo.
-    let Some(consumers) = find_declaring_consumers(repo_name, identity, graph_db).await? else {
-        return Ok(0);
+) -> Result<()> {
+    // Without a matchable identity, no consumer can declare this repo.
+    let consumers: Vec<String> = match identity {
+        Some(identity) => find_declaring_consumers(repo_name, identity, graph_db)
+            .await?
+            .map(|consumers| consumers.into_keys().collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
     };
 
-    for consumer in consumers.keys() {
+    for consumer in &consumers {
         graph_db.upsert_repo_dependency(consumer, repo_name).await?;
         info!("Cross-repo link (reverse sweep): '{consumer}' -> '{repo_name}'");
     }
-    Ok(consumers.len())
-}
-
-pub(crate) fn parse_maven_style_dep(dep_name: &str) -> Option<(&str, &str)> {
-    let after_prefix = if let Some(colon_idx) = dep_name.find(':') {
-        let prefix = &dep_name[..colon_idx];
-        if prefix.contains('.') {
-            dep_name
-        } else {
-            &dep_name[colon_idx + 1..]
-        }
-    } else {
-        dep_name
-    };
-
-    let parts: Vec<&str> = after_prefix.split(':').collect();
-    if parts.len() >= 2 {
-        Some((parts[0], parts[1]))
-    } else {
-        None
+    for former in graph_db
+        .delete_stale_repo_dependents(repo_name, &consumers)
+        .await?
+    {
+        info!("Cross-repo link removed (reverse sweep): '{former}' -> '{repo_name}'");
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -501,22 +479,6 @@ mod tests {
         let (gid, aid) = parse_artifact_identity("nuget:Tomlyn:0.17.0", "nuget");
         assert_eq!(gid, "");
         assert_eq!(aid, "Tomlyn:0.17.0");
-    }
-
-    #[test]
-    fn test_match_dependency_nuget_precedes_maven_style() {
-        // Documents the ordering hazard: `nuget:` has no dot, so without
-        // the explicit NuGet arm `parse_maven_style_dep` would strip the
-        // prefix and read group="Acme.Auth.Lib", artifact="1.0.0". This
-        // unit test pins the parse_maven_style_dep outcome so any
-        // regression that reorders the matcher surfaces immediately.
-        let result = parse_maven_style_dep("nuget:Acme.Auth.Lib:1.0.0");
-        assert_eq!(
-            result,
-            Some(("Acme.Auth.Lib", "1.0.0")),
-            "parse_maven_style_dep WOULD misfire if the NuGet arm were absent \
-             — the NuGet arm in match_dependency_to_repository must run first"
-        );
     }
 
     #[test]
@@ -786,29 +748,10 @@ mod tests {
         assert_eq!(parse_version_from_signature(&None), "unknown");
     }
 
-    #[test]
-    fn test_parse_maven_style_dep_standard() {
-        let result = parse_maven_style_dep("org.springframework:spring-core:5.3.29");
-        assert_eq!(result, Some(("org.springframework", "spring-core")));
-    }
-
-    #[test]
-    fn test_parse_maven_style_dep_with_config() {
-        let result = parse_maven_style_dep("implementation:org.springframework:spring-core:5.3.29");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().0, "org.springframework");
-    }
-
-    #[test]
-    fn test_parse_maven_style_dep_short() {
-        let result = parse_maven_style_dep("com.example:my-lib");
-        assert_eq!(result, Some(("com.example", "my-lib")));
-    }
-
     // ─── Dependency matching logic (not just parsing) ─────────────────────
 
     /// Pins the string form of `EntityKind::BuildDependency` used as a Cypher
-    /// literal in `find_build_dependency_names` /
+    /// literal in `find_build_dependencies` /
     /// `find_dependency_candidates` (`src/db/graph/query_repo.rs`) — if the
     /// `EntityKind` string table ever drifts, those queries would silently
     /// return nothing.
@@ -817,84 +760,74 @@ mod tests {
         assert_eq!(EntityKind::BuildDependency.to_string(), "build_dependency");
     }
 
-    #[test]
-    fn test_probes_npm_scoped() {
-        let probes = dependency_lookup_probes("npm:@acme/ui-kit:^1.0.0");
-        // The version range contains a ':' and must not leak into the id.
-        assert_eq!(probes, vec![("npm", "@acme", "ui-kit")]);
+    fn probes(language: &str, name: &str) -> Vec<(&'static str, String, String)> {
+        let dependency = BuildDependencyRow {
+            name: name.to_string(),
+            language: language.to_string(),
+        };
+        dependency_lookup_probes(&dependency)
+            .into_iter()
+            .map(|(build_system, group, artifact)| {
+                (build_system, group.to_string(), artifact.to_string())
+            })
+            .collect()
     }
 
+    /// Each manifest's names are read as its own parser writes them: no
+    /// dependency probes another ecosystem's identities, whatever its name
+    /// looks like (issue #186).
     #[test]
-    fn test_probes_npm_unscoped() {
-        let probes = dependency_lookup_probes("npm:react-hook-form:^7.84.0");
-        assert_eq!(probes, vec![("npm", "", "react-hook-form")]);
-    }
-
-    #[test]
-    fn test_probes_npm_skips_maven_style() {
-        // npm deps are never Maven GAVs — the maven/gradle probes must be
-        // skipped entirely (saves two round-trips and avoids prefix
-        // misreads).
-        let probes = dependency_lookup_probes("npm:react-hook-form:^7.84.0");
-        assert!(
-            probes
-                .iter()
-                .all(|(bs, _, _)| *bs != "maven" && *bs != "gradle"),
-            "npm deps must not probe maven/gradle: {probes:?}"
-        );
-    }
-
-    #[test]
-    fn test_probes_nuget_first() {
-        let probes = dependency_lookup_probes("nuget:Acme.Auth.Lib:1.0.0");
-        assert_eq!(probes.first(), Some(&("nuget", "", "Acme.Auth.Lib")));
-        assert!(
-            probes
-                .iter()
-                .all(|(bs, _, _)| *bs != "maven" && *bs != "gradle"),
-            "nuget deps must not probe maven/gradle (§10.3 ordering hazard): {probes:?}"
-        );
-    }
-
-    #[test]
-    fn test_probes_maven() {
-        let probes = dependency_lookup_probes("org.springframework:spring-core:5.3.29");
-        assert_eq!(
-            probes,
+    fn test_probes_follow_the_manifest_language() {
+        let probe = |build_system: &'static str, group: &str, artifact: &str| {
+            (build_system, group.to_string(), artifact.to_string())
+        };
+        let jvm = |group: &str, artifact: &str| {
             vec![
-                ("maven", "org.springframework", "spring-core"),
-                ("gradle", "org.springframework", "spring-core"),
+                probe("maven", group, artifact),
+                probe("gradle", group, artifact),
             ]
-        );
-    }
-
-    #[test]
-    fn test_probes_gradle_with_config() {
-        let probes = dependency_lookup_probes("implementation:org.example:real-dep:1.0.0");
-        // The spurious ("cargo", "", "implementation") probe is pre-existing
-        // behaviour of the original matcher ("implementation" has no dot and
-        // is not a reserved prefix); it is harmless — no crate is named
-        // "implementation" — and pinned here to document the order.
-        assert_eq!(
-            probes,
-            vec![
-                ("maven", "org.example", "real-dep"),
-                ("gradle", "org.example", "real-dep"),
-                ("cargo", "", "implementation"),
-            ]
-        );
-    }
-
-    #[test]
-    fn test_probes_cargo() {
-        let probes = dependency_lookup_probes("serde:1.0");
-        assert_eq!(probes, vec![("cargo", "", "serde")]);
-    }
-
-    #[test]
-    fn test_probes_helm_prefixed() {
-        let probes = dependency_lookup_probes("helm:postgresql:14.11.0");
-        assert_eq!(probes, vec![("helm", "", "postgresql")]);
+        };
+        for (language, name, expected) in [
+            (
+                "xml",
+                "org.springframework:spring-core:5.3.29",
+                jvm("org.springframework", "spring-core"),
+            ),
+            // A groupId without a dot is a groupId, not a Gradle
+            // configuration nor a crate.
+            (
+                "xml",
+                "qarpacme:qa-rp-core-lib:1.0",
+                jvm("qarpacme", "qa-rp-core-lib"),
+            ),
+            (
+                "gradle",
+                "implementation:org.example:real-dep:1.0.0",
+                jvm("org.example", "real-dep"),
+            ),
+            ("gradle", "api:junit:junit", jvm("junit", "junit")),
+            ("toml", "serde:1.0", vec![probe("cargo", "", "serde")]),
+            // The version range may contain a ':'.
+            (
+                "json",
+                "npm:@acme/ui-kit:workspace:*",
+                vec![probe("npm", "@acme", "ui-kit")],
+            ),
+            (
+                "json",
+                "npm:react-hook-form:^7.84.0",
+                vec![probe("npm", "", "react-hook-form")],
+            ),
+            (
+                "csproj",
+                "nuget:Acme.Auth.Lib:1.0.0",
+                vec![probe("nuget", "", "Acme.Auth.Lib")],
+            ),
+            // A chart named like a crate is not that crate.
+            ("helm", "postgresql", vec![]),
+        ] {
+            assert_eq!(probes(language, name), expected, "{language} {name}");
+        }
     }
 
     /// Round-trip: what the primary-identity writer stored via
@@ -902,30 +835,42 @@ mod tests {
     /// dependency declared with the parser's name format.
     #[test]
     fn test_probe_matches_stored_identity_round_trip() {
-        // scoped npm
-        let (gid, aid) = parse_artifact_identity("npm:@acme/ui-kit", "npm");
-        let declared = "npm:@acme/ui-kit:^1.0.0";
-        assert!(dependency_lookup_probes(declared).contains(&("npm", gid, aid)));
-
-        // unscoped npm
-        let (gid, aid) = parse_artifact_identity("npm:chrome-devtools-mcp", "npm");
-        let declared = "npm:chrome-devtools-mcp:^1.9.0";
-        assert!(dependency_lookup_probes(declared).contains(&("npm", gid, aid)));
-
-        // cargo
-        let (gid, aid) = parse_artifact_identity("cargo:cdp-lite", "cargo");
-        let declared = "cdp-lite:0.2";
-        assert!(dependency_lookup_probes(declared).contains(&("cargo", gid, aid)));
-
-        // nuget
-        let (gid, aid) = parse_artifact_identity("nuget:Acme.Auth.Lib", "nuget");
-        let declared = "nuget:Acme.Auth.Lib:1.0.0";
-        assert!(dependency_lookup_probes(declared).contains(&("nuget", gid, aid)));
-
-        // maven
-        let (gid, aid) = parse_artifact_identity("maven:com.zaxxer:HikariCP", "maven");
-        let declared = "com.zaxxer:HikariCP:5.1.0";
-        assert!(dependency_lookup_probes(declared).contains(&("maven", gid, aid)));
+        for (identity, build_system, language, declared) in [
+            ("npm:@acme/ui-kit", "npm", "json", "npm:@acme/ui-kit:^1.0.0"),
+            (
+                "npm:chrome-devtools-mcp",
+                "npm",
+                "json",
+                "npm:chrome-devtools-mcp:^1.9.0",
+            ),
+            ("cargo:cdp-lite", "cargo", "toml", "cdp-lite:0.2"),
+            (
+                "nuget:Acme.Auth.Lib",
+                "nuget",
+                "csproj",
+                "nuget:Acme.Auth.Lib:1.0.0",
+            ),
+            (
+                "maven:com.zaxxer:HikariCP",
+                "maven",
+                "xml",
+                "com.zaxxer:HikariCP:5.1.0",
+            ),
+            (
+                "maven:com.zaxxer:HikariCP",
+                "maven",
+                "gradle",
+                "implementation:com.zaxxer:HikariCP:5.1.0",
+            ),
+        ] {
+            let (group, artifact) = parse_artifact_identity(identity, build_system);
+            assert!(
+                probes(language, declared).iter().any(|(b, g, a)| {
+                    (*b, g.as_str(), a.as_str()) == (build_system, group, artifact)
+                }),
+                "{declared} must probe {identity}"
+            );
+        }
     }
 
     // ─── Reverse sweep needles ─────────────────────────────────────────────
