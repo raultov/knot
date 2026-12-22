@@ -1,6 +1,7 @@
 //! Route constants declared in another file (`@Path(Paths.ITEMS)` with
 //! `Paths` elsewhere in the repository, a Java `import static` or a Kotlin
-//! top-level `const val`), resolved after every file of the batch is parsed.
+//! top-level `const val`), resolved after every file of the batch is parsed,
+//! for the endpoints served and the calls of HTTP clients alike (issue #190).
 //!
 //! The owner type is found through the endpoint file's imports and package
 //! ([`ImportScope`]), or for a bare Java name through its static imports
@@ -26,6 +27,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+use super::clients::{names_foreign_constants, with_foreign_constants};
 use super::constants::{FileConstants, extract_file_constants};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
@@ -40,11 +42,12 @@ type ConstantsCache = HashMap<String, Option<FileConstants>>;
 /// [`FileDependencies`]).
 const KOTLIN_FILES: &str = "*.kt";
 
-/// Replace the placeholders of endpoint names with constants declared in
-/// other files of the repository rooted at `repo_root`, and return the
-/// files each endpoint file looked them up in.
+/// Replace the constants declared in other files of the repository rooted at
+/// `repo_root` that endpoints and client calls name, and return the files
+/// each of their files looked them up in. A client call left without a
+/// literal path segment is removed.
 pub(crate) fn resolve_cross_file_constants(
-    entities: &mut [ParsedEntity],
+    entities: &mut Vec<ParsedEntity>,
     repo_root: &Path,
 ) -> FileDependencies {
     let declared = DeclaringFiles {
@@ -57,13 +60,11 @@ pub(crate) fn resolve_cross_file_constants(
     );
     let mut cache = ConstantsCache::new();
     let mut dependencies = FileDependencies::new();
-    for entity in entities.iter_mut() {
-        if entity.kind != EntityKind::HttpEndpoint || !entity.name.contains('<') {
-            continue;
+    entities.retain_mut(|entity| {
+        let is_endpoint = entity.kind == EntityKind::HttpEndpoint && entity.name.contains('<');
+        if !is_endpoint && !names_foreign_constants(entity) {
+            return true;
         }
-        let Some((verb, path)) = entity.name.split_once(' ') else {
-            continue;
-        };
         let mut lookup = OwnerLookup {
             endpoint: entity,
             declared: &declared,
@@ -71,7 +72,11 @@ pub(crate) fn resolve_cross_file_constants(
             cache: &mut cache,
             consulted: BTreeSet::new(),
         };
-        let resolved = normalize_path(&substitute_placeholders(path, |expr| lookup.constant(expr)));
+        let resolved = if is_endpoint {
+            Some(resolved_endpoint(entity, |expr| lookup.constant(expr)))
+        } else {
+            with_foreign_constants(entity, &mut |expr| lookup.constant(expr))
+        };
         let consulted = lookup.consulted;
         if !consulted.is_empty() {
             dependencies
@@ -79,11 +84,31 @@ pub(crate) fn resolve_cross_file_constants(
                 .or_default()
                 .extend(consulted);
         }
-        if resolved != path {
-            *entity = rename_endpoint(entity, &format!("{verb} {resolved}"));
+        match resolved {
+            Some(resolved) => {
+                *entity = resolved;
+                true
+            }
+            None => false,
         }
-    }
+    });
     dependencies
+}
+
+/// `endpoint` with the placeholders of its path that `constant` resolves
+/// replaced.
+fn resolved_endpoint(
+    endpoint: &ParsedEntity,
+    constant: impl FnMut(&str) -> Option<String>,
+) -> ParsedEntity {
+    let Some((verb, path)) = endpoint.name.split_once(' ') else {
+        return endpoint.clone();
+    };
+    let resolved = normalize_path(&substitute_placeholders(path, constant));
+    if resolved == path {
+        return endpoint.clone();
+    }
+    rename_endpoint(endpoint, &format!("{verb} {resolved}"))
 }
 
 /// FQN → file of the parsed entities `keep` selects.
@@ -115,7 +140,10 @@ fn is_kotlin_top_level_property(entity: &ParsedEntity) -> bool {
 }
 
 /// Rewrite every `<expr>` of `path` with `resolve(expr)` when it succeeds.
-fn substitute_placeholders(path: &str, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
+pub(super) fn substitute_placeholders(
+    path: &str,
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> String {
     let mut out = String::with_capacity(path.len());
     let mut rest = path;
     while let Some(open) = rest.find('<') {
@@ -141,7 +169,7 @@ struct DeclaringFiles {
     top_level_constants: HashMap<String, String>,
 }
 
-/// Where the constants an endpoint's placeholders name can be found.
+/// Where the constants an endpoint or a client call names can be found.
 struct OwnerLookup<'a> {
     endpoint: &'a ParsedEntity,
     declared: &'a DeclaringFiles,

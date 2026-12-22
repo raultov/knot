@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::annotation::{Annotation, StringConstants, eval_property_strings, eval_strings};
 use super::config::AppConfig;
+use super::cross_file::substitute_placeholders;
+use super::imperative::{CallUrl, PendingUrl};
 use super::{
     ANY_METHOD, AnnotatedMethod, Route, annotated_methods, combine, normalize_path, routes,
 };
@@ -60,6 +62,9 @@ pub(super) struct RawClient {
     config_key: Option<String>,
     /// FQN of the client interface.
     interface: Option<String>,
+    /// The URL of an imperative call naming constants of other files, which
+    /// `url` and the path of the call are read from once they are known.
+    pending: Option<PendingUrl>,
 }
 
 impl RawClient {
@@ -73,7 +78,36 @@ impl RawClient {
             path: None,
             config_key: None,
             interface: None,
+            pending: None,
         }
+    }
+
+    /// An imperative call whose URL names constants of other files.
+    pub(super) fn pending(url: PendingUrl) -> Self {
+        Self {
+            pending: Some(url),
+            ..Self::imperative(None)
+        }
+    }
+
+    /// The client held by the signature of an unresolved `call`.
+    fn of(call: &ParsedEntity) -> Option<Self> {
+        if call.kind != EntityKind::HttpClientCall {
+            return None;
+        }
+        let raw = call.signature.as_deref()?.strip_prefix(RAW_PREFIX)?;
+        serde_json::from_str(raw).ok()
+    }
+
+    /// The attributes that may name a constant of another file.
+    fn attributes(&mut self) -> [&mut Option<String>; 5] {
+        [
+            &mut self.service,
+            &mut self.context_id,
+            &mut self.url,
+            &mut self.path,
+            &mut self.config_key,
+        ]
     }
 
     /// The signature holding the client until it is resolved.
@@ -146,6 +180,7 @@ fn client_routes(
             path: attribute(feign, &["path"]),
             config_key: None,
             interface,
+            pending: None,
         };
         let routes = routes(
             &annotated.class_annotations,
@@ -163,6 +198,7 @@ fn client_routes(
             path: None,
             config_key: attribute(rest_client, &["configKey"]),
             interface,
+            pending: None,
         };
         let routes = routes(
             &annotated.class_annotations,
@@ -189,6 +225,7 @@ fn client_routes(
         path: None,
         config_key: None,
         interface,
+        pending: None,
     };
     Some((client, routes))
 }
@@ -288,6 +325,51 @@ pub(super) fn client_call_entity(
     call
 }
 
+/// Whether the path or an attribute of `entity`, a client call not resolved
+/// yet, names a constant its file does not declare.
+pub(super) fn names_foreign_constants(entity: &ParsedEntity) -> bool {
+    RawClient::of(entity).is_some_and(|mut client| {
+        client.pending.is_some()
+            || entity.name.contains('<')
+            || client
+                .attributes()
+                .iter()
+                .any(|value| value.as_deref().is_some_and(|v| v.contains('<')))
+    })
+}
+
+/// The unresolved client `call` with the constants of other files replaced
+/// with the values `constant` finds (issue #190). `None` for an imperative
+/// call whose path has no literal segment, which is not one to index.
+pub(super) fn with_foreign_constants(
+    call: &ParsedEntity,
+    constant: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<ParsedEntity> {
+    let mut client = RawClient::of(call)?;
+    let (verb, path) = call.name.split_once(' ').unwrap_or((ANY_METHOD, "/"));
+    let path = if let Some(pending) = client.pending.take() {
+        let CallUrl { base, path } = pending.evaluate(constant)?;
+        client.url = base;
+        path
+    } else {
+        for value in client.attributes().into_iter().flatten() {
+            *value = substitute_placeholders(value, &mut *constant);
+        }
+        let path = substitute_placeholders(path, constant);
+        // `@HttpExchange(Apis.URL)`: the type-level value is an absolute URL.
+        match path.trim_start_matches('/').split_once("://") {
+            Some((scheme, rest)) if client.url.is_none() => {
+                let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+                client.url = Some(format!("{scheme}://{authority}"));
+                path.to_string()
+            }
+            _ => path,
+        }
+    };
+    let name = format!("{verb} {}", normalize_path(&path));
+    Some(renamed_call(call, &name, Some(client.raw_signature())))
+}
+
 /// Apply the base URL of every client call of the batch, read from its
 /// annotations or the configuration of the repository rooted at
 /// `repo_root`, and record the services it may address.
@@ -297,12 +379,9 @@ pub(crate) fn resolve_http_client_calls(entities: &mut [ParsedEntity], repo_root
     }
     let config = AppConfig::load(repo_root);
     for entity in entities.iter_mut().filter(|e| is_raw_client_call(e)) {
-        let client = entity
-            .signature
-            .as_deref()
-            .and_then(|s| s.strip_prefix(RAW_PREFIX))
-            .and_then(|json| serde_json::from_str::<RawClient>(json).ok());
-        let target = client.map(|c| c.target(&config)).unwrap_or_default();
+        let target = RawClient::of(entity)
+            .map(|c| c.target(&config))
+            .unwrap_or_default();
         *entity = resolved_call(entity, &target);
     }
 }
@@ -323,18 +402,24 @@ fn resolved_call(call: &ParsedEntity, target: &ClientTarget) -> ParsedEntity {
         "{verb} {}",
         normalize_path(&format!("{}/{path}", target.prefix))
     );
+    let signature =
+        (!target.services.is_empty()).then(|| format!("service: {}", target.services.join(" | ")));
+    renamed_call(call, &name, signature)
+}
+
+/// `call` under a new `<METHOD> <path>` name and signature: FQN, docstring
+/// and UUID follow.
+fn renamed_call(call: &ParsedEntity, name: &str, signature: Option<String>) -> ParsedEntity {
     let method_fqn = call
         .fqn
         .strip_suffix(&format!("[client {}]", call.name))
         .unwrap_or(&call.fqn);
-    let signature =
-        (!target.services.is_empty()).then(|| format!("service: {}", target.services.join(" | ")));
     let docstring = call
         .docstring
         .as_ref()
-        .map(|doc| doc.replacen(&call.name, &name, 1));
-    let mut resolved = ParsedEntity::new(
-        &name,
+        .map(|doc| doc.replacen(&call.name, name, 1));
+    let mut renamed = ParsedEntity::new(
+        name,
         EntityKind::HttpClientCall,
         format!("{method_fqn}[client {name}]"),
         signature,
@@ -346,9 +431,9 @@ fn resolved_call(call: &ParsedEntity, target: &ClientTarget) -> ParsedEntity {
         call.enclosing_class.clone(),
         call.repo_name.clone(),
     );
-    resolved.enclosing_class_fqn = call.enclosing_class_fqn.clone();
-    resolved.import_scope = call.import_scope.clone();
-    resolved
+    renamed.enclosing_class_fqn = call.enclosing_class_fqn.clone();
+    renamed.import_scope = call.import_scope.clone();
+    renamed
 }
 
 impl RawClient {

@@ -17,9 +17,15 @@
 //! unknown later part for a `{variable}` segment, and the query string is
 //! dropped. A relative URL takes the base URL of the file's single
 //! `baseUrl(…)` / `rootUri(…)` builder call. Test files are skipped.
+//!
+//! A URL naming a constant the file does not declare (`ApiPaths.ITEMS`) is
+//! kept as a [`PendingUrl`] until every file of the batch is parsed, then
+//! evaluated with the constants of the other files (issue #190).
 
 use std::collections::HashMap;
 use std::ops::Range;
+
+use serde::{Deserialize, Serialize};
 
 use super::annotation::{
     StringConstants, eval_property_strings, is_qualified_name, lookup_constant, parse_annotation,
@@ -91,7 +97,7 @@ pub(crate) fn extract_imperative_calls(
         values: value_bindings(&code, constants),
         kotlin: lang_name == "kotlin",
     };
-    let builder_base = builder_base_url(&code, &ctx);
+    let bases = builder_bases(&code, &ctx);
     call_sites(&code)
         .into_iter()
         .filter(|site| {
@@ -104,11 +110,17 @@ pub(crate) fn extract_imperative_calls(
                 UrlArg::Expr(expr) => eval_url(expr, &ctx),
                 UrlArg::Builder(body) => builder_pieces(body, &ctx),
             };
-            let (base, path) = split_base(&pieces)?;
-            let url = match base {
-                Base::Url(url) => Some(url),
-                Base::Unknown => None,
-                Base::Relative => builder_base.clone(),
+            let url = PendingUrl {
+                pieces,
+                bases: bases.clone(),
+            };
+            let evaluated = url.evaluate(&mut |_| None);
+            let (path, client) = if url.names_constants() {
+                let path = evaluated.map_or_else(|| "/".to_string(), |url| url.path);
+                (path, RawClient::pending(url))
+            } else {
+                let CallUrl { base, path } = evaluated?;
+                (path, RawClient::imperative(base))
             };
             let line = code[..site.offset].matches('\n').count() + 1;
             let method = innermost_method(entities, line)?;
@@ -120,7 +132,7 @@ pub(crate) fn extract_imperative_calls(
                 method,
                 owner_type(method, entities),
                 &route,
-                &RawClient::imperative(url),
+                &client,
                 CallSite {
                     line,
                     via: Some(&site.via),
@@ -128,6 +140,75 @@ pub(crate) fn extract_imperative_calls(
             ))
         })
         .collect()
+}
+
+/// A URL whose constants may be declared in other files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PendingUrl {
+    pieces: Vec<Piece>,
+    /// The base URLs the builder calls of the file set.
+    bases: Vec<Vec<Piece>>,
+}
+
+/// Where a call is sent.
+pub(super) struct CallUrl {
+    /// Scheme and authority, `None` when unknown.
+    pub base: Option<String>,
+    pub path: String,
+}
+
+impl PendingUrl {
+    fn names_constants(&self) -> bool {
+        self.bases
+            .iter()
+            .chain([&self.pieces])
+            .flatten()
+            .any(|piece| matches!(piece, Piece::Constant(_)))
+    }
+
+    /// The URL, each constant having the value `constant` gives it or being
+    /// an unknown part; `None` when the path has no literal segment.
+    pub(super) fn evaluate(
+        &self,
+        constant: &mut dyn FnMut(&str) -> Option<String>,
+    ) -> Option<CallUrl> {
+        let (base, path) = split_base(&with_constants(&self.pieces, constant))?;
+        let base = match base {
+            Base::Url(url) => Some(url),
+            Base::Unknown => None,
+            Base::Relative => {
+                let bases: Vec<Option<String>> = self
+                    .bases
+                    .iter()
+                    .map(|base| known_text(&with_constants(base, constant)))
+                    .collect();
+                single_base(&bases)
+            }
+        };
+        Some(CallUrl { base, path })
+    }
+}
+
+/// `pieces` with every constant replaced with its value, or with an unknown
+/// part named after it.
+fn with_constants(
+    pieces: &[Piece],
+    constant: &mut dyn FnMut(&str) -> Option<String>,
+) -> Vec<Piece> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Constant(name) => match constant(name) {
+                Some(value) => Piece::Text(value),
+                None => Piece::Hole(last_segment(name).to_string()),
+            },
+            piece => piece.clone(),
+        })
+        .collect()
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
 }
 
 /// One client call found in the source.
@@ -499,28 +580,36 @@ fn declared_name(after: &str) -> Option<&str> {
         .filter(|name| is_identifier(name))
 }
 
-/// The base URL of the file's single `baseUrl(…)` / `rootUri(…)` call.
-fn builder_base_url(code: &str, ctx: &UrlContext<'_>) -> Option<String> {
-    let mut bases = BASE_URL_SETTERS.iter().flat_map(|setter| {
-        member_calls(code, setter)
-            .into_iter()
-            .map(|call| match call.group {
-                Group::Args(args) => known_text(&eval_url(args, ctx)),
-                Group::Lambda(_) => None,
-            })
-    });
-    let first = bases.next()??;
+/// The base URL each `baseUrl(…)` / `rootUri(…)` call of the file sets.
+fn builder_bases(code: &str, ctx: &UrlContext<'_>) -> Vec<Vec<Piece>> {
+    BASE_URL_SETTERS
+        .iter()
+        .flat_map(|setter| member_calls(code, setter))
+        .map(|call| match call.group {
+            Group::Args(args) => eval_url(args, ctx),
+            Group::Lambda(_) => vec![Piece::Hole("var".to_string())],
+        })
+        .collect()
+}
+
+/// The base URL of a file whose builder calls set `bases` (`None`: unknown):
+/// the one they all set.
+fn single_base(bases: &[Option<String>]) -> Option<String> {
+    let first = bases.first()?.as_ref()?;
     bases
-        .all(|other| other.as_ref() == Some(&first))
-        .then_some(first)
+        .iter()
+        .all(|other| other.as_ref() == Some(first))
+        .then(|| first.clone())
 }
 
 /// One part of an evaluated URL.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Piece {
     Text(String),
     /// An unknown part, named after its expression when it is a name.
     Hole(String),
+    /// A name another file may declare a constant under.
+    Constant(String),
 }
 
 /// The text of `pieces` when every part is known.
@@ -529,7 +618,7 @@ fn known_text(pieces: &[Piece]) -> Option<String> {
         .iter()
         .map(|piece| match piece {
             Piece::Text(text) => Some(text.as_str()),
-            Piece::Hole(_) => None,
+            Piece::Hole(_) | Piece::Constant(_) => None,
         })
         .collect()
 }
@@ -662,10 +751,22 @@ fn term_pieces(term: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
         if let Some(value) = lookup_constant(name, ctx.constants) {
             return vec![Piece::Text(value)];
         }
-        let last = name.rsplit('.').next().unwrap_or(name);
-        return vec![Piece::Hole(last.to_string())];
+        if name == term && may_be_constant(name) {
+            return vec![Piece::Constant(name.to_string())];
+        }
+        return vec![Piece::Hole(last_segment(name).to_string())];
     }
     vec![Piece::Hole("var".to_string())]
+}
+
+/// Whether `name`, which the file declares no constant under, looks like one
+/// of another file: a member of a type (`ApiPaths.ITEMS`) or a bare name in
+/// capitals (`ITEMS`), as opposed to a variable or one of its properties.
+fn may_be_constant(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((owner, _)) => last_segment(owner).starts_with(char::is_uppercase),
+        None => name.contains(char::is_uppercase) && !name.contains(char::is_lowercase),
+    }
 }
 
 /// A string literal; in Kotlin, its `$name` / `${expr}` templates are
@@ -739,9 +840,9 @@ fn split_base(pieces: &[Piece]) -> Option<(Base, String)> {
     for piece in pieces {
         match piece {
             Piece::Text(t) => text.push_str(t),
-            Piece::Hole(name) => {
+            Piece::Hole(name) | Piece::Constant(name) => {
                 text.push(HOLE);
-                text.push_str(name);
+                text.push_str(last_segment(name));
                 text.push(HOLE);
             }
         }

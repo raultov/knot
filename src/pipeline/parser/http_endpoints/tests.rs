@@ -343,6 +343,22 @@ fn parse_in(
     root: &std::path::Path,
     parse: &[&str],
 ) -> (Vec<String>, crate::pipeline::state::FileDependencies) {
+    let (entities, dependencies) = parse_entities_in(root, parse);
+    let mut names: Vec<String> = entities
+        .into_iter()
+        .filter(|entity| entity.kind == EntityKind::HttpEndpoint)
+        .map(|entity| entity.name)
+        .collect();
+    names.sort();
+    (names, dependencies)
+}
+
+/// Parse the files of `root` listed in `parse`, and return their entities
+/// with the dependencies the parse reported.
+fn parse_entities_in(
+    root: &std::path::Path,
+    parse: &[&str],
+) -> (Vec<ParsedEntity>, crate::pipeline::state::FileDependencies) {
     use std::sync::{Arc, Mutex};
 
     let cfg = crate::pipeline::parser::ParseConfig {
@@ -359,15 +375,9 @@ fn parse_in(
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
     crate::pipeline::parser::parse_files_stream(&paths, &cfg, tx, 2, Some(callbacks));
-    let mut names = Vec::new();
-    while let Ok(entity) = rx.try_recv() {
-        if entity.kind == EntityKind::HttpEndpoint {
-            names.push(entity.name);
-        }
-    }
-    names.sort();
+    let entities = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     let dependencies = reported.lock().unwrap().take().unwrap();
-    (names, dependencies)
+    (entities, dependencies)
 }
 
 fn dependency_set(files: &[&str]) -> std::collections::BTreeSet<String> {
@@ -568,6 +578,152 @@ fn test_java_route_constants_from_static_imports() {
         let items = &dependencies[STATIC_ITEMS_JAVA.0];
         for file in [STATIC_PATHS_JAVA.0, STATIC_MORE_JAVA.0] {
             assert!(items.contains(file), "{file} missing from {items:?}");
+        }
+    }
+}
+
+const CLIENT_PATHS: &str = "src/main/java/com/qa/api/ApiPaths.java";
+const CLIENT_FEIGN: &str = "src/main/java/com/qa/cli/ItemsFeign.java";
+const CLIENT_EXCHANGE: &str = "src/main/java/com/qa/cli/ItemsExchange.java";
+const CLIENT_REST: &str = "src/main/java/com/qa/cli/ItemsRest.java";
+const CLIENT_TOP_LEVEL: &str = "src/main/kotlin/com/qa/cli/Routes.kt";
+const CLIENT_KOTLIN: &str = "src/main/kotlin/com/qa/cli/ItemsClient.kt";
+
+const CLIENT_FILES: &[(&str, &str)] = &[
+    (
+        CLIENT_PATHS,
+        r#"package com.qa.api;
+public final class ApiPaths {
+    public static final String SERVICE = "items-service";
+    public static final String HOST = "http://items-host/v1";
+    public static final String BASE = "/api";
+    public static final String ITEMS = "/items";
+}
+"#,
+    ),
+    (
+        CLIENT_FEIGN,
+        r#"package com.qa.cli;
+import com.qa.api.ApiPaths;
+@FeignClient(name = ApiPaths.SERVICE, path = ApiPaths.BASE)
+public interface ItemsFeign {
+    @GetMapping(ApiPaths.ITEMS + "/{id}")
+    String read(long id);
+}
+"#,
+    ),
+    (
+        CLIENT_EXCHANGE,
+        r#"package com.qa.cli;
+import com.qa.api.ApiPaths;
+@HttpExchange(ApiPaths.HOST)
+public interface ItemsExchange {
+    @GetExchange("/exchanged")
+    String read();
+}
+"#,
+    ),
+    (
+        CLIENT_REST,
+        r#"package com.qa.cli;
+import com.qa.api.ApiPaths;
+import static com.qa.api.ApiPaths.ITEMS;
+public class ItemsRest {
+    private RestTemplate restTemplate;
+    void export() { restTemplate.getForObject(ApiPaths.HOST + ApiPaths.ITEMS + "/export", String.class); }
+    void one(long id) { restTemplate.getForObject("http://h" + ITEMS + "/" + id, String.class); }
+    void partly() { restTemplate.getForObject("http://h/a/" + Missing.PART + "/b", String.class); }
+    void nothing() { restTemplate.getForObject("http://h/" + Missing.PART, String.class); }
+}
+"#,
+    ),
+    (
+        CLIENT_TOP_LEVEL,
+        "package com.qa.cli\n\nconst val ORDERS = \"/orders\"\nconst val ROOT = \"http://orders-host\"\n",
+    ),
+    (
+        CLIENT_KOTLIN,
+        r#"package com.qa.cli
+class ItemsClient(builder: WebClient.Builder) {
+    private val client = builder.baseUrl(ROOT).build()
+    fun read(id: Long) = client.get().uri("$ORDERS/$id").retrieve()
+}
+"#,
+    ),
+];
+
+/// Issue #190: client calls resolve the constants of other files as
+/// endpoints do — in paths, attributes and imperative URLs, Java and
+/// Kotlin, whether the constants file is parsed in the same batch or only
+/// found on disk — and depend on their file. An unresolved constant of an
+/// imperative URL stays an unknown part, and a call left without a literal
+/// segment is not indexed.
+#[test]
+fn test_client_calls_resolve_constants_from_other_files() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), CLIENT_FILES);
+    let clients = [CLIENT_FEIGN, CLIENT_EXCHANGE, CLIENT_REST, CLIENT_KOTLIN];
+    let mut all = clients.to_vec();
+    all.extend([CLIENT_PATHS, CLIENT_TOP_LEVEL]);
+    for parse in [&all[..], &clients[..]] {
+        let (entities, dependencies) = parse_entities_in(root.path(), parse);
+        let mut calls: Vec<(String, String, String)> = entities
+            .into_iter()
+            .filter(|e| e.kind == EntityKind::HttpClientCall)
+            .map(|e| {
+                assert!(
+                    e.fqn.ends_with(&format!("[client {}]", e.name)),
+                    "{}",
+                    e.fqn
+                );
+                let method = e.fqn.split('[').next().unwrap_or_default().to_string();
+                (method, e.name, e.signature.unwrap_or_default())
+            })
+            .collect();
+        calls.sort();
+        let expected = [
+            (
+                "ItemsClient.read",
+                "GET /orders/{id}",
+                "service: orders-host",
+            ),
+            (
+                "ItemsExchange.read",
+                "GET /v1/exchanged",
+                "service: items-host",
+            ),
+            (
+                "ItemsFeign.read",
+                "GET /api/items/{id}",
+                "service: items-service",
+            ),
+            (
+                "ItemsRest.export",
+                "GET /v1/items/export",
+                "service: items-host",
+            ),
+            ("ItemsRest.one", "GET /items/{id}", "service: h"),
+            ("ItemsRest.partly", "GET /a/{PART}/b", "service: h"),
+        ]
+        .map(|(method, name, signature)| {
+            (
+                format!("com.qa.cli.{method}"),
+                name.to_string(),
+                signature.to_string(),
+            )
+        });
+        assert_eq!(calls, expected, "parsing {parse:?}");
+        for (file, constants) in [
+            (CLIENT_FEIGN, CLIENT_PATHS),
+            (CLIENT_EXCHANGE, CLIENT_PATHS),
+            (CLIENT_REST, CLIENT_PATHS),
+            (CLIENT_KOTLIN, CLIENT_TOP_LEVEL),
+        ] {
+            assert!(
+                dependencies[file].contains(constants),
+                "{file} must depend on {constants}: {:?}",
+                dependencies[file]
+            );
         }
     }
 }
