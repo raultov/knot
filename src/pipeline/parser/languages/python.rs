@@ -1,5 +1,5 @@
 use crate::models::{CallIntent, EntityKind, ReferenceIntent};
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{is_capitalized, node_text};
 use tree_sitter::Node;
 
 pub(crate) fn handle_python_capture(
@@ -263,26 +263,93 @@ pub(crate) fn extract_inheritance_intents_python(
     }
 }
 
+/// The base classes among the arguments of a class definition: the
+/// positional ones, each by the name of its class, without the module it is
+/// written with (`models.Model`). A metaclass (`metaclass=Meta`) and the type
+/// arguments of a generic base (`Repo[User]`) are not bases: the class only
+/// references them (issue #187). The result of a call is unknown, except
+/// `six.with_metaclass(Meta, Base)`, whose bases follow the metaclass.
 fn extract_superclass_names(
     node: Node<'_>,
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
     line: usize,
 ) {
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i) {
-            if child.kind() == "identifier" {
-                let parent_name = node_text(child, source);
-                if !is_python_reserved_value(&parent_name) {
-                    intents.push(ReferenceIntent::Extends {
-                        parent: parent_name,
-                        line,
-                    });
+    match node.kind() {
+        "identifier" => {
+            let parent = node_text(node, source);
+            if !is_python_reserved_value(&parent) {
+                intents.push(ReferenceIntent::Extends { parent, line });
+            }
+        }
+        "attribute" => {
+            if let Some(name) = node.child_by_field_name("attribute") {
+                extract_superclass_names(name, source, intents, line);
+            }
+        }
+        "subscript" => {
+            if let Some(generic) = node.child_by_field_name("value") {
+                extract_superclass_names(generic, source, intents, line);
+            }
+            let mut cursor = node.walk();
+            for argument in node.children_by_field_name("subscript", &mut cursor) {
+                extract_class_references(argument, source, intents, line);
+            }
+        }
+        "keyword_argument" => {
+            if let Some(value) = node.child_by_field_name("value") {
+                extract_class_references(value, source, intents, line);
+            }
+        }
+        "call" => {
+            let is_with_metaclass = node
+                .child_by_field_name("function")
+                .is_some_and(|f| node_text(f, source).rsplit('.').next() == Some("with_metaclass"));
+            if is_with_metaclass && let Some(arguments) = node.child_by_field_name("arguments") {
+                let mut cursor = arguments.walk();
+                for (i, argument) in arguments.named_children(&mut cursor).enumerate() {
+                    if i == 0 {
+                        extract_class_references(argument, source, intents, line);
+                    } else {
+                        extract_superclass_names(argument, source, intents, line);
+                    }
                 }
             }
-            // Recurse into nested structures (e.g., expression_list)
-            extract_superclass_names(child, source, intents, line);
         }
+        "list_splat" | "dictionary_splat" => {}
+        // The argument list itself, `(Base)`, `Base if PY3 else Other`.
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                extract_superclass_names(child, source, intents, line);
+            }
+        }
+    }
+}
+
+/// The capitalized names `node` mentions, as type references; a dotted one
+/// by its last segment.
+fn extract_class_references(
+    node: Node<'_>,
+    source: &[u8],
+    intents: &mut Vec<ReferenceIntent>,
+    line: usize,
+) {
+    if node.kind() == "attribute" {
+        if let Some(name) = node.child_by_field_name("attribute") {
+            extract_class_references(name, source, intents, line);
+        }
+        return;
+    }
+    if node.kind() == "identifier" {
+        let type_name = node_text(node, source);
+        if is_capitalized(&type_name) {
+            intents.push(ReferenceIntent::TypeReference { type_name, line });
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        extract_class_references(child, source, intents, line);
     }
 }
 
@@ -868,6 +935,55 @@ mod tests {
         assert_eq!(extends.len(), 2);
         assert!(extends.contains(&"Bar"));
         assert!(extends.contains(&"Baz"));
+    }
+
+    /// Issue #187: only the positional base expressions are bases, each by
+    /// its class name; the metaclass and type arguments are references.
+    #[test]
+    fn test_extract_inheritance_of_keyword_generic_and_dotted_bases() {
+        for (bases, extends, references) in [
+            ("Base, metaclass=Meta", vec!["Base"], vec!["Meta"]),
+            ("metaclass=abc.ABCMeta", vec![], vec!["ABCMeta"]),
+            ("Repo[User]", vec!["Repo"], vec!["User"]),
+            (
+                "Mapping[str, List[User]], Mixin",
+                vec!["Mapping", "Mixin"],
+                vec!["List", "User"],
+            ),
+            ("models.Model", vec!["Model"], vec![]),
+            ("generic.Repo[models.User]", vec!["Repo"], vec!["User"]),
+            ("(Base)", vec!["Base"], vec![]),
+            ("*bases, **options", vec![], vec![]),
+            ("make_base(Other)", vec![], vec![]),
+            (
+                "six.with_metaclass(Meta, Base, Mixin)",
+                vec!["Base", "Mixin"],
+                vec!["Meta"],
+            ),
+        ] {
+            let code = format!("class Foo({bases}): pass");
+            let tree = parse(&code);
+            let class_node = crate::pipeline::parser::test_utils::find_first_node(
+                tree.root_node(),
+                &["class_definition"],
+            )
+            .expect("class_definition not found");
+            let mut intents = Vec::new();
+            extract_inheritance_intents_python(class_node, code.as_bytes(), &mut intents);
+            assert_eq!(
+                crate::pipeline::parser::test_utils::collect_extends(&intents),
+                extends,
+                "{bases}"
+            );
+            let referenced: Vec<&str> = intents
+                .iter()
+                .filter_map(|intent| match intent {
+                    ReferenceIntent::TypeReference { type_name, .. } => Some(type_name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(referenced, references, "{bases}");
+        }
     }
 
     #[test]
