@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.33.0
 
 - **Fixed(security)**: A tree without a `.git` directory (a release tarball, a `git archive` export, a Docker context) was indexed gitignored files included, secrets and build output among them (#188). Its `.gitignore` files now apply as they do in a git work tree; those of the directories above it do not. Files already indexed that way leave Neo4j and Qdrant on the next run.
 - **Fixed(index)**: Moving a class out of a file that stays into another one lost its callers on an incremental run, since an edge was re-pointed within its file or, only when that file was deleted, to another one (#176). It now follows the declaration to the file it moved to, whether both files are saved in the same run or one a run after the other. A same-named JavaScript or TypeScript function that another module already declared is not taken for it.
