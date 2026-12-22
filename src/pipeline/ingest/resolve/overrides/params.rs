@@ -34,22 +34,29 @@ const VARIADIC_MODIFIERS: &[&str] = &["vararg"];
 
 /// A parameter type reduced to what overriding compares: the simple base name
 /// (package/namespace qualifiers dropped), its generic arguments and its array
-/// dimensions (`T[]` and `T...` both count as one dimension).
+/// dimensions (`T[]` and `T...` both count as one dimension). `nullable` is
+/// not compared by overriding: it only tells apart the overloads a query
+/// addresses (`Max(int?)` and `Max(int)`, issue #180).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TypeShape {
     base: String,
     args: Vec<TypeShape>,
+    /// Whether the type, array dimensions aside, is written `T?`.
+    nullable: bool,
     array_dims: usize,
 }
 
-/// `List<String>[]`: the simple base name, its generic arguments and one `[]`
-/// per array dimension.
+/// `List<String?>[]`: the simple base name, its generic arguments, `?` when
+/// nullable and one `[]` per array dimension.
 impl std::fmt::Display for TypeShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.base)?;
         if !self.args.is_empty() {
             let args: Vec<String> = self.args.iter().map(ToString::to_string).collect();
             write!(f, "<{}>", args.join(", "))?;
+        }
+        if self.nullable {
+            f.write_str("?")?;
         }
         for _ in 0..self.array_dims {
             f.write_str("[]")?;
@@ -182,26 +189,55 @@ pub(crate) fn overload_params(signature: &str, method_name: &str) -> Option<Stri
     Some(format!("({})", types.join(", ")))
 }
 
+/// How closely the parameter list of a query addresses an overload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressMatch {
+    /// Every type matches, `?` included.
+    Exact,
+    /// Every type matches but for a nullable marker.
+    UpToNullability,
+}
+
 /// Whether the parameter types of a query — the text between the
 /// parentheses of `Foo.bar(int, List<String>)` — address the overload
 /// declared by `signature` (issue #37): the same number of parameters, each
 /// with the same simple type name and array dimensions. Generic arguments are
 /// compared only when the query writes them, a `name: Type` query parameter
 /// (Kotlin, TypeScript) is read by its type, and an untyped declared
-/// parameter accepts any type.
-pub(crate) fn params_address(query_params: &str, signature: &str, method_name: &str) -> bool {
-    let Some(declared) = ParamList::parse(signature, method_name, false) else {
-        return false;
-    };
+/// parameter accepts any type. A `?` written on one side only still
+/// addresses the overload, as [`AddressMatch::UpToNullability`]: the caller
+/// prefers an exact overload when there is one (issue #180).
+pub(crate) fn params_address(
+    query_params: &str,
+    signature: &str,
+    method_name: &str,
+) -> Option<AddressMatch> {
+    let declared = ParamList::parse(signature, method_name, false)?;
     let query: Vec<&str> = split_top_level(query_params, ',')
         .into_iter()
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
-    query.len() == declared.params.len()
-        && query.iter().zip(&declared.params).all(|(text, param)| {
-            query_type(text).is_some_and(|q| param.ty.as_ref().is_none_or(|d| addresses(&q, d)))
+    if query.len() != declared.params.len() {
+        return None;
+    }
+    query
+        .iter()
+        .zip(&declared.params)
+        .try_fold(AddressMatch::Exact, |so_far, (text, param)| {
+            let query = query_type(text)?;
+            match &param.ty {
+                Some(declared) => Some(so_far.and(addresses(&query, declared)?)),
+                None => Some(so_far),
+            }
         })
+}
+
+impl AddressMatch {
+    /// The match of two parts: exact when both are.
+    fn and(self, other: Self) -> Self {
+        if self == Self::Exact { other } else { self }
+    }
 }
 
 /// The type of one query parameter: `Type`, `name: Type`, `String...`.
@@ -214,16 +250,26 @@ fn query_type(text: &str) -> Option<TypeShape> {
     parse_type(text, usize::from(variadic))
 }
 
-fn addresses(query: &TypeShape, declared: &TypeShape) -> bool {
-    query.base == declared.base
-        && query.array_dims == declared.array_dims
-        && (query.args.is_empty()
-            || (query.args.len() == declared.args.len()
-                && query
-                    .args
-                    .iter()
-                    .zip(&declared.args)
-                    .all(|(q, d)| addresses(q, d))))
+fn addresses(query: &TypeShape, declared: &TypeShape) -> Option<AddressMatch> {
+    if query.base != declared.base || query.array_dims != declared.array_dims {
+        return None;
+    }
+    let own = if query.nullable == declared.nullable {
+        AddressMatch::Exact
+    } else {
+        AddressMatch::UpToNullability
+    };
+    if query.args.is_empty() {
+        return Some(own);
+    }
+    if query.args.len() != declared.args.len() {
+        return None;
+    }
+    query
+        .args
+        .iter()
+        .zip(&declared.args)
+        .try_fold(own, |so_far, (q, d)| Some(so_far.and(addresses(q, d)?)))
 }
 
 /// `true` when the last declared parameter has an array type (`String[]`).
@@ -343,6 +389,7 @@ fn jvm_type(ty: &TypeShape) -> TypeShape {
         return TypeShape {
             base: element.to_string(),
             args: Vec::new(),
+            nullable: ty.nullable,
             array_dims: ty.array_dims + 1,
         };
     }
@@ -356,6 +403,7 @@ fn jvm_type(ty: &TypeShape) -> TypeShape {
     TypeShape {
         base: lookup(JVM_TYPE_ALIASES).map_or_else(|| ty.base.clone(), str::to_string),
         args: ty.args.iter().map(jvm_type).collect(),
+        nullable: ty.nullable,
         array_dims: ty.array_dims,
     }
 }
@@ -621,11 +669,16 @@ fn parse_type(text: &str, mut array_dims: usize) -> Option<TypeShape> {
         return Some(TypeShape {
             base: "?".to_string(),
             args: Vec::new(),
+            nullable: false,
             array_dims,
         });
     }
+    let mut nullable;
     loop {
-        t = t.trim_end().trim_end_matches(['?', '!']).trim_end();
+        // The `?` of the element type is the last one read: `int?[]`.
+        let written = t.trim_end();
+        t = written.trim_end_matches(['?', '!']).trim_end();
+        nullable = written[t.len()..].contains('?');
         if let Some(rest) = t.strip_suffix("[]") {
             t = rest;
         } else if let Some(rest) = t.strip_suffix("...") {
@@ -643,6 +696,7 @@ fn parse_type(text: &str, mut array_dims: usize) -> Option<TypeShape> {
         return Some(TypeShape {
             base: t.split_whitespace().collect(),
             args: Vec::new(),
+            nullable,
             array_dims,
         });
     }
@@ -663,6 +717,7 @@ fn parse_type(text: &str, mut array_dims: usize) -> Option<TypeShape> {
     Some(TypeShape {
         base: simple,
         args,
+        nullable,
         array_dims,
     })
 }
@@ -910,29 +965,58 @@ mod tests {
         assert_eq!(overload_params("no parameter list", "m"), None);
     }
 
+    /// Issue #180: a `?` tells apart the overloads a query addresses, at any
+    /// depth, and is kept in their label; overriding still ignores it.
+    #[test]
+    fn params_address_grades_nullable_types() {
+        use AddressMatch::{Exact, UpToNullability};
+        for (query, signature, expected) in [
+            ("int?", "(int? a)", Exact),
+            ("int", "(int? a)", UpToNullability),
+            ("int?", "(int a)", UpToNullability),
+            ("int?[]", "(int?[] a)", Exact),
+            ("int[]", "(int?[] a)", UpToNullability),
+            ("int[]", "(int[]? a)", Exact),
+            ("List<int?>", "(List<int?> a)", Exact),
+            ("List<int>", "(List<int?> a)", UpToNullability),
+            ("List", "(List<int?> a)", Exact),
+            ("a: Int?", "(a: Int?)", Exact),
+            ("int, string?", "(int a, string b)", UpToNullability),
+        ] {
+            assert_eq!(
+                params_address(query, signature, "m"),
+                Some(expected),
+                "{query} / {signature}"
+            );
+        }
+        assert_eq!(
+            overload_params("(int? a, List<int?>[] b)", "m").as_deref(),
+            Some("(int?, List<int?>[])")
+        );
+        assert_eq!(matches("(a: String?)", "(a: String)"), Some(1));
+    }
+
     /// Issue #37: a query's parameter list addresses the overloads whose
     /// declared types match, with or without generic arguments.
     #[test]
     fn params_address_matches_declared_types() {
         let sig = "(List<String> items, int count)";
-        assert!(params_address("List<String>, int", sig, "m"));
-        assert!(params_address("List,int", sig, "m"));
-        assert!(params_address(" java.util.List<String> , int ", sig, "m"));
-        assert!(!params_address("List<Integer>, int", sig, "m"));
-        assert!(!params_address("List<String>", sig, "m"));
-        assert!(!params_address("int, List<String>", sig, "m"));
-        assert!(params_address("", "()", "m"));
-        assert!(params_address("String...", "(String... parts)", "m"));
-        assert!(params_address("String[]", "(vararg parts: String)", "m"));
-        assert!(!params_address("String", "(String... parts)", "m"));
-        assert!(params_address(
-            "number, number",
-            "(a: number, b?: number): number",
-            "bar"
-        ));
-        assert!(params_address("b: number", "(a: number)", "m"));
-        assert!(params_address("Anything", "(def x)", "m"));
-        assert!(!params_address("int", "no parameter list", "m"));
+        assert!(params_address("List<String>, int", sig, "m").is_some());
+        assert!(params_address("List,int", sig, "m").is_some());
+        assert!(params_address(" java.util.List<String> , int ", sig, "m").is_some());
+        assert!(params_address("List<Integer>, int", sig, "m").is_none());
+        assert!(params_address("List<String>", sig, "m").is_none());
+        assert!(params_address("int, List<String>", sig, "m").is_none());
+        assert!(params_address("", "()", "m").is_some());
+        assert!(params_address("String...", "(String... parts)", "m").is_some());
+        assert!(params_address("String[]", "(vararg parts: String)", "m").is_some());
+        assert!(params_address("String", "(String... parts)", "m").is_none());
+        assert!(
+            params_address("number, number", "(a: number, b?: number): number", "bar").is_some()
+        );
+        assert!(params_address("b: number", "(a: number)", "m").is_some());
+        assert!(params_address("Anything", "(def x)", "m").is_some());
+        assert!(params_address("int", "no parameter list", "m").is_none());
     }
 
     #[test]

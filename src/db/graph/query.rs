@@ -660,6 +660,39 @@ pub fn split_overload_query(name: &str) -> Option<(&str, &str)> {
     (depth == 0).then_some((base, params))
 }
 
+/// The `targets` whose declared parameters the query's `params` address, and
+/// the others. Among the overloads of one FQN, those matching `?` for `?`
+/// win: `Max(int?)` and `Max(int)` each address their own (issue #180).
+fn addressed_overloads(targets: Vec<TargetRow>, params: &str) -> (Vec<TargetRow>, Vec<TargetRow>) {
+    use crate::pipeline::ingest::{AddressMatch, params_address};
+    let mut matching = Vec::new();
+    let mut others = Vec::new();
+    for target in targets {
+        match target
+            .signature
+            .as_deref()
+            .and_then(|sig| params_address(params, sig, &target.name))
+        {
+            Some(address) => matching.push((address, target)),
+            None => others.push(target),
+        }
+    }
+    let exact: std::collections::HashSet<(String, String)> = matching
+        .iter()
+        .filter(|(address, _)| *address == AddressMatch::Exact)
+        .map(|(_, target)| (target.repo_name.clone(), target.fqn.clone()))
+        .collect();
+    let matching = matching
+        .into_iter()
+        .filter(|(address, target)| {
+            *address == AddressMatch::Exact
+                || !exact.contains(&(target.repo_name.clone(), target.fqn.clone()))
+        })
+        .map(|(_, target)| target)
+        .collect();
+    (matching, others)
+}
+
 /// `@Transactional` → `Transactional`: a query written as a decorator or an
 /// annotation names the decorator function or annotation type (issue #161).
 /// Anything else, a lone `@` included, is kept as written.
@@ -855,12 +888,7 @@ impl GraphDb {
         let base_resolved = self
             .resolve_reference_targets(base, repo_names, MAX_TARGETS_CEILING, kind_filter)
             .await?;
-        let (matching, others): (Vec<TargetRow>, Vec<TargetRow>) =
-            base_resolved.targets.into_iter().partition(|target| {
-                target.signature.as_deref().is_some_and(|sig| {
-                    crate::pipeline::ingest::params_address(params, sig, &target.name)
-                })
-            });
+        let (matching, others) = addressed_overloads(base_resolved.targets, params);
         let mut overload = OverloadQuery {
             params: format!("({})", params.trim()),
             matched: !matching.is_empty(),
@@ -3142,6 +3170,35 @@ mod tests {
         let resolved =
             finalize_targets(dummy_targets(5), MatchTier::FqnSuffix, DEFAULT_MAX_TARGETS);
         assert!(matches!(resolved.tier, MatchTier::FqnSuffix));
+    }
+
+    /// Issue #180: `Max(int?)` and `Max(int)` address their own overload of
+    /// one FQN; without an exact overload, `?` is not required.
+    #[test]
+    fn nullable_overloads_are_addressed_apart() {
+        use super::{TargetRow, addressed_overloads};
+        let target = |fqn: &str, line: i64, signature: &str| TargetRow {
+            uuid: format!("{fqn}:{line}"),
+            name: "Max".to_string(),
+            fqn: fqn.to_string(),
+            kind: "csharp_method".to_string(),
+            file_path: "Calc.cs".to_string(),
+            start_line: line,
+            repo_name: "calc".to_string(),
+            signature: Some(signature.to_string()),
+        };
+        let targets = vec![
+            target("Qa.Calc.Max", 3, "(int? a)"),
+            target("Qa.Calc.Max", 4, "(int a)"),
+            target("Qa.Other.Max", 9, "(int? a)"),
+        ];
+        let lines = |params: &str| -> Vec<i64> {
+            let (matching, _) = addressed_overloads(targets.clone(), params);
+            matching.iter().map(|t| t.start_line).collect()
+        };
+        assert_eq!(lines("int?"), [3, 9]);
+        assert_eq!(lines("int"), [4, 9]);
+        assert!(lines("string").is_empty());
     }
 
     /// Issue #37: only a balanced trailing parameter list addresses an
