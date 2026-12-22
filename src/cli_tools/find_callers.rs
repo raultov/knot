@@ -307,7 +307,8 @@ fn format_resolution_markdown(references: &serde_json::Value) -> String {
 /// yields the `### Target:` sections in a process-random order (SipHash keys
 /// are seeded per process), which made the rendered output non-reproducible
 /// across runs and across nodes serving the same graph. Sorting by the group
-/// key (target file path, then start line) keeps the output deterministic.
+/// key (target file path and start line, then repository) keeps the output
+/// deterministic.
 fn format_relationship_bucket(
     entity_name: &str,
     arr: &[serde_json::Value],
@@ -317,7 +318,7 @@ fn format_relationship_bucket(
 ) -> String {
     use std::collections::BTreeMap;
 
-    let mut grouped: BTreeMap<Option<String>, Vec<&serde_json::Value>> = BTreeMap::new();
+    let mut grouped: BTreeMap<Option<TargetKey>, Vec<&serde_json::Value>> = BTreeMap::new();
     for entity in arr {
         grouped
             .entry(target_group_key(entity))
@@ -333,7 +334,7 @@ fn format_relationship_bucket(
             output.push_str(&format_target_header(
                 entities[0],
                 entity_name,
-                &target_key,
+                &target_key.location,
                 overloaded,
                 style,
             ));
@@ -505,23 +506,31 @@ fn format_target_header(
     output
 }
 
+/// The target a group of references points at. Its repository tells apart
+/// the homonyms two repositories hold at the same path and line (issue #179).
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TargetKey {
+    /// `<file>:<line>`, as printed in the group's header.
+    location: String,
+    repo: Option<String>,
+}
+
 /// Grouping key identifying the target a reference points at.
 ///
 /// `None` when the row carries no target identity — such a row cannot be
 /// attributed to a homonym and must never be rendered under a fabricated
 /// `### Target:` header.
-fn target_group_key(entity: &serde_json::Value) -> Option<String> {
-    let target_file = entity
-        .get("target_file_path")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-
-    Some(
-        match entity.get("target_start_line").and_then(|v| v.as_i64()) {
-            Some(target_line) => format!("{}:{}", target_file, target_line),
-            None => target_file.to_string(),
-        },
-    )
+fn target_group_key(entity: &serde_json::Value) -> Option<TargetKey> {
+    let text = |field: &str| entity.get(field).and_then(|v| v.as_str());
+    let target_file = text("target_file_path").filter(|s| !s.is_empty())?;
+    let location = match entity.get("target_start_line").and_then(|v| v.as_i64()) {
+        Some(target_line) => format!("{}:{}", target_file, target_line),
+        None => target_file.to_string(),
+    };
+    Some(TargetKey {
+        location,
+        repo: text("target_repo_name").map(str::to_string),
+    })
 }
 
 pub fn format_reference_entry(entity: &serde_json::Value) -> String {
@@ -662,6 +671,27 @@ mod tests {
         assert!(formatted.contains("at `src/Invoicer.java:12`  (repo: shop)"));
         assert!(formatted.contains("at `src/Audit.java:4`  (repo: audit)"));
         assert!(formatted.contains("across all relationship types:"));
+    }
+
+    /// Issue #179: two repositories with the same layout keep one header per
+    /// target, each listing its own callers.
+    #[test]
+    fn test_same_path_homonyms_of_two_repositories_have_their_own_header() {
+        let mut references = ledger_references(vec![
+            row("run_a", "function", "app.py", 4, "shop"),
+            row("run_b", "function", "app.py", 4, "audit"),
+        ]);
+        let target = references["resolution"]["targets"][0].clone();
+        let mut other = target.clone();
+        other["repo_name"] = json!("audit");
+        references["resolution"]["targets"] = json!([target, other]);
+        let formatted = format_references_result("Ledger.post", &references);
+        let groups: Vec<&str> = formatted.split("### Target:").skip(1).collect();
+        assert_eq!(groups.len(), 2, "{formatted}");
+        assert!(groups[0].contains("(repo: audit)") && groups[0].contains("run_b"));
+        assert!(!groups[0].contains("run_a"));
+        assert!(groups[1].contains("(repo: shop)") && groups[1].contains("run_a"));
+        assert!(!groups[1].contains("run_b"));
     }
 
     #[test]
