@@ -45,6 +45,12 @@
 #     unchanged header declares, each by its arity (issue #112)
 # 22. The aggregator of a Varnish built-in sub stays single when one of its
 #     files is edited, and moves when its owner is deleted (issue #114)
+# 25. A caller, or a subclass, indexed before what it refers to is linked by
+#     the run that adds it (issue #192)
+# 26. A signature edited keeps its unchanged callers, those of another
+#     repository included (issue #193)
+# 27. What an unchanged file refers to follows the other files as a full run
+#     would: superclasses, homonyms, default exports, a run cut short
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -846,6 +852,129 @@ index_repo "$BACK_LIB" "$BACK_LIB_REPO"
 expect_callers "run" qa.back.Lib.go "$BACK_LIB_REPO,$BACK_REPO" "library file restored"
 echo -e "${GREEN}✓ Unchanged callers come back with the file, in the repository and in one depending on it${NC}"
 
+# The edges of a repository, one per line.
+edges_of() {
+    neo4j_query_rows "MATCH (s:Entity {repo_name: '$1'})-[r]->(t:Entity)
+        WITH s.file_path + ' ' + s.fqn + ' ' + type(r) + ' ' + t.file_path + ' ' + t.fqn + coalesce(t.signature, '') AS edge
+        RETURN edge ORDER BY edge"
+}
+# expect_full_index_edges <dir> <repo> <what>: an incremental run gives the
+# edges a --clean run gives.
+expect_full_index_edges() {
+    local incremental full
+    index_repo "$1" "$2"
+    incremental="$(edges_of "$2")"
+    index_repo "$1" "$2" --clean
+    full="$(edges_of "$2")"
+    [ "$incremental" = "$full" ] || fail "$3: the edges differ from a full index:
+$(diff <(echo "$incremental") <(echo "$full") || true)"
+}
+
+echo ""
+echo "Test 25: what is declared after its users were indexed is linked to them (#192)..."
+LATE_DIR="$WORK_DIR/late"
+LATE_REPO="incremental_late_e2e_repo"
+mkdir -p "$LATE_DIR/d"
+printf 'from util import helper\n\ndef main():\n    return helper(1)\n' > "$LATE_DIR/app.py"
+printf 'package d;\npublic class App extends Late {\n  public void run() { Late.go(); }\n}\n' > "$LATE_DIR/d/App.java"
+printf 'import { late } from "./late";\nexport function start() { return late(); }\n' > "$LATE_DIR/start.ts"
+printf 'def other():\n    return 1\n' > "$LATE_DIR/util.py"
+index_repo "$LATE_DIR" "$LATE_REPO" --clean
+# In a file that was there, and in new ones.
+printf 'def other():\n    return 1\n\ndef helper(x):\n    return x\n' > "$LATE_DIR/util.py"
+printf 'package d;\npublic class Late {\n  public static void go() {}\n}\n' > "$LATE_DIR/d/Late.java"
+printf 'export function late() { return 1; }\n' > "$LATE_DIR/late.ts"
+index_repo "$LATE_DIR" "$LATE_REPO"
+expect_callers "main" helper "$LATE_REPO" "function added to a file"
+expect_callers "run" d.Late.go "$LATE_REPO" "class added in a new file"
+expect_callers "start" late "$LATE_REPO" "module added"
+[ "$("$KNOT_CLI_BIN" callers d.Late -r "$LATE_REPO" -o json 2>/dev/null | jq -r '[.extends[]?.name] | join(",")')" = "App" ] || fail "App does not extend the superclass added later"
+expect_full_index_edges "$LATE_DIR" "$LATE_REPO" "declarations added later"
+echo -e "${GREEN}✓ Unchanged callers and subclasses are linked by the run that adds their target${NC}"
+
+echo ""
+echo "Test 26: an edited signature keeps its unchanged callers (#193)..."
+printf 'def other():\n    return 1\n\ndef helper(x, y=2):\n    return x\n' > "$LATE_DIR/util.py"
+printf 'package d;\npublic class Late {\n  public static void go(int... n) {}\n}\n' > "$LATE_DIR/d/Late.java"
+printf 'export function late(n = 1) { return n; }\n' > "$LATE_DIR/late.ts"
+index_repo "$LATE_DIR" "$LATE_REPO"
+expect_callers "main" helper "$LATE_REPO" "parameter added in Python"
+expect_callers "run" d.Late.go "$LATE_REPO" "parameter added in Java"
+expect_callers "start" late "$LATE_REPO" "parameter added in TypeScript"
+expect_full_index_edges "$LATE_DIR" "$LATE_REPO" "edited signatures"
+# An overload that suits the call better, added then removed.
+OVER_CALL='package d;\npublic class Over {\n  public void call(Late late) { late.put(1); }\n}\n'
+OVER_ONE='package d;\npublic class Late {\n  public static void go() {}\n  public void put(int a) {}\n%s}\n'
+# shellcheck disable=SC2059
+printf "$OVER_CALL" > "$LATE_DIR/d/Over.java"
+# shellcheck disable=SC2059
+printf "$OVER_ONE" '  public void put(int a, int b) {}\n' > "$LATE_DIR/d/Late.java"
+expect_full_index_edges "$LATE_DIR" "$LATE_REPO" "overload added"
+# shellcheck disable=SC2059
+printf "$OVER_ONE" "" > "$LATE_DIR/d/Late.java"
+expect_full_index_edges "$LATE_DIR" "$LATE_REPO" "overload removed"
+# The files of a consumer are not at hand: its edge stays on the only
+# declaration, and on the overload with the same parameter types.
+printf 'package qa.app;\nimport qa.back.Lib;\npublic class App {\n  public void run() { Lib.go(); }\n  public void put(Lib lib) { lib.put(1); }\n}\n' > "$BACK_DIR/App.java"
+back_lib() {
+    printf 'package qa.back;\npublic class Lib {\n  public static void go(%s) {}\n  public void put(int %s) {}\n  public void put(int a, int b) {}\n}\n' "$@" > "$BACK_LIB/Lib.java"
+}
+back_lib "" a
+index_repo "$BACK_LIB" "$BACK_LIB_REPO" --clean
+index_repo "$BACK_DIR" "$BACK_REPO" --clean
+consumer_calls() {
+    neo4j_query_rows "MATCH (s:Entity {repo_name: '$BACK_REPO'})-[:CALLS]->(t:Entity {repo_name: '$BACK_LIB_REPO'})
+        WITH s.name + ' ' + t.name + t.signature AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+[ "$(consumer_calls)" = "put put(int a),run go()" ] || fail "consumer indexed: got [$(consumer_calls)]"
+back_lib "int... n" amount
+index_repo "$BACK_LIB" "$BACK_LIB_REPO"
+[ "$(consumer_calls)" = "put put(int amount),run go(int... n)" ] || fail "signatures of the library edited: got [$(consumer_calls)]"
+echo -e "${GREEN}✓ Callers follow an edited signature, in the repository and in one depending on it${NC}"
+
+echo ""
+echo "Test 27: what an unchanged file refers to follows the others as in a full index..."
+FOLLOW_DIR="$WORK_DIR/follow"
+FOLLOW_REPO="incremental_follow_e2e_repo"
+mkdir -p "$FOLLOW_DIR"
+printf 'class First:\n    def run(self):\n        pass\n' > "$FOLLOW_DIR/first.py"
+printf 'class Second:\n    def __init__(self, x):\n        pass\n\n    def run(self):\n        pass\n' > "$FOLLOW_DIR/second.py"
+printf 'from first import First\n\nclass Middle(First):\n    pass\n' > "$FOLLOW_DIR/middle.py"
+printf 'from middle import Middle\n\nclass Last(Middle):\n    def go(self):\n        self.run()\n' > "$FOLLOW_DIR/last.py"
+printf 'from last import Last\n\ndef build():\n    return Last()\n' > "$FOLLOW_DIR/build.py"
+printf 'export default function one() { return 1; }\nexport function two() { return 2; }\n' > "$FOLLOW_DIR/lib.js"
+printf 'import anything from "./lib.js";\nexport function main() { return anything(); }\n' > "$FOLLOW_DIR/main.js"
+index_repo "$FOLLOW_DIR" "$FOLLOW_REPO" --clean
+expect_callers "go" First.run "$FOLLOW_REPO" "full index"
+# Another superclass: last.py calls the method it inherits now, and
+# build.py the constructor.
+printf 'from second import Second\n\nclass Middle(Second):\n    pass\n' > "$FOLLOW_DIR/middle.py"
+index_repo "$FOLLOW_DIR" "$FOLLOW_REPO"
+expect_callers "go" Second.run "$FOLLOW_REPO" "superclass replaced"
+expect_callers "build" Second.__init__ "$FOLLOW_REPO" "superclass replaced"
+expect_callers "" First.run "$FOLLOW_REPO" "superclass replaced"
+expect_full_index_edges "$FOLLOW_DIR" "$FOLLOW_REPO" "superclass replaced"
+printf 'export function one() { return 1; }\nexport default function two() { return 2; }\n' > "$FOLLOW_DIR/lib.js"
+expect_full_index_edges "$FOLLOW_DIR" "$FOLLOW_REPO" "default export moved"
+rm "$FOLLOW_DIR/second.py"
+expect_full_index_edges "$FOLLOW_DIR" "$FOLLOW_REPO" "superclass deleted"
+# A run cut short once it had written its entities: the next one finds the
+# declaration in the graph, and still links its callers.
+printf 'def late():\n    return 1\n' > "$FOLLOW_DIR/late.py"
+printf 'from late import later\n\ndef early():\n    return later()\n' > "$FOLLOW_DIR/early.py"
+index_repo "$FOLLOW_DIR" "$FOLLOW_REPO"
+FOLLOW_STATE="$FOLLOW_DIR/.knot/index_state.json"
+jq '.unfinished_run = true' "$FOLLOW_STATE" > "$WORK_DIR/unfinished.json"
+printf 'def late():\n    return 1\n\ndef later():\n    return 2\n' > "$FOLLOW_DIR/late.py"
+index_repo "$FOLLOW_DIR" "$FOLLOW_REPO"
+expect_callers "early" later "$FOLLOW_REPO" "function added"
+[ "$(jq '.unfinished_run // false' "$FOLLOW_STATE")" = "false" ] || fail "a run that ended is recorded as unfinished"
+neo4j_query_value "MATCH (:Entity {repo_name: '$FOLLOW_REPO', name: 'early'})-[r:CALLS]->() DELETE r RETURN count(*)" > /dev/null
+cp "$WORK_DIR/unfinished.json" "$FOLLOW_STATE"
+index_repo "$FOLLOW_DIR" "$FOLLOW_REPO"
+expect_callers "early" later "$FOLLOW_REPO" "run after one cut short"
+echo -e "${GREEN}✓ Superclasses, constructors, default exports and unfinished runs are followed${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
@@ -873,6 +1002,9 @@ echo "  ✓ A C++ caller re-indexed alone keeps its calls to overloads of an unc
 echo "  ✓ A Varnish built-in sub keeps one aggregator across edits and deletions (#114)"
 echo "  ✓ A declaration moved out of a file that stays keeps its callers (#176)"
 echo "  ✓ A file deleted then restored gets its unchanged callers back (#182)"
+echo "  ✓ What is declared after its users were indexed is linked to them (#192)"
+echo "  ✓ An edited signature keeps its unchanged callers, other repositories included (#193)"
+echo "  ✓ Superclasses, default exports and unfinished runs are followed as in a full index"
 echo ""
 
 exit 0
