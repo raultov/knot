@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
 use anyhow::{Context, Result};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
@@ -68,6 +71,26 @@ fn javascript_import_scope(
     }
 }
 
+/// The query `query_src` of `language`, compiled once per process:
+/// compiling one takes longer than running it over most files. A custom
+/// query edited since is another source, hence another entry.
+fn compiled_query(language: &Language, query_src: &str) -> Result<Arc<Query>> {
+    type Compiled = HashMap<Language, HashMap<String, Arc<Query>>>;
+    static COMPILED: LazyLock<Mutex<Compiled>> = LazyLock::new(Mutex::default);
+
+    // The lock is held while compiling: the other threads wait for the
+    // query instead of compiling it too.
+    let mut compiled = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let of_language = compiled.entry(language.clone()).or_default();
+    if let Some(query) = of_language.get(query_src) {
+        return Ok(Arc::clone(query));
+    }
+    let query = Query::new(language, query_src).context("Failed to compile Tree-sitter query")?;
+    let query = Arc::new(query);
+    of_language.insert(query_src.to_string(), Arc::clone(&query));
+    Ok(query)
+}
+
 mod captures;
 mod enrich;
 mod post_passes;
@@ -96,7 +119,7 @@ pub(crate) fn extract_entities(
         .context("Tree-sitter failed to parse source")?;
     ensure_walkable(tree.root_node())?;
 
-    let query = Query::new(&language, query_src).context("Failed to compile Tree-sitter query")?;
+    let query = compiled_query(&language, query_src)?;
 
     let source_bytes = source.as_bytes();
     let mut cursor = QueryCursor::new();
