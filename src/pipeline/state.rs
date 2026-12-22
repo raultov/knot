@@ -161,6 +161,12 @@ pub struct IndexState {
     /// (absent-tolerant).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unreadable_files: BTreeSet<String>,
+    /// Whether an incremental run started and did not end: the graph may
+    /// hold what it wrote without the edges of the files it left unchanged,
+    /// which the next run then binds again. Absent in files written by
+    /// earlier versions (absent-tolerant).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished_run: bool,
 }
 
 impl Default for IndexState {
@@ -172,6 +178,7 @@ impl Default for IndexState {
             repo_name: None,
             file_dependencies: FileDependencies::new(),
             unreadable_files: BTreeSet::new(),
+            unfinished_run: false,
         }
     }
 }
@@ -284,6 +291,7 @@ impl IndexState {
             repo_name: self.repo_name.clone(),
             file_dependencies: self.file_dependencies.clone(),
             unreadable_files: self.unreadable_files.clone(),
+            unfinished_run: self.unfinished_run,
         };
 
         let content = serde_json::to_string_pretty(&to_persist)
@@ -308,6 +316,16 @@ impl IndexState {
         );
 
         Ok(())
+    }
+
+    /// Record that an incremental run starts, until [`Self::save`] is called
+    /// with its outcome; returns whether the previous one did not end.
+    pub fn begin_run(&mut self, repo_path: &str) -> Result<bool> {
+        let unfinished = std::mem::replace(&mut self.unfinished_run, true);
+        if !unfinished {
+            self.save(repo_path)?;
+        }
+        Ok(unfinished)
     }
 
     /// Delete the state file, if any. A run that wipes the repository from
@@ -1451,6 +1469,28 @@ mod tests {
 
         let loaded = IndexState::load(repo_path).unwrap();
         assert_eq!(loaded.repo_name.as_deref(), Some("repo-a"));
+    }
+
+    /// A run that starts and never saves its outcome is known to the next
+    /// one, however many are cut short.
+    #[test]
+    fn begin_run_tells_whether_the_previous_run_ended() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let mut state = IndexState::default();
+        state.file_hashes.insert("a.rs".into(), "h".into());
+
+        assert!(!state.begin_run(repo_path).unwrap());
+        for _ in 0..2 {
+            let mut next = IndexState::load(repo_path).unwrap();
+            assert_eq!(next.file_hashes, state.file_hashes);
+            assert!(next.begin_run(repo_path).unwrap());
+        }
+
+        state.unfinished_run = false;
+        state.save(repo_path).unwrap();
+        let mut next = IndexState::load(repo_path).unwrap();
+        assert!(!next.begin_run(repo_path).unwrap());
     }
 
     #[test]

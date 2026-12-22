@@ -48,6 +48,18 @@ pub async fn resolve_and_save_relationships_with_progress(
     cfg: &Config,
     progress: &ProgressTracker,
 ) -> Result<RunMetrics> {
+    let metrics = resolve_relationships(entities, graph_db, cfg).await?;
+    save_relationships(entities, graph_db, progress).await?;
+    Ok(metrics)
+}
+
+/// Resolves the references of `entities` into their `relationships`, against
+/// the graph, without writing them.
+pub(crate) async fn resolve_relationships(
+    entities: &mut [ResolutionEntity],
+    graph_db: &GraphDb,
+    cfg: &Config,
+) -> Result<RunMetrics> {
     if !entities.is_empty() {
         let auto_deps = graph_db
             .find_repo_dependencies(&cfg.repo_name, 3)
@@ -96,9 +108,6 @@ pub async fn resolve_and_save_relationships_with_progress(
             .await?;
         overrides::link_method_overrides_with_context(entities, &context);
 
-        info!("Creating typed relationships in Neo4j...");
-        save_relationships(entities, graph_db, progress).await?;
-
         Ok(metrics)
     } else {
         Ok(RunMetrics::new(0))
@@ -107,11 +116,15 @@ pub async fn resolve_and_save_relationships_with_progress(
 
 /// Creates the relationships of `entities`, counted first, and logs the
 /// progress after each chunk written.
-async fn save_relationships(
+pub(crate) async fn save_relationships(
     entities: &[ResolutionEntity],
     graph_db: &GraphDb,
     progress: &ProgressTracker,
 ) -> Result<()> {
+    if entities.is_empty() {
+        return Ok(());
+    }
+    info!("Creating typed relationships in Neo4j...");
     let total = entities.iter().map(|e| e.relationships.len() as u64).sum();
     progress.set_total_relationships(total);
     let on_chunk = |chunk: RelationshipChunk| {
@@ -331,6 +344,7 @@ struct LookupMaps {
     extends_map: HashMap<String, Vec<String>>,
     alias_map: HashMap<Uuid, Uuid>,
     class_member_index: HashMap<String, Vec<(String, Uuid)>>,
+    fqn_segments: context::FqnSegments,
     fqn_overloads: HashMap<String, Vec<Uuid>>,
     dependency_uuids: HashSet<Uuid>,
     local_type_names: HashSet<String>,
@@ -412,6 +426,7 @@ impl LookupMaps {
 
         let alias_map = aliases::build_alias_map(entities, &uuid_to_file);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
+        let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
 
         let mut maps = Self {
             fqn_to_uuid,
@@ -424,6 +439,7 @@ impl LookupMaps {
             extends_map,
             alias_map,
             class_member_index,
+            fqn_segments,
             fqn_overloads,
             dependency_uuids,
             local_type_names,
@@ -460,6 +476,7 @@ impl LookupMaps {
             uuid_to_kind: Some(&self.uuid_to_kind),
             uuid_to_name: Some(&self.uuid_to_name),
             class_member_index: &self.class_member_index,
+            fqn_segments: &self.fqn_segments,
             fqn_overloads: &self.fqn_overloads,
             dependency_uuids: &self.dependency_uuids,
             local_type_names: &self.local_type_names,

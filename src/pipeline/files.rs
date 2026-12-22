@@ -132,6 +132,7 @@ pub fn update_index_state(
     // Record the model that produced this run's vectors (the Neo4j marker
     // is the authority; this is the belt-and-braces copy in index_state).
     index_state.embed_model = Some(embed_model.to_owned());
+    index_state.unfinished_run = false;
     index_state.save(repo_path)?;
 
     if embedded_count > 0 {

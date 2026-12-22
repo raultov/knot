@@ -55,6 +55,8 @@ pub struct ResolutionContext<'a> {
     /// FQN ends that way. Turns the "method of a type named `Class`" lookup
     /// into a hash probe instead of a scan over every FQN.
     pub class_member_index: &'a HashMap<String, Vec<(String, Uuid)>>,
+    /// Every FQN by each of its segments, to search them for a path.
+    pub fqn_segments: &'a FqnSegments,
     /// FQN → every entity declaring it, for FQNs shared by several overloads
     /// (`com.x.Foo.bar` for both `bar(int)` and `bar(int, int)`). Sorted.
     pub fqn_overloads: &'a HashMap<String, Vec<Uuid>>,
@@ -119,9 +121,92 @@ pub(crate) fn build_class_member_index(
     index
 }
 
+/// The FQNs by each of their segments (`com`, `Widget` and `render` for
+/// `com.Widget.render`): those a path of segments occurs in are among those
+/// of its last one, so a search reads these only instead of every FQN.
+#[derive(Debug, Default)]
+pub(crate) struct FqnSegments {
+    fqns: Vec<(String, Uuid)>,
+    by_segment: HashMap<String, Vec<usize>>,
+}
+
+impl FqnSegments {
+    pub(crate) fn build(fqn_to_uuid: &HashMap<String, Uuid>) -> Self {
+        let mut index = Self::default();
+        for (position, (fqn, uuid)) in fqn_to_uuid.iter().enumerate() {
+            for segment in fqn.split(['.', ':']) {
+                match index.by_segment.get_mut(segment) {
+                    Some(positions) if positions.last() == Some(&position) => {}
+                    Some(positions) => positions.push(position),
+                    None => {
+                        index.by_segment.insert(segment.to_string(), vec![position]);
+                    }
+                }
+            }
+            index.fqns.push((fqn.clone(), *uuid));
+        }
+        index
+    }
+
+    /// The FQNs holding the last segment of `path`, in no given order.
+    pub(crate) fn sharing_last_segment(&self, path: &str) -> impl Iterator<Item = (&str, Uuid)> {
+        let segment = path.rsplit(['.', ':']).next().unwrap_or(path);
+        self.by_segment
+            .get(segment)
+            .into_iter()
+            .flatten()
+            .map(|&position| {
+                let (fqn, uuid) = &self.fqns[position];
+                (fqn.as_str(), *uuid)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::ingest::resolve::calls::contains_on_segment_boundary;
+
+    /// The search through the segments finds what a scan of every FQN finds.
+    #[test]
+    fn fqn_segments_hold_every_fqn_a_path_occurs_in() {
+        let fqns: HashMap<String, Uuid> = [
+            "com.x.Widget.render",
+            "com.x.Widget.render.inner",
+            "com.x.HttpWidget.render",
+            "com.x.Widget.renderAll",
+            "knot::ui::Widget::render",
+            "render.render",
+            "render",
+        ]
+        .into_iter()
+        .map(|fqn| (fqn.to_string(), Uuid::new_v4()))
+        .collect();
+        let index = FqnSegments::build(&fqns);
+        for path in [
+            "Widget.render",
+            "Widget::render",
+            "render.render",
+            "x.Widget",
+            "render",
+            "Widget.missing",
+            "Widget.",
+        ] {
+            let mut found: Vec<(&str, Uuid)> = index
+                .sharing_last_segment(path)
+                .filter(|(fqn, _)| contains_on_segment_boundary(fqn, path))
+                .collect();
+            found.sort();
+            let mut scanned: Vec<(&str, Uuid)> = fqns
+                .iter()
+                .filter(|(fqn, _)| contains_on_segment_boundary(fqn, path))
+                .map(|(fqn, uuid)| (fqn.as_str(), *uuid))
+                .collect();
+            scanned.sort();
+            assert_eq!(found, scanned, "{path}");
+        }
+        assert_eq!(index.sharing_last_segment("Widget.renderAll").count(), 1);
+    }
 
     #[test]
     fn test_class_member_key_handles_both_separators() {

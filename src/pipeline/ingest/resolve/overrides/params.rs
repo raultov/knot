@@ -189,6 +189,17 @@ pub(crate) fn overload_params(signature: &str, method_name: &str) -> Option<Stri
     Some(format!("({})", types.join(", ")))
 }
 
+/// Whether two signatures of `method_name` take the same parameter types,
+/// whatever the names of the parameters and what surrounds the list (issue
+/// #193).
+pub(crate) fn same_parameter_types(a: &str, b: &str, method_name: &str) -> bool {
+    let types = |signature: &str| -> Option<Vec<Option<TypeShape>>> {
+        let list = ParamList::parse(signature, method_name, false)?;
+        Some(list.params.into_iter().map(|param| param.ty).collect())
+    };
+    types(a).is_some_and(|a| types(b) == Some(a))
+}
+
 /// How closely the parameter list of a query addresses an overload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddressMatch {
@@ -963,6 +974,23 @@ mod tests {
         assert_eq!(overload_params("()", "m").as_deref(), Some("()"));
         assert_eq!(overload_params("(def x)", "m").as_deref(), Some("(?)"));
         assert_eq!(overload_params("no parameter list", "m"), None);
+    }
+
+    #[test]
+    fn same_parameter_types_ignores_names_and_modifiers() {
+        for (a, b, expected) in [
+            ("(int count)", "(int n)", true),
+            ("(final List<String> a)", "(java.util.List<String> b)", true),
+            ("(x)", "(y)", true),
+            ("(x: int)", "(y: int) -> str", true),
+            ("()", "()", true),
+            ("(int a)", "(long a)", false),
+            ("(int a)", "(int a, int b)", false),
+            ("(x)", "(x, y=2)", false),
+            ("", "", false),
+        ] {
+            assert_eq!(same_parameter_types(a, b, "m"), expected, "{a} / {b}");
+        }
     }
 
     /// Issue #180: a `?` tells apart the overloads a query addresses, at any

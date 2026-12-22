@@ -27,8 +27,8 @@ use crate::pipeline::{
     },
     ingest::{
         RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls,
-        link_http_calls_if_facts_changed, print_run_summary,
-        resolve_and_save_relationships_with_progress,
+        link_http_calls_if_facts_changed, print_run_summary, resolve_relationships,
+        save_relationships,
     },
     input::discover_files,
     parser::{
@@ -37,6 +37,7 @@ use crate::pipeline::{
     },
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressEvent, ProgressTracker},
+    rebind::{DeclaredBefore, Rebound, UnchangedFiles},
     state::{FileDependencies, IndexState, ReadHashes},
 };
 
@@ -107,6 +108,7 @@ async fn run_pipeline_inner(
     index_state.repo_name = Some(cfg.repo_name.clone());
 
     let PipelineInputs {
+        unchanged_files,
         modified_files,
         added_files,
         deleted_files,
@@ -131,46 +133,38 @@ async fn run_pipeline_inner(
     // `delete_by_repo` query. Without this, initial indexing on a populated
     // database would issue one DELETE per file in the repo.
     let is_full_index = index_state.file_hashes.is_empty();
+    let wipes_repository = cfg.clean || is_full_index;
 
     // The wipe below empties the repository long before the new state is
     // saved: with the old state still on disk, a run failing in between
     // would leave the next one trusting it and indexing nothing (issue #59).
-    if cfg.clean || is_full_index {
+    let stale = StaleFiles {
+        deleted: &deleted_files,
+        modified: &modified_files,
+        repo_root: &repo_root,
+    };
+    let declared_before = if wipes_repository {
         IndexState::discard(&cfg.repo_path)?;
-    }
+        None
+    } else {
+        let files = calculate_files_to_delete(&deleted_files, &modified_files, &repo_root);
+        let after_unfinished_run = index_state.begin_run(&cfg.repo_path)?;
+        Some(DeclaredBefore::read(graph_db, &cfg.repo_name, &files, after_unfinished_run).await?)
+    };
 
     // Clean stale data before re-indexing.
     progress.set_stage(IndexingStage::CleaningStaleData);
-    let incoming_edges = clean_stale_data(
-        vector_db,
-        graph_db,
-        cfg,
-        StaleFiles {
-            deleted: &deleted_files,
-            modified: &modified_files,
-            repo_root: &repo_root,
-        },
-        is_full_index,
-    )
-    .await?;
+    let incoming_edges = clean_stale_data(vector_db, graph_db, cfg, stale, is_full_index).await?;
 
     let files_to_parse = calculate_files_to_parse(added_files, modified_files);
     progress.set_total_files(files_to_parse.len() as u64);
 
     let StreamingOutput {
-        mut resolution_entities,
+        resolution_entities,
         total_entities,
         read_hashes,
         file_dependencies,
-    } = if files_to_parse.is_empty() {
-        StreamingOutput::default()
-    } else {
-        info!(
-            "Will parse and index {} file(s) (added/modified)",
-            files_to_parse.len()
-        );
-        run_streaming_ingest(cfg, vector_db, graph_db, progress, &files_to_parse).await?
-    };
+    } = run_streaming_ingest(cfg, vector_db, graph_db, progress, &files_to_parse).await?;
 
     restore_edges_into_reindexed(
         graph_db,
@@ -181,44 +175,27 @@ async fn run_pipeline_inner(
     )
     .await?;
 
-    // Stage 7: Relationship Resolution
-    // Cross-repo dependency linking: upsert Repository nodes and create DEPENDS_ON edges.
-    // Must run BEFORE relationship resolution so that auto-discovered dependencies
-    // are available for cross-repo call resolution.
-    //
-    // It must ALSO run on re-index runs with no modified files (empty batch),
-    // so that: (a) a freshly indexed library retroactively links already
-    // indexed consumers via the reverse sweep, and (b) an unchanged consumer
-    // links a newly indexed dependency. An empty batch is safe — linking
-    // unions the batch with the build dependencies persisted in Neo4j.
-    link_cross_repo_dependencies(&resolution_entities, graph_db, cfg).await?;
-
-    // Stage 7a: persist the embedding-model marker on this repository's
-    // `:Repository` node. `MERGE ... SET` ⇒ idempotent, self-heals a legacy
-    // index on its next run. Deliberately its own step so the marker does
-    // not depend on cross-repo linking succeeding.
-    record_embed_marker(graph_db, cfg).await?;
-
-    // Stage 7b: HTTP client calls → endpoints (issue #46). Every run, empty
-    // batches included: the links span every indexed repository, so a newly
-    // indexed server links the clients indexed before it.
-    link_http_calls(graph_db, cfg).await?;
+    link_repositories(&resolution_entities, graph_db, cfg).await?;
 
     if files_to_parse.is_empty() && deleted_files.is_empty() {
         return Ok(RunMetrics::new(0));
     }
-    // With no file parsed, only deletions occurred.
-    let metrics = if files_to_parse.is_empty() {
-        RunMetrics::new(0)
-    } else {
-        resolve_and_save_relationships_with_progress(
-            &mut resolution_entities,
-            graph_db,
-            cfg,
-            progress,
-        )
-        .await?
+    let unchanged = UnchangedFiles {
+        paths: &unchanged_files,
+        state: index_state,
+        parse_cfg: parse_config_of(cfg),
+        threads: parse_threads(cfg),
     };
+    let rebound = match declared_before {
+        Some(before) => {
+            before
+                .rebind(&resolution_entities, unchanged, graph_db)
+                .await?
+        }
+        None => Rebound::default(),
+    };
+    let metrics =
+        resolve_with_rebound(resolution_entities, rebound, graph_db, cfg, progress).await?;
     update_index_state(
         index_state,
         ParsedFiles {
@@ -235,6 +212,62 @@ async fn run_pipeline_inner(
     if !files_to_parse.is_empty() {
         print_run_summary(&metrics);
     }
+    Ok(metrics)
+}
+
+/// What a run links besides the references of its files, `entities` being
+/// those it indexed.
+async fn link_repositories(
+    entities: &[ResolutionEntity],
+    graph_db: &GraphDb,
+    cfg: &Config,
+) -> Result<()> {
+    // Cross-repo dependency linking: upsert Repository nodes and create DEPENDS_ON edges.
+    // Must run BEFORE relationship resolution so that auto-discovered dependencies
+    // are available for cross-repo call resolution.
+    //
+    // It must ALSO run on re-index runs with no modified files (empty batch),
+    // so that: (a) a freshly indexed library retroactively links already
+    // indexed consumers via the reverse sweep, and (b) an unchanged consumer
+    // links a newly indexed dependency. An empty batch is safe — linking
+    // unions the batch with the build dependencies persisted in Neo4j.
+    link_cross_repo_dependencies(entities, graph_db, cfg).await?;
+
+    // Stage 7a: persist the embedding-model marker on this repository's
+    // `:Repository` node. `MERGE ... SET` ⇒ idempotent, self-heals a legacy
+    // index on its next run. Deliberately its own step so the marker does
+    // not depend on cross-repo linking succeeding.
+    record_embed_marker(graph_db, cfg).await?;
+
+    // Stage 7b: HTTP client calls → endpoints (issue #46). Every run, empty
+    // batches included: the links span every indexed repository, so a newly
+    // indexed server links the clients indexed before it.
+    link_http_calls(graph_db, cfg).await
+}
+
+/// Resolves the references of the re-indexed files, `entities`, together with
+/// those of the unchanged files the run may have bound otherwise (issues
+/// #192, #193), and writes the relationships of the first and what differs
+/// for the second.
+async fn resolve_with_rebound(
+    mut entities: Vec<ResolutionEntity>,
+    rebound: Rebound,
+    graph_db: &GraphDb,
+    cfg: &Config,
+    progress: &ProgressTracker,
+) -> Result<RunMetrics> {
+    let reindexed = entities.len();
+    let (unchanged, names) = rebound.into_parts();
+    entities.extend(unchanged);
+    let metrics = resolve_relationships(&mut entities, graph_db, cfg).await?;
+    // The run indexed no entity of the unchanged files.
+    metrics
+        .entities_indexed
+        .store(reindexed as u64, std::sync::atomic::Ordering::Relaxed);
+    if entities.len() > reindexed {
+        Rebound::keep_new_edges(&mut entities[reindexed..], &names, graph_db).await?;
+    }
+    save_relationships(&entities, graph_db, progress).await?;
     Ok(metrics)
 }
 
@@ -330,6 +363,7 @@ enum RunInputs {
 /// Files to process for one indexing run, as classified against the
 /// persisted index state.
 struct PipelineInputs {
+    unchanged_files: Vec<PathBuf>,
     modified_files: Vec<PathBuf>,
     added_files: Vec<PathBuf>,
     deleted_files: Vec<String>,
@@ -482,6 +516,7 @@ fn classify_pipeline_inputs(
     }
 
     Ok(RunInputs::Changed(PipelineInputs {
+        unchanged_files,
         modified_files,
         added_files,
         deleted_files,
@@ -502,7 +537,7 @@ struct StreamingOutput {
 
 /// Stages 2–6: the streaming parse → embed → ingest pipeline. Returns the
 /// collected resolution entities, the total number of ingested entities and
-/// the hash of each file as parsed.
+/// the hash of each file as parsed: none of them without a file to parse.
 async fn run_streaming_ingest(
     cfg: &Config,
     vector_db: &Arc<VectorDb>,
@@ -510,6 +545,13 @@ async fn run_streaming_ingest(
     progress: &Arc<ProgressTracker>,
     files_to_parse: &[PathBuf],
 ) -> Result<StreamingOutput> {
+    if files_to_parse.is_empty() {
+        return Ok(StreamingOutput::default());
+    }
+    info!(
+        "Will parse and index {} file(s) (added/modified)",
+        files_to_parse.len()
+    );
     // --- STREAMING PIPELINE ---
     // Bounded channels provide backpressure: capacity = batch_size * 4
     // limits worst-case memory to ~1.3MB (256 entities * ~5KB each). The
@@ -604,19 +646,9 @@ fn spawn_parse_stage(
     parse_tx: mpsc::Sender<ParsedEntity>,
     records: ParseRecords,
 ) {
-    let parse_cfg = build_parse_config(
-        cfg.custom_queries_path.clone(),
-        cfg.repo_name.clone(),
-        cfg.include_config_files,
-        Some(cfg.repo_path.clone()),
-    );
+    let parse_cfg = parse_config_of(cfg);
     let files_to_parse_clone = files_to_parse.to_vec();
-
-    let cpus = cfg.rayon_threads.unwrap_or_else(|| {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-    });
+    let cpus = parse_threads(cfg);
 
     // Build the per-file completion callback.
     let parse_progress = Arc::clone(progress);
@@ -843,6 +875,7 @@ fn spawn_ingest_task(
 }
 
 /// The files whose indexed data an incremental run must delete first.
+#[derive(Clone, Copy)]
 pub struct StaleFiles<'a> {
     /// Repo-relative keys of the files deleted since the last run.
     pub deleted: &'a [String],
@@ -918,6 +951,25 @@ pub async fn clean_stale_data(
         graph_db.delete_by_file_paths(&cfg.repo_name, &files_to_delete),
     )?;
     Ok(incoming_edges)
+}
+
+/// How the files of a run are parsed.
+fn parse_config_of(cfg: &Config) -> ParseConfig {
+    build_parse_config(
+        cfg.custom_queries_path.clone(),
+        cfg.repo_name.clone(),
+        cfg.include_config_files,
+        Some(cfg.repo_path.clone()),
+    )
+}
+
+/// How many files are parsed at a time.
+fn parse_threads(cfg: &Config) -> usize {
+    cfg.rayon_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    })
 }
 
 /// Build configuration for the parsing stage.

@@ -154,9 +154,9 @@ fn relationship_chunks(
 }
 
 /// Creates the `rel_type` edges between the `(caller, callee)` UUIDs.
-async fn create_relationship_chunk(
+pub(super) async fn create_relationship_chunk(
     db: &GraphDb,
-    rel_type: RelationshipType,
+    rel_type: impl std::fmt::Display,
     edges: &[(String, String)],
 ) -> Result<()> {
     let edge_params: Vec<HashMap<String, BoltType>> = edges

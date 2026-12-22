@@ -18,6 +18,7 @@ pub mod input;
 pub mod parser;
 pub mod prepare;
 pub mod progress;
+mod rebind;
 pub mod runner;
 pub mod rust_crate_discovery;
 pub mod state;

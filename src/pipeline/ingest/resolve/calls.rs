@@ -952,20 +952,19 @@ fn resolve_receiver_call(
         // (`pkg.alpha.Widget.render` and `pkg.beta.Widget.render` both match
         // `Widget.render`), so several FQNs hit at once when a method name is
         // reused across module paths. Collect every hit and rank them instead
-        // of returning the first one out of the map: `fqn_to_uuid` iteration
-        // order is randomized per process. It is strict about segment
+        // of returning the first one found, their order being randomized per
+        // process. It is strict about segment
         // boundaries, though: `LookupService.listOptions` must never match
         // `DefaultLookupService.listOptions` (issue #29).
         let candidates: Vec<(&str, Uuid)> = ctx
-            .fqn_to_uuid
-            .iter()
+            .fqn_segments
+            .sharing_last_segment(&intent.method)
             .filter(|(fqn, uuid)| {
                 needles
                     .iter()
                     .any(|needle| contains_on_segment_boundary(fqn, needle))
                     && !shadowed(uuid)
             })
-            .map(|(fqn, uuid)| (fqn.as_str(), *uuid))
             .collect();
         if let Some(uuid) =
             pick_deterministic_candidate(&candidates, Some((caller_file_path, ctx.uuid_to_file)))

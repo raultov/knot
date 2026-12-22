@@ -8,6 +8,7 @@
 //! - Create CALLS relationships between resolved entities.
 
 mod connection;
+mod declarations;
 mod delete;
 mod http_links;
 mod incoming;
@@ -35,6 +36,7 @@ pub struct GraphDb {
 
 // Re-export traits so they're available with GraphDb imports
 pub use connection::ConnectExt;
+pub use declarations::{Declaration, DeclarationExt, StoredEdge, Supertypes};
 pub use delete::DeleteExt;
 pub use http_links::{
     HttpClientCallRow, HttpEndpointRow, HttpLinkExt, HttpLinkInputs, RelinkSummary, RepoHttpFacts,
