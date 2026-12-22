@@ -30,6 +30,7 @@
 //! (`IRepository<User>` → `IRepository`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::models::{CallIntent, ReferenceIntent};
 use crate::pipeline::parser::utils::{find_parent_by_kind_any, is_capitalized, node_text};
@@ -46,10 +47,9 @@ pub(crate) fn extract_reference_intents_csharp(
     source: &[u8],
     out: &mut Vec<ReferenceIntent>,
 ) {
-    let mut field_types = collect_field_types(node, source);
-    add_parameter_and_local_types(node, source, &mut field_types);
+    let types = ReceiverTypes::of(node, source);
     let mut calls = Vec::new();
-    extract_call_intents_csharp(node, source, &field_types, &mut calls);
+    extract_call_intents_csharp(node, source, &types, &mut calls);
     for call in calls {
         out.push(ReferenceIntent::Call {
             method: call.method,
@@ -237,8 +237,7 @@ pub(crate) fn collect_all_reference_intents_csharp(
         "invocation_expression" | "object_creation_expression" => {
             // Non-recursive single-node extraction: this function already
             // handles recursion via the child loop below.
-            let field_types = HashMap::new();
-            let calls = single_call_intents(node, source, &field_types);
+            let calls = single_call_intents(node, source, &ReceiverTypes::default());
             for call in calls {
                 out.push((
                     ReferenceIntent::Call {
@@ -291,29 +290,25 @@ pub(crate) fn collect_all_reference_intents_csharp(
 // Call intents
 // ---------------------------------------------------------------------------
 
-/// Recursively extract call intents, substituting field receivers with their
-/// declared types.
+/// Recursively extract call intents, substituting field, parameter and local
+/// receivers with their declared types.
 fn extract_call_intents_csharp(
     node: Node<'_>,
     source: &[u8],
-    field_types: &HashMap<String, String>,
+    types: &ReceiverTypes,
     out: &mut Vec<CallIntent>,
 ) {
-    out.extend(single_call_intents(node, source, field_types));
+    out.extend(single_call_intents(node, source, types));
 
     let mut child = node.child(0);
     while let Some(c) = child {
-        extract_call_intents_csharp(c, source, field_types, out);
+        extract_call_intents_csharp(c, source, types, out);
         child = c.next_sibling();
     }
 }
 
 /// Extract call intents from a SINGLE node without recursive descent.
-fn single_call_intents(
-    node: Node<'_>,
-    source: &[u8],
-    field_types: &HashMap<String, String>,
-) -> Vec<CallIntent> {
+fn single_call_intents(node: Node<'_>, source: &[u8], types: &ReceiverTypes) -> Vec<CallIntent> {
     let mut intents = Vec::new();
     let line = node.start_position().row + 1;
 
@@ -341,7 +336,7 @@ fn single_call_intents(
                     function,
                     function.child_by_field_name("expression"),
                     source,
-                    field_types,
+                    types,
                 )),
                 // `_repo?.Find()`: the receiver is the condition, the name
                 // sits in the `.Find` member binding (issue #155).
@@ -354,7 +349,7 @@ fn single_call_intents(
                             binding,
                             function.child_by_field_name("condition"),
                             source,
-                            field_types,
+                            types,
                         ));
                     }
                 }
@@ -383,12 +378,12 @@ fn member_call_intent(
     access: Node<'_>,
     receiver: Option<Node<'_>>,
     source: &[u8],
-    field_types: &HashMap<String, String>,
+    types: &ReceiverTypes,
 ) -> Option<CallIntent> {
     let method = base_name_from_type_node(access.child_by_field_name("name")?, source)?;
     Some(CallIntent {
         method,
-        receiver: receiver.map(|expr| receiver_text(expr, source, field_types)),
+        receiver: receiver.map(|expr| receiver_text(expr, source, types)),
         line: invocation.start_position().row + 1,
         arg_count: argument_count(invocation),
     })
@@ -409,8 +404,8 @@ fn argument_count(invocation: Node<'_>) -> Option<usize> {
 }
 
 /// Resolve the receiver text for a member access, applying the two C#
-/// refinements: `base` → `super`, and field receivers → declared type.
-fn receiver_text(expr: Node<'_>, source: &[u8], field_types: &HashMap<String, String>) -> String {
+/// refinements: `base` → `super`, and variable receivers → declared type.
+fn receiver_text(expr: Node<'_>, source: &[u8], types: &ReceiverTypes) -> String {
     let raw = node_text(expr, source);
 
     // `base.X()` is C#'s `super.X()`; the shared resolver routes `super`
@@ -419,18 +414,19 @@ fn receiver_text(expr: Node<'_>, source: &[u8], field_types: &HashMap<String, St
         return "super".to_string();
     }
 
-    // Field receiver: `_repository.FindByIdAsync()`, or the same field
-    // spelled `this._repository` (issue #102) — substitute the receiver
-    // with the field's declared type when known.
-    let field = match expr.kind() {
-        "identifier" => Some(expr),
-        "member_access_expression" => this_member(expr, source),
+    // `_repository.FindByIdAsync()`: the declared type of the variable in
+    // scope, a parameter or local hiding the field of the same name. The
+    // same field spelled `this._repository` is always the field (issues
+    // #102, #178).
+    let declared = match expr.kind() {
+        "identifier" => types.of_variable(&raw, expr.start_byte()),
+        "member_access_expression" => this_member(expr, source)
+            .and_then(|field| types.fields.get(node_text(field, source).as_str()))
+            .map(String::as_str),
         _ => None,
     };
-    if let Some(field) = field
-        && let Some(declared) = field_types.get(node_text(field, source).as_str())
-    {
-        return declared.clone();
+    if let Some(declared) = declared {
+        return declared.to_string();
     }
 
     raw
@@ -489,63 +485,160 @@ fn collect_field_types(node: Node<'_>, source: &[u8]) -> HashMap<String, String>
     map
 }
 
-/// Add to `types` the declared types of the parameters and local variables
-/// of the method-like `node`, so `s.Save()` on a parameter `IStore s` binds
-/// within `IStore` (issue #172). They shadow a field of the same name: a
-/// `var` local whose type is not a `new T(...)` removes the name, so the
-/// field's type is never applied to another variable.
-fn add_parameter_and_local_types(
-    node: Node<'_>,
-    source: &[u8],
-    types: &mut HashMap<String, String>,
-) {
-    if let Some(parameters) = node.child_by_field_name("parameters") {
-        let mut child = parameters.child(0);
-        while let Some(c) = child {
-            if c.kind() == "parameter"
-                && let Some(name) = c.child_by_field_name("name")
-            {
-                let name = node_text(name, source);
-                match c.child_by_field_name("type") {
-                    Some(declared) => types.insert(name, base_type_text(declared, source)),
-                    None => types.remove(&name),
-                };
-            }
-            child = c.next_sibling();
+/// The types that receivers inside one member are declared with: the fields
+/// of its type, and its parameters and locals, each within its scope.
+#[derive(Default)]
+struct ReceiverTypes {
+    fields: HashMap<String, String>,
+    locals: Vec<LocalVariable>,
+}
+
+/// A parameter or local variable: every variable C# declares inside a
+/// member, whatever the syntax (issues #172, #178).
+struct LocalVariable {
+    name: String,
+    /// `None` when the source does not write it (`var x = f()`, a lambda
+    /// parameter).
+    declared_type: Option<String>,
+    /// The bytes of the source it is visible in.
+    scope: Range<usize>,
+}
+
+/// Nodes delimiting the scope of the variables declared directly in them. An
+/// `if` is not one: a pattern or `out` variable of its condition stays
+/// visible after it.
+const LOCAL_SCOPES: &[&str] = &[
+    "block",
+    "switch_section",
+    "switch_expression_arm",
+    "for_statement",
+    "foreach_statement",
+    "while_statement",
+    "do_statement",
+    "using_statement",
+    "fixed_statement",
+    "catch_clause",
+    "lambda_expression",
+    "anonymous_method_expression",
+    "local_function_statement",
+    "query_expression",
+];
+
+impl ReceiverTypes {
+    /// The types visible in the method-like `node`: those of the whole type
+    /// member it belongs to, so a local function sees the variables of the
+    /// method around it.
+    fn of(node: Node<'_>, source: &[u8]) -> Self {
+        let mut member = node;
+        while let Some(parent) = member.parent()
+            && !matches!(parent.kind(), "declaration_list" | "compilation_unit")
+        {
+            member = parent;
+        }
+        let mut locals = Vec::new();
+        collect_locals(member, &member.byte_range(), source, &mut locals);
+        Self {
+            fields: collect_field_types(node, source),
+            locals,
         }
     }
-    if let Some(body) = node.child_by_field_name("body") {
-        add_local_types(body, source, types);
+
+    /// The declared type of the variable `name` denotes at byte `at`: the
+    /// innermost parameter or local in scope, which hides a field of the same
+    /// name even when its own type is unknown.
+    fn of_variable(&self, name: &str, at: usize) -> Option<&str> {
+        let local = self
+            .locals
+            .iter()
+            .filter(|local| local.name == name && local.scope.contains(&at))
+            .min_by_key(|local| local.scope.len());
+        match local {
+            Some(local) => local.declared_type.as_deref(),
+            None => self.fields.get(name).map(String::as_str),
+        }
     }
 }
 
-/// The local variables declared under `node`, in source order.
-fn add_local_types(node: Node<'_>, source: &[u8], types: &mut HashMap<String, String>) {
-    if node.kind() == "variable_declaration"
-        && let Some(declared) = node.child_by_field_name("type")
-    {
-        let mut declarator = node.child(0);
-        while let Some(d) = declarator {
-            if d.kind() == "variable_declarator"
-                && let Some(name) = d.child_by_field_name("name")
-            {
-                let name = node_text(name, source);
-                let local_type = if declared.kind() == "implicit_type" {
-                    created_type(d, source)
-                } else {
-                    Some(base_type_text(declared, source))
-                };
-                match local_type {
-                    Some(local_type) => types.insert(name, local_type),
-                    None => types.remove(&name),
-                };
+/// The parameters and variables declared under `node`, those declared
+/// directly in it being visible in `scope`.
+fn collect_locals(
+    node: Node<'_>,
+    scope: &Range<usize>,
+    source: &[u8],
+    out: &mut Vec<LocalVariable>,
+) {
+    let own_range = node.byte_range();
+    let scope = if LOCAL_SCOPES.contains(&node.kind()) {
+        &own_range
+    } else {
+        scope
+    };
+    let mut declare = |name: Node<'_>, declared_type: Option<String>, scope: &Range<usize>| {
+        out.push(LocalVariable {
+            name: node_text(name, source),
+            declared_type,
+            scope: scope.clone(),
+        });
+    };
+    let written_type = || {
+        node.child_by_field_name("type")
+            .filter(|ty| ty.kind() != "implicit_type")
+            .map(|ty| base_type_text(ty, source))
+    };
+    let mut cursor = node.walk();
+    match node.kind() {
+        "variable_declaration" => {
+            for declarator in node.named_children(&mut cursor) {
+                if declarator.kind() == "variable_declarator"
+                    && let Some(name) = declarator.child_by_field_name("name")
+                {
+                    let ty = written_type().or_else(|| created_type(declarator, source));
+                    declare(name, ty, scope);
+                }
             }
-            declarator = d.next_sibling();
         }
+        // `x => …`
+        "implicit_parameter" => declare(node, None, scope),
+        // The collection is evaluated outside the scope of the variable.
+        "foreach_statement" => {
+            if let (Some(name), Some(body)) = (
+                node.child_by_field_name("left")
+                    .filter(|left| left.kind() == "identifier"),
+                node.child_by_field_name("body"),
+            ) {
+                declare(name, written_type(), &body.byte_range());
+            }
+        }
+        // `join T x in …`, `let x = …`: the name has no field.
+        "join_clause" | "join_into_clause" | "let_clause" => {
+            let ty = node.child_by_field_name("type").map(|ty| ty.id());
+            let name = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "identifier" && Some(child.id()) != ty);
+            if let Some(name) = name {
+                declare(name, written_type(), scope);
+            }
+        }
+        "parameter"
+        | "parameter_list"
+        | "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern"
+        | "tuple_pattern"
+        | "parenthesized_variable_designation"
+        | "declaration_expression"
+        | "catch_declaration"
+        | "from_clause" => {
+            for name in node.children_by_field_name("name", &mut cursor) {
+                declare(name, written_type(), scope);
+            }
+        }
+        _ => {}
     }
     let mut child = node.child(0);
     while let Some(c) = child {
-        add_local_types(c, source, types);
+        collect_locals(c, scope, source, out);
         child = c.next_sibling();
     }
 }

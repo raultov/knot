@@ -952,6 +952,109 @@ fn test_override_csharp_explicit_interface_implementation() {
     );
 }
 
+/// Issue #178: every variable of a member is a local, visible in its own
+/// scope only, and `this.x` is always the field.
+#[test]
+fn test_csharp_locals_are_scoped() {
+    let code = r#"
+class Users
+{
+    private IStore a;
+    void Run(object o, List<IArchive> xs, IStore st, IArchive ar)
+    {
+        a.Before();
+        foreach (IArchive a in xs) { a.InForeach(); }
+        a.AfterForeach();
+        foreach (var a in xs) { a.InVarForeach(); }
+        { IStore x = st; x.First(); }
+        { IArchive x = ar; x.Second(); }
+        while (o is IArchive a) { a.InWhile(); this.a.ThisInWhile(); }
+        for (IArchive a = ar; ;) { a.InFor(); }
+        using (IArchive a = ar) { a.InUsing(); }
+        switch (o)
+        {
+            case IArchive a: a.InCase(); break;
+            case Audit { Id: 1 } a: a.InRecursive(); break;
+        }
+        try { } catch (Failure a) { a.InCatch(); }
+        xs.ForEach(a => a.InLambda());
+        xs.ForEach((IArchive a) => a.InTypedLambda());
+        void Local(IArchive a) { a.InLocal(); st.Captured(); }
+        a.AtEnd();
+    }
+    void Out(Dictionary<int, IArchive> d, object o)
+    {
+        if (d.TryGetValue(1, out IArchive a)) { a.InIf(); }
+        a.AfterIf();
+        if (!(o is Audit b)) { return; }
+        b.AfterGuard();
+    }
+    void Shadow(IArchive a) { this.a.OnThis(); this.a?.OnThisConditional(); a.OnParameter(); }
+}
+"#;
+    let tree = parse_csharp_snippet(code).unwrap();
+    let calls_of = |method: &str| -> Vec<String> {
+        let at = code.find(&format!("void {method}(")).unwrap();
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(at, at + 5 + method.len())
+            .unwrap();
+        let mut intents = Vec::new();
+        extract_reference_intents_csharp(node, code.as_bytes(), &mut intents);
+        intents
+            .into_iter()
+            .filter_map(|i| match i {
+                ReferenceIntent::Call {
+                    method,
+                    receiver: Some(receiver),
+                    ..
+                } if method != "ForEach" && method != "TryGetValue" => {
+                    Some(format!("{receiver}.{method}"))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        calls_of("Run"),
+        [
+            "IStore.Before",
+            "IArchive.InForeach",
+            "IStore.AfterForeach",
+            // The element type is not written: the field's never applies.
+            "a.InVarForeach",
+            "IStore.First",
+            "IArchive.Second",
+            "IArchive.InWhile",
+            "IStore.ThisInWhile",
+            "IArchive.InFor",
+            "IArchive.InUsing",
+            "IArchive.InCase",
+            "Audit.InRecursive",
+            "Failure.InCatch",
+            "a.InLambda",
+            "IArchive.InTypedLambda",
+            "IArchive.InLocal",
+            "IStore.Captured",
+            "IStore.AtEnd",
+        ]
+    );
+    assert_eq!(
+        calls_of("Out"),
+        ["IArchive.InIf", "IArchive.AfterIf", "Audit.AfterGuard"]
+    );
+    assert_eq!(
+        calls_of("Shadow"),
+        [
+            "IStore.OnThis",
+            "IStore.OnThisConditional",
+            "IArchive.OnParameter"
+        ]
+    );
+    // A local function sees the variables of the method around it.
+    assert_eq!(calls_of("Local"), ["IArchive.InLocal", "IStore.Captured"]);
+}
+
 /// Issue #172: parameters and locals give a receiver its declared type and
 /// shadow a same-named field; a `var` local takes the type it creates, or
 /// leaves the receiver untyped.
