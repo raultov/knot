@@ -116,9 +116,22 @@ fn is_knot_state_dir(entry: &ignore::DirEntry) -> bool {
         && entry.file_name() == STATE_DIR
 }
 
+/// Whether `dir` is in a git (or Jujutsu) work tree: it or a directory above
+/// it holds the repository.
+fn is_in_git_work_tree(dir: &Path) -> bool {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    dir.ancestors()
+        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+}
+
 /// Recursively discover all supported source files under `repo_path`.
 ///
-/// Respects `.gitignore` and other ignore files found during traversal.
+/// Respects `.gitignore` and other ignore files found during traversal. In a
+/// git work tree, those of the directories above `repo_path` apply too, up to
+/// its root. A tree without git (a release tarball, a `git archive` export)
+/// follows its own `.gitignore` files all the same (issue #188), but none
+/// from outside it, which belong to something else (a home directory's
+/// dotfiles).
 /// When `include_config_files` is `false`, configuration and K8s/Helm files
 /// (`.yml`, `.yaml`, `.json`, `.properties`, `.tpl`) are excluded, except for
 /// build-system files like `package.json` and `tsconfig.json`.
@@ -148,8 +161,11 @@ pub(crate) fn list_indexable_files(
 ) -> Result<Vec<PathBuf>> {
     use std::collections::HashSet;
 
+    let in_work_tree = is_in_git_work_tree(Path::new(repo_path));
     let mut files: Vec<PathBuf> = WalkBuilder::new(repo_path)
         .hidden(false)
+        .require_git(in_work_tree)
+        .parents(in_work_tree)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -320,6 +336,51 @@ mod tests {
         // Should only find tracked.java
         assert_eq!(files.len(), 1);
         assert!(files[0].to_str().unwrap().contains("tracked.java"));
+    }
+
+    /// Issue #188: a tree without a `.git` directory follows its own
+    /// `.gitignore` files, nested ones included, and none from above it.
+    #[test]
+    fn test_discover_files_follows_gitignore_without_git() {
+        let outer = tempdir().unwrap();
+        if is_in_git_work_tree(outer.path()) {
+            return;
+        }
+        fs::write(outer.path().join(".gitignore"), "*\n").unwrap();
+        let root = outer.path().join("export");
+        let write = |file: &str, content: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(".gitignore", "secrets/\nLocal*.java\n!LocalKept.java\n");
+        write("sub/.gitignore", "/out/\n");
+        for file in [
+            "src/App.java",
+            "src/LocalKept.java",
+            "src/LocalKeys.java",
+            "secrets/Keys.java",
+            "sub/Main.java",
+            "sub/out/Gen.java",
+            "out/Tool.java",
+        ] {
+            write(file, "class X {}");
+        }
+
+        let found = list_repo_relative(&root, false);
+
+        assert_eq!(
+            found,
+            [
+                "out/Tool.java",
+                "src/App.java",
+                "src/LocalKept.java",
+                "sub/Main.java"
+            ]
+        );
+        // The same tree inside a work tree follows the ignore files above it.
+        fs::create_dir(outer.path().join(".git")).unwrap();
+        assert!(list_repo_relative(&root, false).is_empty());
     }
 
     #[test]
