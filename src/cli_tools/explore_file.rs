@@ -148,20 +148,11 @@ pub async fn run_explore_file(
         && let Ok(candidates) = graph_db
             .find_files_by_suffix(&normalized_path, &repo_names)
             .await
-        && let Some(cand_arr) = candidates.as_array()
+        && let Some(candidates) =
+            ambiguous_candidates(&candidates, &normalized_path, entities_empty)
+        && let serde_json::Value::Object(map) = &mut result
     {
-        let mut distinct_repos = std::collections::HashSet::new();
-        for cand in cand_arr {
-            if let Some(repo) = cand.get("repo_name").and_then(|v| v.as_str()) {
-                distinct_repos.insert(repo.to_string());
-            }
-        }
-        let is_ambiguous = distinct_repos.len() > 1;
-        if (entities_empty || is_ambiguous)
-            && let serde_json::Value::Object(map) = &mut result
-        {
-            map.insert("ambiguous_path_candidates".to_string(), candidates);
-        }
+        map.insert("ambiguous_path_candidates".to_string(), candidates);
     }
 
     // Explicit three-state signal for programmatic consumers
@@ -178,6 +169,37 @@ pub async fn run_explore_file(
     }
 
     Ok((normalized_path, result))
+}
+
+/// The `ambiguous_path_candidates` of `path` among the indexed files ending
+/// with it: every one when no file is `path` exactly, else the files that
+/// are, when several repositories hold one. `None` for an exact path of a
+/// single repository, whatever longer paths end with it (issue #181).
+fn ambiguous_candidates(
+    by_suffix: &serde_json::Value,
+    path: &str,
+    no_exact_match: bool,
+) -> Option<serde_json::Value> {
+    let candidates = by_suffix.as_array()?;
+    if no_exact_match {
+        return Some(by_suffix.clone());
+    }
+    let field = |candidate: &serde_json::Value, name: &str| {
+        candidate
+            .get(name)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let exact: Vec<serde_json::Value> = candidates
+        .iter()
+        .filter(|candidate| field(candidate, "file_path").as_deref() == Some(path))
+        .cloned()
+        .collect();
+    let repos: std::collections::HashSet<String> = exact
+        .iter()
+        .filter_map(|candidate| field(candidate, "repo_name"))
+        .collect();
+    (repos.len() > 1).then(|| serde_json::json!(exact))
 }
 
 pub fn format_file_entities(
@@ -884,6 +906,32 @@ fn format_entity_summary(entity: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Issue #181: an exact path of one repository is not ambiguous because
+    /// another one holds a longer path ending with it.
+    #[test]
+    fn test_ambiguous_candidates_of_an_exact_path_are_exact() {
+        let file =
+            |path: &str, repo: &str| serde_json::json!({"file_path": path, "repo_name": repo});
+        let (exact, longer) = (file("src/Util.java", "a"), file("lib/src/Util.java", "c"));
+        let one = serde_json::json!([longer, exact]);
+        assert_eq!(ambiguous_candidates(&one, "src/Util.java", false), None);
+        // No file is the path itself: every file ending with it is listed.
+        assert_eq!(
+            ambiguous_candidates(&one, "Util.java", true),
+            Some(one.clone())
+        );
+        // Two repositories hold the path: those two, not the longer path.
+        let other = file("src/Util.java", "b");
+        assert_eq!(
+            ambiguous_candidates(
+                &serde_json::json!([longer, exact, other]),
+                "src/Util.java",
+                false
+            ),
+            Some(serde_json::json!([exact, other]))
+        );
+    }
 
     #[test]
     fn test_format_file_entities_empty() {

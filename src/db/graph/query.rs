@@ -501,7 +501,8 @@ pub fn list_endpoints_query(repo_scoped: bool) -> String {
 /// #71). A relative suffix matches on a `/` boundary (`bar/baz.rs` never
 /// matches `foobar/baz.rs`) or as the whole stored path, since repo-root
 /// files are stored without a leading slash; an absolute one keeps the plain
-/// `ENDS WITH`.
+/// `ENDS WITH`. The files that are the path itself come first, so the limit
+/// never leaves them out.
 pub fn find_files_by_suffix_query(suffix: &str, repo_names: &[String]) -> String {
     let suffix_match = if suffix.starts_with('/') {
         "e.file_path ENDS WITH $suffix"
@@ -517,7 +518,7 @@ pub fn find_files_by_suffix_query(suffix: &str, repo_names: &[String]) -> String
         "MATCH (e:Entity) \
          WHERE {suffix_match}{repo_filter} \
          RETURN DISTINCT e.file_path AS file_path, e.repo_name AS repo_name \
-         ORDER BY e.file_path LIMIT 50"
+         ORDER BY file_path <> $suffix, file_path LIMIT 50"
     )
 }
 
@@ -2807,6 +2808,7 @@ mod tests {
     #[test]
     fn test_find_files_by_suffix_query_unscoped() {
         let query_str = find_files_by_suffix_query("Cargo.toml", &[]);
+        assert!(query_str.contains("ORDER BY file_path <> $suffix, file_path LIMIT 50"));
         assert!(!query_str.contains("$repo_names"));
     }
 
