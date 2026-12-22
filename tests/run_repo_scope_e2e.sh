@@ -621,6 +621,46 @@ else
 fi
 rm -rf "$MANY_DIR"
 
+# ── Group I: same-layout repositories ────────────────────────────────────────
+echo ""
+echo -e "${YELLOW}Group I: repositories with the same paths (#179, #181)${NC}"
+TWIN_DIR="$(mktemp -d)"
+for twin in a b; do
+    mkdir -p "$TWIN_DIR/$twin"
+    printf 'def normalize(x):\n    return x\n' > "$TWIN_DIR/$twin/util.py"
+    printf 'from util import normalize\n\n\ndef run_%s():\n    return normalize(1)\n' "$twin" > "$TWIN_DIR/$twin/app.py"
+    KNOT_REPO_PATH="$TWIN_DIR/$twin" KNOT_REPO_NAME="scope_twin_$twin" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+done
+TWIN_MD=$("$KNOT_CLI_BIN" callers normalize -r scope_twin_a,scope_twin_b -o markdown 2>/dev/null)
+# "<repo of the header>:<caller>" of each row under its ### Target: header.
+TWIN_ROWS=$(echo "$TWIN_MD" | awk '/^### Target:/ { repo = $NF; sub(/\)$/, "", repo) } /^- \*\*`run_/ { split($0, part, "`"); print repo ":" part[2] }' | paste -sd, -)
+if [ "$TWIN_ROWS" = "scope_twin_a:run_a,scope_twin_b:run_b" ]; then
+    pass "I1. callers of same-path homonyms are listed under their own repository's target (#179)"
+else
+    fail "I1. expected run_a under scope_twin_a and run_b under scope_twin_b, got [$TWIN_ROWS]"
+fi
+mkdir -p "$TWIN_DIR/c/src" "$TWIN_DIR/d/lib/src"
+printf 'package qa;\npublic class Util {\n  public void alpha() {}\n}\n' > "$TWIN_DIR/c/src/Util.java"
+printf 'package qa.lib;\npublic class Util {\n  public void delta() {}\n}\n' > "$TWIN_DIR/d/lib/src/Util.java"
+for twin in c d; do
+    KNOT_REPO_PATH="$TWIN_DIR/$twin" KNOT_REPO_NAME="scope_twin_$twin" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+done
+explore_candidates() {
+    "$KNOT_CLI_BIN" explore "$1" -r "$2" -o json 2>/dev/null \
+        | jq -r '"\(.file_matched) \([.ambiguous_path_candidates[]? | "\(.repo_name):\(.file_path)"] | sort | join(","))"'
+}
+TWIN_EXACT=$(explore_candidates src/Util.java scope_twin_c,scope_twin_d)
+TWIN_SUFFIX=$(explore_candidates Util.java scope_twin_c,scope_twin_d)
+TWIN_BOTH=$(explore_candidates util.py scope_twin_a,scope_twin_b)
+if [ "$TWIN_EXACT" = "true " ] \
+    && [ "$TWIN_SUFFIX" = "true scope_twin_c:src/Util.java,scope_twin_d:lib/src/Util.java" ] \
+    && [ "$TWIN_BOTH" = "true scope_twin_a:util.py,scope_twin_b:util.py" ]; then
+    pass "I2. an exact path of one repository is not ambiguous; a suffix or a shared path is (#181)"
+else
+    fail "I2. ambiguous candidates: exact [$TWIN_EXACT], suffix [$TWIN_SUFFIX], shared [$TWIN_BOTH]"
+fi
+rm -rf "$TWIN_DIR"
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${BLUE}========================================${NC}"

@@ -382,6 +382,78 @@ rm -rf "$EPW_DIR"
 echo -e "${GREEN}✓ Each save of application.yml starts a watch run that relinks the call${NC}"
 
 echo ""
+echo "Test 405: client paths built from another file's constant resolve, link and follow it (#190)..."
+XF_DIR="$(mktemp -d)"
+XF_SRV="$XF_DIR/srv/src/main/java/qa/xf"
+XF_CLI="$XF_DIR/cli/src/main/java/qa/xf"
+mkdir -p "$XF_SRV" "$XF_CLI"
+xf_paths() {
+    printf 'package qa.xf;\n\npublic final class ApiPaths {\n    public static final String ITEMS = "%s";\n}\n' "$1"
+}
+cat > "$XF_SRV/ItemsController.java" <<'JAVA'
+package qa.xf;
+
+@RestController
+public class ItemsController {
+    @GetMapping("/qaxf/items/{id}")
+    public String readItem(@PathVariable("id") long id) { return ""; }
+
+    @GetMapping("/qaxf/items/export")
+    public String exportItems() { return ""; }
+}
+JAVA
+xf_paths /qaxf/items > "$XF_CLI/ApiPaths.java"
+cat > "$XF_CLI/ItemsFeign.java" <<'JAVA'
+package qa.xf;
+
+@FeignClient(name = "qa-xf-items", url = "http://qa-xf-items")
+public interface ItemsFeign {
+    @GetMapping(ApiPaths.ITEMS + "/{id}")
+    String read(@PathVariable("id") long id);
+}
+JAVA
+cat > "$XF_CLI/ItemsRest.java" <<'JAVA'
+package qa.xf;
+
+public class ItemsRest {
+    private final RestTemplate restTemplate;
+
+    public ItemsRest(RestTemplate restTemplate) {
+        this.restTemplate = restTemplate;
+    }
+    public String export() {
+        return restTemplate.getForObject("http://qa-xf-items" + ApiPaths.ITEMS + "/export", String.class);
+    }
+    public String one(long id) {
+        return restTemplate.getForObject("http://qa-xf-items" + ApiPaths.ITEMS + "/" + id, String.class);
+    }
+}
+JAVA
+xf_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-xf-cli', kind: 'http_client_call'}) RETURN c.fqn ORDER BY c.fqn"
+}
+xf_links() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-xf-cli'})-[:HTTP_CALLS]->(e:Entity {repo_name: 'qa-xf-srv'}) WITH split(c.fqn, '[')[0] + '->' + e.name AS link RETURN link ORDER BY link"
+}
+scratch_index "$XF_DIR/srv" qa-xf-srv --clean
+scratch_index "$XF_DIR/cli" qa-xf-cli --clean
+scratch_expect "$(xf_calls)" \
+    "qa.xf.ItemsFeign.read[client GET /qaxf/items/{id}],qa.xf.ItemsRest.export[client GET /qaxf/items/export],qa.xf.ItemsRest.one[client GET /qaxf/items/{id}]" "client calls"
+XF_LINKS="qa.xf.ItemsFeign.read->GET /qaxf/items/{id},qa.xf.ItemsRest.export->GET /qaxf/items/export,qa.xf.ItemsRest.one->GET /qaxf/items/{id}"
+scratch_expect "$(xf_links)" "$XF_LINKS" "HTTP_CALLS links"
+# The constants file edited alone, then back.
+xf_paths /qaxf/moved > "$XF_CLI/ApiPaths.java"
+scratch_index "$XF_DIR/cli" qa-xf-cli
+scratch_expect "$(xf_calls)" \
+    "qa.xf.ItemsFeign.read[client GET /qaxf/moved/{id}],qa.xf.ItemsRest.export[client GET /qaxf/moved/export],qa.xf.ItemsRest.one[client GET /qaxf/moved/{id}]" "client calls after editing ApiPaths.java"
+scratch_expect "$(xf_links)" "" "HTTP_CALLS links after editing ApiPaths.java"
+xf_paths /qaxf/items > "$XF_CLI/ApiPaths.java"
+scratch_index "$XF_DIR/cli" qa-xf-cli
+scratch_expect "$(xf_links)" "$XF_LINKS" "HTTP_CALLS links after restoring ApiPaths.java"
+rm -rf "$XF_DIR"
+echo -e "${GREEN}✓ Feign and RestTemplate paths take ApiPaths.ITEMS, and follow an edit of its file alone${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -396,6 +468,7 @@ echo "  ✓ Links independent of indexing order and stable on re-index"
 echo "  ✓ Concurrent indexer runs converge to the same links"
 echo "  ✓ An unchanged run relinks after a server's configuration changes"
 echo "  ✓ --watch relinks when only a server's application.yml is saved"
+echo "  ✓ Paths built from constants of other files resolve and follow them"
 echo ""
 
 exit 0

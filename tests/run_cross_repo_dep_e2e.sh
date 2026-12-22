@@ -1575,6 +1575,94 @@ scratch_expect "$(ident_edges)" "1" "DEPENDS_ON edges after re-indexing the app"
 rm -rf "$IDENT_DIR"
 echo -e "${GREEN}✓ The root pom stays the identity, and the app keeps its edge${NC}"
 
+# depends_on <repo>: the repositories it depends on directly, joined by ",".
+depends_on() {
+    scratch_rows "MATCH (:Repository {name: '$1'})-[:DEPENDS_ON]->(r:Repository) RETURN r.name ORDER BY r.name"
+}
+# identity <repo>: "<build system>|<group>|<artifact>" of its node.
+identity() {
+    neo4j_query_value "MATCH (r:Repository {name: '$1'}) RETURN r.build_system + '|' + r.group_id + '|' + r.artifact_id"
+}
+
+echo ""
+echo "Scratch: a build.gradle at the repository root names its project (#184)..."
+ROOT_GRADLE_DIR="$(mktemp -d)"
+mkdir -p "$ROOT_GRADLE_DIR/gridcore" "$ROOT_GRADLE_DIR/app"
+printf 'group = "org.rootgradle"\nversion = "2.3.0"\n' > "$ROOT_GRADLE_DIR/gridcore/build.gradle"
+printf "group = 'org.rootshop'\n\ndependencies {\n    implementation 'org.rootgradle:gridcore:2.3.0'\n}\n" > "$ROOT_GRADLE_DIR/app/build.gradle"
+scratch_index "$ROOT_GRADLE_DIR/gridcore" root-gradle-lib --clean
+scratch_index "$ROOT_GRADLE_DIR/app" root-gradle-app --clean
+scratch_expect "$(identity root-gradle-lib)" "gradle|org.rootgradle|gridcore" "the identity named after the directory"
+scratch_expect "$(depends_on root-gradle-app)" "root-gradle-lib" "DEPENDS_ON of the consumer"
+# The settings file names it otherwise: build.gradle, unchanged, follows,
+# and the consumer of the former name is no longer linked.
+printf "rootProject.name = 'grid-renamed'\n" > "$ROOT_GRADLE_DIR/gridcore/settings.gradle"
+scratch_index "$ROOT_GRADLE_DIR/gridcore" root-gradle-lib
+scratch_expect "$(identity root-gradle-lib)" "gradle|org.rootgradle|grid-renamed" "the identity named by settings.gradle"
+scratch_expect "$(depends_on root-gradle-app)" "" "DEPENDS_ON after the rename"
+rm "$ROOT_GRADLE_DIR/gridcore/settings.gradle"
+scratch_index "$ROOT_GRADLE_DIR/gridcore" root-gradle-lib
+scratch_expect "$(depends_on root-gradle-app)" "root-gradle-lib" "DEPENDS_ON once settings.gradle is deleted"
+rm -rf "$ROOT_GRADLE_DIR"
+echo -e "${GREEN}✓ org.rootgradle:gridcore, then the rootProject.name, and the consumer linked by it${NC}"
+
+echo ""
+echo "Scratch: a repository without a manifest keeps no identity (#185)..."
+STALE_DIR="$(mktemp -d)"
+mkdir -p "$STALE_DIR/lib" "$STALE_DIR/app"
+stale_pom() {
+    printf '<project><modelVersion>4.0.0</modelVersion><groupId>%s</groupId><artifactId>%s</artifactId><version>1.0</version>%s</project>\n' "$@"
+}
+stale_dependency() {
+    printf '<dependencies><dependency><groupId>%s</groupId><artifactId>%s</artifactId><version>1.0</version></dependency></dependencies>' "$@"
+}
+printf 'package a;\npublic class L {}\n' > "$STALE_DIR/lib/L.java"
+stale_pom com.qastaleshop qa-stale-app "$(stale_dependency com.qastale qa-stale-lib)" > "$STALE_DIR/app/pom.xml"
+for how in deleted gitignored; do
+    for flag in "" --clean; do
+        rm -f "$STALE_DIR/lib/.gitignore"
+        stale_pom com.qastale qa-stale-lib "" > "$STALE_DIR/lib/pom.xml"
+        scratch_index "$STALE_DIR/lib" stale-lib --clean
+        scratch_index "$STALE_DIR/app" stale-app --clean
+        scratch_expect "$(depends_on stale-app)" "stale-lib" "DEPENDS_ON with the pom.xml"
+        if [ "$how" = deleted ]; then
+            rm "$STALE_DIR/lib/pom.xml"
+        else
+            printf 'pom.xml\n' > "$STALE_DIR/lib/.gitignore"
+        fi
+        # shellcheck disable=SC2086
+        scratch_index "$STALE_DIR/lib" stale-lib $flag
+        scratch_expect "$(identity stale-lib)" "none||" "the identity once pom.xml is $how (${flag:-incremental})"
+        scratch_expect "$(depends_on stale-app)" "" "DEPENDS_ON once pom.xml is $how (${flag:-incremental})"
+        scratch_index "$STALE_DIR/app" stale-app --clean
+        scratch_expect "$(depends_on stale-app)" "" "DEPENDS_ON after re-indexing the consumer"
+    done
+done
+rm -rf "$STALE_DIR"
+echo -e "${GREEN}✓ The identity and the consumers' edges go with the pom.xml, deleted or gitignored${NC}"
+
+echo ""
+echo "Scratch: a Maven groupId without a dot is a groupId (#186)..."
+DOTLESS_DIR="$(mktemp -d)"
+mkdir -p "$DOTLESS_DIR/lib" "$DOTLESS_DIR/decoy/src" "$DOTLESS_DIR/mvn"
+stale_pom qarpacme qa-rp-core-lib "" > "$DOTLESS_DIR/lib/pom.xml"
+printf '[package]\nname = "qarpacme"\nversion = "0.1.0"\nedition = "2021"\n' > "$DOTLESS_DIR/decoy/Cargo.toml"
+printf 'pub fn hello() {}\n' > "$DOTLESS_DIR/decoy/src/lib.rs"
+stale_pom com.qarpshop qa-rp-shop "$(stale_dependency qarpacme qa-rp-core-lib)" > "$DOTLESS_DIR/mvn/pom.xml"
+# Whichever side is indexed last.
+for order in "decoy lib mvn" "mvn decoy lib"; do
+    for repo in lib decoy mvn; do
+        neo4j_query_rows "MATCH (r:Repository {name: 'dotless-$repo'}) DETACH DELETE r" > /dev/null
+        neo4j_query_rows "MATCH (e:Entity {repo_name: 'dotless-$repo'}) DETACH DELETE e" > /dev/null
+    done
+    for repo in $order; do
+        scratch_index "$DOTLESS_DIR/$repo" "dotless-$repo" --clean
+    done
+    scratch_expect "$(depends_on dotless-mvn)" "dotless-lib" "DEPENDS_ON indexing $order"
+done
+rm -rf "$DOTLESS_DIR"
+echo -e "${GREEN}✓ The consumer depends on the Maven library, not on the crate named like its group${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"

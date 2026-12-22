@@ -758,6 +758,20 @@ done
 rm -rf "$LOWER_SCRATCH"
 echo -e "${GREEN}✓ knot callers @logged lists audit, @Logged lists audit2${NC}"
 
+# The className tokens of a .tsx file are markup, whatever language they are
+# stored with (#177).
+echo ""
+echo "Scratch: className tokens do not make a TSX repository a JavaScript one (#177)..."
+TSX_SCRATCH="$(mktemp -d)"
+TSX_REPO="typescript_scratch_tsx_language_e2e_repo"
+printf '{"name":"qa-tsx","version":"1.0.0"}\n' > "$TSX_SCRATCH/package.json"
+printf 'export function Card() {\n  return <div id="card" className="p-4 m-2 flex">x</div>;\n}\n' > "$TSX_SCRATCH/Card.tsx"
+scratch_index "$TSX_SCRATCH" "$TSX_REPO" --clean
+scratch_expect "$("$KNOT_CLI_BIN" repos --filter "$TSX_REPO" -o json 2>/dev/null | jq -r '[.. | objects | select(.name? == "'"$TSX_REPO"'") | "\(.primary_language)|\(.entity_count > 4)"] | join(",")')" \
+    "typescript|true" "primary language, the tokens still counted as entities"
+rm -rf "$TSX_SCRATCH"
+echo -e "${GREEN}✓ knot repos reports typescript${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"

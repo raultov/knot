@@ -1051,6 +1051,51 @@ scratch_expect "$(scratch_edges "$CS_IP_REPO" 'CALLS')" \
 rm -rf "$CS_IP"
 echo -e "${GREEN}✓ UseStore calls IStore.Save and UseArchive calls IArchive.Save${NC}"
 
+# Every variable of a method is a local, visible in its own scope, and
+# `this.x` is always the field (#178).
+echo ""
+echo "Scratch: foreach, pattern, out and sibling-block variables take their own type (#178)..."
+CS_LV="$(mktemp -d)"
+CS_LV_REPO="csharp_scratch_local_scopes_e2e_repo"
+cat > "$CS_LV/Store.cs" <<'CS'
+using System.Collections.Generic;
+namespace Data {
+ public interface IStore { void Save(int x); void SaveFirst(); void SaveSecond(); }
+ public interface IArchive { void Save(int x); void SaveFirst(); void SaveSecond(); }
+ public class Users {
+  private IStore a;
+  public void UseField() { a.Save(0); }
+  public void UseForeach(List<IArchive> xs) { foreach (IArchive a in xs) { a.Save(1); } }
+  public void UsePattern(object o) { if (o is IArchive a) { a.Save(2); } }
+  public void UseTypedOut(Dictionary<int, IArchive> d) { if (d.TryGetValue(1, out IArchive a)) { a.Save(3); } }
+  public void UseBlocks(IStore st, IArchive ar) { { IStore x = st; x.SaveFirst(); } { IArchive x = ar; x.SaveSecond(); } }
+  public void UseShadow(IArchive a) { this.a.SaveSecond(); }
+ }
+}
+CS
+scratch_index "$CS_LV" "$CS_LV_REPO" --clean
+for pair in \
+    "IStore.Save:UseField" "IStore.SaveFirst:UseBlocks" "IStore.SaveSecond:UseShadow" \
+    "IArchive.Save:UseForeach,UsePattern,UseTypedOut" "IArchive.SaveFirst:" "IArchive.SaveSecond:UseBlocks"; do
+    scratch_expect "$(scratch_callers "Data.${pair%%:*}" "$CS_LV_REPO")" "${pair#*:}" "callers of ${pair%%:*}"
+done
+rm -rf "$CS_LV"
+echo -e "${GREEN}✓ Each receiver binds within the type of the variable in scope${NC}"
+
+# `int?` is Nullable<int>, another type than int (#180).
+echo ""
+echo "Scratch: overloads on int? and int are addressed apart (#180)..."
+CS_NV="$(mktemp -d)"
+CS_NV_REPO="csharp_scratch_nullable_overloads_e2e_repo"
+printf 'namespace Qa.Ov {\n public class Calc {\n  public int? Max(int? a) { return a; }\n  public int Max(int a) { return a; }\n  public int Min(int? a) { return 0; }\n }\n}\n' > "$CS_NV/Calc.cs"
+scratch_index "$CS_NV" "$CS_NV_REPO" --clean
+for pair in "Max(int?):3" "Max(int):4" "Max:3,4" "Min(int):5"; do
+    scratch_expect "$("$KNOT_CLI_BIN" callers "Qa.Ov.Calc.${pair%%:*}" -r "$CS_NV_REPO" -o json 2>/dev/null | jq -r '[.resolution.targets[]?.start_line] | sort | map(tostring) | join(",")')" \
+        "${pair#*:}" "target lines of ${pair%%:*}"
+done
+rm -rf "$CS_NV"
+echo -e "${GREEN}✓ Max(int?) and Max(int) resolve one overload each${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then

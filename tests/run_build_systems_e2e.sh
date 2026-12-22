@@ -541,6 +541,55 @@ else
     exit 1
 fi
 
+# Test 24: the ways the Groovy DSL writes a string argument
+echo ""
+echo "Test 24: double quotes, parentheses and maps read as single quotes do (#183)..."
+GROOVY_DSL="$(mktemp -d)"
+GROOVY_DSL_REPO="build_systems_scratch_quotes_e2e_repo"
+cat > "$GROOVY_DSL/build.gradle" <<'GRADLE'
+plugins {
+    id "java"
+    id("application")
+}
+dependencies {
+    implementation 'org.qaquote:single:1.0'
+    implementation "org.qaquote:double:1.0"
+    implementation('org.qaquote:paren:1.0')
+    api("org.qaquote:both:1.0") { transitive = false }
+    implementation group: 'org.qaquote', name: 'map', version: '1.0'
+    implementation project(':core')
+}
+GRADLE
+cat > "$GROOVY_DSL/Jenkinsfile" <<'JENKINS'
+pipeline {
+    stages {
+        stage("Build all") {
+            steps {
+                sh "./gradlew build"
+                sh('./gradlew check')
+            }
+        }
+    }
+}
+JENKINS
+KNOT_REPO_PATH="$GROOVY_DSL" KNOT_REPO_NAME="$GROOVY_DSL_REPO" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+dsl_names() {
+    "$KNOT_CLI_BIN" explore "$1" -r "$GROOVY_DSL_REPO" -o json 2>/dev/null \
+        | jq -r --arg kinds "$2" '[.entities[] | select(.kind as $k | $kinds | split(",") | index($k)) | .name] | join("|")'
+}
+DSL_DEPS=$(dsl_names build.gradle build_dependency)
+DSL_PLUGINS=$(dsl_names build.gradle build_plugin)
+DSL_PIPELINE=$(dsl_names Jenkinsfile pipeline_stage,pipeline_step)
+DSL_EXPECTED="implementation:org.qaquote:single:1.0|implementation:org.qaquote:double:1.0|implementation:org.qaquote:paren:1.0|api:org.qaquote:both:1.0|implementation:org.qaquote:map:1.0"
+if [ "$DSL_DEPS" = "$DSL_EXPECTED" ] && [ "$DSL_PLUGINS" = "java|application" ] \
+    && [ "$DSL_PIPELINE" = "stage: Build all|sh: ./gradlew build|sh: ./gradlew check" ]; then
+    echo -e "${GREEN}✓ Every dependency, plugin, stage and step is indexed under its whole name${NC}"
+else
+    echo -e "${RED}✗ Groovy DSL strings: dependencies [$DSL_DEPS], plugins [$DSL_PLUGINS], pipeline [$DSL_PIPELINE]${NC}"
+    exit 1
+fi
+rm -rf "$GROOVY_DSL"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Build Systems E2E tests passed!${NC}"

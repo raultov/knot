@@ -47,6 +47,12 @@
 #     startup, naming the option, with the index left as it was (issue #134)
 # 25. A run with no file changed records the model marker of a legacy
 #     index, and leaves the marker of another model as it is (issue #137)
+# 27. A tree without a .git directory follows its own .gitignore files, and
+#     none from above it (issue #188)
+# 28. --watch keeps every readable directory watched when one cannot be read
+#     (issue #189)
+# 29. KNOT_FASTEMBED_CACHE_DIR=~/… names a directory below the home directory
+#     (issue #191)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -97,6 +103,7 @@ cleanup() {
         kill "$WATCH_PID" 2>/dev/null || true
         wait "$WATCH_PID" 2>/dev/null || true
     fi
+    chmod -R u+rwx "$WORK_ROOT" 2>/dev/null || true
     rm -rf "$WORK_ROOT"
 
     if [ $exit_code -ne 0 ]; then
@@ -1006,6 +1013,95 @@ for args in "repos" "files --repo $REPO_NAME" "deps $REPO_NAME -o json"; do
 done
 echo -e "${GREEN}✓ knot repos, files and deps -o json exit 0 without a panic${NC}"
 
+echo ""
+echo "Test 27: a tree without a .git directory follows its .gitignore files (#188)..."
+REPO_NAME="lifecycle_gitless_e2e"
+GITLESS_ROOT="$(new_dir)"
+! git -C "$GITLESS_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "$GITLESS_ROOT is inside a git work tree"
+REPO="$GITLESS_ROOT/export"
+mkdir -p "$REPO/src" "$REPO/secrets" "$REPO/sub/out"
+# A home directory's .gitignore above the tree is not the tree's.
+printf '*\n' > "$GITLESS_ROOT/.gitignore"
+printf 'secrets/\nLocal*.java\n' > "$REPO/.gitignore"
+printf '/out/\n' > "$REPO/sub/.gitignore"
+for file in src/App src/LocalKeys secrets/Keys sub/Main sub/out/Gen; do
+    printf 'package qa;\n\npublic class %s {\n    public String gitless%s() { return "x"; }\n}\n' "${file##*/}" "${file##*/}" > "$REPO/$file.java"
+done
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+[ "$(indexed_files "$REPO_NAME")" = "src/App.java,sub/Main.java" ] || fail "expected src/App.java and sub/Main.java, got [$(indexed_files "$REPO_NAME")]"
+printf 'secrets/\n' > "$REPO/.gitignore"
+index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+[ "$(indexed_files "$REPO_NAME")" = "src/App.java,src/LocalKeys.java,sub/Main.java" ] || fail "after un-ignoring Local*.java, got [$(indexed_files "$REPO_NAME")]"
+echo -e "${GREEN}✓ Nothing gitignored is indexed, at the root or below, and the .gitignore above the tree is left aside${NC}"
+
+echo ""
+echo "Test 28: --watch keeps every readable directory watched beside an unreadable one (#189)..."
+REPO_NAME="lifecycle_watch_unreadable_e2e"
+REPO="$(new_dir)"
+UNREADABLE="$REPO/volumes/db"
+mkdir -p "$UNREADABLE"
+if [ "$(id -u)" = "0" ]; then
+    echo -e "${YELLOW}- Skipped: root reads every directory${NC}"
+else
+    svc() { printf 'package qa;\n\npublic class Svc%s {\n    public int %s() { return 1; }\n}\n' "$1" "$2"; }
+    for i in 1 2 3 4 5 6 7 8; do
+        mkdir -p "$REPO/d$i/qa"
+        svc "$i" alpha > "$REPO/d$i/qa/Svc$i.java"
+    done
+    chmod 000 "$UNREADABLE"
+    WATCH_LOG="$WORK_ROOT/watch_unreadable.log"
+    RUST_LOG=info KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" "$KNOT_INDEXER_BIN" --clean --watch > "$WATCH_LOG" 2>&1 &
+    WATCH_PID=$!
+    wait_for_watch_loop
+    sleep 2
+    grep -q "Not watching $UNREADABLE" "$WATCH_LOG" || fail "the unreadable directory is not reported" "$(cat "$WATCH_LOG")"
+    # wait_for_methods <name> <count>: waits up to 30 s for the entities.
+    wait_for_methods() {
+        local count=""
+        for _ in $(seq 1 60); do
+            count=$(entity_count "$REPO_NAME" "e.name = '$1'")
+            [ "$count" = "$2" ] && return 0
+            sleep 0.5
+        done
+        fail "expected $2 $1 method(s) within 30 s, got $count" "$(tail -n 20 "$WATCH_LOG")"
+    }
+    # One directory at a time: a run indexes every change it finds, whichever
+    # event started it.
+    for i in 1 2 3 4 5 6 7 8; do
+        svc "$i" beta > "$REPO/d$i/qa/Svc$i.java"
+        wait_for_methods beta "$i"
+    done
+    # A directory added while watching, then a save inside it.
+    mkdir -p "$REPO/added/qa"
+    svc 9 gamma > "$REPO/added/qa/Svc9.java"
+    wait_for_methods gamma 1
+    svc 9 delta > "$REPO/added/qa/Svc9.java"
+    wait_for_methods delta 1
+    kill "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
+    WATCH_PID=""
+    chmod 755 "$UNREADABLE"
+    echo -e "${GREEN}✓ A save in each directory, one added later included, is indexed${NC}"
+fi
+
+echo ""
+echo "Test 29: a KNOT_FASTEMBED_CACHE_DIR starting with ~/ is below the home directory (#191)..."
+REPO_NAME="lifecycle_tilde_cache_e2e"
+REPO="$(new_dir)"
+TILDE_HOME="$(new_dir)"
+TILDE_CWD="$(new_dir)"
+mkdir -p "$TILDE_HOME/.cache"
+ln -s "$KNOT_FASTEMBED_CACHE_DIR" "$TILDE_HOME/.cache/models"
+# As .env.example writes it: no shell expands the value.
+printf 'KNOT_FASTEMBED_CACHE_DIR=~/.cache/models\n' > "$TILDE_HOME/.env"
+printf 'def tilde_marker(x):\n    return x\n' > "$REPO/m.py"
+(cd "$TILDE_CWD" && env -u KNOT_FASTEMBED_CACHE_DIR HOME="$TILDE_HOME" KNOT_CONFIG_DIR="$TILDE_HOME" \
+    RUST_LOG=info "$KNOT_INDEXER_BIN" --repo-path "$REPO" --repo-name "$REPO_NAME" --clean > "$INDEX_LOG" 2>&1) \
+    || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+grep -qF "in $TILDE_HOME/.cache/models" "$INDEX_LOG" || fail "the model is not read from the home directory" "$(grep fastembed "$INDEX_LOG")"
+[ -z "$(ls -A "$TILDE_CWD")" ] || fail "the working directory got: $(ls -A "$TILDE_CWD")"
+echo -e "${GREEN}✓ The model is read from \$HOME/.cache/models, and no ~ directory is created${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1037,6 +1133,9 @@ echo "  ✓ A missing or non-directory --repo-path stops the run (#121)"
 echo "  ✓ knot and knot-mcp report configuration errors without a panic (#120)"
 echo "  ✓ [Progress] gives each stage its own percentage and counts entities once written (#124)"
 echo "  ✓ knot exits quietly when the reader of its output has gone (#168)"
+echo "  ✓ A tree without .git follows its own .gitignore files (#188)"
+echo "  ✓ --watch keeps every readable directory watched beside an unreadable one (#189)"
+echo "  ✓ KNOT_FASTEMBED_CACHE_DIR=~/… is below the home directory (#191)"
 echo ""
 
 exit 0

@@ -819,6 +819,49 @@ scratch_expect "$(chain_init_callers)" "$CHAIN_EXPECTED" "callers of Outer.Mid.L
 rm -rf "$CHAIN_SCRATCH"
 echo -e "${GREEN}✓ models.Outer.Mid.Leaf(3) calls Outer.Mid.Leaf.__init__ and models.Other.Mid.Leaf() calls Other.Mid.Leaf.__init__${NC}"
 
+# Only the positional base expressions of a class are its bases (#187).
+echo ""
+echo "Scratch: a metaclass and the type argument of a generic base are not bases (#187)..."
+META_SCRATCH="$(mktemp -d)"
+META_REPO="python_scratch_metaclass_e2e_repo"
+cat > "$META_SCRATCH/m.py" <<'PY'
+class Meta(type):
+    def __init__(cls, name, bases, ns):
+        pass
+
+class Root:
+    def __init__(self):
+        pass
+
+class Base(Root):
+    pass
+
+class Model(Base, metaclass=Meta):
+    pass
+
+class Repo:
+    def find(self):
+        return None
+
+class User:
+    pass
+
+class UserRepo(Repo[User]):
+    pass
+
+def build():
+    return Model()
+PY
+scratch_index "$META_SCRATCH" "$META_REPO" --clean
+scratch_expect "$(scratch_edges "$META_REPO" 'EXTENDS')" \
+    "Base EXTENDS Root,Model EXTENDS Base,UserRepo EXTENDS Repo" "EXTENDS edges"
+scratch_expect "$(scratch_edges "$META_REPO" 'REFERENCES' "a.name IN ['Model', 'UserRepo']")" \
+    "Model REFERENCES Meta,UserRepo REFERENCES User" "REFERENCES edges"
+scratch_expect "$(scratch_callers Root.__init__ "$META_REPO")|$(scratch_callers Meta.__init__ "$META_REPO")" \
+    "build|" "callers of Root.__init__|Meta.__init__"
+rm -rf "$META_SCRATCH"
+echo -e "${GREEN}✓ Model extends Base alone, and Model() calls Root.__init__${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Python E2E tests passed! ✓${NC}"

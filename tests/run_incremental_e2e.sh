@@ -720,6 +720,133 @@ index_repo "$VA_DIR" "$VA_REPO" --clean
 echo -e "${GREEN}✓ One aggregator after an edit, and one, owned by the next file, after its owner is deleted${NC}"
 
 echo ""
+echo "Test 23: a declaration moved out of a file that stays keeps its callers, in one run or two (#176)..."
+SPLIT_DIR="$WORK_DIR/split_file"
+SPLIT_REPO="incremental_split_file_e2e_repo"
+SPLIT_KEEP='package d;\npublic class Util {\n  public static void keep() {}\n}\n'
+SPLIT_ARCHIVE='class Archive {\n  public static void save() {}\n}\n'
+# "<source fqn> <TYPE> <target fqn> <target file>" of the edges between types
+# and methods of different files.
+split_edges() {
+    neo4j_query_rows "MATCH (s:Entity {repo_name: '$SPLIT_REPO'})-[r:CALLS|IMPLEMENTS|OVERRIDES]->(t:Entity)
+        WHERE s.file_path <> t.file_path
+        WITH s.fqn + ' ' + type(r) + ' ' + t.fqn + ' ' + t.file_path AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+split_start() {
+    rm -rf "$SPLIT_DIR"
+    mkdir -p "$SPLIT_DIR/d" "$SPLIT_DIR/cs"
+    # shellcheck disable=SC2059
+    printf "$SPLIT_KEEP$SPLIT_ARCHIVE" > "$SPLIT_DIR/d/Util.java"
+    printf 'package d;\npublic class Users {\n  public void use() { Archive.save(); }\n}\n' > "$SPLIT_DIR/d/Users.java"
+    index_repo "$SPLIT_DIR" "$SPLIT_REPO" --clean
+    [ "$(split_edges)" = "d.Users.use CALLS d.Archive.save d/Util.java" ] || fail "full index: got [$(split_edges)]"
+}
+SPLIT_AFTER="d.Users.use CALLS d.Archive.save d/Archive.java"
+# shellcheck disable=SC2059
+split_cut() { printf "$SPLIT_KEEP" > "$SPLIT_DIR/d/Util.java"; }
+# shellcheck disable=SC2059
+split_paste() { printf "package d;\n$SPLIT_ARCHIVE" > "$SPLIT_DIR/d/Archive.java"; }
+split_start
+split_cut
+split_paste
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+[ "$(split_edges)" = "$SPLIT_AFTER" ] || fail "moved in one run: expected [$SPLIT_AFTER], got [$(split_edges)]"
+split_start
+split_paste
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+split_cut
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+[ "$(split_edges)" = "$SPLIT_AFTER" ] || fail "pasted, then cut a run later: expected [$SPLIT_AFTER], got [$(split_edges)]"
+split_start
+split_cut
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+[ -z "$(split_edges)" ] || fail "cut: expected no edge, got [$(split_edges)]"
+split_paste
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+[ "$(split_edges)" = "$SPLIT_AFTER" ] || fail "cut, then pasted a run later: expected [$SPLIT_AFTER], got [$(split_edges)]"
+# A C# interface: its callers, implementers and overriding methods follow.
+rm -rf "$SPLIT_DIR"
+mkdir -p "$SPLIT_DIR"
+printf 'namespace Data {\n public interface IStore { void Put(int x); }\n public interface IArchive { void Save(int x); }\n}\n' > "$SPLIT_DIR/Ifaces.cs"
+printf 'namespace Data {\n public class FileStore : IArchive { public void Save(int x) { } }\n}\n' > "$SPLIT_DIR/FileStore.cs"
+printf 'namespace Data {\n public class Users { public void Use(IArchive a) { a.Save(1); } }\n}\n' > "$SPLIT_DIR/Users.cs"
+index_repo "$SPLIT_DIR" "$SPLIT_REPO" --clean
+printf 'namespace Data {\n public interface IStore { void Put(int x); }\n}\n' > "$SPLIT_DIR/Ifaces.cs"
+printf 'namespace Data {\n public interface IArchive { void Save(int x); }\n}\n' > "$SPLIT_DIR/Archive.cs"
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+SPLIT_INCREMENTAL="$(split_edges)"
+index_repo "$SPLIT_DIR" "$SPLIT_REPO" --clean
+[ "$SPLIT_INCREMENTAL" = "$(split_edges)" ] || fail "C#: expected the edges of a full index [$(split_edges)], got [$SPLIT_INCREMENTAL]"
+echo "$SPLIT_INCREMENTAL" | grep -q "Data.FileStore.Save OVERRIDES Data.IArchive.Save Archive.cs" || fail "C#: the OVERRIDES edge is missing: [$SPLIT_INCREMENTAL]"
+# A JavaScript function removed from its module is not its homonym of
+# another module, which the run re-indexed too.
+rm -rf "$SPLIT_DIR"
+mkdir -p "$SPLIT_DIR"
+printf 'export function helper() { return 1; }\nexport function other() { return 1; }\n' > "$SPLIT_DIR/a.js"
+printf 'export function helper() { return 2; }\n' > "$SPLIT_DIR/b.js"
+printf 'import { helper } from "./a.js";\nexport function main() { return helper(); }\n' > "$SPLIT_DIR/app.js"
+index_repo "$SPLIT_DIR" "$SPLIT_REPO" --clean
+[ "$(split_edges)" = "main CALLS helper a.js" ] || fail "JavaScript full index: got [$(split_edges)]"
+printf 'export function other() { return 1; }\n' > "$SPLIT_DIR/a.js"
+printf 'export function helper() { return 3; }\n' > "$SPLIT_DIR/b.js"
+index_repo "$SPLIT_DIR" "$SPLIT_REPO"
+[ -z "$(split_edges)" ] || fail "JavaScript: helper() is bound to another module: [$(split_edges)]"
+echo -e "${GREEN}✓ Users.use still calls Archive.save in its new file; helper() never reaches another module's${NC}"
+
+echo ""
+echo "Test 24: a file deleted, then restored by a later run, gets its callers back (#182)..."
+BACK_DIR="$WORK_DIR/restored_file"
+BACK_REPO="incremental_restored_file_e2e_repo"
+BACK_LIB="$WORK_DIR/restored_lib"
+BACK_LIB_REPO="incremental_restored_lib_e2e_repo"
+mkdir -p "$BACK_DIR" "$BACK_LIB"
+callers_of() {
+    "$KNOT_CLI_BIN" callers "$1" -r "$2" -o json 2>/dev/null | jq -r '[.calls[]?.name] | sort | join(",")'
+}
+expect_callers() {
+    local callers
+    callers="$(callers_of "$2" "$3")"
+    [ "$callers" = "$1" ] || fail "$4: expected the callers [$1] of $2, got [$callers]"
+}
+printf 'def helper(x):\n    return x\n' > "$BACK_DIR/util.py"
+printf 'from util import helper\n\ndef main():\n    return helper(1)\n\ndef second():\n    return helper(2)\n' > "$BACK_DIR/app.py"
+printf 'from util import helper\n\ndef third():\n    return helper(3)\n' > "$BACK_DIR/more.py"
+index_repo "$BACK_DIR" "$BACK_REPO" --clean
+expect_callers "main,second,third" helper "$BACK_REPO" "full index"
+mv "$BACK_DIR/util.py" "$WORK_DIR/util.py.bak"
+index_repo "$BACK_DIR" "$BACK_REPO"
+expect_callers "" helper "$BACK_REPO" "util.py deleted"
+# A caller edited meanwhile no longer calls it.
+printf 'def third():\n    return 3\n' > "$BACK_DIR/more.py"
+index_repo "$BACK_DIR" "$BACK_REPO"
+mv "$WORK_DIR/util.py.bak" "$BACK_DIR/util.py"
+index_repo "$BACK_DIR" "$BACK_REPO"
+expect_callers "main,second" helper "$BACK_REPO" "util.py restored"
+[ "$(neo4j_query_value "MATCH (m:MissingEntity {repo_name: '$BACK_REPO'}) RETURN count(m)")" = "0" ] || fail "the restored edges are still recorded as lost"
+# The callers of another repository too, a --clean run of the library in
+# between included.
+back_pom() {
+    printf '<project><modelVersion>4.0.0</modelVersion><groupId>qa.back</groupId><artifactId>%s</artifactId><version>1.0</version>%s</project>\n' "$@"
+}
+rm -rf "$BACK_DIR"
+mkdir -p "$BACK_DIR"
+back_pom back-lib "" > "$BACK_LIB/pom.xml"
+back_pom back-app "<dependencies><dependency><groupId>qa.back</groupId><artifactId>back-lib</artifactId><version>1.0</version></dependency></dependencies>" > "$BACK_DIR/pom.xml"
+printf 'package qa.back;\npublic class Lib {\n  public static void go() {}\n}\n' > "$BACK_LIB/Lib.java"
+printf 'package qa.back;\npublic class Other {}\n' > "$BACK_LIB/Other.java"
+printf 'package qa.app;\nimport qa.back.Lib;\npublic class App {\n  public void run() { Lib.go(); }\n}\n' > "$BACK_DIR/App.java"
+index_repo "$BACK_LIB" "$BACK_LIB_REPO" --clean
+index_repo "$BACK_DIR" "$BACK_REPO" --clean
+expect_callers "run" qa.back.Lib.go "$BACK_LIB_REPO,$BACK_REPO" "library indexed"
+mv "$BACK_LIB/Lib.java" "$WORK_DIR/Lib.java.bak"
+index_repo "$BACK_LIB" "$BACK_LIB_REPO"
+index_repo "$BACK_LIB" "$BACK_LIB_REPO" --clean
+mv "$WORK_DIR/Lib.java.bak" "$BACK_LIB/Lib.java"
+index_repo "$BACK_LIB" "$BACK_LIB_REPO"
+expect_callers "run" qa.back.Lib.go "$BACK_LIB_REPO,$BACK_REPO" "library file restored"
+echo -e "${GREEN}✓ Unchanged callers come back with the file, in the repository and in one depending on it${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -744,6 +871,8 @@ echo "  ✓ A Python caller re-indexed alone keeps ClassName() bound to __init__
 echo "  ✓ A constant declared later in another directory of its package is picked up (#105)"
 echo "  ✓ A C++ caller re-indexed alone keeps its calls to overloads of an unchanged header (#112)"
 echo "  ✓ A Varnish built-in sub keeps one aggregator across edits and deletions (#114)"
+echo "  ✓ A declaration moved out of a file that stays keeps its callers (#176)"
+echo "  ✓ A file deleted then restored gets its unchanged callers back (#182)"
 echo ""
 
 exit 0
