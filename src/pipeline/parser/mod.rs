@@ -666,11 +666,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             &ctx.file_path,
             &ctx.parse_cfg.repo_name,
         )),
-        "gradle" => Some(languages::gradle::extract_entities_gradle(
-            &ctx.source,
-            &ctx.file_path,
-            &ctx.parse_cfg.repo_name,
-        )),
+        "gradle" => Some(dispatch_gradle(ctx)),
         "jenkinsfile" => Some(languages::jenkins::extract_entities_jenkins(
             &ctx.source,
             &ctx.file_path,
@@ -704,6 +700,33 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
         )),
         _ => None,
     }
+}
+
+/// Gradle: a build file at the repository root names its project after the
+/// `rootProject.name` of the settings file beside it, or else the repository's
+/// directory, as Gradle does (issue #184). The settings files, read only when
+/// discovery lists them, are recorded as dependencies of the file.
+fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+    let root_project = (!ctx.file_path.contains('/')).then(|| {
+        let repo_root = &ctx.parse_cfg.repo_root;
+        let settings: Vec<PathBuf> = languages::gradle::SETTINGS_FILES
+            .iter()
+            .map(|file| repo_root.join(file))
+            .collect();
+        ctx.run_files.record_dependencies(&ctx.file_path, &settings);
+        settings
+            .iter()
+            .filter(|path| ctx.run_files.is_listed(path))
+            .filter_map(|path| fs::read_to_string(path).ok())
+            .find_map(|settings| languages::gradle::root_project_name(&settings))
+            .or_else(|| Some(repo_root.file_name()?.to_str()?.to_string()))
+    });
+    languages::gradle::extract_entities_gradle(
+        &ctx.source,
+        &ctx.file_path,
+        &ctx.parse_cfg.repo_name,
+        root_project.flatten().as_deref(),
+    )
 }
 
 /// MSBuild: requires the csproj's directory + repo_root so the CPM lookup

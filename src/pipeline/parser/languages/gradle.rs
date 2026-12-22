@@ -1,16 +1,21 @@
 use crate::models::{EntityKind, ParsedEntity};
-pub(crate) use crate::pipeline::parser::utils::extract_single_quoted;
+use crate::pipeline::parser::utils::leading_string_literal;
 
+/// The entities of a Gradle build file. Its project is named after the
+/// file's directory or, at the repository root, `root_project` (see
+/// [`root_project_name`]).
 pub(crate) fn extract_entities_gradle(
     source: &str,
     file_path: &str,
     repo_name: &str,
+    root_project: Option<&str>,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
 
     let group_id = extract_gradle_group(source).unwrap_or_else(|| "unknown".to_string());
-    let artifact_id =
-        extract_gradle_artifact_name(file_path).unwrap_or_else(|| "unknown".to_string());
+    let artifact_id = extract_gradle_artifact_name(file_path)
+        .or_else(|| root_project.map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
     let version = extract_gradle_version(source).unwrap_or_else(|| "unknown".to_string());
 
     let fqn = format!("gradle:{}:{}", group_id, artifact_id);
@@ -101,7 +106,7 @@ fn extract_gradle_property(source: &str, key: &str) -> Option<String> {
             && let Some(after_keyword) = trimmed.strip_prefix(key)
         {
             let rest = after_keyword.trim_start_matches([' ', '=']).trim();
-            if let Some(quoted) = extract_single_quoted(rest) {
+            if let Some(quoted) = leading_string_literal(rest) {
                 return Some(quoted);
             }
         }
@@ -117,6 +122,16 @@ fn extract_gradle_version(source: &str) -> Option<String> {
     extract_gradle_property(source, "version")
 }
 
+/// The settings files that may name the root project of the build, relative
+/// to its directory.
+pub(crate) const SETTINGS_FILES: &[&str] = &["settings.gradle", "settings.gradle.kts"];
+
+/// The `rootProject.name` a settings file sets, unless it is computed.
+pub(crate) fn root_project_name(settings: &str) -> Option<String> {
+    extract_gradle_property(settings, "rootProject.name")
+        .filter(|name| !name.is_empty() && !name.contains('$'))
+}
+
 fn extract_gradle_artifact_name(file_path: &str) -> Option<String> {
     use std::path::Path;
     let path = Path::new(file_path);
@@ -126,11 +141,12 @@ fn extract_gradle_artifact_name(file_path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// The dependency a line of a `dependencies` block declares, as
+/// `<configuration>:<group>:<artifact>:<version>`. The coordinates are one
+/// string, in either quote style, or a `group: 'g', name: 'a', version: 'v'`
+/// map; both may be the argument of a parenthesised call (issue #183).
 fn try_extract_gradle_dependency(line: &str) -> Option<String> {
     let line = line.trim();
-    if !line.contains('\'') {
-        return None;
-    }
 
     let configs = [
         "implementation",
@@ -146,8 +162,11 @@ fn try_extract_gradle_dependency(line: &str) -> Option<String> {
 
     for config in &configs {
         if let Some(rest) = line.strip_prefix(config) {
-            let rest = rest.trim();
-            if let Some(lib) = extract_single_quoted(rest) {
+            let rest = rest.trim_start();
+            let argument = rest.strip_prefix('(').unwrap_or(rest);
+            if let Some(lib) =
+                leading_string_literal(argument).or_else(|| map_coordinates(argument))
+            {
                 return Some(format!("{}:{}", config, lib));
             }
         }
@@ -155,13 +174,30 @@ fn try_extract_gradle_dependency(line: &str) -> Option<String> {
     None
 }
 
+/// `group: 'g', name: 'a', version: 'v'`, in any order → `g:a:v`, or `g:a`
+/// without a version.
+fn map_coordinates(argument: &str) -> Option<String> {
+    let value = |key: &str| {
+        argument.match_indices(key).find_map(|(at, _)| {
+            let is_key = !argument[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let value = argument[at + key.len()..].trim_start().strip_prefix(':')?;
+            leading_string_literal(value).filter(|_| is_key)
+        })
+    };
+    let coordinates = format!("{}:{}", value("group")?, value("name")?);
+    Some(match value("version") {
+        Some(version) => format!("{coordinates}:{version}"),
+        None => coordinates,
+    })
+}
+
+/// `id 'java'`, `id "java"`, `id("java")`.
 fn try_extract_gradle_plugin(line: &str) -> Option<String> {
-    let line = line.trim();
-    if !line.starts_with("id ") {
-        return None;
-    }
-    let rest = &line["id ".len()..].trim();
-    extract_single_quoted(rest)
+    let rest = line.trim().strip_prefix("id")?;
+    let rest = rest
+        .strip_prefix('(')
+        .or_else(|| rest.strip_prefix(char::is_whitespace))?;
+    leading_string_literal(rest)
 }
 
 fn try_extract_gradle_task(line: &str) -> Option<String> {
@@ -270,18 +306,56 @@ mod tests {
         assert_eq!(result, Some("deployToServer".to_string()));
     }
 
+    /// Issue #183: every way the Groovy DSL writes a dependency.
     #[test]
-    fn test_extract_single_quoted_helper() {
+    fn test_dependency_notations_are_alike() {
+        for line in [
+            "implementation 'org.x:lib:1.0'",
+            "implementation \"org.x:lib:1.0\"",
+            "implementation('org.x:lib:1.0')",
+            "implementation(\"org.x:lib:1.0\") {",
+            "implementation (\"org.x:lib:1.0\")",
+            "implementation group: 'org.x', name: 'lib', version: '1.0'",
+            "implementation(group: \"org.x\", name: \"lib\", version: \"1.0\")",
+            "implementation name: 'lib', version: '1.0', group: 'org.x'",
+        ] {
+            assert_eq!(
+                try_extract_gradle_dependency(line).as_deref(),
+                Some("implementation:org.x:lib:1.0"),
+                "{line}"
+            );
+        }
         assert_eq!(
-            extract_single_quoted("'hello world' rest"),
-            Some("hello world".to_string())
+            try_extract_gradle_dependency("api group: 'org.x', name: 'lib'").as_deref(),
+            Some("api:org.x:lib")
         );
-        assert_eq!(
-            extract_single_quoted("'single'"),
-            Some("single".to_string())
-        );
-        assert_eq!(extract_single_quoted("no quotes"), None);
-        assert_eq!(extract_single_quoted(""), None);
+        for line in [
+            "implementation project(':core')",
+            "implementation(project(\":core\"))",
+            "implementation files('libs/a.jar')",
+            "implementationClass = \"com.x.Plugin\"",
+            "implementation group: 'org.x'",
+        ] {
+            assert_eq!(try_extract_gradle_dependency(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_leading_string_literal() {
+        for (text, expected) in [
+            ("'hello world' rest", Some("hello world")),
+            (" \"hello\" rest", Some("hello")),
+            ("\"it's\"", Some("it's")),
+            (r"'it\'s'", Some("it's")),
+            ("''", Some("")),
+            ("\"\"\"many\"\"\"", Some("many")),
+            ("'''", None),
+            ("'open", None),
+            ("no quotes", None),
+            ("", None),
+        ] {
+            assert_eq!(leading_string_literal(text).as_deref(), expected, "{text}");
+        }
     }
 
     #[test]
@@ -296,7 +370,7 @@ dependencies {
 task myTask {
     println 'hello'
 }"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo");
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None);
 
         assert_eq!(entities.len(), 5);
 
@@ -337,7 +411,8 @@ plugins {
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web:2.7.14'
 }"#;
-        let entities = extract_entities_gradle(source, "/tmp/my-app/build.gradle", "test-repo");
+        let entities =
+            extract_entities_gradle(source, "/tmp/my-app/build.gradle", "test-repo", None);
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -369,7 +444,8 @@ version='2.5.0'
 dependencies {
     implementation 'com.example:dep:1.0'
 }"#;
-        let entities = extract_entities_gradle(source, "/tmp/acme-lib/build.gradle", "test-repo");
+        let entities =
+            extract_entities_gradle(source, "/tmp/acme-lib/build.gradle", "test-repo", None);
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -378,6 +454,34 @@ dependencies {
         assert_eq!(proj_ids.len(), 1);
         assert_eq!(proj_ids[0].name, "com.acme:acme-lib");
         assert_eq!(proj_ids[0].fqn, "gradle:com.acme:acme-lib");
+    }
+
+    /// Issue #184: a build file at the repository root has no parent
+    /// directory in its path; double quotes read as single ones (#183).
+    #[test]
+    fn test_gradle_root_project_identity() {
+        let source = "group = \"org.qagrid\"\nversion = \"2.3.0\"\n";
+        let identity = |file: &str, root: Option<&str>| {
+            let entities = extract_entities_gradle(source, file, "test-repo", root);
+            entities[0].fqn.clone()
+        };
+        assert_eq!(
+            identity("build.gradle", Some("gridcore")),
+            "gradle:org.qagrid:gridcore"
+        );
+        assert_eq!(identity("build.gradle", None), "gradle:org.qagrid:unknown");
+        assert_eq!(
+            identity("core/build.gradle", Some("gridcore")),
+            "gradle:org.qagrid:core"
+        );
+        for (settings, expected) in [
+            ("include 'a'\nrootProject.name = 'grid'\n", Some("grid")),
+            ("rootProject.name=\"grid\"", Some("grid")),
+            ("rootProject.name = \"${prefix}-grid\"", None),
+            ("include 'a'", None),
+        ] {
+            assert_eq!(root_project_name(settings).as_deref(), expected);
+        }
     }
 
     #[test]
@@ -391,7 +495,7 @@ dependencies {
  * Block comment
  * implementation 'org.example:ignored:2.0.0'
  */"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo");
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None);
 
         // Only the real dependency should be extracted (not commented ones)
         let deps: Vec<_> = entities

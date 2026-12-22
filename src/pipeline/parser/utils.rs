@@ -177,13 +177,27 @@ fn extract_capitalized_identifiers(
     }
 }
 
-/// Extract the content of a single-quoted string literal (strips surrounding quotes).
-pub(crate) fn extract_single_quoted(s: &str) -> Option<String> {
-    let s = s.trim();
-    if let Some(inner) = s.strip_prefix('\'')
-        && let Some(end) = inner.find('\'')
-    {
-        return Some(inner[..end].to_string());
+/// The content of the Groovy string literal `s` starts with: `'…'`, `"…"`
+/// (a backslash escapes the quote) or the triple-quoted forms. `None` for
+/// anything else, a literal not closed in `s` included.
+pub(crate) fn leading_string_literal(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    let mut chars = s.chars();
+    let quote = chars.next().filter(|c| matches!(c, '\'' | '"'))?;
+    let triple = String::from(quote).repeat(3);
+    if let Some(rest) = s.strip_prefix(&triple) {
+        return rest.find(&triple).map(|end| rest[..end].trim().to_string());
+    }
+    let mut content = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c == quote => return Some(content),
+            '\\' => match chars.next()? {
+                escaped if escaped == quote => content.push(quote),
+                escaped => content.extend(['\\', escaped]),
+            },
+            c => content.push(c),
+        }
     }
     None
 }

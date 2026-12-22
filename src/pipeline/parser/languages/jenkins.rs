@@ -1,5 +1,5 @@
 use crate::models::{EntityKind, ParsedEntity};
-pub(crate) use crate::pipeline::parser::utils::extract_single_quoted;
+use crate::pipeline::parser::utils::leading_string_literal;
 
 pub(crate) fn extract_entities_jenkins(
     source: &str,
@@ -53,14 +53,19 @@ pub(crate) fn extract_entities_jenkins(
     entities
 }
 
+/// What follows the word `keyword` at the start of `line`: `'arg'` or
+/// `('arg')`. `None` when `line` starts with another word.
+fn after_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    line.strip_prefix(keyword)
+        .filter(|rest| rest.starts_with(|c: char| c == '(' || c.is_whitespace()))
+        .map(str::trim_start)
+}
+
+/// `stage('Build')`, `stage("Build")`, with or without parentheses.
 fn try_extract_jenkins_stage(line: &str) -> Option<String> {
-    let line = line.trim();
-    if let Some(rest) = line.strip_prefix("stage(")
-        && let Some(name) = extract_single_quoted(rest)
-    {
-        return Some(format!("stage: {}", name));
-    }
-    None
+    let rest = after_keyword(line.trim(), "stage")?;
+    let name = leading_string_literal(rest.strip_prefix('(').unwrap_or(rest))?;
+    Some(format!("stage: {}", name))
 }
 
 fn try_extract_jenkins_step(line: &str) -> Option<String> {
@@ -68,29 +73,26 @@ fn try_extract_jenkins_step(line: &str) -> Option<String> {
     let commands = ["sh", "bat", "echo", "dir", "checkout", "withCredentials"];
 
     for cmd in &commands {
-        // Match `cmd 'arg'` pattern
-        let prefix = format!("{} ", cmd);
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let rest = rest.trim();
-            // Try single-quoted argument first
-            if let Some(quoted) = extract_single_quoted(rest) {
-                return Some(format!("{}: {}", cmd, quoted));
-            }
-            // Fallback: take first word as argument (e.g., checkout scm)
-            let arg: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '{' && *c != '(')
-                .collect();
-            if !arg.is_empty() {
-                return Some(format!("{}: {}", cmd, arg));
-            }
+        let Some(rest) = after_keyword(line, cmd) else {
+            continue;
+        };
+        // `cmd 'arg'`, `cmd "arg"`, `cmd('arg')`.
+        let argument = rest.strip_prefix('(');
+        if let Some(quoted) = leading_string_literal(argument.unwrap_or(rest)) {
+            return Some(format!("{}: {}", cmd, quoted));
         }
-
-        // Match `cmd(...)` pattern (e.g., dir('reports'), withCredentials([...]))
-        let prefix_paren = format!("{}(", cmd);
-        if let Some(rest) = line.strip_prefix(&prefix_paren) {
-            let truncated: String = rest.chars().take(60).collect();
+        // `cmd(...)` with any other argument (e.g., withCredentials([...]))
+        if let Some(argument) = argument {
+            let truncated: String = argument.chars().take(60).collect();
             return Some(format!("{}: {}", cmd, truncated));
+        }
+        // Fallback: take first word as argument (e.g., checkout scm)
+        let arg: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '{' && *c != '(')
+            .collect();
+        if !arg.is_empty() {
+            return Some(format!("{}: {}", cmd, arg));
         }
     }
     None
@@ -149,6 +151,42 @@ mod tests {
         let result = try_extract_jenkins_step(line);
         assert!(result.is_some());
         assert!(result.unwrap().starts_with("withCredentials:"));
+    }
+
+    /// Issue #183: double quotes and parentheses read as single quotes do.
+    #[test]
+    fn test_quote_styles_and_parentheses_are_alike() {
+        for line in [
+            "stage('Build all') {",
+            "stage(\"Build all\") {",
+            "stage ('Build all') {",
+            "stage \"Build all\"",
+        ] {
+            assert_eq!(
+                try_extract_jenkins_stage(line).as_deref(),
+                Some("stage: Build all"),
+                "{line}"
+            );
+        }
+        for (line, expected) in [
+            ("sh \"./gradlew build\"", "sh: ./gradlew build"),
+            ("sh('./gradlew build')", "sh: ./gradlew build"),
+            ("sh(\"./gradlew build\")", "sh: ./gradlew build"),
+            (r#"sh "echo \"hi\" there""#, r#"sh: echo "hi" there"#),
+            ("sh '''make all'''", "sh: make all"),
+            ("dir(\"reports\") {", "dir: reports"),
+            ("echo \"it's done\"", "echo: it's done"),
+            // A script opened on this line and closed on another one.
+            ("sh \"\"\"", "sh: \"\"\""),
+        ] {
+            assert_eq!(
+                try_extract_jenkins_step(line).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
+        assert!(try_extract_jenkins_stage("stages {").is_none());
+        assert!(try_extract_jenkins_step("shell \"x\"").is_none());
     }
 
     #[test]
