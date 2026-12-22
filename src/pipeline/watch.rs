@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 use notify::{RecursiveMode, Watcher};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -73,13 +74,17 @@ pub async fn setup_watch_mode_with_progress(
 /// which the run may not have read (issue #77).
 pub struct RepoWatcher {
     /// Kept alive: dropping it stops the watch.
-    _watcher: notify::RecommendedWatcher,
+    watcher: notify::RecommendedWatcher,
+    /// The directories watched without their subdirectories, one of which
+    /// cannot be read (see [`watch_tree`]).
+    partly_watched: HashSet<PathBuf>,
     events: mpsc::UnboundedReceiver<Vec<PathBuf>>,
     progress: Arc<ProgressTracker>,
 }
 
 impl RepoWatcher {
-    /// Starts watching `cfg.repo_path`, recursively when permitted.
+    /// Starts watching `cfg.repo_path` and every directory below it that
+    /// can be read.
     pub fn start(cfg: &Config) -> Result<Self> {
         let (tx, events) = mpsc::unbounded_channel::<Vec<PathBuf>>();
 
@@ -95,30 +100,19 @@ impl RepoWatcher {
                 }
             })?;
 
-        // Attempt to set up recursive watching
-        // If permission denied on a subdirectory (e.g., data/neo4j/import), fall back to non-recursive
-        let repo_path = Path::new(&cfg.repo_path);
-        match watcher.watch(repo_path, RecursiveMode::Recursive) {
-            Ok(()) => {
-                info!("Recursive watch mode enabled for {}", cfg.repo_path);
-            }
-            Err(e) => {
-                let err_msg = e.to_string();
-                if err_msg.contains("Permission denied") {
-                    warn!(
-                        "Permission denied when watching subdirectory. \
-                         This can happen for system directories (e.g., data/neo4j/import). \
-                         Falling back to non-recursive watch mode for the repository root."
-                    );
-                    watcher.watch(repo_path, RecursiveMode::NonRecursive)?;
-                    warn!("Watch mode is now monitoring only top-level directories.");
-                } else {
-                    return Err(e.into());
-                }
-            }
+        let mut partly_watched = HashSet::new();
+        watch_tree(&mut watcher, Path::new(&cfg.repo_path), &mut partly_watched)?;
+        if partly_watched.is_empty() {
+            info!("Recursive watch mode enabled for {}", cfg.repo_path);
+        } else {
+            info!(
+                "Watch mode enabled for the readable directories of {}",
+                cfg.repo_path
+            );
         }
         Ok(Self {
-            _watcher: watcher,
+            watcher,
+            partly_watched,
             events,
             progress: Arc::new(ProgressTracker::new()),
         })
@@ -153,6 +147,8 @@ impl RepoWatcher {
             // Deduplicate paths (IDEs may report the same file multiple times)
             paths.sort();
             paths.dedup();
+            // Before the run, which reads the files already in them.
+            self.watch_new_directories(&paths);
             paths.retain(|p| is_relevant_change(p, repo_path, index_state, include_cf));
             if paths.is_empty() {
                 continue;
@@ -187,6 +183,86 @@ impl RepoWatcher {
 
         Ok(())
     }
+
+    /// Watch the directories among `paths` that appeared, or became readable,
+    /// directly in a partly watched one: the watcher only follows new
+    /// directories below a recursive watch.
+    fn watch_new_directories(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            let in_partly_watched = path
+                .parent()
+                .is_some_and(|parent| self.partly_watched.contains(parent));
+            if !in_partly_watched || !is_watchable_dir(path) {
+                continue;
+            }
+            if let Err(e) = watch_tree(&mut self.watcher, path, &mut self.partly_watched) {
+                warn_not_watched(path, &e);
+            }
+        }
+    }
+}
+
+/// Watch `dir` and the directories below it. A recursive watch fails as a
+/// whole on the first directory that cannot be read (a container's data
+/// volume), leaving those listed after it unwatched (issue #189): `dir` is
+/// then watched alone, recorded in `partly_watched`, and each of its
+/// subdirectories in the same way, the unreadable ones skipped.
+fn watch_tree(
+    watcher: &mut impl Watcher,
+    dir: &Path,
+    partly_watched: &mut HashSet<PathBuf>,
+) -> notify::Result<()> {
+    match watcher.watch(dir, RecursiveMode::Recursive) {
+        Err(e) if is_permission_denied(&e) => {}
+        result => {
+            partly_watched.remove(dir);
+            return result;
+        }
+    }
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    partly_watched.insert(dir.to_path_buf());
+    let subdirectories = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_watchable_dir(path));
+    for subdirectory in subdirectories {
+        match watch_tree(watcher, &subdirectory, partly_watched) {
+            // Unreadable, or deleted since it was listed.
+            Err(e) if is_permission_denied(&e) || is_not_found(&e) => {
+                warn_not_watched(&subdirectory, &e);
+            }
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a directory whose changes can matter: neither a symlink,
+/// which discovery never follows, nor knot's own `.knot/`.
+fn is_watchable_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name != STATE_DIR)
+        && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+fn is_permission_denied(e: &notify::Error) -> bool {
+    matches!(&e.kind, notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+fn is_not_found(e: &notify::Error) -> bool {
+    match &e.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+fn warn_not_watched(dir: &Path, e: &notify::Error) {
+    warn!(
+        "Not watching {}: {e}. Changes below it are only indexed by the next run",
+        dir.display()
+    );
 }
 
 /// How long a burst of filesystem events is collected before it is handled.
@@ -324,6 +400,66 @@ mod tests {
             &state,
             false
         ));
+    }
+
+    /// Issue #189: a directory that cannot be read leaves every other one
+    /// watched, whatever their order, new ones included.
+    #[cfg(unix)]
+    #[test]
+    fn test_unreadable_directory_leaves_the_others_watched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The watcher reports paths under the watched one.
+        let root = dir.path().canonicalize().unwrap();
+        let sources: Vec<PathBuf> = (1..=8).map(|i| root.join(format!("d{i}/qa"))).collect();
+        for source in &sources {
+            std::fs::create_dir_all(source).unwrap();
+        }
+        let blocked = root.join("volumes/db");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(root.join("volumes/scripts")).unwrap();
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        if std::fs::read_dir(&blocked).is_ok() {
+            return; // Root reads everything: nothing to test.
+        }
+
+        let cfg = Config {
+            repo_path: root.to_str().unwrap().to_string(),
+            ..crate::pipeline::runner::test_config()
+        };
+        let mut watcher = RepoWatcher::start(&cfg).unwrap();
+        assert_eq!(
+            watcher.partly_watched,
+            HashSet::from([root.clone(), root.join("volumes")])
+        );
+        // A directory added to a partly watched one is watched once handled.
+        let added = root.join("added/deep");
+        std::fs::create_dir_all(&added).unwrap();
+        watcher.watch_new_directories(&[root.join("added")]);
+
+        let mut expected: HashSet<PathBuf> = sources
+            .iter()
+            .chain([&added, &root.join("volumes/scripts")])
+            .map(|source| source.join("Svc.java"))
+            .collect();
+        for file in &expected {
+            std::fs::write(file, "class Svc {}").unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !expected.is_empty() && std::time::Instant::now() < deadline {
+            match watcher.events.try_recv() {
+                Ok(paths) => paths.iter().for_each(|path| {
+                    expected.remove(path);
+                }),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
+        set_mode(0o755);
+        assert!(expected.is_empty(), "never reported: {expected:?}");
     }
 
     /// Every run opens the files it hashes and lists the directories it
