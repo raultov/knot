@@ -59,13 +59,24 @@ const CURRENT_STATE_VERSION: u32 = 7;
 const MIN_COMPATIBLE_STATE_VERSION: u32 = 6;
 
 /// Returns the cache directory for fastembed models.
-/// Prioritizes the `KNOT_FASTEMBED_CACHE_DIR` environment variable.
+/// Prioritizes the `KNOT_FASTEMBED_CACHE_DIR` environment variable, whose
+/// leading `~/` is the home directory: no shell expands it in a `.env` file
+/// (issue #191).
 /// If not set, defaults to `<repo_path>/.knot/fastembed_cache/`.
 pub fn fastembed_cache_dir(repo_path: &str) -> PathBuf {
     if let Ok(custom_dir) = std::env::var("KNOT_FASTEMBED_CACHE_DIR") {
-        return PathBuf::from(custom_dir);
+        return expand_home(&custom_dir, std::env::home_dir());
     }
     Path::new(repo_path).join(STATE_DIR).join("fastembed_cache")
+}
+
+/// `path` with a leading `~` component replaced with `home`; `path` as
+/// written without one, or when the home directory is unknown.
+fn expand_home(path: &str, home: Option<PathBuf>) -> PathBuf {
+    match (Path::new(path).strip_prefix("~"), home) {
+        (Ok(below), Some(home)) if !home.as_os_str().is_empty() => home.join(below),
+        _ => PathBuf::from(path),
+    }
 }
 
 /// Classification of a file based on state comparison.
@@ -631,6 +642,22 @@ mod tests {
         fs::write(&file_path, "updated content").unwrap();
         let updated_hash = IndexState::compute_file_hash(&file_path).unwrap();
         assert_ne!(hash, updated_hash);
+    }
+
+    /// Issue #191: the `~/` of `.env.example` is the home directory.
+    #[test]
+    fn test_expand_home() {
+        let home = || Some(PathBuf::from("/home/me"));
+        for (path, expected) in [
+            ("~/.cache/knot", "/home/me/.cache/knot"),
+            ("~", "/home/me"),
+            ("/srv/cache", "/srv/cache"),
+            ("cache/~/x", "cache/~/x"),
+            ("~other/cache", "~other/cache"),
+        ] {
+            assert_eq!(expand_home(path, home()), PathBuf::from(expected), "{path}");
+        }
+        assert_eq!(expand_home("~/x", None), PathBuf::from("~/x"));
     }
 
     #[test]
