@@ -5,19 +5,28 @@
 //! with the deleted entities. They are captured before the deletion and
 //! re-pointed afterwards at the re-indexed entity with the same file, FQN,
 //! kind and signature — the nearest one by line when an overload repeats
-//! them. An edge whose target no longer exists is dropped.
+//! them.
 //!
-//! A file moved to another path is deleted and added: the edges into a
-//! deleted file are captured too, and re-pointed at the entity with the
-//! same FQN, kind and signature in a file the same run re-indexed
-//! (issue #76).
+//! When the file no longer declares the target, or is gone, the edge follows
+//! it to the file it moved to: one of the files the run re-indexed that did
+//! not declare it before (issues #76, #176), else any file of the repository
+//! declaring it, as a full run would bind the reference by its name. Not so
+//! for JavaScript and TypeScript, whose references are bound through module
+//! imports: a homonym of another module is not the target.
+//!
+//! An edge whose target is declared nowhere is not dropped for good: it is
+//! recorded, a `LOST_EDGE` from its source to a `:MissingEntity` holding the
+//! target's identity, and restored by the first run that declares the target
+//! again (a file deleted then checked out, a class cut from a file and pasted
+//! into another one a save later, issue #182). Re-indexing the source deletes
+//! the record with it, since its references are then resolved again.
 //!
 //! A full run (`--clean`, or no state on disk) deletes every entity of the
 //! repository, and the repositories depending on it are not re-resolved:
 //! their edges into it are captured before the wipe and re-pointed in the
 //! same way, every file being re-indexed (issue #125).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, Query, query};
@@ -29,6 +38,10 @@ const RECOMPUTED_EDGES: &[&str] = &["HTTP_CALLS"];
 
 /// Edges re-pointed per query.
 const RESTORE_BATCH: usize = 1000;
+
+/// Languages whose references are bound through the module they import a
+/// name from: an entity with the target's FQN in another file is another one.
+const MODULE_BOUND_LANGUAGES: &[&str] = &["javascript", "typescript"];
 
 /// An edge from outside the re-indexed files into one of their entities.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +56,19 @@ pub struct IncomingEdge {
     /// `""` for an entity without a signature.
     pub signature: String,
     pub start_line: i64,
+    /// The re-indexed files that declared the same entity before the run,
+    /// `file_path` aside: it did not move to one of them.
+    pub also_in: Vec<String>,
+    /// Whether an earlier run lost the edge and recorded it.
+    pub lost_earlier: bool,
+}
+
+/// What became of the edges a run captured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoredEdges {
+    pub restored: usize,
+    /// Edges whose target is declared nowhere, recorded for a later run.
+    pub lost: usize,
 }
 
 #[expect(
@@ -51,28 +77,28 @@ pub struct IncomingEdge {
 )]
 pub trait IncomingEdgeExt {
     /// The edges from entities outside `file_paths` into entities of
-    /// `file_paths` (repo-relative, in `repo_name`).
+    /// `file_paths` (repo-relative, in `repo_name`), and those from them that
+    /// an earlier run recorded as lost.
     async fn incoming_edges(
         &self,
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<Vec<IncomingEdge>>;
     /// The edges from entities of other repositories into entities of
-    /// `repo_name`.
+    /// `repo_name`, those recorded as lost included.
     async fn incoming_edges_from_other_repositories(
         &self,
         repo_name: &str,
     ) -> Result<Vec<IncomingEdge>>;
-    /// Re-create `edges` towards the re-indexed entities of `repo_name`:
-    /// in the same file, or for an edge into a file that is not among
-    /// `reindexed_files` (deleted), in one of them. Returns how many were
-    /// restored.
+    /// Re-create `edges` towards the entities of `repo_name` they led to
+    /// (see the module documentation), once `reindexed_files` are indexed,
+    /// and record those whose target is declared nowhere.
     async fn restore_incoming_edges(
         &self,
         repo_name: &str,
         edges: &[IncomingEdge],
         reindexed_files: &[String],
-    ) -> Result<usize>;
+    ) -> Result<RestoredEdges>;
 }
 
 impl IncomingEdgeExt for GraphDb {
@@ -81,30 +107,46 @@ impl IncomingEdgeExt for GraphDb {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<Vec<IncomingEdge>> {
-        if file_paths.is_empty() {
-            return Ok(Vec::new());
+        const FROM_OTHER_FILES: &str =
+            "NOT (src.repo_name = $repo_name AND src.file_path IN $file_paths)";
+        const IN_FILES: &str = "other.file_path IN $file_paths";
+        let bind = |cypher: String| {
+            query(&cypher)
+                .param("repo_name", repo_name)
+                .param("file_paths", file_paths)
+        };
+        let mut edges = Vec::new();
+        if !file_paths.is_empty() {
+            let into_files = format!("t.file_path IN $file_paths AND {FROM_OTHER_FILES}");
+            edges = self
+                .read_incoming_edges(bind(incoming_query(&into_files, IN_FILES)), false)
+                .await
+                .context("Failed to read the edges into re-indexed files")?;
         }
-        self.read_incoming_edges(
-            query(&incoming_query(
-                "t.file_path IN $file_paths
-                 AND NOT (src.repo_name = $repo_name AND src.file_path IN $file_paths)",
-            ))
-            .param("repo_name", repo_name)
-            .param("file_paths", file_paths),
-        )
-        .await
-        .context("Failed to read the edges into re-indexed files")
+        edges.extend(
+            self.read_incoming_edges(bind(lost_query(FROM_OTHER_FILES, IN_FILES)), true)
+                .await
+                .context("Failed to read the lost edges")?,
+        );
+        Ok(edges)
     }
 
     async fn incoming_edges_from_other_repositories(
         &self,
         repo_name: &str,
     ) -> Result<Vec<IncomingEdge>> {
-        self.read_incoming_edges(
-            query(&incoming_query("src.repo_name <> $repo_name")).param("repo_name", repo_name),
-        )
-        .await
-        .context("Failed to read the edges from other repositories")
+        const FROM_OTHER_REPOS: &str = "src.repo_name <> $repo_name";
+        let bind = |cypher: String| query(&cypher).param("repo_name", repo_name);
+        let mut edges = self
+            .read_incoming_edges(bind(incoming_query(FROM_OTHER_REPOS, "true")), false)
+            .await
+            .context("Failed to read the edges from other repositories")?;
+        edges.extend(
+            self.read_incoming_edges(bind(lost_query(FROM_OTHER_REPOS, "true")), true)
+                .await
+                .context("Failed to read the lost edges from other repositories")?,
+        );
+        Ok(edges)
     }
 
     async fn restore_incoming_edges(
@@ -112,34 +154,47 @@ impl IncomingEdgeExt for GraphDb {
         repo_name: &str,
         edges: &[IncomingEdge],
         reindexed_files: &[String],
-    ) -> Result<usize> {
-        let mut restored = 0;
+    ) -> Result<RestoredEdges> {
+        let mut outcome = RestoredEdges::default();
         for (rel_type, edges) in edges_by_type(edges) {
             for batch in edges.chunks(RESTORE_BATCH) {
-                let params: Vec<HashMap<String, BoltType>> =
-                    batch.iter().map(|edge| edge_params(edge)).collect();
-                let mut rows = self
-                    .graph
-                    .execute(
-                        query(&restore_query(rel_type))
-                            .param("repo_name", repo_name)
-                            .param("reindexed", reindexed_files)
-                            .param("edges", params),
-                    )
+                let restored = self
+                    .restore_batch(repo_name, rel_type, batch, reindexed_files)
                     .await
                     .with_context(|| format!("Failed to restore {rel_type} edges"))?;
-                if let Some(row) = rows.next().await? {
-                    restored += row.get::<i64>("restored").unwrap_or_default() as usize;
-                }
+                let (found, lost): (Vec<_>, Vec<_>) = batch
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .partition(|(i, _)| restored.contains(i));
+                let recorded = found.iter().filter(|(_, edge)| edge.lost_earlier);
+                self.write_lost_edges(repo_name, FORGET_QUERY, recorded.map(|(_, edge)| *edge))
+                    .await
+                    .context("Failed to forget restored edges")?;
+                self.write_lost_edges(repo_name, RECORD_QUERY, lost.iter().map(|(_, edge)| *edge))
+                    .await
+                    .context("Failed to record lost edges")?;
+                outcome.restored += found.len();
+                outcome.lost += lost.len();
             }
         }
-        Ok(restored)
+        // The targets whose sources were all re-indexed or deleted.
+        self.graph
+            .run(query(UNREFERENCED_QUERY).param("repo_name", repo_name))
+            .await
+            .context("Failed to delete unreferenced missing entities")?;
+        Ok(outcome)
     }
 }
 
 impl GraphDb {
-    /// The edges an [`incoming_query`] returns (`$recomputed` bound here).
-    async fn read_incoming_edges(&self, incoming: Query) -> Result<Vec<IncomingEdge>> {
+    /// The edges an [`incoming_query`] or a [`lost_query`] returns
+    /// (`$recomputed` bound here).
+    async fn read_incoming_edges(
+        &self,
+        incoming: Query,
+        lost_earlier: bool,
+    ) -> Result<Vec<IncomingEdge>> {
         let mut rows = self
             .graph
             .execute(
@@ -171,25 +226,155 @@ impl GraphDb {
                 kind,
                 signature: row.get::<String>("signature").unwrap_or_default(),
                 start_line: row.get::<i64>("start_line").unwrap_or_default(),
+                also_in: row.get::<Vec<String>>("also_in").unwrap_or_default(),
+                lost_earlier,
             });
         }
         Ok(edges)
     }
+
+    /// Restore `edges`, all of type `rel_type`; returns the indices of those
+    /// whose target was found.
+    async fn restore_batch(
+        &self,
+        repo_name: &str,
+        rel_type: &str,
+        edges: &[&IncomingEdge],
+        reindexed_files: &[String],
+    ) -> Result<HashSet<usize>> {
+        let reindexed: HashSet<&str> = reindexed_files.iter().map(String::as_str).collect();
+        let params: Vec<HashMap<String, BoltType>> = edges
+            .iter()
+            .enumerate()
+            .map(|(i, edge)| {
+                let mut params = edge_params(edge);
+                params.insert("index".to_string(), (i as i64).into());
+                params.insert(
+                    "not_moved_to".to_string(),
+                    not_moved_to(edge, &reindexed).to_vec().into(),
+                );
+                params
+            })
+            .collect();
+        let mut rows = self
+            .graph
+            .execute(
+                query(&restore_query(rel_type))
+                    .param("repo_name", repo_name)
+                    .param(
+                        "module_bound",
+                        MODULE_BOUND_LANGUAGES
+                            .iter()
+                            .map(|language| language.to_string())
+                            .collect::<Vec<_>>(),
+                    )
+                    .param("reindexed", reindexed_files.to_vec())
+                    .param("edges", params),
+            )
+            .await?;
+        let mut restored = HashSet::new();
+        while let Some(row) = rows.next().await? {
+            if let Ok(index) = row.get::<i64>("restored") {
+                restored.insert(index as usize);
+            }
+        }
+        Ok(restored)
+    }
+
+    /// Run `cypher` ([`RECORD_QUERY`] or [`FORGET_QUERY`]) on `edges`.
+    async fn write_lost_edges<'a>(
+        &self,
+        repo_name: &str,
+        cypher: &str,
+        edges: impl Iterator<Item = &'a IncomingEdge>,
+    ) -> Result<()> {
+        let params: Vec<HashMap<String, BoltType>> = edges.map(edge_params).collect();
+        if params.is_empty() {
+            return Ok(());
+        }
+        self.graph
+            .run(
+                query(cypher)
+                    .param("repo_name", repo_name)
+                    .param("edges", params),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// The re-indexed files the target of `edge` did not move to: those that
+/// already declared it. None when this run deletes the file of the target,
+/// whose edges then follow any declaration.
+fn not_moved_to<'a>(edge: &'a IncomingEdge, reindexed: &HashSet<&str>) -> &'a [String] {
+    if edge.lost_earlier || reindexed.contains(edge.file_path.as_str()) {
+        &edge.also_in
+    } else {
+        &[]
+    }
 }
 
 /// The edges into entities of `$repo_name` leaving the entities `sources`
-/// selects (on `src`, `t` being the target).
-fn incoming_query(sources: &str) -> String {
+/// selects (on `src`, `t` being the target), with the files `homonyms`
+/// selects (on `other`) that declare the target too.
+fn incoming_query(sources: &str, homonyms: &str) -> String {
+    let tail = identity_columns(homonyms);
     format!(
         "MATCH (src:Entity)-[r]->(t:Entity)
          WHERE t.repo_name = $repo_name AND t.fqn IS NOT NULL
            AND {sources}
            AND NOT type(r) IN $recomputed
-         RETURN DISTINCT src.uuid AS source, type(r) AS rel_type,
-                t.file_path AS file_path, t.fqn AS fqn, t.kind AS kind,
-                coalesce(t.signature, '') AS signature, t.start_line AS start_line"
+         WITH t, collect(DISTINCT [src.uuid, type(r)]) AS edges
+         {tail}"
     )
 }
+
+/// [`incoming_query`] for the edges recorded as lost.
+fn lost_query(sources: &str, homonyms: &str) -> String {
+    let tail = identity_columns(homonyms);
+    format!(
+        "MATCH (t:MissingEntity {{repo_name: $repo_name}})<-[r:LOST_EDGE]-(src:Entity)
+         WHERE {sources}
+         WITH t, collect(DISTINCT [src.uuid, r.rel_type]) AS edges
+         {tail}"
+    )
+}
+
+/// The rows of `t` and its `edges`, `[source, type]` pairs.
+fn identity_columns(homonyms: &str) -> String {
+    format!(
+        "OPTIONAL MATCH (other:Entity {{repo_name: $repo_name, fqn: t.fqn}})
+         WHERE other.kind = t.kind AND other.file_path <> t.file_path
+           AND coalesce(other.signature, '') = coalesce(t.signature, '')
+           AND {homonyms}
+         WITH t, edges, collect(DISTINCT other.file_path) AS also_in
+         UNWIND edges AS edge
+         RETURN edge[0] AS source, edge[1] AS rel_type,
+                t.file_path AS file_path, t.fqn AS fqn, t.kind AS kind,
+                coalesce(t.signature, '') AS signature, t.start_line AS start_line,
+                also_in"
+    )
+}
+
+/// Record edges whose target is declared nowhere.
+const RECORD_QUERY: &str = "UNWIND $edges AS e
+     MATCH (src:Entity {uuid: e.source})
+     MERGE (t:MissingEntity {repo_name: $repo_name, file_path: e.file_path, fqn: e.fqn,
+                             kind: e.kind, signature: e.signature})
+     ON CREATE SET t.start_line = e.start_line
+     MERGE (src)-[:LOST_EDGE {rel_type: e.rel_type}]->(t)";
+
+/// Delete the record of restored edges.
+const FORGET_QUERY: &str = "UNWIND $edges AS e
+     MATCH (src:Entity {uuid: e.source})-[r:LOST_EDGE {rel_type: e.rel_type}]->
+           (t:MissingEntity {repo_name: $repo_name, file_path: e.file_path, fqn: e.fqn,
+                             kind: e.kind, signature: e.signature})
+     DELETE r";
+
+/// Delete the missing entities no lost edge leads to.
+const UNREFERENCED_QUERY: &str = "MATCH (t:MissingEntity {repo_name: $repo_name})
+     WHERE NOT (t)<-[:LOST_EDGE]-()
+     DELETE t";
 
 /// `edges` grouped by relationship type, types that are not plain Cypher
 /// identifiers left out (they are interpolated into the query).
@@ -214,6 +399,7 @@ fn is_rel_type(rel_type: &str) -> bool {
 fn edge_params(edge: &IncomingEdge) -> HashMap<String, BoltType> {
     HashMap::from([
         ("source".to_string(), edge.source.clone().into()),
+        ("rel_type".to_string(), edge.rel_type.clone().into()),
         ("file_path".to_string(), edge.file_path.clone().into()),
         ("fqn".to_string(), edge.fqn.clone().into()),
         ("kind".to_string(), edge.kind.clone().into()),
@@ -222,21 +408,27 @@ fn edge_params(edge: &IncomingEdge) -> HashMap<String, BoltType> {
     ])
 }
 
-/// Re-point each edge of type `rel_type` at the re-indexed entity with the
-/// same identity, the nearest by line when several match. The target stays
-/// in its file, or moves to a re-indexed one when its file is gone.
+/// Re-point each edge of type `rel_type` at the entity with the same
+/// identity: in its file, the nearest by line when several match, else in a
+/// file it may have moved to, else in any other file unless the language
+/// binds references through module imports. Returns the restored indices.
 fn restore_query(rel_type: &str) -> String {
     format!(
         "UNWIND $edges AS e
          MATCH (src:Entity {{uuid: e.source}})
          MATCH (t:Entity {{repo_name: $repo_name, fqn: e.fqn}})
          WHERE t.kind = e.kind AND coalesce(t.signature, '') = e.signature
-           AND (t.file_path = e.file_path
-                OR (NOT e.file_path IN $reindexed AND t.file_path IN $reindexed))
-         WITH e, src, t ORDER BY abs(t.start_line - e.start_line), t.uuid
+         WITH e, src, t,
+              CASE WHEN t.file_path = e.file_path THEN 0
+                   WHEN t.file_path IN $reindexed AND NOT t.file_path IN e.not_moved_to THEN 1
+                   WHEN NOT t.language IN $module_bound THEN 2
+              END AS rank
+         WHERE rank IS NOT NULL
+         WITH e, src, t, rank
+         ORDER BY rank, CASE rank WHEN 0 THEN abs(t.start_line - e.start_line) ELSE 0 END, t.uuid
          WITH e, src, collect(t)[0] AS target
          MERGE (src)-[:{rel_type}]->(target)
-         RETURN count(*) AS restored"
+         RETURN e.index AS restored"
     )
 }
 
@@ -253,7 +445,30 @@ mod tests {
             kind: "method".to_string(),
             signature: "(String entry)".to_string(),
             start_line: 4,
+            also_in: Vec::new(),
+            lost_earlier: false,
         }
+    }
+
+    /// Issue #176: a declaration moves to a re-indexed file that did not
+    /// have it, not to one that already declared a homonym; issue #76: when
+    /// its file is deleted, any re-indexed file will do. An edge lost by an
+    /// earlier run never follows a homonym that was there all along.
+    #[test]
+    fn a_target_moves_to_a_file_newly_declaring_it() {
+        let known = IncomingEdge {
+            also_in: vec!["src/Old.java".to_string()],
+            ..edge("CALLS", "a")
+        };
+        let modified = HashSet::from(["src/Ledger.java", "src/New.java", "src/Old.java"]);
+        assert_eq!(not_moved_to(&known, &modified), ["src/Old.java"]);
+        let deleted = HashSet::from(["src/New.java", "src/Old.java"]);
+        assert!(not_moved_to(&known, &deleted).is_empty());
+        let lost = IncomingEdge {
+            lost_earlier: true,
+            ..known
+        };
+        assert_eq!(not_moved_to(&lost, &deleted), ["src/Old.java"]);
     }
 
     #[test]
@@ -279,22 +494,26 @@ mod tests {
         let q = restore_query("CALLS");
         assert!(q.contains("MERGE (src)-[:CALLS]->(target)"));
         assert!(q.contains("{repo_name: $repo_name, fqn: e.fqn}"));
-        assert!(q.contains("t.file_path = e.file_path"));
-        // Issue #76: an edge into a deleted file follows its target to a
-        // re-indexed file.
-        assert!(q.contains("NOT e.file_path IN $reindexed AND t.file_path IN $reindexed"));
         assert!(q.contains("coalesce(t.signature, '') = e.signature"));
-        assert!(q.contains("ORDER BY abs(t.start_line - e.start_line)"));
+        // The target's own file first, then the files it may have moved to
+        // (issues #76, #176).
+        assert!(q.contains("WHEN t.file_path = e.file_path THEN 0"));
+        assert!(q.contains("t.file_path IN $reindexed AND NOT t.file_path IN e.not_moved_to"));
+        assert!(q.contains("CASE rank WHEN 0 THEN abs(t.start_line - e.start_line)"));
     }
 
     #[test]
     fn incoming_query_selects_the_sources_into_the_repository() {
-        let q = incoming_query("src.repo_name <> $repo_name");
+        let q = incoming_query("src.repo_name <> $repo_name", "true");
         assert!(q.contains("WHERE t.repo_name = $repo_name AND t.fqn IS NOT NULL"));
         // Issue #125: a full run keeps the edges of the other repositories.
         assert!(q.contains("AND src.repo_name <> $repo_name"));
         assert!(q.contains("AND NOT type(r) IN $recomputed"));
-        assert!(q.contains("src.uuid AS source, type(r) AS rel_type"));
+        assert!(q.contains("collect(DISTINCT [src.uuid, type(r)]) AS edges"));
+        // Issue #182: the recorded edges are read the same way.
+        let q = lost_query("src.repo_name <> $repo_name", "true");
+        assert!(q.contains("(t:MissingEntity {repo_name: $repo_name})<-[r:LOST_EDGE]-"));
+        assert!(q.contains("collect(DISTINCT [src.uuid, r.rel_type]) AS edges"));
     }
 
     #[test]

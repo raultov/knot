@@ -33,6 +33,9 @@ fn index_statements() -> &'static [&'static str] {
         // and large repos time out at the end of indexing.
         "CREATE INDEX entity_repo_fqn IF NOT EXISTS \
          FOR (e:Entity) ON (e.repo_name, e.fqn)",
+        // Recording and forgetting the edges a run lost (issue #182).
+        "CREATE INDEX missing_entity_repo_fqn IF NOT EXISTS \
+         FOR (t:MissingEntity) ON (t.repo_name, t.fqn)",
         // The HTTP call linker reads every endpoint and client call of the
         // graph after each run (issue #46).
         "CREATE INDEX entity_kind IF NOT EXISTS \

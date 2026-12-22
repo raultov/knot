@@ -42,6 +42,15 @@ impl DeleteExt for GraphDb {
             )
             .await
             .context("Failed to delete existing Neo4j nodes")?;
+        // The targets of the edges other repositories lost into this one: a
+        // run that wipes it to index it again has read them before.
+        self.graph
+            .run(
+                query("MATCH (t:MissingEntity {repo_name: $repo_name}) DETACH DELETE t")
+                    .param("repo_name", repo_name),
+            )
+            .await
+            .context("Failed to delete existing Neo4j missing entities")?;
 
         Ok(())
     }

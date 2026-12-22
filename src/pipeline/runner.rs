@@ -16,7 +16,7 @@ use crate::config::{
 };
 use crate::db::{
     graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::RepoQueryExt,
-    graph::UpsertExt, vector::VectorDb,
+    graph::RestoredEdges, graph::UpsertExt, vector::VectorDb,
 };
 use crate::models::{EmbeddedEntity, ParsedEntity, ResolutionEntity};
 use crate::pipeline::{
@@ -292,8 +292,9 @@ async fn refresh_unchanged_repository(graph_db: &GraphDb, cfg: &Config) -> Resul
 
 /// Edges from unchanged files into the re-indexed ones (issue #53): their
 /// targets were deleted and re-created, the files pointing at them were not
-/// re-parsed. Edges into a deleted file follow an entity it moved to another
-/// file (issue #76).
+/// re-parsed. Edges into an entity its file no longer declares follow it to
+/// another file (issues #76, #176), or are recorded until it is declared
+/// again (issue #182).
 async fn restore_edges_into_reindexed(
     graph_db: &GraphDb,
     repo_name: &str,
@@ -301,20 +302,19 @@ async fn restore_edges_into_reindexed(
     files_to_parse: &[PathBuf],
     repo_root: &Path,
 ) -> Result<()> {
-    if incoming_edges.is_empty() {
-        return Ok(());
-    }
     let reindexed: Vec<String> = files_to_parse
         .iter()
         .map(|path| to_repo_relative(path, repo_root))
         .collect();
-    let restored = graph_db
+    let RestoredEdges { restored, lost } = graph_db
         .restore_incoming_edges(repo_name, incoming_edges, &reindexed)
         .await?;
-    info!(
-        "Restored {restored} of {} edge(s) into re-indexed files",
-        incoming_edges.len()
-    );
+    if !incoming_edges.is_empty() {
+        info!(
+            "Restored {restored} edge(s) from unchanged files, {lost} kept until their target \
+             is declared again"
+        );
+    }
     Ok(())
 }
 
@@ -859,9 +859,9 @@ pub struct StaleFiles<'a> {
 /// only the files that already exist in the database (deleted and modified)
 /// are removed incrementally. Returns the edges from other files into the
 /// modified and deleted ones, to restore once they are re-indexed (issue
-/// #53) or moved (issue #76); on a full run, the edges from other
-/// repositories into this one, which no other run would re-create (issue
-/// #125).
+/// #53) or moved (issue #76), with those an earlier run lost (issue #182);
+/// on a full run, the edges from other repositories into this one, which no
+/// other run would re-create (issue #125).
 pub async fn clean_stale_data(
     vector_db: &VectorDb,
     graph_db: &GraphDb,
@@ -901,14 +901,14 @@ pub async fn clean_stale_data(
 
     // Incremental: delete only modified and deleted files
     let files_to_delete = calculate_files_to_delete(stale.deleted, stale.modified, stale.repo_root);
-    if files_to_delete.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Modified files come back; a deleted file's entities may come back in
-    // another file (a move). Edges with no target after the run are dropped.
+    // Modified files come back; the entities they or a deleted file no longer
+    // declare may come back in another file (a move), now or in a later run.
     let incoming_edges = graph_db
         .incoming_edges(&cfg.repo_name, &files_to_delete)
         .await?;
+    if files_to_delete.is_empty() {
+        return Ok(incoming_edges);
+    }
     info!(
         "Deleting {} stale file(s) from databases (incremental mode)",
         files_to_delete.len()
@@ -941,10 +941,37 @@ fn build_parse_config(
     }
 }
 
+/// A configuration indexing `/tmp/test-repo` as `test-repo`.
+#[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    Config {
+        repo_path: "/tmp/test-repo".to_string(),
+        repo_name: "test-repo".to_string(),
+        qdrant_url: "http://localhost:6334".to_string(),
+        qdrant_collection: "test".to_string(),
+        neo4j_uri: "bolt://localhost:7687".to_string(),
+        neo4j_user: "neo4j".to_string(),
+        neo4j_password: "password".to_string(),
+        custom_queries_path: None,
+        embed_dim: 384,
+        embed_model: crate::pipeline::embed::DEFAULT_EMBED_MODEL.to_string(),
+        embedder_reset_interval: 0,
+        batch_size: 64,
+        clean: false,
+        dependency_repos: Vec::new(),
+        watch: false,
+        dry_run: false,
+        custom_ca_certs: None,
+        output_format: crate::config::OutputFormat::Markdown,
+        ingest_concurrency: 4,
+        rayon_threads: None,
+        include_config_files: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::OutputFormat;
 
     fn state_tracking(files: &[&str]) -> IndexState {
         let mut state = IndexState::default();
@@ -1097,26 +1124,8 @@ mod tests {
     fn config_for(repo_path: &str, clean: bool) -> Config {
         Config {
             repo_path: repo_path.to_string(),
-            repo_name: "test-repo".to_string(),
-            qdrant_url: "http://localhost:6334".to_string(),
-            qdrant_collection: "test".to_string(),
-            neo4j_uri: "bolt://localhost:7687".to_string(),
-            neo4j_user: "neo4j".to_string(),
-            neo4j_password: "password".to_string(),
-            custom_queries_path: None,
-            embed_dim: 384,
-            embed_model: crate::pipeline::embed::DEFAULT_EMBED_MODEL.to_string(),
-            embedder_reset_interval: 0,
-            batch_size: 64,
             clean,
-            dependency_repos: Vec::new(),
-            watch: false,
-            dry_run: false,
-            custom_ca_certs: None,
-            output_format: OutputFormat::Markdown,
-            ingest_concurrency: 4,
-            rayon_threads: None,
-            include_config_files: false,
+            ..test_config()
         }
     }
 
