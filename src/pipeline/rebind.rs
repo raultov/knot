@@ -53,6 +53,9 @@ const MODULE_EXTENSIONS: &[&str] = &["ts", "tsx", "cts", "js", "mjs", "cjs", "js
 /// Kinds no reference is resolved to by name, documentation aside.
 const UNREFERRED_KINDS: &[&str] = &["http_endpoint", "http_client_call", "project_identity"];
 
+/// The kind of a VCL file, and of the `include` lines naming one.
+const VCL_FILE_KIND: &str = "vcl_version";
+
 /// The edges no reference resolved by name produces: those of a file's own
 /// entities, of the files a page imports, and of the HTTP links' own pass.
 const UNNAMED_EDGES: &[&str] = &[
@@ -263,6 +266,21 @@ impl ChangedDeclarations {
             || UNREFERRED_KINDS.contains(&kind)
             || PROSE_KINDS.contains(&kind)
         {
+            return;
+        }
+        if kind == VCL_FILE_KIND {
+            // A file is declared under its path, which the `include` naming
+            // it may write otherwise, but for the file name (issue #203).
+            // Nothing refers to the `include` itself.
+            let path = declaration.file_path.as_str();
+            let is_file = declaration
+                .fqn
+                .strip_suffix(path)
+                .is_some_and(|scope| scope.ends_with(':'));
+            if is_file {
+                self.names
+                    .extend(path.rsplit('/').next().map(str::to_string));
+            }
             return;
         }
         if declaration.name.starts_with('<') {
@@ -592,6 +610,29 @@ mod tests {
         ] {
             assert_eq!(mentions(&changed, "app.py", text), expected, "{text}");
         }
+    }
+
+    /// Issue #203: a VCL file is included by its name, under any directory,
+    /// with a `vcl` version line or not.
+    #[test]
+    fn a_vcl_file_is_mentioned_by_its_file_name() {
+        let file = "configurations/etc/varnish/extra.vcl";
+        let vcl = |name: &str, fqn_path: &str| Declaration {
+            name: name.to_string(),
+            ..declaration(file, &format!("vcl:repo:{fqn_path}"), VCL_FILE_KIND, "")
+        };
+        let include = "include \"/etc/varnish/extra.vcl\";";
+        for name in [file, "vcl 4.1"] {
+            let changed = changed(&[], &[vcl(name, file)]);
+            assert!(mentions(&changed, "default.vcl", include), "{name}");
+            assert!(!mentions(
+                &changed,
+                "default.vcl",
+                "vcl 4.1; sub configurations {}"
+            ));
+        }
+        let line = vcl("/etc/varnish/other.vcl", "/etc/varnish/other.vcl");
+        assert!(changed(&[], &[line]).is_empty());
     }
 
     /// `import f from "./a"` binds to the default export of `a`, whatever its

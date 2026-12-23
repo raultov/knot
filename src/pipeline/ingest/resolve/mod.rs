@@ -160,52 +160,52 @@ pub fn print_run_summary(metrics: &RunMetrics) {
     }
 }
 
+/// The VCL file the line `include` names by `path`: the one at that path,
+/// from the repository's root or from the includer's directory, else the
+/// first one by path with its file name (`/etc/varnish/extra.vcl` is a path
+/// of the deployed tree).
+///
+/// The `include` lines naming a file are declared under its FQN too, and are
+/// never the target: that is the entity of the file itself.
 fn resolve_vcl_include(
     path: &str,
-    file_path: &str,
-    repo_name: &str,
-    fqn_to_uuid: &HashMap<String, Uuid>,
+    include: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let stripped_path = path.strip_prefix('/').unwrap_or(path);
-
-    let root_fqn = format!("vcl:{}:{}", repo_name, stripped_path);
-    if let Some(&uuid) = fqn_to_uuid.get(&root_fqn) {
-        return Some(uuid);
-    }
-
-    let parent_dir = std::path::Path::new(file_path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or("");
-
-    let relative_path = if parent_dir.is_empty() {
-        path.to_string()
-    } else {
-        format!("{}/{}", parent_dir, stripped_path)
+    let repo_name = include.fqn.split(':').nth(1).unwrap_or("");
+    let prefix = format!("vcl:{repo_name}:");
+    let vcl_file = |file: &str| {
+        let fqn = format!("{prefix}{file}");
+        let first = ctx.fqn_to_uuid.get(&fqn)?;
+        calls::overloads_of(&fqn, first, ctx)
+            .iter()
+            .find(|uuid| ctx.uuid_to_file.get(uuid).is_some_and(|f| f == file))
+            .copied()
     };
 
-    let relative_fqn = format!("vcl:{}:{}", repo_name, relative_path);
-    if let Some(&uuid) = fqn_to_uuid.get(&relative_fqn) {
+    let stripped_path = path.strip_prefix('/').unwrap_or(path);
+    let from_includer = include
+        .file_path
+        .rsplit_once('/')
+        .map(|(directory, _)| format!("{directory}/{stripped_path}"));
+    if let Some(uuid) =
+        vcl_file(stripped_path).or_else(|| from_includer.and_then(|file| vcl_file(&file)))
+    {
         return Some(uuid);
     }
 
-    let file_name = std::path::Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(path);
-    let vcl_prefix = format!("vcl:{}", repo_name);
-
-    // The basename fallback matches every VCL file whose path ends with the
-    // include's basename, so `alpha/shared.vcl` and `beta/shared.vcl` both
-    // match `include "shared.vcl"`. Collect every hit and rank them instead of
-    // returning the first one out of the map: `fqn_to_uuid` iteration order is
-    // randomized per process. An include target is a different file from the
-    // includer by construction, so same-file locality cannot disambiguate here
-    // and the FQN / UUID ordering is the tie-break.
-    let candidates: Vec<(&str, Uuid)> = fqn_to_uuid
-        .iter()
-        .filter(|(fqn, _)| fqn.starts_with(&vcl_prefix) && fqn.ends_with(file_name))
-        .map(|(fqn, uuid)| (fqn.as_str(), *uuid))
+    // `alpha/shared.vcl` and `beta/shared.vcl` both match
+    // `include "shared.vcl"`: rank every hit instead of returning the first
+    // one out of the map, whose iteration order is randomized per process. An
+    // include target is a different file from the includer by construction, so
+    // same-file locality cannot disambiguate here.
+    let name = path.rsplit('/').next();
+    let candidates: Vec<(&str, Uuid)> = ctx
+        .fqn_to_uuid
+        .keys()
+        .filter_map(|fqn| Some((fqn.as_str(), fqn.strip_prefix(&prefix)?)))
+        .filter(|(_, file)| file.rsplit('/').next() == name)
+        .filter_map(|(fqn, file)| Some((fqn, vcl_file(file)?)))
         .collect();
     calls::pick_deterministic_candidate(&candidates, None)
 }
@@ -701,17 +701,10 @@ fn resolve_intent(
             resolve_plain(macro_name, entity, ctx, metrics),
             RelationshipType::MacroCalls,
         ),
-        ReferenceIntent::VclSubCall { sub_name, .. } => {
-            let call_intent = crate::models::CallIntent {
-                method: sub_name.clone(),
-                receiver: None,
-                line: 0,
-                arg_count: None,
-            };
-            let resolved =
-                calls::resolve_single_call_intent(&call_intent, &caller_scope(entity), ctx);
-            (resolved, RelationshipType::Calls)
-        }
+        ReferenceIntent::VclSubCall { sub_name, .. } => (
+            resolve_call(sub_name, None, None, entity, ctx),
+            RelationshipType::Calls,
+        ),
         ReferenceIntent::VclBackendRef { backend_name, .. } => (
             resolve_plain(backend_name, entity, ctx, metrics),
             RelationshipType::UsesBackend,
@@ -724,12 +717,10 @@ fn resolve_intent(
             resolve_plain(acl_name, entity, ctx, metrics),
             RelationshipType::UsesAcl,
         ),
-        ReferenceIntent::VclInclude { path, .. } => {
-            let repo_name = entity.fqn.split(':').nth(1).unwrap_or("");
-            let resolved_uuid =
-                resolve_vcl_include(path, &entity.file_path, repo_name, ctx.fqn_to_uuid);
-            (resolved_uuid, RelationshipType::Includes)
-        }
+        ReferenceIntent::VclInclude { path, .. } => (
+            resolve_vcl_include(path, entity, ctx),
+            RelationshipType::Includes,
+        ),
         ReferenceIntent::VclVmodImport { module, .. } => (
             resolve_plain(module, entity, ctx, metrics),
             RelationshipType::ImportsVmod,
@@ -1630,6 +1621,45 @@ mod tests {
             "an ambiguous VCL include basename match must resolve to the \
              lexicographically smallest matching FQN"
         );
+    }
+
+    /// The `include` lines naming a file share its FQN: they are never the
+    /// target of one, and neither is a file whose name only ends alike.
+    #[test]
+    fn test_vcl_include_targets_the_file() {
+        let entity = |file: &str, declared_as: &str| {
+            let fqn = format!("vcl:repo:{declared_as}");
+            mock_resolution_entity_with_kind(declared_as, &fqn, None, file, EntityKind::VclVersion)
+        };
+        let include = |file: &str, path: &str| ResolutionEntity {
+            reference_intents: vec![ReferenceIntent::VclInclude {
+                path: path.to_string(),
+                line: 1,
+            }],
+            ..entity(file, path)
+        };
+        for (file, path, expected) in [
+            ("a.vcl", "routes.vcl", Some("routes.vcl")),
+            ("a.vcl", "sub/near.vcl", Some("sub/near.vcl")),
+            ("sub/b.vcl", "near.vcl", Some("sub/near.vcl")),
+            ("a.vcl", "/etc/varnish/near.vcl", Some("sub/near.vcl")),
+            ("a.vcl", "es.vcl", None),
+            ("a.vcl", "missing.vcl", None),
+        ] {
+            let mut entities = vec![include(file, path), include("0.vcl", path)];
+            let declared = ["routes.vcl", "sub/near.vcl", "zed/near.vcl"];
+            entities.extend(declared.map(|declared| entity(declared, declared)));
+            let files: HashMap<Uuid, String> = entities
+                .iter()
+                .map(|e| (e.uuid, e.file_path.clone()))
+                .collect();
+            resolve_reference_intents(&mut entities);
+            let target = entities[0]
+                .relationships
+                .first()
+                .map(|(uuid, _)| &files[uuid]);
+            assert_eq!(target.map(String::as_str), expected, "{path} from {file}");
+        }
     }
 
     #[test]
