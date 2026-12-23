@@ -7,6 +7,9 @@
 #   3. No script queries Neo4j with `docker exec`: graph assertions go through
 #      tests/lib/neo4j_query.sh, so they also run against databases this
 #      repository does not manage (issue #56).
+#   4. No script fixes the port or the name of a database container, nor stops
+#      containers by name: both come from tests/lib/e2e_db.sh, so that two
+#      checkouts, or knot-server's suites, never share or remove each other's.
 #
 # Usage: ./tests/lint_e2e_scripts.sh
 
@@ -17,7 +20,7 @@ cd "$TESTS_DIR" || exit 1
 
 status=0
 
-for script in run_*_e2e.sh run_all_e2e_fast.sh lib/*.sh; do
+for script in run_*_e2e.sh run_all_e2e_fast.sh benchmark_e2e.sh e2e_db.sh lib/*.sh; do
     if ! bash -n "$script"; then
         echo "✗ $script does not parse" >&2
         status=1
@@ -36,7 +39,14 @@ if docker_exec=$(grep -nE 'docker exec' run_*_e2e.sh run_all_e2e_fast.sh lib/*.s
     status=1
 fi
 
+if fixed=$(grep -nE 'localhost:[0-9]|wait_for_port [0-9]|container_name: [^$]|- "[0-9]+:[0-9]+"|docker (stop|kill|rm) ' \
+    run_*_e2e.sh run_all_e2e_fast.sh benchmark_e2e.sh docker-compose.e2e.yml); then
+    echo "✗ Take the addresses and containers of the databases from tests/lib/e2e_db.sh:" >&2
+    echo "$fixed" >&2
+    status=1
+fi
+
 if [ "$status" -eq 0 ]; then
-    echo "✓ E2E scripts: syntax OK, no cargo calls in suites, no docker exec"
+    echo "✓ E2E scripts: syntax OK, no cargo calls in suites, no docker exec, no fixed database port or container"
 fi
 exit "$status"

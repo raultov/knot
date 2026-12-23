@@ -35,20 +35,21 @@ export KNOT_FASTEMBED_CACHE_DIR="${KNOT_FASTEMBED_CACHE_DIR:-$HOME/.cache/knot/f
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_data"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_groovy_repo"
 
-# ── Constants (uses docker-compose.e2e.yml ports) ──────────
-NEO4J_URI="bolt://localhost:17687"
+# ── Constants (addresses from lib/e2e_db.sh) ───────────────
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
-# Qdrant REST API port (16334 above is gRPC, used by the knot binaries; curl
+QDRANT_URL="$E2E_QDRANT_URL"
+# Qdrant REST API port (the one above is gRPC, used by the knot binaries; curl
 # assertions must go through the REST port instead).
-QDRANT_REST_URL="http://localhost:16333"
+QDRANT_REST_URL="$E2E_QDRANT_REST_URL"
 export NEO4J_URI NEO4J_USER NEO4J_PASSWORD QDRANT_URL
 
 TIMEOUT_SECONDS=60
@@ -131,8 +132,8 @@ wait_for_port() {
 if [[ -n "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
     echo -e "${YELLOW}[0b/4] Skipping wait (KNOT_E2E_EXTERNAL_DB set; orchestrator manages readiness)${NC}"
 else
-    wait_for_port 17687 "Neo4j" "knot_neo4j_e2e" || exit 1
-    wait_for_port 16334 "Qdrant" "knot_qdrant_e2e" || exit 1
+    wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER" || exit 1
+    wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER" || exit 1
     sleep 8  # extra buffer: Neo4j healthcheck can pass before index creation is ready
 fi
 

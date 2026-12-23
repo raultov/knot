@@ -35,10 +35,10 @@ pub(crate) mod test_utils {
     use uuid::Uuid;
 
     /// `collection`, created when missing, in the Qdrant of the ignored
-    /// tests: the E2E one unless `KNOT_TEST_QDRANT_URL` names another, never
+    /// tests, started by `tests/e2e_db.sh`: `KNOT_TEST_QDRANT_URL`, never
     /// `KNOT_QDRANT_URL`, the developer's own (issue #196).
     pub async fn connect_test_qdrant(collection: &str) -> VectorDb {
-        let url = test_setting("KNOT_TEST_QDRANT_URL", "http://localhost:16334");
+        let url = test_setting("KNOT_TEST_QDRANT_URL");
         let vector_db = VectorDb::connect(&url, collection, 384)
             .await
             .expect("Failed to connect to the test Qdrant");

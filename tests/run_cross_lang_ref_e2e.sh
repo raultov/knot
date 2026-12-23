@@ -4,20 +4,22 @@
 # does not get stored as a CALLS relationship in Neo4j.
 #
 # Usage: ./tests/run_cross_lang_ref_e2e.sh
-# When KNOT_E2E_EXTERNAL_DB is set, the shared docker-compose.e2e.yml
-# (ports 17687/16334) is expected to be already running.
+# When KNOT_E2E_EXTERNAL_DB is set, the databases are expected to be already
+# running.
 set -eu
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_crosslang_repo"
 
-# Shared DB coordinates (used when KNOT_E2E_EXTERNAL_DB is set)
-NEO4J_URI="bolt://localhost:17687"
+# Database configuration (this checkout's own: lib/e2e_db.sh)
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"; NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_crosslang_e2e"
 REPO_NAME="cross_lang_e2e"
 
@@ -27,9 +29,7 @@ cleanup() {
         echo -e "\n${RED}Cross-lang reference E2E tests failed!${NC}"
     fi
     if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-        E2E_DATA_DIR="$SCRIPT_DIR/.e2e_crosslang_data"
-        docker compose -f "$E2E_DATA_DIR/docker-compose.yml" down -v 2>/dev/null || true
-        sudo rm -rf "$E2E_DATA_DIR" 2>/dev/null || rm -rf "$E2E_DATA_DIR" 2>/dev/null || true
+        docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
     fi
     rm -rf "$TMP_REPO_DIR" 2>/dev/null || true
 }
@@ -42,68 +42,9 @@ echo -e "${BLUE}========================================${NC}"
 
 # 1. Set up Docker
 if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-    E2E_DATA_DIR="$SCRIPT_DIR/.e2e_crosslang_data"
-    NEO4J_PORT=17888; NEO4J_HTTP_PORT=17974
-    QDRANT_PORT=16435; QDRANT_GRPC_PORT=16436
-    NEO4J_URI="bolt://localhost:${NEO4J_PORT}"
-    QDRANT_URL="http://localhost:${QDRANT_PORT}"
-
     echo -e "\n${YELLOW}[1/4] Starting Docker containers...${NC}"
-    mkdir -p "$E2E_DATA_DIR"/{neo4j/data,neo4j/logs,qdrant/storage}
-
-    cat > "$E2E_DATA_DIR/docker-compose.yml" <<EOF
-services:
-  neo4j:
-    image: neo4j:5.26-community
-    container_name: knot_neo4j_crosslang_e2e
-    environment:
-      NEO4J_AUTH: ${NEO4J_USER}/${NEO4J_PASSWORD}
-      NEO4J_server_bolt_advertised__address: localhost:${NEO4J_PORT}
-      NEO4J_server_http_listen__address: 0.0.0.0:${NEO4J_HTTP_PORT}
-    ports:
-      - "${NEO4J_PORT}:7687"
-      - "${NEO4J_HTTP_PORT}:7474"
-    volumes:
-      - ${E2E_DATA_DIR}/neo4j/data:/data
-      - ${E2E_DATA_DIR}/neo4j/logs:/logs
-    healthcheck:
-      test: ["CMD","cypher-shell","-u","${NEO4J_USER}","-p","${NEO4J_PASSWORD}","CALL db.ping()"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-  qdrant:
-    image: qdrant/qdrant:v1.13.5
-    container_name: knot_qdrant_crosslang_e2e
-    ports:
-      - "${QDRANT_PORT}:6334"
-      - "${QDRANT_GRPC_PORT}:6335"
-    volumes:
-      - ${E2E_DATA_DIR}/qdrant/storage:/qdrant/storage
-EOF
-
-    docker compose -f "$E2E_DATA_DIR/docker-compose.yml" up -d
-
-    # Wait for services using Docker health checks for Neo4j
-    echo -n "Waiting for Neo4j (health check)"
-    elapsed=0
-    while [ $elapsed -lt 120 ]; do
-        status=$(docker inspect --format='{{.State.Health.Status}}' knot_neo4j_crosslang_e2e 2>/dev/null || echo "starting")
-        if [ "$status" = "healthy" ]; then
-            echo -e "\n${GREEN}✓ Neo4j is ready (healthy)${NC}"; break
-        fi
-        sleep 3; elapsed=$((elapsed+3)); echo -n "."
-    done
-    [ $elapsed -lt 120 ] || { echo -e "\n${RED}Neo4j timeout${NC}"; exit 1; }
-
-    echo -n "Waiting for Qdrant on port $QDRANT_PORT"
-    elapsed=0
-    while [ $elapsed -lt 120 ]; do
-        if nc -z localhost "$QDRANT_PORT" 2>/dev/null; then
-            echo -e "\n${GREEN}✓ Qdrant is ready${NC}"; break
-        fi
-        sleep 2; elapsed=$((elapsed+2)); echo -n "."
-    done
-    [ $elapsed -lt 120 ] || { echo -e "\n${RED}Qdrant timeout${NC}"; exit 1; }
+    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    docker compose -f "$COMPOSE_FILE" up -d --wait
     sleep 5
 else
     echo -e "\n${YELLOW}[1/4] Using shared DB (KNOT_E2E_EXTERNAL_DB set)${NC}"
@@ -423,11 +364,6 @@ else
 fi
 
 # Final
-if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-    E2E_DATA_DIR="$SCRIPT_DIR/.e2e_crosslang_data"
-    docker compose -f "$E2E_DATA_DIR/docker-compose.yml" down -v 2>/dev/null || true
-fi
-
 if [ "${FAILED:-0}" -eq 0 ]; then
     echo -e "\n${GREEN}✓ All cross-lang reference E2E tests passed!${NC}"
     exit 0

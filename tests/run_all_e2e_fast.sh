@@ -10,10 +10,11 @@
 # Usage: ./tests/run_all_e2e_fast.sh
 #
 # Databases: by default this script owns them. It starts
-# tests/docker-compose.e2e.yml and removes it at the end. With
+# tests/docker-compose.e2e.yml and removes it at the end, under a project name
+# and on ports of this checkout alone (tests/lib/e2e_db.sh). With
 # KNOT_E2E_EXTERNAL_DB=1 it uses databases that are already up on the e2e
-# ports (Neo4j bolt 17687 and HTTP 17474, Qdrant 16333 and 16334), runs no
-# Docker command and leaves them running.
+# ports (Neo4j bolt 17687 and HTTP 17474, Qdrant 16333 and 16334, unless
+# KNOT_E2E_*_PORT name others), runs no Docker command and leaves them running.
 #
 # Binaries: built once here, or taken from target/release/ (KNOT_SKIP_BUILD=1)
 # or from KNOT_BIN_DIR. See tests/lib/knot_bins.sh.
@@ -41,6 +42,10 @@ if [ -n "${KNOT_E2E_EXTERNAL_DB:-}" ]; then
 else
     MANAGE_DB=1
 fi
+
+# Before KNOT_E2E_EXTERNAL_DB is exported: the suites inherit the ports picked here.
+# shellcheck source=lib/e2e_db.sh
+source "$TESTS_DIR/lib/e2e_db.sh"
 
 # Signal child suites: shared DB is managed by this orchestrator; do NOT
 # spin up or tear down docker-compose.e2e.yml.
@@ -86,35 +91,11 @@ SUITES=(
     "run_csharp_e2e.sh"
 )
 
-# Pre-flight: free the e2e ports of any foreign container. Other e2e
-# projects on this host (e.g. knot-server/tests/docker-compose.e2e.yml)
-# publish the same high ports under their own container names; if any of
-# those is still running, our containers will silently die on port-bind and
-# `nc -z` will then talk to the wrong Qdrant/Neo4j.
-OUR_E2E_CONTAINERS=(knot_qdrant_e2e knot_neo4j_e2e)
-E2E_PORTS=(16333 16334 17474 17687)
-stop_foreign_holders() {
-    local stopped_any=0
-    for port in "${E2E_PORTS[@]}"; do
-        # `docker ps --filter publish=<port>` matches by host-port mapping.
-        local holders
-        holders=$(docker ps --filter "publish=$port" --format '{{.Names}}' 2>/dev/null || true)
-        for name in $holders; do
-            local skip=0
-            for ours in "${OUR_E2E_CONTAINERS[@]}"; do
-                if [ "$name" = "$ours" ]; then skip=1; break; fi
-            done
-            if [ "$skip" -eq 1 ]; then continue; fi
-            echo -e "${YELLOW}Stopping foreign container '$name' holding e2e port $port...${NC}"
-            docker stop "$name" >/dev/null 2>&1 || true
-            stopped_any=1
-        done
-    done
-    if [ "$stopped_any" -eq 1 ]; then sleep 3; fi
-}
+E2E_PORTS=(
+    "$KNOT_E2E_QDRANT_REST_PORT" "$KNOT_E2E_QDRANT_GRPC_PORT"
+    "$KNOT_E2E_NEO4J_HTTP_PORT" "$KNOT_E2E_NEO4J_BOLT_PORT"
+)
 if [ "$MANAGE_DB" -eq 1 ]; then
-    stop_foreign_holders
-
     # If our own e2e containers are still around from a previous run, tear them down.
     cd "$TESTS_DIR"
     docker compose -f docker-compose.e2e.yml down -v --remove-orphans 2>/dev/null || true
@@ -215,8 +196,8 @@ wait_for_external_db() {
 }
 
 if [ "$MANAGE_DB" -eq 1 ]; then
-    wait_for_port 17687 "Neo4j" "knot_neo4j_e2e" || { echo -e "${RED}Shared DB failed to start${NC}"; exit 1; }
-    wait_for_port 16334 "Qdrant" "knot_qdrant_e2e" || { echo -e "${RED}Shared DB failed to start${NC}"; exit 1; }
+    wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER" || { echo -e "${RED}Shared DB failed to start${NC}"; exit 1; }
+    wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER" || { echo -e "${RED}Shared DB failed to start${NC}"; exit 1; }
     sleep 5
 else
     wait_for_external_db || { echo -e "${RED}External DB not reachable${NC}"; exit 1; }

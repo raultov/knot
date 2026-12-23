@@ -2,7 +2,7 @@
 # E2E Integration Test Script for Cross-Repository Dependency Linking (v1.5.0)
 #
 # This script tests cross-repo dependency linking via build system analysis:
-# 1. Spins up isolated Neo4j and Qdrant instances on high ports (18xxx/16xxx)
+# 1. Spins up isolated Neo4j and Qdrant instances on free ports
 # 2. Indexes a library repo (auth-lib) with pom.xml declaring Maven GAV
 # 3. Indexes a client repo (client-app) with pom.xml declaring dependency on auth-lib
 # 4. Verifies DEPENDS_ON edge between repositories
@@ -33,17 +33,18 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_cross_repo_data"
 
-# Database configuration (high ports to avoid conflicts)
-NEO4J_URI="bolt://localhost:17687"
+# Database configuration (this checkout's own: lib/e2e_db.sh)
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_cross_repo_e2e_test"
 
 # Repo names
@@ -71,7 +72,7 @@ cleanup() {
     if [ $exit_code -ne 0 ]; then
         echo -e "\n${RED}Cross-repo E2E tests failed!${NC}"
         echo -e "${YELLOW}To clean up manually:${NC}"
-        echo "  cd $SCRIPT_DIR && docker compose -f docker-compose.e2e.yml down -v"
+        echo "  $SCRIPT_DIR/e2e_db.sh down"
         echo "  sudo rm -rf $E2E_DATA_DIR $TMP_LIB_DIR $TMP_CLIENT_DIR"
         return 0
     fi
@@ -146,8 +147,8 @@ wait_for_port() {
     done
 }
 
-wait_for_port 17687 "Neo4j" "knot_neo4j_e2e"
-wait_for_port 16334 "Qdrant" "knot_qdrant_e2e"
+wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER"
+wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER"
 sleep 5
 fi
 

@@ -15,10 +15,6 @@
 #                       (default: /tmp/perf_results)
 #
 # Environment variables:
-#   KNOT_NEO4J_URI       Neo4j URI (default: bolt://localhost:17687)
-#   KNOT_NEO4J_USER      Neo4j user (default: neo4j)
-#   KNOT_NEO4J_PASSWORD  Neo4j password (required via env or .env)
-#   KNOT_QDRANT_URL      Qdrant URL (default: http://localhost:16334)
 #   PERF_ITERATIONS      Number of benchmark repetitions (default: 3)
 #
 # Requirements: docker, docker-compose, cargo build --release
@@ -38,6 +34,8 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
+unset KNOT_E2E_EXTERNAL_DB # the benchmark always starts its own databases
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 FOCUS_SUITE="all"
 OUTPUT_DIR="/tmp/perf_results"
 PERF_ITERATIONS="${PERF_ITERATIONS:-3}"
@@ -144,8 +142,8 @@ start_databases() {
     rm -rf "$SCRIPT_DIR"/.e2e_* 2>/dev/null || true
     sleep 2
     docker compose -f "$COMPOSE_FILE" up -d
-    wait_for_port 17687 "Neo4j" "knot_neo4j_e2e"
-    wait_for_port 16334 "Qdrant" "knot_qdrant_e2e"
+    wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER"
+    wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER"
     sleep 3
 }
 
@@ -174,10 +172,10 @@ run_benchmark_iteration() {
     local time_output
     time_output=$(export KNOT_REPO_PATH="$repo_dir"
         export KNOT_REPO_NAME="$repo_name"
-        export KNOT_NEO4J_URI="bolt://localhost:17687"
+        export KNOT_NEO4J_URI="$E2E_NEO4J_URI"
         export KNOT_NEO4J_USER="neo4j"
         export KNOT_NEO4J_PASSWORD="e2e_test_password"
-        export KNOT_QDRANT_URL="http://localhost:16334"
+        export KNOT_QDRANT_URL="$E2E_QDRANT_URL"
         export KNOT_QDRANT_COLLECTION="knot_perf_${suite_name}"
         RUST_LOG=info /usr/bin/time -f "TIME_ELAPSED=%e\nMEM_MAX_RSS=%M" \
             "${PROJECT_ROOT}/target/release/knot-indexer" \

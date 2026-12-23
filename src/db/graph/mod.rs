@@ -58,25 +58,24 @@ pub(crate) mod test_utils {
     use crate::models::{EmbeddedEntity, EntityKind, ParsedEntity};
     use uuid::Uuid;
 
-    /// The Neo4j of the ignored tests: the E2E one unless
-    /// `KNOT_TEST_NEO4J_URI` names another. `KNOT_NEO4J_*` are not read: in
-    /// a configured shell they name the developer's own index, and some of
-    /// these tests write (issue #196).
+    /// The Neo4j of the ignored tests, started by `tests/e2e_db.sh`.
+    /// `KNOT_NEO4J_*` are not read: in a configured shell they name the
+    /// developer's own index, and some of these tests write (issue #196).
     pub async fn connect_test_db() -> GraphDb {
-        let password = std::env::var("KNOT_TEST_NEO4J_PASSWORD").expect(
-            "KNOT_TEST_NEO4J_PASSWORD must be set to the password of the E2E Neo4j \
-             (tests/docker-compose.e2e.yml)",
-        );
-        let uri = test_setting("KNOT_TEST_NEO4J_URI", "bolt://localhost:17687");
-        let user = test_setting("KNOT_TEST_NEO4J_USER", "neo4j");
+        let uri = test_setting("KNOT_TEST_NEO4J_URI");
+        let user = std::env::var("KNOT_TEST_NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
+        let password = test_setting("KNOT_TEST_NEO4J_PASSWORD");
         GraphDb::connect(&uri, &user, &password)
             .await
             .expect("Failed to connect to the test Neo4j")
     }
 
-    /// The environment variable `name`, or `default` when it is not set.
-    pub fn test_setting(name: &str, default: &str) -> String {
-        std::env::var(name).unwrap_or_else(|_| default.to_string())
+    /// The environment variable `name`, which must be set: a default address
+    /// may be that of another project's databases.
+    pub fn test_setting(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| {
+            panic!("{name} is not set: run `eval \"$(./tests/e2e_db.sh up)\"` first")
+        })
     }
 
     /// Helper function to create a test entity with realistic data

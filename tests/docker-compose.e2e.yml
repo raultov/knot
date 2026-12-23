@@ -1,14 +1,16 @@
-version: '3.8'
+# The project name and the ports come from tests/lib/e2e_db.sh, which gives each
+# checkout its own. They are required: with fixed ones, starting these
+# databases would replace those of another checkout.
+name: ${COMPOSE_PROJECT_NAME:?start the E2E databases with ./tests/e2e_db.sh up}
 
 services:
   # Neo4j Graph Database for E2E Tests
-  # Uses high ports (17xxx) to avoid conflicts with developer's local instances
   neo4j-e2e:
     image: neo4j:5
-    container_name: knot_neo4j_e2e
+    container_name: ${COMPOSE_PROJECT_NAME}-neo4j
     ports:
-      - "17474:7474"   # Web interface
-      - "17687:7687"   # Bolt protocol
+      - "${KNOT_E2E_NEO4J_HTTP_PORT:?set by tests/lib/e2e_db.sh}:7474"   # Web interface
+      - "${KNOT_E2E_NEO4J_BOLT_PORT:?set by tests/lib/e2e_db.sh}:7687"   # Bolt protocol
     environment:
       NEO4J_AUTH: neo4j/e2e_test_password
       NEO4J_server_memory_heap_initial__size: 256m
@@ -29,13 +31,12 @@ services:
       start_period: 20s
 
   # Qdrant Vector Database for E2E Tests
-  # Uses high ports (16xxx) to avoid conflicts
   qdrant-e2e:
     image: qdrant/qdrant:latest
-    container_name: knot_qdrant_e2e
+    container_name: ${COMPOSE_PROJECT_NAME}-qdrant
     ports:
-      - "16333:6333"   # REST API
-      - "16334:6334"   # gRPC API
+      - "${KNOT_E2E_QDRANT_REST_PORT:?set by tests/lib/e2e_db.sh}:6333"   # REST API
+      - "${KNOT_E2E_QDRANT_GRPC_PORT:?set by tests/lib/e2e_db.sh}:6334"   # gRPC API
     volumes:
       - ./.e2e_data/qdrant:/qdrant/storage
     environment:
@@ -48,7 +49,3 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-
-networks:
-  default:
-    name: knot_e2e_network

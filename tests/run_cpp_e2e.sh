@@ -7,23 +7,24 @@
 #  4. Macro Tracking
 #
 # Usage: ./tests/run_cpp_e2e.sh
-# When KNOT_E2E_EXTERNAL_DB is set, the shared docker-compose.e2e.yml
-# (ports 17687/16334) is expected to be already running.
+# When KNOT_E2E_EXTERNAL_DB is set, the databases are expected to be already
+# running.
 set -eu
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_cpp_repo"
 
-# Shared DB coordinates (used when KNOT_E2E_EXTERNAL_DB is set)
-NEO4J_URI="bolt://localhost:17687"
+# Database configuration (this checkout's own: lib/e2e_db.sh)
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"; NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_cpp_e2e"
 REPO_NAME="cpp_e2e"
 
@@ -33,7 +34,7 @@ cleanup() {
         echo -e "\n${RED}C/C++ E2E tests failed!${NC}"
     fi
     if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-        sudo rm -rf "$E2E_DATA_DIR" 2>/dev/null || rm -rf "$E2E_DATA_DIR" 2>/dev/null || true
+        docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
     fi
     rm -rf "$TMP_REPO_DIR" 2>/dev/null || true
 }
@@ -83,45 +84,10 @@ retry_count() {
 
 
 if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-    E2E_DATA_DIR="$SCRIPT_DIR/.e2e_cpp_data"
-    sudo rm -rf "$E2E_DATA_DIR" 2>/dev/null || rm -rf "$E2E_DATA_DIR" 2>/dev/null || true
-    mkdir -p "$E2E_DATA_DIR"
-
-    cat > "$E2E_DATA_DIR/docker-compose.yml" << 'DOCKEREOF'
-services:
-  neo4j:
-    image: neo4j:5.26-community
-    container_name: knot_neo4j_cpp_e2e
-    ports:
-      - "18000:7687"
-      - "18001:7474"
-    environment:
-      NEO4J_AUTH: "neo4j/e2e_test_password"
-      NEO4J_ACCEPT_LICENSE_AGREEMENT: "yes"
-    healthcheck:
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "e2e_test_password", "CALL db.ping()"]
-      interval: 2s
-      retries: 15
-  qdrant:
-    image: qdrant/qdrant:v1.13.5
-    container_name: knot_qdrant_cpp_e2e
-    ports:
-      - "16550:6334"
-      - "16551:6333"
-DOCKEREOF
-
-    echo -n "Starting Neo4j + Qdrant... "
-    docker compose -f "$E2E_DATA_DIR/docker-compose.yml" up -d
-    NEO4J_URI="bolt://localhost:18000"
-    NEO4J_HTTP_URL="http://localhost:18001"
-    QDRANT_URL="http://localhost:16550"
-    for i in $(seq 1 30); do
-        if neo4j_query_value "RETURN 1" > /dev/null 2>&1; then
-            break
-        fi
-        sleep 2
-    done
-    sleep 8
+    echo "Starting Neo4j + Qdrant..."
+    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    docker compose -f "$COMPOSE_FILE" up -d --wait
+    sleep 5
     echo -e "${GREEN}✓${NC}"
 else
     echo -e "${YELLOW}Using shared DB (KNOT_E2E_EXTERNAL_DB set)${NC}"
@@ -745,11 +711,5 @@ for pair in "scale:a_run,unity_run" "probe:rt_run" "clamp:clamp_run" "hidden:x_r
 done
 echo -e "${GREEN}✓ static and unnamed-namespace functions keep the callers that see them${NC}"
 rm -rf "$CPP_SCRATCH"
-
-# Cleanup isolated compose artifacts only when running standalone
-if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
-    docker compose -f "$E2E_DATA_DIR/docker-compose.yml" down -v 2>/dev/null || true
-    sudo rm -rf "$E2E_DATA_DIR" 2>/dev/null || rm -rf "$E2E_DATA_DIR" 2>/dev/null || true
-fi
 
 echo -e "\n${GREEN}✓ All C/C++ E2E tests passed!${NC}"

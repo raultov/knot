@@ -7,7 +7,7 @@
 # REST Client, Spring HTTP interface). The client is indexed FIRST, so the
 # HTTP_CALLS edges must appear when the servers are indexed later.
 #
-# 1. Spins up isolated Neo4j and Qdrant instances on high ports (17xxx/16xxx)
+# 1. Spins up isolated Neo4j and Qdrant instances on free ports
 # 2. Indexes shop-client, then items-server, then billing-server
 # 3. Verifies `find_callers` on each handler lists its HTTP callers (CLI + MCP)
 # 4. Verifies ambiguous and unrelated endpoints get no HTTP caller
@@ -30,16 +30,17 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 FIXTURES_DIR="$SCRIPT_DIR/testing_files/http_clients"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_http_clients_data"
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_http_clients_e2e_test"
 
 TIMEOUT_SECONDS=60
@@ -67,7 +68,7 @@ cleanup() {
     if [ $exit_code -ne 0 ]; then
         echo -e "\n${RED}HTTP client E2E tests failed!${NC}"
         echo -e "${YELLOW}To clean up manually:${NC}"
-        echo "  cd $SCRIPT_DIR && docker compose -f docker-compose.e2e.yml down -v"
+        echo "  $SCRIPT_DIR/e2e_db.sh down"
         echo "  sudo rm -rf $E2E_DATA_DIR"
         return 0
     fi
@@ -139,8 +140,8 @@ else
         done
     }
 
-    wait_for_port 17687 "Neo4j" "knot_neo4j_e2e"
-    wait_for_port 16334 "Qdrant" "knot_qdrant_e2e"
+    wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER"
+    wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER"
     sleep 5
 fi
 

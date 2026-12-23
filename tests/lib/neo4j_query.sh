@@ -6,7 +6,7 @@
 # does not manage (KNOT_E2E_EXTERNAL_DB=1).
 #
 # Connection, defaults matching tests/docker-compose.e2e.yml:
-#   NEO4J_HTTP_URL   (default http://localhost:17474)
+#   NEO4J_HTTP_URL   (default: KNOT_E2E_NEO4J_HTTP_PORT, from e2e_db.sh, on localhost)
 #   NEO4J_DATABASE   (default neo4j)
 #   NEO4J_USER       (default neo4j)
 #   NEO4J_PASSWORD   (default e2e_test_password)
@@ -33,7 +33,7 @@ _neo4j_query_fail() {
 
 neo4j_query_json() {
     local query="$1"
-    local url="${NEO4J_HTTP_URL:-http://localhost:17474}/db/${NEO4J_DATABASE:-neo4j}/tx/commit"
+    local url="${NEO4J_HTTP_URL:-http://localhost:${KNOT_E2E_NEO4J_HTTP_PORT:-17474}}/db/${NEO4J_DATABASE:-neo4j}/tx/commit"
     local body response
 
     body=$(jq -n --arg q "$query" '{statements: [{statement: $q}]}')

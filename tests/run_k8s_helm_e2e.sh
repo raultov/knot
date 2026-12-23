@@ -16,16 +16,17 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
+source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/k8s_helm"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_k8s_helm_data"
 
-NEO4J_URI="bolt://localhost:17687"
+NEO4J_URI="$E2E_NEO4J_URI"
 NEO4J_USER="neo4j"
 NEO4J_PASSWORD="e2e_test_password"
-QDRANT_URL="http://localhost:16334"
+QDRANT_URL="$E2E_QDRANT_URL"
 QDRANT_COLLECTION="knot_k8s_helm_e2e_test"
 REPO_NAME="k8s_helm_e2e_test_repo"
 
@@ -41,8 +42,7 @@ echo ""
 cleanup() {
     local exit_code=$?
 
-    # Always tear down containers — leaving them up blocks the shared port 17687
-    # for subsequent suites in run_all_e2e.sh and causes false cascading failures.
+    # Always tear down containers: every run starts its own.
     if [[ -z "${KNOT_E2E_EXTERNAL_DB:-}" ]]; then
         cd "$SCRIPT_DIR"
         docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
@@ -51,7 +51,7 @@ cleanup() {
     if [ $exit_code -ne 0 ]; then
         echo -e "\n${RED}K8s/Helm E2E tests failed!${NC}"
         echo -e "${YELLOW}Test data preserved at $E2E_DATA_DIR for inspection.${NC}"
-        echo -e "${YELLOW}Manual cleanup:  cd $SCRIPT_DIR && docker compose -f docker-compose.e2e.yml down -v && sudo rm -rf $E2E_DATA_DIR${NC}"
+        echo -e "${YELLOW}Manual cleanup:  sudo rm -rf $E2E_DATA_DIR${NC}"
         return 0
     fi
 
@@ -98,8 +98,8 @@ wait_for_port() {
         echo -n "."
     done
 }
-wait_for_port 17687 "Neo4j" "knot_neo4j_e2e"
-wait_for_port 16334 "Qdrant" "knot_qdrant_e2e"
+wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER"
+wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER"
 sleep 5
 fi
 
