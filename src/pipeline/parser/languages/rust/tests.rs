@@ -258,6 +258,110 @@ fn extract(source: &str, file: &str) -> Vec<ParsedEntity> {
     .unwrap()
 }
 
+/// Issue #201: what follows an item declared in a function body belongs to
+/// the function, not to that item; the item's own initializer or body stays
+/// its own.
+#[test]
+fn test_references_after_a_nested_item_belong_to_the_function() {
+    let source = "\
+fn helper(n: u32) -> u32 {
+    n
+}
+fn after_const() -> u32 {
+    const LIMIT: u32 = 3;
+    note!(LIMIT);
+    helper(LIMIT)
+}
+fn after_static() -> u32 {
+    static BASE: u32 = 3;
+    helper(BASE)
+}
+fn after_fn() -> u32 {
+    fn inner() -> u32 {
+        seed()
+    }
+    helper(inner())
+}
+struct Reader;
+impl Reader {
+    fn read(&self) -> Config {
+        const SIZE: usize = 8;
+        Self::open(SIZE);
+        self.load()
+    }
+}
+fn plain() -> u32 {
+    helper(1)
+}
+";
+    let callers = |callee: &str| {
+        entities_with_intent(
+            source,
+            |intent| matches!(intent, ReferenceIntent::Call { method, .. } if method == callee),
+        )
+    };
+    assert_eq!(
+        callers("helper"),
+        ["after_const", "after_fn", "after_static", "plain"]
+    );
+    assert_eq!(callers("inner"), ["after_fn"]);
+    assert_eq!(callers("seed"), ["inner"]);
+    assert_eq!(callers("load"), ["read"]);
+    assert_eq!(
+        entities_with_intent(source, |intent| matches!(
+            intent,
+            ReferenceIntent::Call { method, receiver, .. }
+                if method == "open" && receiver.as_deref() == Some("Reader")
+        )),
+        ["read"]
+    );
+    assert_eq!(
+        entities_with_intent(source, |intent| matches!(
+            intent,
+            ReferenceIntent::RustMacroCall { macro_name, .. } if macro_name == "note"
+        )),
+        ["after_const"]
+    );
+}
+
+/// Issue #201: the innermost entity containing the line wins, whatever the
+/// order of the entities; a line none contains goes to the one before it.
+#[test]
+fn test_find_nearest_entity_by_line_is_the_innermost() {
+    let spanning = |name: &str, start: usize, end: usize| {
+        let mut entity = create_test_entity(name, start);
+        entity.end_line = end;
+        entity
+    };
+    let entities = vec![
+        spanning("LIMIT", 12, 12),
+        spanning("inner", 14, 16),
+        spanning("last", 30, 31),
+        spanning("outer", 11, 20),
+        spanning("tests", 10, 40),
+    ];
+    let nearest = |line: usize| {
+        entities[find_nearest_entity_by_line(&entities, line)]
+            .name
+            .as_str()
+    };
+    for (line, expected) in [
+        (5, "tests"),
+        (10, "tests"),
+        (11, "outer"),
+        (12, "LIMIT"),
+        (13, "outer"),
+        (15, "inner"),
+        (17, "outer"),
+        (25, "tests"),
+        (31, "last"),
+        (35, "tests"),
+        (50, "last"),
+    ] {
+        assert_eq!(nearest(line), expected, "line {line}");
+    }
+}
+
 /// Issue #197: the elements of a long literal are siblings, so walking them
 /// must not deepen the stack. These overflowed the 2 MiB of a test thread;
 /// the 32 MiB of a parse thread took ten times as many.
