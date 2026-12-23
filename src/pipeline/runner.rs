@@ -4,6 +4,7 @@
 //! all stages: discovery, parsing, preparation, embedding, ingestion, and relationship resolution.
 
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
@@ -175,6 +176,8 @@ async fn run_pipeline_inner(
     )
     .await?;
 
+    link_members_of_run(&resolution_entities, wipes_repository, graph_db, cfg).await?;
+
     link_repositories(&resolution_entities, graph_db, cfg).await?;
 
     if files_to_parse.is_empty() && deleted_files.is_empty() {
@@ -213,6 +216,30 @@ async fn run_pipeline_inner(
         print_run_summary(&metrics);
     }
     Ok(metrics)
+}
+
+/// Links the types to their members: those of `entities`, which the run
+/// indexed, and unless it indexed every file, the members in unchanged files
+/// of the types among them, whose edges went with the types' former entities
+/// (issue #195).
+async fn link_members_of_run(
+    entities: &[ResolutionEntity],
+    indexed_every_file: bool,
+    graph_db: &GraphDb,
+    cfg: &Config,
+) -> Result<()> {
+    let mut members: BTreeSet<String> = entities
+        .iter()
+        .filter(|entity| entity.enclosing_class.is_some())
+        .map(|entity| entity.uuid.to_string())
+        .collect();
+    if !indexed_every_file {
+        let declared: BTreeSet<&str> = entities.iter().map(|entity| entity.fqn.as_str()).collect();
+        let declared: Vec<String> = declared.into_iter().map(str::to_string).collect();
+        members.extend(graph_db.members_of(&cfg.repo_name, &declared).await?);
+    }
+    let members: Vec<String> = members.into_iter().collect();
+    graph_db.link_members(&cfg.repo_name, &members).await
 }
 
 /// What a run links besides the references of its files, `entities` being

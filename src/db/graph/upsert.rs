@@ -247,20 +247,20 @@ fn group_entities_by_kind(entities: &[EmbeddedEntity]) -> HashMap<String, Vec<&E
     }
     groups
 }
-/// Build the Cipher query used by [`UpsertExt::upsert_entities`] to auto-link
+/// Build the Cipher query used by [`UpsertExt::link_members`] to auto-link
 /// parent (class/interface/enum) and child (method/field) entities via the
 /// `CONTAINS` relationship.
 ///
 /// This helper is module-private so the query can be unit-tested without
 /// touching Neo4j.
 ///
-/// The query MUST be scoped to the UUIDs of the entities just upserted
-/// (`UNWIND $entity_uuids AS entity_uuid`) to avoid a full-repo scan after
-/// every batch (the previous behavior was O(n²) total).
+/// The query MUST be scoped to the UUIDs of the members to link
+/// (`UNWIND $entity_uuids AS entity_uuid`) to avoid a full-repo scan for
+/// every chunk of them.
 ///
 /// The parent-class lookup (`c1`, `c2`) intentionally remains a graph-wide
-/// OPTIONAL MATCH scoped by `repo_name` because the parent class may have been
-/// indexed in a previous batch.
+/// OPTIONAL MATCH scoped by `repo_name` because the parent class may be
+/// declared in another file.
 fn build_contains_auto_link_cipher() -> &'static str {
     "UNWIND $entity_uuids AS entity_uuid
      MATCH (m:Entity {uuid: entity_uuid})
@@ -272,14 +272,10 @@ fn build_contains_auto_link_cipher() -> &'static str {
      WHERE c IS NOT NULL
      MERGE (c)-[:CONTAINS]->(m)"
 }
-/// Extract the UUIDs of all entities in the batch as strings.
-///
-/// These UUIDs are passed to the CONTAINS auto-link Cipher query via
-/// `$entity_uuids` so the MATCH is scoped to the current batch rather than
-/// scanning every entity in the repository.
-fn extract_entity_uuids(entities: &[EmbeddedEntity]) -> Vec<String> {
-    entities.iter().map(|e| e.entity.uuid.to_string()).collect()
-}
+/// The members of the types declared under `$fqns`.
+const MEMBERS_QUERY: &str = "MATCH (m:Entity {repo_name: $repo_name})
+     WHERE m.enclosing_class_fqn IN $fqns
+     RETURN m.uuid AS uuid";
 /// Extension trait for upsert and write operations.
 #[expect(
     async_fn_in_trait,
@@ -300,7 +296,16 @@ pub trait UpsertExt {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<HashMap<String, Uuid>>;
+    /// Write `entities`, without the edges between them.
     async fn upsert_entities(&self, entities: &[EmbeddedEntity]) -> Result<()>;
+    /// Create the `CONTAINS` edges into the entities `member_uuids` from the
+    /// types enclosing them. Once every entity of a run is written: a member
+    /// may be written before its type, whose file may be another one (issue
+    /// #195).
+    async fn link_members(&self, repo_name: &str, member_uuids: &[String]) -> Result<()>;
+    /// The UUIDs of the entities enclosed by a type declared under one of
+    /// `fqns`, in any file of `repo_name`.
+    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<String>>;
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()>;
     /// `upsert_relationships`, calling `on_chunk` after each chunk written.
     async fn upsert_relationships_with_progress(
@@ -492,8 +497,30 @@ impl UpsertExt for GraphDb {
             entities[0].entity.repo_name,
             entities.len()
         );
-        auto_link_contains(self, entities).await?;
         Ok(())
+    }
+    async fn link_members(&self, repo_name: &str, member_uuids: &[String]) -> Result<()> {
+        for chunk in member_uuids.chunks(RELATIONSHIP_CHUNK_SIZE) {
+            self.graph
+                .run(
+                    query(build_contains_auto_link_cipher())
+                        .param("repo_name", repo_name)
+                        .param("entity_uuids", chunk),
+                )
+                .await
+                .context("Failed to auto-link CONTAINS relationships")?;
+        }
+        Ok(())
+    }
+    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<String>> {
+        self.column_strings(
+            query(MEMBERS_QUERY)
+                .param("repo_name", repo_name)
+                .param("fqns", fqns),
+            "uuid",
+            "Failed to read the members of the re-indexed types",
+        )
+        .await
     }
     /// Create typed relationships (CALLS, EXTENDS, IMPLEMENTS, REFERENCES) for all resolved edges.
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()> {
@@ -712,26 +739,6 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
         .collect()
 }
 
-/// Auto-link entities using their enclosing_class property to create physical CONTAINS edges.
-/// Uses enclosing_class_fqn (when populated by the Rust qualifier) for exact match,
-/// falling back to (name, file_path) for non-Rust languages or when FQN is unknown.
-async fn auto_link_contains(db: &GraphDb, entities: &[EmbeddedEntity]) -> Result<()> {
-    let Some(first) = entities.first() else {
-        return Ok(());
-    };
-    let repo_name = &first.entity.repo_name;
-    let entity_uuids = extract_entity_uuids(entities);
-    let link_cipher = build_contains_auto_link_cipher();
-    db.graph
-        .run(
-            query(link_cipher)
-                .param("repo_name", repo_name.clone())
-                .param("entity_uuids", entity_uuids),
-        )
-        .await
-        .context("Failed to auto-link CONTAINS relationships")?;
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     fn mapping_row(repo: &str, file: &str, line: usize, fqn: &str) -> super::MappingRow {
@@ -815,24 +822,6 @@ mod tests {
     fn test_contains_auto_link_preserves_coalesce_fallback() {
         let cipher = super::build_contains_auto_link_cipher();
         assert!(cipher.contains("COALESCE(c1, c2)"));
-    }
-    #[test]
-    fn test_contains_uuid_list_contains_all_batch_uuids() {
-        let entities = vec![
-            create_embedded_test_entity("ClassA", EntityKind::Class),
-            create_embedded_test_entity("methodFoo", EntityKind::Method),
-        ];
-        let uuids = super::extract_entity_uuids(&entities);
-        assert_eq!(uuids.len(), entities.len());
-        for (uuid, entity) in uuids.iter().zip(entities.iter()) {
-            assert_eq!(uuid, &entity.entity.uuid.to_string());
-        }
-    }
-    #[test]
-    fn test_contains_uuid_list_empty_for_empty_batch() {
-        let entities: Vec<crate::models::EmbeddedEntity> = vec![];
-        let uuids = super::extract_entity_uuids(&entities);
-        assert!(uuids.is_empty());
     }
     #[test]
     fn test_contains_cipher_repo_name_still_used_for_parent_lookup() {
