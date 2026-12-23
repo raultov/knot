@@ -562,8 +562,9 @@ fn edge_params(edge: &IncomingEdge) -> HashMap<String, BoltType> {
 /// Re-point each edge of type `rel_type` at the entity with the same
 /// identity: in its file, the nearest by line when several match, else in a
 /// file it may have moved to, else with `$anywhere` in any other file unless
-/// the language binds references through module imports. Returns the restored
-/// indices.
+/// the language binds references through module imports. Of several files, the
+/// first by path is taken, as references are resolved (issue #195). Returns
+/// the restored indices.
 fn restore_query(rel_type: &str) -> String {
     format!(
         "UNWIND $edges AS e
@@ -577,7 +578,8 @@ fn restore_query(rel_type: &str) -> String {
               END AS rank
          WHERE rank IS NOT NULL
          WITH e, src, t, rank
-         ORDER BY rank, CASE rank WHEN 0 THEN abs(t.start_line - e.start_line) ELSE 0 END, t.uuid
+         ORDER BY rank, CASE rank WHEN 0 THEN abs(t.start_line - e.start_line) ELSE 0 END,
+                  t.file_path, t.start_line, t.uuid
          WITH e, src, collect(t)[0] AS target
          MERGE (src)-[:{rel_type}]->(target)
          RETURN e.index AS restored"

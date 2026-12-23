@@ -37,6 +37,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use crate::db::graph::EntityMappings;
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 
 pub(super) use params::DeclaredArity;
@@ -223,27 +224,36 @@ fn is_constructor(method_name: &str, enclosing_type_name: &str) -> bool {
     method_name == "<init>" || method_name == enclosing_type_name
 }
 
-/// `entities` holds the batch first, then the context; for an FQN declared
-/// by both, the batch type wins.
+const CSHARP_EXTENSIONS: &[&str] = &[".cs"];
+
+/// What tells a type from the others: its FQN and its file, or its FQN alone
+/// in C#, where the parts of a `partial` type are one type (issue #195).
+type TypeKey<'a> = (&'a str, &'a str);
+
+fn type_key<'a>(fqn: &'a str, file_path: &'a str) -> TypeKey<'a> {
+    if has_extension(file_path, CSHARP_EXTENSIONS) {
+        (fqn, "")
+    } else {
+        (fqn, file_path)
+    }
+}
+
+/// The entity standing for each type, any of the parts of a partial one, and
+/// the index of every entity.
 fn build_type_index<'a>(
     entities: &[&'a ResolutionEntity],
-    batch_len: usize,
-) -> (HashMap<&'a str, Uuid>, HashMap<Uuid, usize>) {
-    let mut type_fqn_to_uuid = HashMap::new();
+) -> (HashMap<TypeKey<'a>, Uuid>, HashMap<Uuid, usize>) {
+    let mut types = HashMap::new();
     let mut uuid_to_index = HashMap::new();
-    let (batch, context) = entities.split_at(batch_len);
-    let context_then_batch = context
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (batch_len + i, *e))
-        .chain(batch.iter().copied().enumerate());
-    for (idx, e) in context_then_batch {
+    for (idx, e) in entities.iter().enumerate() {
         uuid_to_index.insert(e.uuid, idx);
         if is_override_capable_file(&e.file_path) && is_override_capable_type(&e.kind) {
-            type_fqn_to_uuid.insert(e.fqn.as_str(), e.uuid);
+            types
+                .entry(type_key(&e.fqn, &e.file_path))
+                .or_insert(e.uuid);
         }
     }
-    (type_fqn_to_uuid, uuid_to_index)
+    (types, uuid_to_index)
 }
 
 type HierarchyMaps<'a> = (
@@ -253,11 +263,20 @@ type HierarchyMaps<'a> = (
 
 fn collect_hierarchy<'a>(
     entities: &[&'a ResolutionEntity],
-    type_fqn_to_uuid: &HashMap<&str, Uuid>,
+    types: &HashMap<TypeKey<'_>, Uuid>,
     uuid_to_index: &HashMap<Uuid, usize>,
 ) -> HierarchyMaps<'a> {
     let mut supertypes: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     let mut methods_by_type: HashMap<Uuid, Vec<MethodEntry<'_>>> = HashMap::new();
+    // The entity standing for the type `uuid` is a part of.
+    let whole = |uuid: Uuid| {
+        uuid_to_index
+            .get(&uuid)
+            .map(|&idx| entities[idx])
+            .and_then(|part| types.get(&type_key(&part.fqn, &part.file_path)))
+            .copied()
+            .unwrap_or(uuid)
+    };
 
     for (idx, &e) in entities.iter().enumerate() {
         if !is_override_capable_file(&e.file_path) {
@@ -274,16 +293,16 @@ fn collect_hierarchy<'a>(
                         RelationshipType::Extends | RelationshipType::Implements
                     )
                 })
-                .map(|(uuid, _)| *uuid)
+                .map(|(uuid, _)| whole(*uuid))
                 .collect();
             if !parents.is_empty() {
-                supertypes.entry(e.uuid).or_default().extend(parents);
+                supertypes.entry(whole(e.uuid)).or_default().extend(parents);
             }
         } else if is_override_capable_method(&e.kind) {
             let Some(type_fqn) = enclosing_type_fqn(&e.fqn, &e.name) else {
                 continue;
             };
-            let Some(&type_uuid) = type_fqn_to_uuid.get(type_fqn) else {
+            let Some(&type_uuid) = types.get(&type_key(type_fqn, &e.file_path)) else {
                 continue;
             };
             if let Some(&type_idx) = uuid_to_index.get(&type_uuid)
@@ -302,7 +321,7 @@ fn collect_hierarchy<'a>(
             let explicit_interface = e
                 .signature
                 .as_deref()
-                .filter(|_| e.file_path.ends_with(".cs"))
+                .filter(|_| has_extension(&e.file_path, CSHARP_EXTENSIONS))
                 .and_then(|sig| explicit_interface(sig, &e.name));
             methods_by_type
                 .entry(type_uuid)
@@ -440,9 +459,9 @@ fn override_edges(batch: &[ResolutionEntity], context: &[ResolutionEntity]) -> V
         .iter()
         .chain(context.iter().filter(|e| !batch_uuids.contains(&e.uuid)))
         .collect();
-    let (type_fqn_to_uuid, uuid_to_index) = build_type_index(&all, batch.len());
-    let (supertypes, methods_by_type) = collect_hierarchy(&all, &type_fqn_to_uuid, &uuid_to_index);
-    let type_names: HashMap<Uuid, &str> = type_fqn_to_uuid
+    let (types, uuid_to_index) = build_type_index(&all);
+    let (supertypes, methods_by_type) = collect_hierarchy(&all, &types, &uuid_to_index);
+    let type_names: HashMap<Uuid, &str> = types
         .values()
         .filter_map(|uuid| Some((*uuid, all[*uuid_to_index.get(uuid)?].name.as_str())))
         .collect();
@@ -496,26 +515,61 @@ pub(crate) struct OutsideSupertypes {
     pub method_names: Vec<String>,
 }
 
-/// The [`OutsideSupertypes`] of the batch; empty when every supertype is in
-/// the batch or no batch method can override.
-pub(crate) fn outside_supertypes(entities: &[ResolutionEntity]) -> OutsideSupertypes {
+/// The parts of the batch's C# types that it does not hold, `mappings` being
+/// what the graph holds: a `partial` class may declare its base list and the
+/// methods overriding those of its supertypes in different files.
+pub(crate) fn parts_outside(entities: &[ResolutionEntity], mappings: &EntityMappings) -> Vec<Uuid> {
+    let is_csharp = |file_path: &str| has_extension(file_path, CSHARP_EXTENSIONS);
+    let types: HashSet<&str> = entities
+        .iter()
+        .filter(|e| is_csharp(&e.file_path) && is_override_capable_type(&e.kind))
+        .map(|e| e.fqn.as_str())
+        .collect();
+    if types.is_empty() {
+        return Vec::new();
+    }
+    let is_type = |uuid: &Uuid| {
+        mappings
+            .target_kinds
+            .get(uuid)
+            .is_some_and(is_override_capable_type)
+    };
+    let in_batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+    mappings
+        .local_entities
+        .iter()
+        .filter(|(_, stored)| is_csharp(&stored.file_path) && types.contains(stored.fqn.as_str()))
+        .map(|(uuid, _)| *uuid)
+        .filter(|uuid| is_type(uuid) && !in_batch.contains(uuid))
+        .collect()
+}
+
+/// The [`OutsideSupertypes`] of the batch, `parts` being its
+/// [`parts_outside`]; empty when every supertype is in the batch or no batch
+/// method can override.
+pub(crate) fn outside_supertypes(
+    entities: &[ResolutionEntity],
+    parts: Vec<Uuid>,
+) -> OutsideSupertypes {
     let in_batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
     let capable = || {
         entities
             .iter()
             .filter(|e| is_override_capable_file(&e.file_path))
     };
-    let mut roots: Vec<Uuid> = capable()
-        .filter(|e| is_override_capable_type(&e.kind))
-        .flat_map(|e| e.relationships.iter())
-        .filter(|(uuid, rel)| {
-            matches!(
-                rel,
-                RelationshipType::Extends | RelationshipType::Implements
-            ) && !in_batch.contains(uuid)
-        })
-        .map(|(uuid, _)| *uuid)
-        .collect();
+    let mut roots = parts;
+    roots.extend(
+        capable()
+            .filter(|e| is_override_capable_type(&e.kind))
+            .flat_map(|e| e.relationships.iter())
+            .filter(|(uuid, rel)| {
+                matches!(
+                    rel,
+                    RelationshipType::Extends | RelationshipType::Implements
+                ) && !in_batch.contains(uuid)
+            })
+            .map(|(uuid, _)| *uuid),
+    );
     let mut method_names: Vec<String> = capable()
         .filter(|e| is_override_capable_method(&e.kind))
         .map(|e| e.name.clone())
@@ -1580,7 +1634,7 @@ mod tests {
 
         let mut batch = vec![square, square_area];
         assert_eq!(
-            outside_supertypes(&batch),
+            outside_supertypes(&batch, Vec::new()),
             OutsideSupertypes {
                 roots: vec![shape.uuid],
                 method_names: vec!["area".to_string()],
@@ -1608,7 +1662,7 @@ mod tests {
 
         let a_run_uuid = a_run.uuid;
         let mut batch = vec![c, c_run];
-        assert_eq!(outside_supertypes(&batch).roots, vec![b.uuid]);
+        assert_eq!(outside_supertypes(&batch, Vec::new()).roots, vec![b.uuid]);
         link_method_overrides_with_context(&mut batch, &[a, a_run, b]);
 
         assert!(has_override(&batch[1], a_run_uuid));
@@ -1651,11 +1705,106 @@ mod tests {
         let context = vec![iface.clone(), iface_m.clone()];
         let iface_m_uuid = iface_m.uuid;
         let mut batch = vec![iface, iface_m, cls, cls_m];
-        assert_eq!(outside_supertypes(&batch), OutsideSupertypes::default());
+        assert_eq!(
+            outside_supertypes(&batch, Vec::new()),
+            OutsideSupertypes::default()
+        );
         link_method_overrides_with_context(&mut batch, &context);
 
         assert!(has_override(&batch[3], iface_m_uuid));
         assert_eq!(override_count(&batch[3]), 1);
+    }
+
+    /// Issue #195: a C# `partial` class is one type whatever part declares
+    /// its base list, its methods, or is the target of a reference to it.
+    #[test]
+    fn the_parts_of_a_partial_class_are_one_type() {
+        let part = |file: &str, method: &str, parents: &[Uuid]| {
+            let fqn = "Shop.Cart";
+            let mut class = capable_type("Cart", fqn, file, EntityKind::CSharpClass);
+            class.relationships = parents
+                .iter()
+                .map(|parent| (*parent, RelationshipType::Implements))
+                .collect();
+            let method_fqn = format!("{fqn}.{method}");
+            [
+                class,
+                capable_method(method, &method_fqn, file, EntityKind::CSharpMethod),
+            ]
+        };
+        let store = capable_type("IStore", "Shop.IStore", "I.cs", EntityKind::CSharpInterface);
+        let store_get = capable_method("Get", "Shop.IStore.Get", "I.cs", EntityKind::CSharpMethod);
+        let [cart_a, put] = part("CartA.cs", "Put", &[store.uuid]);
+        let [cart_b, get] = part("CartB.cs", "Get", &[]);
+        let mut big = capable_type("Big", "Shop.Big", "Big.cs", EntityKind::CSharpClass);
+        let big_put = capable_method("Put", "Shop.Big.Put", "Big.cs", EntityKind::CSharpMethod);
+
+        for target in [cart_a.uuid, cart_b.uuid] {
+            big.relationships = vec![(target, RelationshipType::Extends)];
+            let mut batch: Vec<ResolutionEntity> = [
+                &cart_b, &get, &big, &big_put, &cart_a, &put, &store, &store_get,
+            ]
+            .map(Clone::clone)
+            .into();
+            for _ in 0..batch.len() {
+                batch.rotate_left(1);
+                let mut linked = batch.clone();
+                link_method_overrides(&mut linked);
+                let overridden = |uuid: Uuid| {
+                    let entity = linked.iter().find(|e| e.uuid == uuid);
+                    entity.map(|e| (override_count(e), e.relationships.last().map(|r| r.0)))
+                };
+                assert_eq!(overridden(get.uuid), Some((1, Some(store_get.uuid))));
+                assert_eq!(overridden(big_put.uuid), Some((1, Some(put.uuid))));
+            }
+        }
+
+        // An incremental run holds one part, the others being in the graph.
+        let mut mappings = EntityMappings::default();
+        for stored in [&cart_a, &put, &cart_b, &store] {
+            mappings
+                .target_kinds
+                .insert(stored.uuid, stored.kind.clone());
+            mappings.local_entities.insert(
+                stored.uuid,
+                crate::db::graph::StoredEntity {
+                    name: stored.name.clone(),
+                    fqn: stored.fqn.clone(),
+                    file_path: stored.file_path.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut batch = vec![cart_b, get];
+        let parts = parts_outside(&batch, &mappings);
+        assert_eq!(parts, vec![cart_a.uuid]);
+        assert_eq!(outside_supertypes(&batch, parts).roots, vec![cart_a.uuid]);
+        link_method_overrides_with_context(&mut batch, &[cart_a, store, store_get.clone()]);
+        assert!(has_override(&batch[1], store_get.uuid));
+    }
+
+    /// Two modules may each declare a class of one FQN: the methods of one do
+    /// not override those of the other's supertypes.
+    #[test]
+    fn types_of_one_fqn_keep_their_own_supertypes() {
+        let mut batch = Vec::new();
+        for module in ["main", "test"] {
+            let (iface, file) = (format!("I{module}"), format!("{module}/C.java"));
+            let interface = capable_type(&iface, &iface, &file, EntityKind::Interface);
+            let declared =
+                capable_method("run", &format!("{iface}.run"), &file, EntityKind::Method);
+            let mut class = capable_type("C", "C", &file, EntityKind::Class);
+            class
+                .relationships
+                .push((interface.uuid, RelationshipType::Implements));
+            let method = capable_method("run", "C.run", &file, EntityKind::Method);
+            batch.extend([method, declared, class, interface]);
+        }
+        link_method_overrides(&mut batch);
+        for module in batch.chunks(4) {
+            assert_eq!(override_count(&module[0]), 1);
+            assert!(has_override(&module[0], module[1].uuid));
+        }
     }
 
     #[test]
@@ -1663,6 +1812,9 @@ mod tests {
         let mut cls = capable_type("C", "C", "C.java", EntityKind::Class);
         cls.relationships
             .push((Uuid::new_v4(), RelationshipType::Implements));
-        assert_eq!(outside_supertypes(&[cls]), OutsideSupertypes::default());
+        assert_eq!(
+            outside_supertypes(&[cls], Vec::new()),
+            OutsideSupertypes::default()
+        );
     }
 }

@@ -226,6 +226,7 @@ mod tests {
             name: name.to_string(),
             fqn: name.to_string(),
             file_path: file.to_string(),
+            start_line: 1,
             kind: EntityKind::Constant,
             enclosing_class: None,
             enclosing_class_fqn: None,

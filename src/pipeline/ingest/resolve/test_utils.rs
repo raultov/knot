@@ -19,6 +19,7 @@ pub(crate) fn mock_resolution_entity_with_kind(
         name: name.to_string(),
         fqn: fqn.to_string(),
         file_path: file_path.to_string(),
+        start_line: 1,
         kind,
         enclosing_class: enclosing.map(|s| s.to_string()),
         enclosing_class_fqn: None,

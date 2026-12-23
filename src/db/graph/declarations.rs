@@ -21,8 +21,6 @@ pub struct StoredEdge {
     /// The wire name of its type (`CALLS`).
     pub rel_type: String,
     pub target: Uuid,
-    pub target_name: String,
-    pub target_fqn: String,
 }
 
 /// An entity as other files refer to it: its position in its file aside, so
@@ -82,8 +80,6 @@ pub trait DeclarationExt {
     /// The edges leaving the entities `sources`.
     async fn edges_from(&self, sources: &[Uuid]) -> Result<HashSet<StoredEdge>>;
     async fn delete_edges(&self, edges: &[StoredEdge]) -> Result<()>;
-    /// The FQNs of the entities `uuids`.
-    async fn fqns_of(&self, uuids: &[Uuid]) -> Result<HashMap<Uuid, String>>;
 }
 
 impl DeclarationExt for GraphDb {
@@ -197,9 +193,7 @@ impl DeclarationExt for GraphDb {
                     query(
                         "UNWIND $uuids AS uuid
                          MATCH (:Entity {uuid: uuid})-[r]->(t:Entity)
-                         RETURN DISTINCT uuid AS source, type(r) AS rel_type,
-                                t.uuid AS target, t.name AS target_name,
-                                coalesce(t.fqn, t.name) AS target_fqn",
+                         RETURN DISTINCT uuid AS source, type(r) AS rel_type, t.uuid AS target",
                     )
                     .param("uuids", uuids),
                 )
@@ -214,8 +208,6 @@ impl DeclarationExt for GraphDb {
                         source,
                         rel_type,
                         target,
-                        target_name: row.get("target_name").unwrap_or_default(),
-                        target_fqn: row.get("target_fqn").unwrap_or_default(),
                     });
                 }
             }
@@ -249,32 +241,5 @@ impl DeclarationExt for GraphDb {
                 .context("Failed to delete the edges that references no longer make")?;
         }
         Ok(())
-    }
-
-    async fn fqns_of(&self, uuids: &[Uuid]) -> Result<HashMap<Uuid, String>> {
-        let mut fqns = HashMap::new();
-        for batch in uuids.chunks(EDGE_BATCH) {
-            let batch: Vec<String> = batch.iter().map(Uuid::to_string).collect();
-            let mut rows = self
-                .graph
-                .execute(
-                    query(
-                        "UNWIND $uuids AS uuid
-                         MATCH (e:Entity {uuid: uuid})
-                         RETURN DISTINCT uuid, coalesce(e.fqn, e.name) AS fqn",
-                    )
-                    .param("uuids", batch),
-                )
-                .await
-                .context("Failed to read the FQNs of the new targets")?;
-            while let Some(row) = rows.next().await.context("Failed to fetch an FQN")? {
-                if let (Ok(uuid), Ok(fqn)) = (row.get::<String>("uuid"), row.get("fqn"))
-                    && let Ok(uuid) = Uuid::parse_str(&uuid)
-                {
-                    fqns.insert(uuid, fqn);
-                }
-            }
-        }
-        Ok(fqns)
     }
 }

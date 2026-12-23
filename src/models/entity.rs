@@ -533,6 +533,8 @@ pub struct ResolutionEntity {
     pub name: String,
     pub fqn: String,
     pub file_path: String,
+    /// 1-based. Orders the entities sharing an FQN or a name (issue #195).
+    pub start_line: usize,
     pub kind: EntityKind,
     pub enclosing_class: Option<String>,
     pub enclosing_class_fqn: Option<String>,
@@ -553,6 +555,7 @@ impl From<&ParsedEntity> for ResolutionEntity {
             name: entity.name.clone(),
             fqn: entity.fqn.clone(),
             file_path: entity.file_path.clone(),
+            start_line: entity.start_line,
             kind: entity.kind.clone(),
             enclosing_class: entity.enclosing_class.clone(),
             enclosing_class_fqn: entity.enclosing_class_fqn.clone(),

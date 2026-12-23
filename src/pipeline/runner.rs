@@ -37,7 +37,7 @@ use crate::pipeline::{
     },
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressEvent, ProgressTracker},
-    rebind::{DeclaredBefore, Rebound, UnchangedFiles},
+    rebind::{DeclaredBefore, UnchangedFiles, keep_new_edges},
     state::{FileDependencies, IndexState, ReadHashes},
 };
 
@@ -192,7 +192,7 @@ async fn run_pipeline_inner(
                 .rebind(&resolution_entities, unchanged, graph_db)
                 .await?
         }
-        None => Rebound::default(),
+        None => Vec::new(),
     };
     let metrics =
         resolve_with_rebound(resolution_entities, rebound, graph_db, cfg, progress).await?;
@@ -251,21 +251,20 @@ async fn link_repositories(
 /// for the second.
 async fn resolve_with_rebound(
     mut entities: Vec<ResolutionEntity>,
-    rebound: Rebound,
+    rebound: Vec<ResolutionEntity>,
     graph_db: &GraphDb,
     cfg: &Config,
     progress: &ProgressTracker,
 ) -> Result<RunMetrics> {
     let reindexed = entities.len();
-    let (unchanged, names) = rebound.into_parts();
-    entities.extend(unchanged);
+    entities.extend(rebound);
     let metrics = resolve_relationships(&mut entities, graph_db, cfg).await?;
     // The run indexed no entity of the unchanged files.
     metrics
         .entities_indexed
         .store(reindexed as u64, std::sync::atomic::Ordering::Relaxed);
     if entities.len() > reindexed {
-        Rebound::keep_new_edges(&mut entities[reindexed..], &names, graph_db).await?;
+        keep_new_edges(&mut entities[reindexed..], graph_db).await?;
     }
     save_relationships(&entities, graph_db, progress).await?;
     Ok(metrics)

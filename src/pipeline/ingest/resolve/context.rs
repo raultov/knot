@@ -58,7 +58,8 @@ pub struct ResolutionContext<'a> {
     /// Every FQN by each of its segments, to search them for a path.
     pub fqn_segments: &'a FqnSegments,
     /// FQN → every entity declaring it, for FQNs shared by several overloads
-    /// (`com.x.Foo.bar` for both `bar(int)` and `bar(int, int)`). Sorted.
+    /// (`com.x.Foo.bar` for both `bar(int)` and `bar(int, int)`). By file,
+    /// then line, as those of `name_to_uuids`: `fqn_to_uuid` holds the first.
     pub fqn_overloads: &'a HashMap<String, Vec<Uuid>>,
     /// Entities of the dependency repositories loaded for cross-repo
     /// resolution. Empty when a single repository is resolved.

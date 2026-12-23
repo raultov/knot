@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use neo4rs::{Row, query};
 use uuid::Uuid;
 
-use super::GraphDb;
+use super::{GraphDb, utils};
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 
 /// `roots` and their ancestors in the repository, up to 32 levels up, each
@@ -24,7 +24,7 @@ const ANCESTORS_QUERY: &str = "UNWIND $roots AS root
      WHERE a.repo_name = $repo_name
      WITH DISTINCT a
      RETURN a.uuid AS uuid, a.name AS name, a.fqn AS fqn, a.kind AS kind,
-            a.file_path AS file_path, a.signature AS signature,
+            a.file_path AS file_path, a.start_line AS start_line, a.signature AS signature,
             [(a)-[:EXTENDS|IMPLEMENTS]->(p:Entity) | p.uuid] AS parents";
 
 /// The members named in `$names` of the types `$type_fqns`, looked up in
@@ -36,7 +36,7 @@ const METHODS_QUERY: &str = "UNWIND $type_fqns AS type_fqn
      WHERE m.repo_name = $repo_name AND m.name IN $names
        AND m.fqn = type_fqn + '.' + m.name
      RETURN DISTINCT m.uuid AS uuid, m.name AS name, m.fqn AS fqn, m.kind AS kind,
-            m.file_path AS file_path, m.signature AS signature";
+            m.file_path AS file_path, m.start_line AS start_line, m.signature AS signature";
 
 #[expect(
     async_fn_in_trait,
@@ -113,6 +113,7 @@ fn entity_from_row(row: &Row) -> Option<ResolutionEntity> {
         name: row.get("name").ok()?,
         fqn: row.get("fqn").ok()?,
         file_path: row.get("file_path").ok()?,
+        start_line: utils::start_line(row),
         kind,
         enclosing_class: None,
         enclosing_class_fqn: None,

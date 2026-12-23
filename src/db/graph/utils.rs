@@ -1,3 +1,5 @@
+use neo4rs::Row;
+
 use crate::models::EntityKind;
 
 /// Map an [`EntityKind`] to its Neo4j node label string.
@@ -6,6 +8,14 @@ use crate::models::EntityKind;
 /// impl renders — so the mapping is generated instead of listed.
 pub(crate) fn kind_to_label(kind: &EntityKind) -> String {
     format!("{kind:?}")
+}
+
+/// The `start_line` column of `row`, 0 when it holds none.
+pub(super) fn start_line(row: &Row) -> usize {
+    row.get::<i64>("start_line")
+        .ok()
+        .and_then(|line| usize::try_from(line).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

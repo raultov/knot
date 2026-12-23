@@ -58,9 +58,13 @@ pub(crate) fn disambiguate_overload(
     inherited_overload(fqn, &intent.method, matches_arity, ctx).unwrap_or(fqn_uuid)
 }
 
-/// Every declaration of `fqn` — all of its overloads, or just the one the
-/// FQN map knows.
-fn overloads_of<'a>(fqn: &str, uuid: &'a Uuid, ctx: &'a ResolutionContext) -> &'a [Uuid] {
+/// Every declaration of `fqn` — all of its overloads, by file then line, or
+/// just the one the FQN map knows.
+pub(crate) fn overloads_of<'a>(
+    fqn: &str,
+    uuid: &'a Uuid,
+    ctx: &'a ResolutionContext,
+) -> &'a [Uuid] {
     ctx.fqn_overloads
         .get(fqn)
         .map_or(std::slice::from_ref(uuid), Vec::as_slice)
@@ -192,23 +196,26 @@ pub(crate) fn is_super_receiver(receiver: &str) -> bool {
     receiver == "super" || receiver == "super()" || receiver.starts_with("super(")
 }
 
-pub(crate) fn lookup_fqn(
+/// The member `method` of the type `class`, a dependency's never being
+/// returned for a type the local repository declares under the same name
+/// (issue #34). Unrelated types share an FQN when it holds no module, as in
+/// Python and TypeScript: the member the caller's own file declares is the
+/// one `self.run()` names there, and the first declared elsewhere (issue
+/// #195).
+fn lookup_local_fqn(
     class: &str,
     method: &str,
-    fqn_to_uuid: &HashMap<String, Uuid>,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let dot_fqn = format!("{}.{}", class, method);
-    if let Some(&uuid) = fqn_to_uuid.get(&dot_fqn) {
-        return Some(uuid);
-    }
-    let colon_fqn = format!("{}::{}", class, method);
-    fqn_to_uuid.get(&colon_fqn).copied()
-}
-
-/// [`lookup_fqn`], except that a dependency member is never returned for a
-/// type the local repository declares under the same name (issue #34).
-fn lookup_local_fqn(class: &str, method: &str, ctx: &ResolutionContext) -> Option<Uuid> {
-    lookup_fqn(class, method, ctx.fqn_to_uuid)
+    let (fqn, first) = [".", "::"].into_iter().find_map(|separator| {
+        let fqn = format!("{class}{separator}{method}");
+        let uuid = *ctx.fqn_to_uuid.get(&fqn)?;
+        Some((fqn, uuid))
+    })?;
+    let declared = overloads_of(&fqn, &first, ctx);
+    find_entity_in_same_file(declared, caller_file_path, ctx.uuid_to_file)
+        .or_else(|| declared.first().copied())
         .filter(|uuid| !ctx.is_shadowed_dependency(uuid, class))
 }
 
@@ -257,13 +264,15 @@ pub(crate) fn find_entity_in_same_file(
 ///    outright, which is the criterion [`find_entity_in_same_file`] already
 ///    establishes elsewhere in this module;
 /// 2. the lexicographically smallest FQN;
-/// 3. the smallest UUID, reachable when two distinct entities carry the same
-///    FQN — this completes the ordering so the winner is always unique.
+/// 3. the first one given, reachable when two distinct entities carry the
+///    same FQN: the declarations of an FQN always come in the same order
+///    ([`overloads_of`]), whereas their UUIDs change with their lines (issue
+///    #195).
 ///
 /// `caller_file` is the caller's file path together with the uuid → file map.
 /// Pass `None` when same-file locality is not meaningful for the match (a VCL
 /// `include` target is a different file from the includer by construction);
-/// rule 1 is then skipped and the FQN / UUID ordering decides.
+/// rule 1 is then skipped and the FQN ordering decides.
 ///
 /// This only picks *which* target an already-decided edge points at. It never
 /// changes whether the edge is created: a caller that found at least one
@@ -274,17 +283,15 @@ pub(crate) fn pick_deterministic_candidate(
 ) -> Option<Uuid> {
     candidates
         .iter()
-        .map(|&(fqn, uuid)| {
+        .min_by_key(|(fqn, uuid)| {
             let in_caller_file = caller_file.is_some_and(|(file, uuid_to_file)| {
-                uuid_to_file.get(&uuid).is_some_and(|f| f == file)
+                uuid_to_file.get(uuid).is_some_and(|f| f == file)
             });
             // `!in_caller_file` is `false` for same-file candidates so they
-            // sort first; the tuple as a whole is a total order, so the winner
-            // is unique and independent of the order candidates arrived in.
-            (!in_caller_file, fqn, uuid)
+            // sort first.
+            (!in_caller_file, *fqn)
         })
-        .min()
-        .map(|(_, _, uuid)| uuid)
+        .map(|(_, uuid)| *uuid)
 }
 
 /// Kinds whose call is an instantiation: `Foo()` runs `Foo.__init__`.
@@ -657,13 +664,13 @@ fn resolve_implicit_this_call(
     // same-named type in another module (Rust FQNs are crate-anchored, so the
     // short-name probe below cannot match them).
     if let Some(class_fqn) = caller.enclosing_class_fqn
-        && let Some(uuid) = lookup_local_fqn(class_fqn, &intent.method, ctx)
+        && let Some(uuid) = lookup_local_fqn(class_fqn, &intent.method, caller.file_path, ctx)
     {
         return Some(disambiguate_overload(uuid, intent, ctx));
     }
 
     let enclosing_class = caller.enclosing_class?;
-    if let Some(uuid) = lookup_local_fqn(enclosing_class, &intent.method, ctx) {
+    if let Some(uuid) = lookup_local_fqn(enclosing_class, &intent.method, caller.file_path, ctx) {
         return Some(disambiguate_overload(uuid, intent, ctx));
     }
 
@@ -693,7 +700,7 @@ fn lookup_method_by_class_and_name(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    if let Some(uuid) = lookup_local_fqn(class_name, method, ctx) {
+    if let Some(uuid) = lookup_local_fqn(class_name, method, caller_file_path, ctx) {
         return Some(uuid);
     }
 
@@ -934,11 +941,10 @@ fn resolve_receiver_call(
     };
 
     if !receiver_class.is_empty() {
-        if let Some(uuid) = lookup_local_fqn(receiver_class, &intent.method, ctx) {
-            return Some(disambiguate_overload(uuid, intent, ctx));
-        }
-
-        if let Some(uuid) = lookup_local_fqn(&capitalized, &intent.method, ctx) {
+        if let Some(uuid) = [receiver_class, &capitalized]
+            .into_iter()
+            .find_map(|class| lookup_local_fqn(class, &intent.method, caller_file_path, ctx))
+        {
             return Some(disambiguate_overload(uuid, intent, ctx));
         }
 
@@ -1518,88 +1524,32 @@ mod tests {
 
     #[test]
     fn test_e2e_rust_same_file_function_resolution() {
-        let orphans_fn = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            kind: EntityKind::Function,
-            name: "find_nearest_entity_by_line".to_string(),
-            fqn: "knot::pipeline::parser::orphans::find_nearest_entity_by_line".to_string(),
-            file_path: "src/pipeline/parser/orphans.rs".to_string(),
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: None,
-            reference_intents: Vec::new(),
-            relationships: Vec::new(),
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
+        let function = |name: &str, module: &str, file_path: &str| {
+            let fqn = format!("knot::pipeline::parser::{module}::{name}");
+            mock_resolution_entity_with_kind(name, &fqn, None, file_path, EntityKind::Function)
         };
-
-        let rust_fn = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            kind: EntityKind::Function,
-            name: "find_nearest_entity_by_line".to_string(),
-            fqn: "knot::pipeline::parser::languages::rust::find_nearest_entity_by_line".to_string(),
-            file_path: "src/pipeline/parser/languages/rust.rs".to_string(),
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: None,
-            reference_intents: Vec::new(),
-            relationships: Vec::new(),
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
-
-        let rust_caller = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            kind: EntityKind::Function,
-            name: "collect_rust_type_references".to_string(),
-            fqn: "knot::pipeline::parser::languages::rust::collect_rust_type_references"
-                .to_string(),
-            file_path: "src/pipeline/parser/languages/rust.rs".to_string(),
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: None,
+        let calling = |line: usize, caller: ResolutionEntity| ResolutionEntity {
             reference_intents: vec![ReferenceIntent::Call {
                 method: "find_nearest_entity_by_line".to_string(),
                 receiver: None,
-                line: 258,
+                line,
                 arg_count: None,
             }],
-            relationships: Vec::new(),
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
+            ..caller
         };
+        let orphans_file = "src/pipeline/parser/orphans.rs";
+        let rust_file = "src/pipeline/parser/languages/rust.rs";
 
-        let orphans_caller = ResolutionEntity {
-            uuid: Uuid::new_v4(),
-            kind: EntityKind::Function,
-            name: "collect_orphaned_references".to_string(),
-            fqn: "knot::pipeline::parser::orphans::collect_orphaned_references".to_string(),
-            file_path: "src/pipeline/parser/orphans.rs".to_string(),
-            enclosing_class: None,
-            enclosing_class_fqn: None,
-            signature: None,
-            reference_intents: vec![ReferenceIntent::Call {
-                method: "find_nearest_entity_by_line".to_string(),
-                receiver: None,
-                line: 8,
-                arg_count: None,
-            }],
-            relationships: Vec::new(),
-            alias_module_path: None,
-            original_export_name: None,
-            default_export: None,
-            is_test_context: false,
-            import_scope: None,
-        };
+        let orphans_fn = function("find_nearest_entity_by_line", "orphans", orphans_file);
+        let rust_fn = function("find_nearest_entity_by_line", "languages::rust", rust_file);
+        let rust_caller = calling(
+            258,
+            function("collect_rust_type_references", "languages::rust", rust_file),
+        );
+        let orphans_caller = calling(
+            8,
+            function("collect_orphaned_references", "orphans", orphans_file),
+        );
 
         let orphans_fn_uuid = orphans_fn.uuid;
         let rust_fn_uuid = rust_fn.uuid;
@@ -4467,6 +4417,7 @@ mod tests {
                         name: "probe".to_string(),
                         fqn: "Motor::probe".to_string(),
                         file_path: "motor.hpp".to_string(),
+                        start_line: 1,
                         signature: Some(format!("probe{params}")),
                     },
                 );

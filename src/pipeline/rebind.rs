@@ -97,11 +97,11 @@ impl DeclaredBefore {
         reindexed: &[ResolutionEntity],
         unchanged: UnchangedFiles<'_>,
         graph_db: &GraphDb,
-    ) -> Result<Rebound> {
+    ) -> Result<Vec<ResolutionEntity>> {
         let changed = self
             .changed_by(reindexed, &unchanged.parse_cfg.repo_name, graph_db)
             .await?;
-        Rebound::read(changed, reindexed, &unchanged).await
+        referring_to(changed, reindexed, &unchanged).await
     }
 
     /// What the run changed, `reindexed` being the entities it indexed: every
@@ -380,86 +380,64 @@ pub(crate) struct UnchangedFiles<'a> {
     pub(crate) threads: usize,
 }
 
-/// The entities of unchanged files whose references a run binds again.
-#[derive(Default)]
-pub(crate) struct Rebound {
-    pub(crate) entities: Vec<ResolutionEntity>,
-    /// The names of the changed declarations.
-    names: BTreeSet<String>,
+/// The entities of the unchanged files referring to what the run `changed`,
+/// `reindexed` being those it indexed.
+async fn referring_to(
+    mut changed: ChangedDeclarations,
+    reindexed: &[ResolutionEntity],
+    unchanged: &UnchangedFiles<'_>,
+) -> Result<Vec<ResolutionEntity>> {
+    let mut rebased = std::mem::take(&mut changed.rebased);
+    let mut others: Vec<PathBuf> = unchanged
+        .paths
+        .iter()
+        .filter(|path| !has_extension(path, UNREFERRING_EXTENSIONS))
+        .cloned()
+        .collect();
+    let mut entities = Vec::new();
+    let mut read = 0;
+    while !changed.is_empty() && !others.is_empty() {
+        let (files, rest) =
+            tokio::task::spawn_blocking(move || files_mentioning(others, &changed)).await?;
+        others = rest;
+        read += files.len();
+        if !files.is_empty() {
+            entities.extend(parse_unchanged(files, unchanged).await?);
+        }
+        // The subtypes these files declare inherit something else too.
+        changed = ChangedDeclarations {
+            names: subtypes_of(reindexed.iter().chain(&entities), &mut rebased),
+            ..ChangedDeclarations::default()
+        };
+    }
+    if read > 0 {
+        info!(
+            "Binding again the references of {read} unchanged file(s) mentioning a changed declaration"
+        );
+    }
+    Ok(entities)
 }
 
-impl Rebound {
-    /// The entities of the unchanged files referring to what the run
-    /// `changed`, `reindexed` being those it indexed.
-    async fn read(
-        mut changed: ChangedDeclarations,
-        reindexed: &[ResolutionEntity],
-        unchanged: &UnchangedFiles<'_>,
-    ) -> Result<Self> {
-        let names = changed.names.clone();
-        let mut rebased = std::mem::take(&mut changed.rebased);
-        let mut others: Vec<PathBuf> = unchanged
-            .paths
+/// Once the references of `entities`, those of the unchanged files a run
+/// binds again, are resolved: leave in their `relationships` only the edges
+/// the graph does not hold, and delete those it holds that they no longer
+/// make.
+pub(crate) async fn keep_new_edges(
+    entities: &mut [ResolutionEntity],
+    graph_db: &GraphDb,
+) -> Result<()> {
+    let sources: Vec<Uuid> = entities.iter().map(|entity| entity.uuid).collect();
+    let stored = graph_db.edges_from(&sources).await?;
+    let unbound = keep_unstored(entities, stored);
+    info!(
+        "Unchanged files: {} edge(s) to create, {} to delete",
+        entities
             .iter()
-            .filter(|path| !has_extension(path, UNREFERRING_EXTENSIONS))
-            .cloned()
-            .collect();
-        let mut entities = Vec::new();
-        let mut read = 0;
-        while !changed.is_empty() && !others.is_empty() {
-            let (files, rest) =
-                tokio::task::spawn_blocking(move || files_mentioning(others, &changed)).await?;
-            others = rest;
-            read += files.len();
-            if !files.is_empty() {
-                entities.extend(parse_unchanged(files, unchanged).await?);
-            }
-            // The subtypes these files declare inherit something else too.
-            changed = ChangedDeclarations {
-                names: subtypes_of(reindexed.iter().chain(&entities), &mut rebased),
-                ..ChangedDeclarations::default()
-            };
-        }
-        if read > 0 {
-            info!(
-                "Binding again the references of {read} unchanged file(s) mentioning a changed declaration"
-            );
-        }
-        Ok(Self { entities, names })
-    }
-
-    /// Once the references of `entities`, those of the unchanged files, are
-    /// resolved: leave in their `relationships` only the edges the graph does
-    /// not hold, and delete those it holds that they no longer make.
-    pub(crate) async fn keep_new_edges(
-        entities: &mut [ResolutionEntity],
-        names: &BTreeSet<String>,
-        graph_db: &GraphDb,
-    ) -> Result<()> {
-        let sources: Vec<Uuid> = entities.iter().map(|entity| entity.uuid).collect();
-        let stored = graph_db.edges_from(&sources).await?;
-        let unbound = keep_unstored(entities, stored);
-        let created: Vec<Uuid> = entities
-            .iter()
-            .flat_map(|entity| entity.relationships.iter().map(|(target, _)| *target))
-            .collect();
-        let fqns = graph_db.fqns_of(&created).await?;
-        let unbound = keep_among_homonyms(entities, unbound, &fqns, names);
-        info!(
-            "Unchanged files: {} edge(s) to create, {} to delete",
-            entities
-                .iter()
-                .map(|e| e.relationships.len())
-                .sum::<usize>(),
-            unbound.len()
-        );
-        graph_db.delete_edges(&unbound).await
-    }
-
-    /// The entities, and the names of the changed declarations.
-    pub(crate) fn into_parts(self) -> (Vec<ResolutionEntity>, BTreeSet<String>) {
-        (self.entities, self.names)
-    }
+            .map(|e| e.relationships.len())
+            .sum::<usize>(),
+        unbound.len()
+    );
+    graph_db.delete_edges(&unbound).await
 }
 
 /// Drop from the `relationships` of `entities` those among `stored`, and
@@ -485,44 +463,6 @@ fn keep_unstored(
     unbound
         .into_values()
         .filter(|edge| !UNNAMED_EDGES.contains(&edge.rel_type.as_str()))
-        .collect()
-}
-
-/// Entities sharing an FQN (a class and an interface of one name, a Python
-/// class two modules declare) are one to a reference: which of them it binds
-/// to depends on the order they were read in. An `unbound` edge replaced by
-/// one to such a homonym is kept instead of it, unless what they are named
-/// changed; the others are returned.
-fn keep_among_homonyms(
-    entities: &mut [ResolutionEntity],
-    unbound: Vec<StoredEdge>,
-    fqns: &HashMap<Uuid, String>,
-    names: &BTreeSet<String>,
-) -> Vec<StoredEdge> {
-    let mut by_source: HashMap<Uuid, &mut ResolutionEntity> = entities
-        .iter_mut()
-        .map(|entity| (entity.uuid, entity))
-        .collect();
-    unbound
-        .into_iter()
-        .filter(|edge| {
-            if names.contains(&edge.target_name) {
-                return true;
-            }
-            let Some(source) = by_source.get_mut(&edge.source) else {
-                return true;
-            };
-            let homonym = source.relationships.iter().position(|(target, rel_type)| {
-                rel_type.to_string() == edge.rel_type && fqns.get(target) == Some(&edge.target_fqn)
-            });
-            match homonym {
-                Some(index) => {
-                    source.relationships.remove(index);
-                    false
-                }
-                None => true,
-            }
-        })
         .collect()
 }
 
@@ -771,16 +711,14 @@ mod tests {
     /// Only what differs is written: an edge the graph holds is not created
     /// again, and one no reference makes any more is deleted, whatever its
     /// target is named (`pet.getName()` once `Pet` is gone). Edges not bound
-    /// by name stay, and so does the choice made among entities of one FQN.
+    /// by name stay.
     #[test]
     fn only_the_edges_that_differ_are_written() {
         let uuid = Uuid::from_u128;
-        let edge = |rel_type: &str, target: u128, fqn: &str| StoredEdge {
+        let edge = |rel_type: &str, target: u128| StoredEdge {
             source: uuid(1),
             rel_type: rel_type.to_string(),
             target: uuid(target),
-            target_name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
-            target_fqn: fqn.to_string(),
         };
         let calls = |targets: &[u128]| -> Vec<(Uuid, RelationshipType)> {
             targets
@@ -790,35 +728,18 @@ mod tests {
         };
         let mut entities = [ResolutionEntity {
             uuid: uuid(1),
-            relationships: [
-                calls(&[2, 3, 4, 5]),
-                vec![(uuid(6), RelationshipType::RoutesTo)],
-            ]
-            .concat(),
+            relationships: [calls(&[2, 3]), vec![(uuid(6), RelationshipType::RoutesTo)]].concat(),
             ..parsed("Main", &[])
         }];
         let stored = HashSet::from([
-            edge("CALLS", 2, "A.kept"),
-            edge("CONTAINS", 9, "A.contained"),
-            edge("ROUTES_TO", 6, "A.handler"),
-            edge("CALLS", 10, "Named.getName"),
-            edge("CALLS", 11, "Dup.same"),
-            edge("CALLS", 12, "Dup.edited"),
+            edge("CALLS", 2),
+            edge("CONTAINS", 9),
+            edge("ROUTES_TO", 6),
+            edge("CALLS", 10),
         ]);
-        let fqns = HashMap::from([
-            (uuid(3), "A.added".to_string()),
-            (uuid(4), "Dup.same".to_string()),
-            (uuid(5), "Dup.edited".to_string()),
-        ]);
-        let names = BTreeSet::from(["added".to_string(), "edited".to_string()]);
 
-        let unbound = keep_unstored(&mut entities, stored);
-        let mut deleted: Vec<String> = keep_among_homonyms(&mut entities, unbound, &fqns, &names)
-            .into_iter()
-            .map(|edge| edge.target_fqn)
-            .collect();
-        deleted.sort();
-        assert_eq!(deleted, ["Dup.edited", "Named.getName"]);
-        assert_eq!(entities[0].relationships, calls(&[3, 5]));
+        let deleted = keep_unstored(&mut entities, stored);
+        assert_eq!(deleted, [edge("CALLS", 10)]);
+        assert_eq!(entities[0].relationships, calls(&[3]));
     }
 }

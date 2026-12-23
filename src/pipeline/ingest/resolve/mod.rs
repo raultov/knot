@@ -97,12 +97,14 @@ pub(crate) async fn resolve_relationships(
             mappings.name_to_uuids.len()
         );
 
+        let parts = overrides::parts_outside(entities, &mappings);
         let metrics = resolve_intents(entities, mappings);
 
         // Method-level OVERRIDES, with the supertypes the batch extends or
         // implements but does not hold read from the graph: an incremental
-        // run re-indexes a class without its unchanged interface (issue #61).
-        let outside = overrides::outside_supertypes(entities);
+        // run re-indexes a class without its unchanged interface (issue #61),
+        // or a part of a C# class without the others (issue #195).
+        let outside = overrides::outside_supertypes(entities, parts);
         let context = graph_db
             .supertype_context(&cfg.repo_name, &outside.roots, &outside.method_names)
             .await?;
@@ -250,6 +252,7 @@ struct Known<'a> {
     name: &'a str,
     fqn: &'a str,
     file_path: &'a str,
+    start_line: usize,
     signature: Option<&'a str>,
 }
 
@@ -261,39 +264,52 @@ struct DeclarationMaps {
     uuid_to_file: HashMap<Uuid, String>,
     uuid_to_arg_count: HashMap<Uuid, usize>,
     uuid_to_fqn: HashMap<Uuid, String>,
-    fqn_overloads: HashMap<String, Vec<Uuid>>,
+    /// The entities declaring each FQN, in declaration order.
+    declared: HashMap<String, Vec<Uuid>>,
+    /// The place of each entity in declaration order: by file, then line. The
+    /// first of several entities sharing an FQN or a name is then the same
+    /// whatever files the run re-indexed, in whatever order they were parsed,
+    /// and wherever its file declares it. UUIDs give no such order, since
+    /// they change with the line (issue #195).
+    order: HashMap<Uuid, usize>,
 }
 
 impl DeclarationMaps {
     fn build(
         entities: &[ResolutionEntity],
-        local_entities: HashMap<Uuid, crate::db::graph::StoredEntity>,
+        local_entities: &HashMap<Uuid, crate::db::graph::StoredEntity>,
+        kinds: &HashMap<Uuid, EntityKind>,
     ) -> Self {
         let batch_uuids: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
-        let stored: Vec<(Uuid, crate::db::graph::StoredEntity)> = local_entities
-            .into_iter()
+        let mut known: Vec<Known<'_>> = local_entities
+            .iter()
             .filter(|(uuid, _)| !batch_uuids.contains(uuid))
+            .map(|(uuid, e)| Known {
+                uuid: *uuid,
+                name: &e.name,
+                fqn: &e.fqn,
+                file_path: &e.file_path,
+                start_line: e.start_line,
+                signature: e.signature.as_deref(),
+            })
+            .chain(entities.iter().map(|e| Known {
+                uuid: e.uuid,
+                name: &e.name,
+                fqn: &e.fqn,
+                file_path: &e.file_path,
+                start_line: e.start_line,
+                signature: e.signature.as_deref(),
+            }))
             .collect();
-        let known = || {
-            stored
-                .iter()
-                .map(|(uuid, e)| Known {
-                    uuid: *uuid,
-                    name: &e.name,
-                    fqn: &e.fqn,
-                    file_path: &e.file_path,
-                    signature: e.signature.as_deref(),
-                })
-                .chain(entities.iter().map(|e| Known {
-                    uuid: e.uuid,
-                    name: &e.name,
-                    fqn: &e.fqn,
-                    file_path: &e.file_path,
-                    signature: e.signature.as_deref(),
-                }))
-        };
+        let kind = |uuid: &Uuid| kinds.get(uuid).map(ToString::to_string);
+        known.sort_unstable_by(|a, b| {
+            (a.file_path, a.start_line)
+                .cmp(&(b.file_path, b.start_line))
+                .then_with(|| (kind(&a.uuid), a.uuid).cmp(&(kind(&b.uuid), b.uuid)))
+        });
 
-        let uuid_to_arg_count: HashMap<Uuid, usize> = known()
+        let uuid_to_arg_count: HashMap<Uuid, usize> = known
+            .iter()
             .filter_map(|e| {
                 // Variable-arity methods (varargs, defaults) get no entry: an
                 // unknown arity never rules a candidate out.
@@ -307,26 +323,20 @@ impl DeclarationMaps {
             })
             .collect();
 
-        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
-        // them; this map keeps them all (issue #35). Sorted for a
-        // deterministic pick among same-arity overloads.
-        let mut fqn_overloads: HashMap<String, Vec<Uuid>> = HashMap::new();
-        for e in known() {
-            fqn_overloads
-                .entry(e.fqn.to_string())
-                .or_default()
-                .push(e.uuid);
-        }
-        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
-        for uuids in fqn_overloads.values_mut() {
-            uuids.sort();
+        let mut declared: HashMap<String, Vec<Uuid>> = HashMap::new();
+        for e in &known {
+            declared.entry(e.fqn.to_string()).or_default().push(e.uuid);
         }
 
         Self {
-            uuid_to_file: known().map(|e| (e.uuid, e.file_path.to_string())).collect(),
+            uuid_to_file: known
+                .iter()
+                .map(|e| (e.uuid, e.file_path.to_string()))
+                .collect(),
             uuid_to_arg_count,
-            uuid_to_fqn: known().map(|e| (e.uuid, e.fqn.to_string())).collect(),
-            fqn_overloads,
+            uuid_to_fqn: known.iter().map(|e| (e.uuid, e.fqn.to_string())).collect(),
+            declared,
+            order: known.iter().enumerate().map(|(i, e)| (e.uuid, i)).collect(),
         }
     }
 }
@@ -364,12 +374,6 @@ impl LookupMaps {
             local_entities,
             file_representatives,
         } = mappings;
-        let DeclarationMaps {
-            uuid_to_file,
-            uuid_to_arg_count,
-            uuid_to_fqn,
-            fqn_overloads,
-        } = DeclarationMaps::build(entities, local_entities);
         // The batch is always the local repository.
         local_type_names.extend(
             entities
@@ -385,6 +389,14 @@ impl LookupMaps {
         // does when the batch holds it.
         let mut uuid_to_kind: HashMap<Uuid, EntityKind> = target_kinds;
         uuid_to_kind.extend(entities.iter().map(|e| (e.uuid, e.kind.clone())));
+
+        let DeclarationMaps {
+            uuid_to_file,
+            uuid_to_arg_count,
+            uuid_to_fqn,
+            declared,
+            order,
+        } = DeclarationMaps::build(entities, &local_entities, &uuid_to_kind);
 
         // The names of the classes read from the graph, then the batch's:
         // instantiating a class outside the batch is redirected to its
@@ -412,15 +424,22 @@ impl LookupMaps {
             .collect();
 
         for e in entities.iter() {
-            fqn_to_uuid.insert(e.fqn.clone(), e.uuid);
+            if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
+                fqn_to_uuid.insert(e.fqn.clone(), *first);
+            }
             name_to_uuids
                 .entry(e.name.clone())
                 .or_default()
                 .push(e.uuid);
         }
+        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
+        // them; this map keeps them all (issue #35).
+        let mut fqn_overloads = declared;
+        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
 
+        // The local entities first, then the dependencies', as they are read.
         for uuids in name_to_uuids.values_mut() {
-            uuids.sort();
+            uuids.sort_by_key(|uuid| order.get(uuid).copied().unwrap_or(usize::MAX));
             uuids.dedup();
         }
 

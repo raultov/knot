@@ -39,16 +39,74 @@ pub struct EntityMappings {
 }
 
 impl EntityMappings {
-    /// Map `fqn` to `uuid`. A local entity wins over a dependency's with the
-    /// same FQN, whatever order the rows come in: an incremental run then
-    /// binds as a `--clean` one, whose batch holds every local entity (issue
-    /// #119).
-    fn map_fqn(&mut self, fqn: String, uuid: Uuid, is_local: bool) {
-        if is_local {
-            self.fqn_to_uuid.insert(fqn, uuid);
-        } else {
-            self.fqn_to_uuid.entry(fqn).or_insert(uuid);
+    /// The mappings of `rows`, `local_repo` being the repository resolved.
+    /// Its entities come first, then those of its dependencies, by
+    /// repository, file and line: whatever order the graph returns them in,
+    /// an FQN maps to the first one declared (issue #195), never to a
+    /// dependency's when a local one has it (issue #119).
+    fn from_rows(mut rows: Vec<MappingRow>, local_repo: &str) -> Self {
+        rows.sort_unstable_by(|a, b| a.order(local_repo).cmp(&b.order(local_repo)));
+        let mut mappings = Self::default();
+        for row in rows {
+            let is_local = row.repo_name == local_repo;
+            mappings.add(row, is_local);
         }
+        mappings
+    }
+
+    fn add(&mut self, row: MappingRow, is_local: bool) {
+        if !is_local {
+            self.dependency_uuids.insert(row.uuid);
+        } else {
+            if crate::cli_tools::kinds::TYPE_KINDS.contains(&row.kind.as_str()) {
+                self.local_type_names.insert(row.name.clone());
+            }
+            self.local_entities.insert(
+                row.uuid,
+                StoredEntity {
+                    name: row.name.clone(),
+                    fqn: row.fqn.clone(),
+                    file_path: row.file_path,
+                    start_line: row.start_line,
+                    signature: row.signature,
+                },
+            );
+        }
+        if let Some(kind) = EntityKind::from_wire(&row.kind) {
+            self.target_kinds.insert(row.uuid, kind);
+        }
+        self.fqn_to_uuid.entry(row.fqn).or_insert(row.uuid);
+        // Multiple entities can have the same name.
+        self.name_to_uuids
+            .entry(row.name)
+            .or_default()
+            .push(row.uuid);
+    }
+}
+
+/// An entity as [`UpsertExt::load_entity_mappings`] reads it.
+#[derive(Debug, Clone)]
+struct MappingRow {
+    uuid: Uuid,
+    name: String,
+    fqn: String,
+    kind: String,
+    repo_name: String,
+    file_path: String,
+    start_line: usize,
+    signature: Option<String>,
+}
+
+impl MappingRow {
+    fn order(&self, local_repo: &str) -> impl Ord {
+        (
+            self.repo_name != local_repo,
+            &self.repo_name,
+            &self.file_path,
+            self.start_line,
+            &self.kind,
+            self.uuid,
+        )
     }
 }
 
@@ -58,6 +116,7 @@ pub struct StoredEntity {
     pub name: String,
     pub fqn: String,
     pub file_path: String,
+    pub start_line: usize,
     pub signature: Option<String>,
 }
 
@@ -303,7 +362,8 @@ impl UpsertExt for GraphDb {
              RETURN e.name AS name, e.uuid AS uuid_str, 
                     COALESCE(e.fqn, e.name) AS fqn,
                     e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
-                    COALESCE(e.file_path, '') AS file_path, e.signature AS signature"
+                    COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
+                    e.signature AS signature"
                 .to_string()
         } else {
             "MATCH (e:Entity)
@@ -311,7 +371,8 @@ impl UpsertExt for GraphDb {
              RETURN e.name AS name, e.uuid AS uuid_str, 
                     COALESCE(e.fqn, e.name) AS fqn,
                     e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
-                    COALESCE(e.file_path, '') AS file_path, e.signature AS signature"
+                    COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
+                    e.signature AS signature"
                 .to_string()
         };
         let mut stream = self
@@ -319,43 +380,26 @@ impl UpsertExt for GraphDb {
             .execute(query(&cipher).param("repo_names", repo_names.to_vec()))
             .await
             .context("Failed to query entity mappings from Neo4j")?;
-        let mut mappings = EntityMappings::default();
+        let mut rows = Vec::new();
         while let Some(row) = stream
             .next()
             .await
             .context("Failed to fetch row from Neo4j")?
         {
-            let name: String = row.get("name").context("Missing 'name' field")?;
             let uuid_str: String = row.get("uuid_str").context("Missing 'uuid_str' field")?;
-            let fqn: String = row.get("fqn").context("Missing 'fqn' field")?;
-            let repo_name: String = row.get("repo_name").context("Missing 'repo_name' field")?;
-            let kind: String = row.get("kind").context("Missing 'kind' field")?;
-            let uuid = Uuid::parse_str(&uuid_str)
-                .with_context(|| format!("Invalid UUID string: {}", uuid_str))?;
-            let is_local = repo_name == local_repo;
-            if !is_local {
-                mappings.dependency_uuids.insert(uuid);
-            } else {
-                if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
-                    mappings.local_type_names.insert(name.clone());
-                }
-                mappings.local_entities.insert(
-                    uuid,
-                    StoredEntity {
-                        name: name.clone(),
-                        fqn: fqn.clone(),
-                        file_path: row.get("file_path").unwrap_or_default(),
-                        signature: row.get::<Option<String>>("signature").ok().flatten(),
-                    },
-                );
-            }
-            if let Some(kind) = EntityKind::from_wire(&kind) {
-                mappings.target_kinds.insert(uuid, kind);
-            }
-            mappings.map_fqn(fqn, uuid, is_local);
-            // Populate name -> uuids mapping (multiple entities can have the same name)
-            mappings.name_to_uuids.entry(name).or_default().push(uuid);
+            rows.push(MappingRow {
+                uuid: Uuid::parse_str(&uuid_str)
+                    .with_context(|| format!("Invalid UUID string: {}", uuid_str))?,
+                name: row.get("name").context("Missing 'name' field")?,
+                fqn: row.get("fqn").context("Missing 'fqn' field")?,
+                kind: row.get("kind").context("Missing 'kind' field")?,
+                repo_name: row.get("repo_name").context("Missing 'repo_name' field")?,
+                file_path: row.get("file_path").unwrap_or_default(),
+                start_line: utils::start_line(&row),
+                signature: row.get::<Option<String>>("signature").ok().flatten(),
+            });
         }
+        let mut mappings = EntityMappings::from_rows(rows, local_repo);
         let mut stream = self
             .graph
             .execute(query(EXTENDS_QUERY).param("repo_names", repo_names.to_vec()))
@@ -690,19 +734,43 @@ async fn auto_link_contains(db: &GraphDb, entities: &[EmbeddedEntity]) -> Result
 }
 #[cfg(test)]
 mod tests {
-    /// Issue #119: a dependency's entity never replaces the local one with
-    /// the same FQN, read before or after it.
+    fn mapping_row(repo: &str, file: &str, line: usize, fqn: &str) -> super::MappingRow {
+        super::MappingRow {
+            uuid: Uuid::new_v4(),
+            name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
+            fqn: fqn.to_string(),
+            kind: "csharp_class".to_string(),
+            repo_name: repo.to_string(),
+            file_path: file.to_string(),
+            start_line: line,
+            signature: None,
+        }
+    }
+
+    /// Issue #195: of the entities sharing an FQN, the first one by file and
+    /// line is the target, whatever the order they are read in; issue #119: a
+    /// dependency's never replaces the local one.
     #[test]
-    fn test_local_entity_wins_the_fqn_over_a_dependency() {
-        let fqn = "k8s:default/ConfigMap/app-cfg";
-        let (local, dep_before, dep_after) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let mut mappings = super::EntityMappings::default();
-        mappings.map_fqn(fqn.into(), dep_before, false);
-        mappings.map_fqn(fqn.into(), local, true);
-        mappings.map_fqn(fqn.into(), dep_after, false);
-        assert_eq!(mappings.fqn_to_uuid[fqn], local);
-        mappings.map_fqn("lib.Only".into(), dep_after, false);
-        assert_eq!(mappings.fqn_to_uuid["lib.Only"], dep_after);
+    fn test_an_fqn_maps_to_its_first_declaration() {
+        let rows = [
+            mapping_row("app", "B.cs", 9, "Shop.Cart"),
+            mapping_row("app", "B.cs", 20, "Shop.Cart"),
+            mapping_row("app", "C.cs", 1, "Shop.Cart"),
+            mapping_row("a-lib", "A.cs", 1, "Shop.Cart"),
+            mapping_row("a-lib", "Z.cs", 1, "Lib.Only"),
+            mapping_row("b-lib", "A.cs", 1, "Lib.Only"),
+        ];
+        let expected: Vec<Uuid> = rows[..4].iter().map(|row| row.uuid).collect();
+        for shift in 0..rows.len() {
+            let mut read = rows.to_vec();
+            read.rotate_left(shift);
+            let mappings = super::EntityMappings::from_rows(read, "app");
+            assert_eq!(mappings.fqn_to_uuid["Shop.Cart"], rows[0].uuid, "{shift}");
+            assert_eq!(mappings.fqn_to_uuid["Lib.Only"], rows[4].uuid, "{shift}");
+            assert_eq!(mappings.name_to_uuids["Cart"], expected, "{shift}");
+            assert_eq!(mappings.local_entities.len(), 3);
+            assert_eq!(mappings.dependency_uuids.len(), 3);
+        }
     }
 
     /// Issue #89: an edge is keyed by the child's name and FQN, each parent

@@ -590,6 +590,7 @@ mod tests {
             name: "qa-ident-core".to_string(),
             fqn: "maven:qa.ident:qa-ident-core".to_string(),
             file_path: "/repo/core/pom.xml".to_string(),
+            start_line: 1,
             kind: EntityKind::ProjectIdentity,
             enclosing_class: None,
             enclosing_class_fqn: None,
