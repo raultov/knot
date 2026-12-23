@@ -338,6 +338,21 @@ cargo install --git https://github.com/raultov/knot
 docker compose up -d
 ```
 
+One stack serves every repository of the machine. Another one on the same machine, such as
+knot-server's or that of a second checkout, publishes the same ports (7474, 7687, 6333 and
+6334). To run both, give this one its own in an `.env` file beside `docker-compose.yml`, with
+a project name too when both checkouts are in directories of the same name:
+
+```bash
+COMPOSE_PROJECT_NAME=knot-2
+KNOT_NEO4J_HTTP_PORT=8474
+KNOT_NEO4J_BOLT_PORT=8687
+KNOT_QDRANT_REST_PORT=8333
+KNOT_QDRANT_GRPC_PORT=8334
+```
+
+knot then needs `KNOT_NEO4J_URI=bolt://localhost:8687` and `KNOT_QDRANT_URL=http://localhost:8334`.
+
 **2. Clone and build:**
 ```bash
 git clone https://github.com/raultov/knot
@@ -774,6 +789,19 @@ By default `run_all_e2e_fast.sh` starts Neo4j and Qdrant with
 containers at the end. Graph assertions query Neo4j over its HTTP API with
 `curl` and `jq`; no suite needs `cypher-shell` or `docker exec`.
 
+**Several runs on one machine.** Each checkout has its own databases: a Compose
+project named after its path, on free ports picked for each run
+(`tests/lib/e2e_db.sh`). Runs of several checkouts, knot-server's suites and
+your own databases do not touch each other. Within one checkout, a second run
+stops with an error while the first is in progress.
+
+`./tests/e2e_db.sh up` starts the databases by hand and prints their addresses
+as `export` lines; `./tests/e2e_db.sh down` removes them. A plain
+`docker compose -f tests/docker-compose.e2e.yml up` stops with an error: the
+project name and the ports come from these scripts. A suite that fails may
+leave its containers up for inspection: `docker ps --filter name=knot-e2e`
+lists those of every checkout.
+
 **Pre-built binaries.** `KNOT_SKIP_BUILD=1` tests the binaries already in
 `target/release/` and no suite invokes `cargo`; `KNOT_BIN_DIR=/path/to/bin`
 tests the binaries in another directory (for example ones built with
@@ -785,12 +813,12 @@ orchestrator and every suite use databases they do not manage (CI service
 containers, a sandbox, another host forwarded to the e2e ports) and run no
 Docker command. Start from empty databases; they are left running.
 
-| Service | Address | Credentials |
-|---------|---------|-------------|
-| Neo4j Bolt | `bolt://localhost:17687` | `neo4j` / `e2e_test_password` |
-| Neo4j HTTP | `http://localhost:17474` | same |
-| Qdrant REST | `http://localhost:16333` | none |
-| Qdrant gRPC | `http://localhost:16334` | none |
+| Service | Address | Variable for another port | Credentials |
+|---------|---------|---------------------------|-------------|
+| Neo4j Bolt | `bolt://localhost:17687` | `KNOT_E2E_NEO4J_BOLT_PORT` | `neo4j` / `e2e_test_password` |
+| Neo4j HTTP | `http://localhost:17474` | `KNOT_E2E_NEO4J_HTTP_PORT` | same |
+| Qdrant REST | `http://localhost:16333` | `KNOT_E2E_QDRANT_REST_PORT` | none |
+| Qdrant gRPC | `http://localhost:16334` | `KNOT_E2E_QDRANT_GRPC_PORT` | none |
 
 ```bash
 KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e_fast.sh
@@ -799,9 +827,11 @@ KNOT_E2E_EXTERNAL_DB=1 KNOT_SKIP_BUILD=1 ./tests/run_all_e2e_fast.sh
 KNOT_E2E_EXTERNAL_DB=1 ./tests/run_rust_e2e.sh
 ```
 
-The suites use these addresses as they are: forward the ports when the
-databases run elsewhere. Each suite indexes its fixtures from scratch, so it
-can run again after the databases are emptied.
+The suites always connect to `localhost`: forward the ports when the databases
+run elsewhere. Each suite indexes its fixtures from scratch, so it can run
+again after the databases are emptied. Do not share them with a run of
+knot-server's suites, which have the same default addresses and empty the
+databases they use.
 
 See `tests/KOTLIN_E2E_TESTS.md` for detailed coverage and troubleshooting.
 

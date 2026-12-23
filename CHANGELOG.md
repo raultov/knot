@@ -5,6 +5,15 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## Unreleased
+
+- **Fixed(test)**: An E2E run removed the databases of any other one on the machine, knot-server's included: the Compose project, the container names and the ports were fixed, and `run_all_e2e_fast.sh` stopped whatever container held its ports. Each checkout now has its own Compose project, on free ports picked for each run (`tests/lib/e2e_db.sh`), and a second run within one checkout stops with an error.
+- **Changed(test)**: `tests/docker-compose.e2e.yml` starts only through the E2E scripts. `./tests/e2e_db.sh up` and `down` start and remove the databases by hand. `up` prints the addresses the ignored tests need, which have no default any more. `KNOT_E2E_EXTERNAL_DB=1` keeps its default ports, and `KNOT_E2E_*_PORT` name others.
+- **Added(docker)**: `docker-compose.yml` takes its ports from `KNOT_NEO4J_HTTP_PORT`, `KNOT_NEO4J_BOLT_PORT`, `KNOT_QDRANT_REST_PORT` and `KNOT_QDRANT_GRPC_PORT`, with the same defaults, so that it can run next to knot-server's stack or another knot's.
+- **Upgrade**: The containers and the network of `docker-compose.yml` are now named after the Compose project, by default the directory's name. Nothing changes in a directory called `knot`. In another one, `docker compose up -d` replaces `knot_neo4j` and `knot_qdrant` with `<directory>_neo4j` and `<directory>_qdrant`, which keep the data, and leaves an unused `knot_network`.
+
+---
+
 ## v1.34.0
 
 - **Fixed(rust)**: One Rust file with a very long literal, such as a generated table of 100,000 elements, aborted `knot-indexer` with a stack overflow, and nothing of the repository was indexed (#197). The pass looking for macro invocations called itself for every sibling; it now loops over them.

@@ -160,16 +160,17 @@ The tests needing a database are `#[ignore]`d. They run against the E2E database
 
 | Variable | Default |
 |----------|---------|
-| `KNOT_TEST_NEO4J_URI` | `bolt://localhost:17687` |
+| `KNOT_TEST_NEO4J_URI` | none |
 | `KNOT_TEST_NEO4J_USER` | `neo4j` |
-| `KNOT_TEST_NEO4J_PASSWORD` | none: the tests fail naming it |
-| `KNOT_TEST_QDRANT_URL` | `http://localhost:16334` |
+| `KNOT_TEST_NEO4J_PASSWORD` | none |
+| `KNOT_TEST_QDRANT_URL` | none |
+
+`tests/e2e_db.sh up` prints them. The tests fail naming the one that is missing: a default address could be that of another project's databases.
 
 ```bash
-docker compose -f tests/docker-compose.e2e.yml up -d
-KNOT_TEST_NEO4J_PASSWORD=e2e_test_password \
-  cargo test --lib -- --ignored --test-threads=1 db:: pipeline::ingest
-docker compose -f tests/docker-compose.e2e.yml down -v
+eval "$(./tests/e2e_db.sh up)"
+cargo test --lib -- --ignored --test-threads=1 db:: pipeline::ingest
+./tests/e2e_db.sh down
 ```
 
 ### E2E Tests
@@ -179,7 +180,10 @@ Scripts in `tests/`:
 - Require `docker compose` with Qdrant + Neo4j running
 - Use `docker-compose.e2e.yml` (ephemeral test databases)
 
-**Critical**: E2E tests clean up Docker containers between suites (see `run_all_e2e_fast.sh` lines 36-42).
+**Critical**: the databases belong to the checkout, not to the machine. `tests/lib/e2e_db.sh` gives each checkout its own Compose project (`knot-e2e-<checksum of its path>`) and picks free ports for each run, so that runs of several checkouts, knot-server's suites and the developer's databases never touch each other:
+- A script takes the addresses and the container names from it (`E2E_NEO4J_URI`, `E2E_QDRANT_URL`, `E2E_QDRANT_REST_URL`, `E2E_NEO4J_CONTAINER`, `KNOT_E2E_*_PORT`), never fixes a port or a name, and never stops a container that is not its own. `tests/lint_e2e_scripts.sh` checks it.
+- By hand, start and remove them with `./tests/e2e_db.sh up` and `down`. `docker compose -f tests/docker-compose.e2e.yml` fails without the project name and the ports it sets.
+- One run at a time per checkout: a second one stops with an error. Use another checkout (`git worktree add`) to run two.
 
 ### Live-Index Rank-Recall Harness (opt-in)
 `tests/run_rank_recall_live.sh`:
@@ -236,6 +240,7 @@ edition = "2024"
 - `target/` — Compiled binaries, intermediate objects
 - `.knot/` — Index state (`index_state.json` file for incremental indexing) and fastembed model cache (`fastembed_cache/`)
 - `.e2e_*` — Ephemeral test databases (cleaned up by `run_all_e2e_fast.sh`)
+- `tests/.e2e.lock` — Held by the E2E run in progress in this checkout
 - `node_modules/` — Only for tree-sitter-groovy npm package
 
 ### Database Dependencies
@@ -248,6 +253,8 @@ edition = "2024"
 docker compose up -d
 # Reads config from ~/.config/knot/.env (copy from .env.example first)
 ```
+
+knot-server's stack and that of another checkout publish the same ports: `docker-compose.yml` lists the variables that give this one its own (a `.env` beside it).
 
 **Environment variables** (CLI arguments take highest priority, then env vars, then `~/.config/knot/.env`):
 ```bash
@@ -464,8 +471,8 @@ itself documents the contract).
 
 ### E2E Tests Time Out
 - Qdrant/Neo4j may not be ready → Check `docker ps` and `docker logs`
-- Run cleanup: `cd tests && docker compose -f docker-compose.e2e.yml down -v`
-- Restart: `docker compose up -d` (from repo root)
+- Run cleanup: `./tests/e2e_db.sh down` (`docker ps --filter name=knot-e2e` lists the databases of every checkout)
+- Run the suite again: it starts its own databases
 
 ### Incremental Index Becomes Stale
 - Delete `.knot/` and rebuild: `rm -rf .knot/ && ./target/release/knot-indexer`
@@ -528,7 +535,8 @@ regenerated `.knot-agent-skills.tar.gz` and `.knot-agent-skills.sh`: its
 `run_all_e2e_fast.sh` starts, the orchestrator runs no Docker command and
 leaves the databases running; each suite deletes its fixtures'
 `.knot/index_state.json` before indexing so it can run again against emptied
-databases (issue #57).
+databases (issue #57). They are expected on the ports the README lists, or on
+those `KNOT_E2E_*_PORT` name.
 
 **Release always runs (on push of a `vX.Y.Z` tag):**
 1. `test-unit` (fmt + clippy -D warnings + `cargo test --lib --all-features` + `cargo build --release --all-features`)
