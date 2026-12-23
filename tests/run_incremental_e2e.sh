@@ -51,6 +51,14 @@
 #     repository included (issue #193)
 # 27. What an unchanged file refers to follows the other files as a full run
 #     would: superclasses, homonyms, default exports, a run cut short
+# 28. A reference to what several files declare under one FQN always goes to
+#     the same one, whatever files a run re-indexes (issue #195)
+# 29. The traits of a Rust type follow the impl blocks of the other files
+#     (issue #198)
+# 30. Calls follow a C function that becomes static, or visible again
+#     (issue #200)
+# 31. A VCL file added after the files including it is linked to them
+#     (issue #203)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -976,6 +984,165 @@ expect_callers "early" later "$FOLLOW_REPO" "run after one cut short"
 echo -e "${GREEN}✓ Superclasses, constructors, default exports and unfinished runs are followed${NC}"
 
 echo ""
+echo "Test 28: a reference to what several files declare always goes to the same one (#195)..."
+SAME_DIR="$WORK_DIR/same_fqn"
+SAME_REPO="incremental_same_fqn_e2e_repo"
+mkdir -p "$SAME_DIR"
+SAME_CART='namespace Shop;\npublic partial class Cart%s {\n  public virtual void Add%s(int x) { }\n}\n'
+for part in A B C; do
+    printf 'namespace Shop.Models;\npublic class %s { }\n' "$part" > "$SAME_DIR/$part.cs"
+    # shellcheck disable=SC2059
+    printf "$SAME_CART" "" "$part" > "$SAME_DIR/Cart$part.cs"
+    printf 'class Worker:\n    def helper(self):\n        pass\n\n    def run(self):\n        self.helper()\n' > "$SAME_DIR/$part.py"
+done
+# The part naming the interface is not the one with its method.
+# shellcheck disable=SC2059
+printf "$SAME_CART" " : IStore" A > "$SAME_DIR/CartA.cs"
+printf 'namespace Shop;\npublic interface IStore {\n  void AddB(int x);\n}\n' > "$SAME_DIR/IStore.cs"
+printf 'using Shop.Models;\nnamespace Web;\npublic class Page : Shop.Cart {\n  private Shop.Cart _cart;\n  public override void AddC(int x) { }\n}\n' > "$SAME_DIR/Page.cs"
+index_repo "$SAME_DIR" "$SAME_REPO" --clean
+SAME_EDGES="$(edges_of "$SAME_REPO")"
+for edge in \
+    "Page.cs Web.Page REFERENCES CartA.cs Shop.Cart" \
+    "Page.cs Web.Page EXTENDS CartA.cs Shop.Cart" \
+    "Page.cs Web.Page.AddC OVERRIDES CartC.cs Shop.Cart.AddC" \
+    "CartB.cs Shop.Cart.AddB OVERRIDES IStore.cs Shop.IStore.AddB" \
+    "CartC.cs Shop.Cart CONTAINS CartA.cs Shop.Cart.AddA" \
+    "REFERENCES A.cs Shop.Models" \
+    "B.py Worker.run CALLS B.py Worker.helper"; do
+    echo "$SAME_EDGES" | grep -qF "$edge" || fail "no edge '$edge' among:" "$SAME_EDGES"
+done
+expect_same_edges() {
+    [ "$(edges_of "$SAME_REPO")" = "$SAME_EDGES" ] || fail "$1: the edges changed:" \
+        "$(diff <(echo "$SAME_EDGES") <(edges_of "$SAME_REPO") || true)"
+}
+index_repo "$SAME_DIR" "$SAME_REPO" --clean
+expect_same_edges "second --clean run"
+# Every member is written in another batch than its class.
+index_repo "$SAME_DIR" "$SAME_REPO" --clean --batch-size 1
+expect_same_edges "--clean run with batches of one entity"
+for part in A B C; do
+    # A blank line at the end of the part and of the files referring to it.
+    for file in "$part.cs" "Cart$part.cs" "$part.py" Page.cs IStore.cs; do echo >> "$SAME_DIR/$file"; done
+    index_repo "$SAME_DIR" "$SAME_REPO"
+    expect_same_edges "part $part edited"
+done
+echo -e "${GREEN}✓ Three full runs and three incremental ones give the same edges${NC}"
+
+echo ""
+echo "Test 29: the traits of a Rust type follow the impl blocks of the other files (#198)..."
+IMPL_DIR="$WORK_DIR/impls"
+IMPL_REPO="incremental_impls_e2e_repo"
+IMPL_LIB="$WORK_DIR/impls_lib"
+IMPL_LIB_REPO="incremental_impls_lib_e2e_repo"
+mkdir -p "$IMPL_DIR/src" "$IMPL_LIB/src"
+impl_step() { # <traits of Disk> <what> [indexer flags...]
+    local expected=$1 what=$2 traits
+    shift 2
+    index_repo "$IMPL_DIR" "$IMPL_REPO" "$@"
+    traits="$(neo4j_query_rows "MATCH (:Entity {repo_name: '$IMPL_REPO', name: 'Disk'})-[:IMPLEMENTS]->(t:Entity) RETURN t.name ORDER BY t.name" | paste -sd, -)"
+    [ "$traits" = "$expected" ] || fail "$what: expected Disk to implement [$expected], got [$traits]"
+}
+printf '[package]\nname = "qa-impl-lib"\nversion = "0.1.0"\nedition = "2021"\n' > "$IMPL_LIB/Cargo.toml"
+printf 'pub mod remote;\npub use remote::Remote;\n' > "$IMPL_LIB/src/lib.rs"
+printf 'pub trait Remote {}\n' > "$IMPL_LIB/src/remote.rs"
+printf '[package]\nname = "qa-impl"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nqa-impl-lib = "0.1.0"\n' > "$IMPL_DIR/Cargo.toml"
+printf 'pub mod disk;\npub mod size;\npub mod store;\npub mod far;\npub mod paths;\n' > "$IMPL_DIR/src/lib.rs"
+printf 'pub struct Disk;\n' > "$IMPL_DIR/src/disk.rs"
+printf 'use crate::disk::Disk;\nimpl Disk {\n    pub fn size(&self) -> u32 {\n        1\n    }\n}\n' > "$IMPL_DIR/src/size.rs"
+printf 'pub trait Store {}\npub trait Mark {}\n' > "$IMPL_DIR/src/store.rs"
+printf 'use crate::disk::Disk;\nuse crate::store::Store;\nuse qa_impl_lib::Remote;\nimpl Store for Disk {}\nimpl Remote for Disk {}\n' > "$IMPL_DIR/src/far.rs"
+index_repo "$IMPL_LIB" "$IMPL_LIB_REPO" --clean
+impl_step "Remote,Store" "full index" --clean
+printf '\npub struct Disk;\n' > "$IMPL_DIR/src/disk.rs"
+impl_step "Remote,Store" "the type's file edited"
+printf '\npub trait Store {}\npub trait Mark {}\n' > "$IMPL_DIR/src/store.rs"
+impl_step "Remote,Store" "the trait's file edited"
+printf 'impl crate::store::Mark for crate::disk::Disk {}\n' > "$IMPL_DIR/src/paths.rs"
+impl_step "Mark,Remote,Store" "an impl written with paths, in a new file"
+mv "$IMPL_DIR/src/far.rs" "$WORK_DIR/far.rs.bak"
+impl_step "Mark" "a file of impls deleted"
+mv "$WORK_DIR/far.rs.bak" "$IMPL_DIR/src/far.rs"
+impl_step "Mark,Remote,Store" "the file restored"
+printf 'pub trait Mark {}\n' > "$IMPL_DIR/src/store.rs"
+impl_step "Mark,Remote" "a trait removed"
+printf 'pub trait Mark {}\npub trait Store {}\n' > "$IMPL_DIR/src/store.rs"
+impl_step "Mark,Remote,Store" "the trait declared again"
+index_repo "$IMPL_LIB" "$IMPL_LIB_REPO" --clean
+printf 'use crate::disk::Disk;\nuse qa_impl_lib::Remote;\nimpl Remote for Disk {}\npub fn far(_: &Disk) {}\n' > "$IMPL_DIR/src/far.rs"
+impl_step "Mark,Remote" "an impl removed from its file, the library indexed again"
+expect_full_index_edges "$IMPL_DIR" "$IMPL_REPO" "impl blocks edited"
+echo -e "${GREEN}✓ Disk keeps, loses and gains its traits as the files of their impl blocks change${NC}"
+
+echo ""
+echo "Test 30: calls follow a C function that becomes static, or visible again (#200)..."
+LINK_DIR="$WORK_DIR/linkage"
+LINK_REPO="incremental_linkage_e2e_repo"
+mkdir -p "$LINK_DIR"
+printf 'int b_run(void) {\n    return scale(2);\n}\n' > "$LINK_DIR/b.c"
+printf 'int u_run(void) {\n    return scale(3);\n}\n' > "$LINK_DIR/unity.c"
+index_repo "$LINK_DIR" "$LINK_REPO" --clean
+link_step() { # <expected callers> <what> [function]
+    index_repo "$LINK_DIR" "$LINK_REPO"
+    expect_callers "$1" "${3:-scale}" "$LINK_REPO" "$2"
+}
+printf 'static int scale(int x) {\n    return x;\n}\n' > "$LINK_DIR/a.c"
+link_step "" "a static function added after its homonym's callers"
+printf 'int scale(int x) {\n    return x;\n}\n' > "$LINK_DIR/a.c"
+link_step "b_run,u_run" "no longer static"
+printf 'static int scale(int x) {\n    return x;\n}\n' > "$LINK_DIR/a.c"
+link_step "" "static again"
+printf '#include "a.c"\nint u_run(void) {\n    return scale(3);\n}\n' > "$LINK_DIR/unity.c"
+link_step "u_run" "a.c included by a caller"
+expect_full_index_edges "$LINK_DIR" "$LINK_REPO" "a.c included by a caller"
+# Two files compiled as one by a third, which holds nothing else.
+printf 'static int probe(int x) {\n    return x;\n}\n' > "$LINK_DIR/dl.c"
+printf 'int rt_run(void) {\n    return probe(4);\n}\n' > "$LINK_DIR/rt.c"
+link_step "" "a static function of another file" probe
+printf '#include "rt.c"\n#include "dl.c"\n' > "$LINK_DIR/all.c"
+link_step "rt_run" "both files included by a third" probe
+expect_full_index_edges "$LINK_DIR" "$LINK_REPO" "both files included by a third"
+rm "$LINK_DIR/all.c"
+link_step "" "no longer included" probe
+echo -e "${GREEN}✓ b_run calls scale only while it is visible, the files compiled with a static function always${NC}"
+
+echo ""
+echo "Test 31: a VCL file added after the files including it is linked to them (#203)..."
+VCL_DIR="$WORK_DIR/vcl_includes"
+VCL_REPO="incremental_vcl_includes_e2e_repo"
+VCL_ETC="configurations/etc/varnish"
+mkdir -p "$VCL_DIR/$VCL_ETC"
+# "<including file> <included file>", the entity included being the file's own.
+vcl_includes() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$VCL_REPO'})-[:INCLUDES]->(b:Entity)
+        WHERE b.fqn = 'vcl:$VCL_REPO:' + b.file_path
+        WITH a.file_path + ' ' + b.file_path AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+vcl_step() { # <edges> <what>
+    index_repo "$VCL_DIR" "$VCL_REPO"
+    [ "$(vcl_includes)" = "$1" ] || fail "$2: expected [$1], got [$(vcl_includes)]"
+}
+printf 'vcl 4.1;\ninclude "/etc/varnish/extra.vcl";\ninclude "/etc/varnish/plain.vcl";\n' > "$VCL_DIR/configurations/default.vcl"
+printf 'vcl 4.1;\ninclude "extra.vcl";\n' > "$VCL_DIR/$VCL_ETC/site.vcl"
+index_repo "$VCL_DIR" "$VCL_REPO" --clean
+[ -z "$(vcl_includes)" ] || fail "an include is linked to a file that does not exist: [$(vcl_includes)]"
+printf 'sub tag_only {\n    set req.http.X-Tag = "1";\n}\n' > "$VCL_DIR/$VCL_ETC/extra.vcl"
+VCL_EXTRA="configurations/default.vcl $VCL_ETC/extra.vcl,$VCL_ETC/site.vcl $VCL_ETC/extra.vcl"
+vcl_step "$VCL_EXTRA" "extra.vcl added"
+# With a version line, the file is an entity named by it.
+printf 'vcl 4.1;\nsub plain_tag {\n    set req.http.X-Tag = "2";\n}\n' > "$VCL_DIR/$VCL_ETC/plain.vcl"
+VCL_BOTH="configurations/default.vcl $VCL_ETC/extra.vcl,configurations/default.vcl $VCL_ETC/plain.vcl,$VCL_ETC/site.vcl $VCL_ETC/extra.vcl"
+vcl_step "$VCL_BOTH" "plain.vcl added"
+echo >> "$VCL_DIR/$VCL_ETC/extra.vcl"
+echo >> "$VCL_DIR/configurations/default.vcl"
+vcl_step "$VCL_BOTH" "a file and an includer edited"
+expect_full_index_edges "$VCL_DIR" "$VCL_REPO" "included files added"
+[ "$(vcl_includes)" = "$VCL_BOTH" ] || fail "full index: expected [$VCL_BOTH], got [$(vcl_includes)]"
+rm "$VCL_DIR/$VCL_ETC/extra.vcl"
+vcl_step "configurations/default.vcl $VCL_ETC/plain.vcl" "extra.vcl deleted"
+echo -e "${GREEN}✓ default.vcl and site.vcl include the files added later, as in a full index${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1005,6 +1172,10 @@ echo "  ✓ A file deleted then restored gets its unchanged callers back (#182)"
 echo "  ✓ What is declared after its users were indexed is linked to them (#192)"
 echo "  ✓ An edited signature keeps its unchanged callers, other repositories included (#193)"
 echo "  ✓ Superclasses, default exports and unfinished runs are followed as in a full index"
+echo "  ✓ A reference to what several files declare always goes to the same one (#195)"
+echo "  ✓ The traits of a Rust type follow the impl blocks of the other files (#198)"
+echo "  ✓ Calls follow a C function that becomes static, or visible again (#200)"
+echo "  ✓ A VCL file added after the files including it is linked to them (#203)"
 echo ""
 
 exit 0

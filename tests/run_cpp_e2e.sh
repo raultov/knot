@@ -713,6 +713,37 @@ scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: '$TMPL_REPO'})-[:CAL
     "calls of app.cpp"
 scratch_expect "$(scratch_callers make "$TMPL_REPO")" "use_deduced_style,use_explicit" "callers of make"
 echo -e "${GREEN}✓ make<int>(), qa::clamp_to<int>() and r.get<int>() bind like their deduced forms${NC}"
+
+echo -n "Test 23: a function visible in its own file only is called from no other file (#200)... "
+LINK_REPO="cpp_scratch_internal_linkage_e2e"
+mkdir -p "$CPP_SCRATCH/link/lib"
+printf 'static int scale(int x) {\n    return x;\n}\nint a_run(void) {\n    return scale(1);\n}\n' > "$CPP_SCRATCH/link/lib/a.c"
+printf 'int b_run(void) {\n    return scale(2);\n}\n' > "$CPP_SCRATCH/link/b.c"
+# Compiled as one with a.c, whose static functions it sees.
+printf '#include "lib/a.c"\nint unity_run(void) {\n    return scale(3);\n}\n' > "$CPP_SCRATCH/link/unity.c"
+# Compiled as one by a file which holds nothing else.
+printf 'static int probe(int x) {\n    return x;\n}\n' > "$CPP_SCRATCH/link/lib/dl.c"
+printf 'int rt_run(void) {\n    return probe(5);\n}\n' > "$CPP_SCRATCH/link/lib/rt.c"
+printf 'int other_run(void) {\n    return probe(6);\n}\n' > "$CPP_SCRATCH/link/other.c"
+printf '#include "lib/rt.c"\n#include "lib/dl.c"\n' > "$CPP_SCRATCH/link/all.c"
+# A static function of a header is one of each file including it.
+printf 'static inline int clamp(int x) {\n    return x;\n}\n' > "$CPP_SCRATCH/link/clamp.h"
+printf '#include "clamp.h"\nint clamp_run(void) {\n    return clamp(4);\n}\n' > "$CPP_SCRATCH/link/c.c"
+cat > "$CPP_SCRATCH/link/x.cpp" <<'LINK'
+namespace {
+int hidden(int x) { return x; }
+}
+struct Shape {
+    static int sides(int x) { return x; }
+};
+int x_run() { return hidden(1); }
+LINK
+printf 'int y_run() { return hidden(2); }\nint z_run() { return Shape::sides(3); }\n' > "$CPP_SCRATCH/link/y.cpp"
+scratch_index "$CPP_SCRATCH/link" "$LINK_REPO" --clean
+for pair in "scale:a_run,unity_run" "probe:rt_run" "clamp:clamp_run" "hidden:x_run" "sides:z_run"; do
+    scratch_expect "$(scratch_callers "${pair%%:*}" "$LINK_REPO")" "${pair#*:}" "callers of ${pair%%:*}"
+done
+echo -e "${GREEN}✓ static and unnamed-namespace functions keep the callers that see them${NC}"
 rm -rf "$CPP_SCRATCH"
 
 # Cleanup isolated compose artifacts only when running standalone

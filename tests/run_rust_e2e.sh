@@ -1032,6 +1032,137 @@ rm -rf "$EQ_DIR"
 echo -e "${GREEN}✓ crates/a=b/src/lib.rs follows its crate's rename and the deletion of its manifest${NC}"
 
 echo ""
+echo "Test 55: a file holding a 100,000-element array literal is indexed (#197)..."
+WIDE_DIR=$(mktemp -d)
+{
+    echo "pub static TABLE: [u8; 100000] = ["
+    for _ in $(seq 2500); do printf '0,%.0s' {1..40}; echo; done
+    echo "];"
+    printf 'pub fn after_table() -> u8 {\n    TABLE[0]\n}\n'
+} > "$WIDE_DIR/table.rs"
+printf 'pub fn beside_table() {}\n' > "$WIDE_DIR/other.rs"
+scratch_index "$WIDE_DIR" qa-rswide --clean
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: 'qa-rswide'}) RETURN e.name ORDER BY e.name")" \
+    "TABLE,after_table,beside_table" "entities of the repository"
+rm -rf "$WIDE_DIR"
+echo -e "${GREEN}✓ TABLE, the function after it and the other file are in the index${NC}"
+
+echo ""
+echo "Test 56: a type is linked to the traits implemented for it in any file and by any path (#198)..."
+TI_DIR=$(mktemp -d)
+mkdir -p "$TI_DIR/src"
+printf '[package]\nname = "qa-impls"\nversion = "0.1.0"\nedition = "2021"\n' > "$TI_DIR/Cargo.toml"
+cat > "$TI_DIR/src/lib.rs" <<'RS'
+pub mod store;
+pub mod tape;
+pub struct Disk;
+pub enum Error { Io }
+RS
+cat > "$TI_DIR/src/store.rs" <<'RS'
+use crate::Disk;
+pub trait Store {}
+pub trait Mark<T> {}
+pub struct Memory;
+impl Store for Memory {}
+impl Store for Disk {}
+RS
+# Paths on both sides, generic arguments, and a trait of std named as an enum
+# of the crate.
+cat > "$TI_DIR/src/tape.rs" <<'RS'
+pub struct Tape<T>(T);
+impl<T> crate::store::Store for Tape<T> {}
+impl crate::store::Mark<u8> for crate::Disk {}
+impl std::error::Error for Tape<u8> {}
+RS
+scratch_index "$TI_DIR" qa-rsimpls --clean
+TI_EXPECTED="qa_impls::Disk IMPLEMENTS qa_impls::store::Mark,qa_impls::Disk IMPLEMENTS qa_impls::store::Store,qa_impls::store::Memory IMPLEMENTS qa_impls::store::Store,qa_impls::tape::Tape IMPLEMENTS qa_impls::store::Store"
+scratch_expect "$(scratch_edges qa-rsimpls IMPLEMENTS)" "$TI_EXPECTED" "IMPLEMENTS edges"
+scratch_expect "$("$KNOT_CLI_BIN" callers Store -r qa-rsimpls -o json 2>/dev/null | jq -r '[.implements[].name] | sort | join(",")')" \
+    "Disk,Memory,Tape" "implementers of Store"
+rm -rf "$TI_DIR"
+echo -e "${GREEN}✓ Store is implemented by Disk, Memory and Tape; std::error::Error by none${NC}"
+
+echo ""
+echo "Test 57: a call after an item declared in a function body belongs to the function (#201)..."
+NI_DIR=$(mktemp -d)
+cat > "$NI_DIR/lib.rs" <<'RS'
+macro_rules! note {
+    ($e:expr) => {
+        $e
+    };
+}
+pub fn helper(n: u32) -> u32 {
+    n
+}
+pub struct Meter;
+impl Meter {
+    fn read(&self) -> u32 {
+        1
+    }
+    pub fn sum(&self) -> u32 {
+        static BASE: u32 = 2;
+        self.read() + BASE
+    }
+}
+pub fn total() -> u32 {
+    const LIMIT: u32 = 3;
+    note!(LIMIT);
+    helper(LIMIT)
+}
+pub fn outer() -> u32 {
+    fn inner() -> u32 {
+        4
+    }
+    helper(inner())
+}
+RS
+scratch_index "$NI_DIR" qa-rsnested --clean
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: 'qa-rsnested'})-[r:CALLS|MACRO_CALLS]->(b:Entity) WITH a.name + ' ' + b.name AS x RETURN x ORDER BY x")" \
+    "outer helper,outer inner,sum read,total helper,total note" "calls of lib.rs"
+rm -rf "$NI_DIR"
+echo -e "${GREEN}✓ total, outer and Meter::sum are the callers, not LIMIT, inner or BASE${NC}"
+
+echo ""
+echo "Test 58: a path call with explicit generic arguments binds like its plain form (#202)..."
+TF_DIR=$(mktemp -d)
+mkdir -p "$TF_DIR/src"
+printf '[package]\nname = "qa-turbo"\nversion = "0.1.0"\nedition = "2021"\n' > "$TF_DIR/Cargo.toml"
+cat > "$TF_DIR/src/lib.rs" <<'RS'
+pub mod util;
+pub struct Widget;
+impl Widget {
+    pub fn make<T: Default>() -> T {
+        T::default()
+    }
+    pub fn own_turbo() -> u8 {
+        Self::make::<u8>()
+    }
+}
+pub fn type_plain() -> u8 {
+    Widget::make()
+}
+pub fn type_turbo() -> u8 {
+    Widget::make::<u8>()
+}
+pub fn path_plain() -> u8 {
+    crate::util::parse()
+}
+pub fn path_turbo() -> u8 {
+    crate::util::parse::<u8>()
+}
+pub fn outside_index() -> u8 {
+    serde_yaml::from_str::<u8>("1").unwrap()
+}
+RS
+printf 'pub fn parse<T: Default>() -> T {\n    T::default()\n}\npub fn from_str(s: &str) -> u8 {\n    s.len() as u8\n}\n' > "$TF_DIR/src/util.rs"
+scratch_index "$TF_DIR" qa-rsturbo --clean
+for pair in "make:own_turbo,type_plain,type_turbo" "parse:path_plain,path_turbo" "from_str:"; do
+    scratch_expect "$(scratch_callers "${pair%%:*}" qa-rsturbo)" "${pair#*:}" "callers of ${pair%%:*}"
+done
+rm -rf "$TF_DIR"
+echo -e "${GREEN}✓ Type::f::<T>(), Self::f::<T>() and crate::m::f::<T>() are calls; serde_yaml::from_str::<T>() binds to no homonym${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1067,6 +1198,10 @@ echo "  - use and path-typed references bind to their module's type beside homon
 echo "  - calls through a crate or module path bind to that module's function (#150)"
 echo "  - incremental runs follow a renamed crate and a manifest added over files (#147)"
 echo "  - a crate directory whose name holds '=' is followed too (#159)"
+echo "  - a file holding a very long array literal is indexed (#197)"
+echo "  - IMPLEMENTS edges of impl blocks in other files, traits and types written as paths (#198)"
+echo "  - calls after an item declared in a function body belong to the function (#201)"
+echo "  - path calls with explicit generic arguments bind like their plain form (#202)"
 echo ""
 
 # Step 5: Summarize

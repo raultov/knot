@@ -915,11 +915,11 @@ ONE=$(new_dir)
 TWO=$(new_dir)
 printf 'int collide_fn(void) { return 1; }\nint other_fn(void) { return collide_fn(); }\n' > "$ONE/x:a.c"
 cp "$ONE/x:a.c" "$TWO/a.c"
-# qdrant_count <repo>: the repository's points in Qdrant.
+# qdrant_count <repo> [collection]: the repository's points in Qdrant.
 qdrant_count() {
     curl -s -X POST -H 'Content-Type: application/json' \
         -d "{\"exact\":true,\"filter\":{\"must\":[{\"key\":\"repo_name\",\"match\":{\"value\":\"$1\"}}]}}" \
-        "http://localhost:16333/collections/$QDRANT_COLLECTION/points/count" | jq -r '.result.count'
+        "http://localhost:16333/collections/${2:-$QDRANT_COLLECTION}/points/count" | jq -r '.result.count'
 }
 index "$ONE" "$COLON_REPO" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
 N=$(entity_count "$COLON_REPO")
@@ -1102,6 +1102,36 @@ grep -qF "in $TILDE_HOME/.cache/models" "$INDEX_LOG" || fail "the model is not r
 [ -z "$(ls -A "$TILDE_CWD")" ] || fail "the working directory got: $(ls -A "$TILDE_CWD")"
 echo -e "${GREEN}✓ The model is read from \$HOME/.cache/models, and no ~ directory is created${NC}"
 
+echo ""
+echo "Test 30: a collection holding no vector of the repository is filled by the next run (#199)..."
+REPO_NAME="lifecycle_lost_vectors_e2e"
+REPO="$(new_dir)"
+OTHER_COLLECTION="${QDRANT_COLLECTION}_other"
+drop_other_collection() {
+    curl -s -o /dev/null -X DELETE "http://localhost:16333/collections/$OTHER_COLLECTION"
+}
+drop_other_collection
+printf 'def alpha_vectors():\n    return 1\n' > "$REPO/a.py"
+printf 'def beta_vectors():\n    return alpha_vectors()\n' > "$REPO/b.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+for change in "last indexed into the Qdrant collection '$QDRANT_COLLECTION'" "holds none of its vectors"; do
+    KNOT_QDRANT_COLLECTION="$OTHER_COLLECTION" index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    grep -qF "$change" "$INDEX_LOG" && grep -q "indexing every file" "$INDEX_LOG" \
+        || fail "expected a warning saying '$change'" "$(grep -E 'WARN|No files' "$INDEX_LOG")"
+    [ "$(qdrant_count "$REPO_NAME" "$OTHER_COLLECTION")" = "2" ] \
+        || fail "expected 2 points, got $(qdrant_count "$REPO_NAME" "$OTHER_COLLECTION")"
+    KNOT_QDRANT_COLLECTION="$OTHER_COLLECTION" index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    grep -q "No files changed" "$INDEX_LOG" || fail "the run after it had nothing to index" "$(cat "$INDEX_LOG")"
+    drop_other_collection
+done
+# No entity, so no vector to miss.
+printf '# only a comment\n' > "$REPO/a.py"
+rm "$REPO/b.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+grep -q "No files changed" "$INDEX_LOG" || fail "a repository without entities is indexed again" "$(cat "$INDEX_LOG")"
+echo -e "${GREEN}✓ A new collection and a deleted one get every vector back, once${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1136,6 +1166,7 @@ echo "  ✓ knot exits quietly when the reader of its output has gone (#168)"
 echo "  ✓ A tree without .git follows its own .gitignore files (#188)"
 echo "  ✓ --watch keeps every readable directory watched beside an unreadable one (#189)"
 echo "  ✓ KNOT_FASTEMBED_CACHE_DIR=~/… is below the home directory (#191)"
+echo "  ✓ A new or deleted Qdrant collection is filled by the next run (#199)"
 echo ""
 
 exit 0

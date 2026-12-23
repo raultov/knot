@@ -84,7 +84,7 @@ trap cleanup EXIT INT TERM
 # -----------------------------------------------------------------------
 # Fixture generation: ~200 Java classes with 25 methods each (~5200
 # entities total).  Every method references its enclosing class so the
-# CONTAINS auto-link is exercised on every batch.
+# CONTAINS auto-link has a parent to look up for each of them.
 # -----------------------------------------------------------------------
 generate_fixture() {
     local target="$1"
