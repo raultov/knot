@@ -334,16 +334,22 @@ fn handle_scoped_identifier(
         return true;
     }
 
-    // Check what kind of context we're in
-    let parent_kind = node.parent().map(|p| p.kind()).unwrap_or("");
+    // Check what kind of context we're in: the callee of a call, its generic
+    // arguments written out (`Config::load::<Mcp>()`) or not, or another one.
+    let is_callee = node
+        .parent()
+        .and_then(|parent| match parent.kind() {
+            "generic_function" => parent.parent(),
+            _ => Some(parent),
+        })
+        .is_some_and(|parent| parent.kind() == "call_expression");
 
     // Capture if:
     // 1. Direct child of call_expression (method call like Config::load_mcp())
     // 2. In a use declaration (import statement like use crate::models::EntityKind)
     // 3. In a field_initializer context (struct field value like EntityKind::HtmlId)
     // 4. In an argument context (function argument like EntityKind::Class)
-    let should_capture =
-        parent_kind == "call_expression" || in_use || in_field_initializer || in_argument;
+    let should_capture = is_callee || in_use || in_field_initializer || in_argument;
 
     if should_capture {
         // Collect all identifiers in the scoped_identifier path

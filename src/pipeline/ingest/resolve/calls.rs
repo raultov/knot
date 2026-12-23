@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 use super::context::{ResolutionContext, simple_type_name};
-use super::module_paths;
+use super::{module_paths, rust_paths};
 use crate::models::{CallIntent, EntityKind, ImportScope};
 use crate::pipeline::parser::languages::rust::MODULE_PATH_END;
 
@@ -560,42 +560,59 @@ fn is_rust_compound_receiver(receiver: &str) -> bool {
 
 /// A Rust call through a module path (`coreb::util::helper()`): the parser
 /// keeps the path as the receiver, `<path>::`, anchored at the crate when
-/// it names a module of the caller's crate (issue #150). The function of
-/// that FQN wins. Otherwise (a re-export, a crate outside the index) the
-/// name lookup runs as for a bare call, narrowed to the entities of the
-/// crate the path starts with when it declares any.
+/// it names a module of the caller's crate (issue #150). When the crate the
+/// path starts with declares no such name (a crate outside the index), the
+/// name lookup runs as for a bare call.
 fn resolve_rust_module_path_call(
     intent: &CallIntent,
     module_path: &str,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    if let Some(&uuid) = ctx
-        .fqn_to_uuid
-        .get(&format!("{module_path}{}", intent.method))
-    {
+    resolve_rust_path(&intent.method, module_path, true, caller.file_path, ctx)
+}
+
+/// A Rust call through a module path followed by its generic arguments
+/// (`coreb::util::parse::<u8>()`, issue #202): it binds as its plain form,
+/// except that a path starting with no crate of the index binds only to a
+/// function whose FQN ends with it, never by the function's name alone:
+/// `serde_yaml::from_str::<T>()` calls no `from_str` of the repository.
+pub(crate) fn resolve_rust_generic_path_call(
+    function: &str,
+    module_path: &str,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let is_indexed = ctx.rust_crates.contains(rust_paths::crate_of(module_path));
+    resolve_rust_path(function, module_path, is_indexed, caller_file_path, ctx)
+}
+
+/// The function `<module_path><name>`, or the one of that name the path
+/// leads to (see [`rust_paths::candidates`]).
+fn resolve_rust_path(
+    name: &str,
+    module_path: &str,
+    anywhere: bool,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let path = format!("{module_path}{name}");
+    if let Some(&uuid) = ctx.fqn_to_uuid.get(&path) {
         return Some(uuid);
     }
-    let uuids = ctx.name_to_uuids.get(&intent.method)?;
-    let crate_prefix = module_path
-        .split_once(MODULE_PATH_END)
-        .map_or(module_path, |(first, _)| first);
-    let crate_prefix = format!("{crate_prefix}{MODULE_PATH_END}");
-    let in_crate: Vec<Uuid> = uuids
-        .iter()
-        .copied()
-        .filter(|uuid| {
-            ctx.uuid_to_fqn
-                .and_then(|fqns| fqns.get(uuid))
-                .is_some_and(|fqn| fqn.starts_with(&crate_prefix))
-        })
-        .collect();
-    let candidates = if in_crate.is_empty() {
-        uuids.as_slice()
-    } else {
-        in_crate.as_slice()
+    let fqn_of = |uuid: &Uuid| {
+        ctx.uuid_to_fqn
+            .and_then(|fqns| fqns.get(uuid))
+            .map_or("", String::as_str)
     };
-    resolve_homonym_fallback(candidates, intent.arg_count, None, caller.file_path, ctx)
+    let named: Vec<(Uuid, &str)> = ctx
+        .name_to_uuids
+        .get(name)?
+        .iter()
+        .map(|uuid| (*uuid, fqn_of(uuid)))
+        .collect();
+    let candidates = rust_paths::candidates(&path, &named, anywhere);
+    resolve_homonym_fallback(&candidates, None, None, caller_file_path, ctx)
 }
 
 /// `price_rules` → `PriceRules`.
@@ -2934,6 +2951,20 @@ mod tests {
     /// The FQNs a Rust call to `helper` through `module_path` (the receiver
     /// the parser keeps, `<path>::`) binds to, among `declared` functions.
     fn rust_module_path_call_targets(module_path: &str, declared: &[&str]) -> Vec<String> {
+        rust_path_call_targets(
+            ReferenceIntent::Call {
+                method: "helper".to_string(),
+                receiver: Some(module_path.to_string()),
+                line: 2,
+                arg_count: None,
+            },
+            declared,
+        )
+    }
+
+    /// The FQNs `call`, made by a function of the crate `app`, binds to
+    /// among the `declared` functions `helper`.
+    fn rust_path_call_targets(call: ReferenceIntent, declared: &[&str]) -> Vec<String> {
         let mut caller = mock_resolution_entity_with_kind(
             "via_path",
             "app::via_path",
@@ -2941,12 +2972,7 @@ mod tests {
             "crates/app/src/lib.rs",
             EntityKind::RustFunction,
         );
-        caller.reference_intents.push(ReferenceIntent::Call {
-            method: "helper".to_string(),
-            receiver: Some(module_path.to_string()),
-            line: 2,
-            arg_count: None,
-        });
+        caller.reference_intents.push(call);
         let mut entities = vec![caller];
         entities.extend(declared.iter().map(|fqn| {
             let file = format!("crates/{}/src/lib.rs", fqn.split("::").next().unwrap());
@@ -2988,6 +3014,79 @@ mod tests {
             rust_module_path_call_targets("other::", &["coreb::util::helper"]),
             ["coreb::util::helper"]
         );
+    }
+
+    /// Issue #202: a module path followed by generic arguments binds as the
+    /// plain one does, except that a path out of the index binds nothing:
+    /// neither a homonym nor the only function of that name.
+    #[test]
+    fn test_rust_generic_path_call_never_binds_by_name_alone() {
+        let targets = |module_path: &str, declared: &[&str]| {
+            rust_path_call_targets(
+                ReferenceIntent::RustGenericPathCall {
+                    function: "helper".to_string(),
+                    module_path: module_path.to_string(),
+                    line: 2,
+                },
+                declared,
+            )
+        };
+        let homonyms = ["corea::util::helper", "coreb::util::helper"];
+        assert_eq!(targets("coreb::util::", &homonyms), ["coreb::util::helper"]);
+        // `pub use util::helper;` at the root of coreb.
+        assert_eq!(targets("coreb::", &homonyms), ["coreb::util::helper"]);
+        // `util`, brought in by a glob import, unless two modules match.
+        assert_eq!(
+            targets("util::", &["app::util::helper", "app::helper"]),
+            ["app::util::helper"]
+        );
+        assert!(targets("util::", &homonyms).is_empty());
+        // `serde_yaml::helper::<T>()`.
+        assert!(targets("serde_yaml::", &["app::helper"]).is_empty());
+        assert!(targets("yaml::", &["app::serde_yaml::helper"]).is_empty());
+    }
+
+    /// Issue #202: a crate of the index may re-export the function of
+    /// another one (`pub use corea::helper;` in `core-facade`).
+    #[test]
+    fn test_rust_generic_path_call_through_an_indexed_crate() {
+        let call = |module_path: &str| {
+            let mut caller = mock_resolution_entity_with_kind(
+                "via_path",
+                "app::via_path",
+                None,
+                "app/src/lib.rs",
+                EntityKind::RustFunction,
+            );
+            caller
+                .reference_intents
+                .push(ReferenceIntent::RustGenericPathCall {
+                    function: "helper".to_string(),
+                    module_path: module_path.to_string(),
+                    line: 2,
+                });
+            let helper = mock_resolution_entity_with_kind(
+                "helper",
+                "corea::helper",
+                None,
+                "corea/src/lib.rs",
+                EntityKind::RustFunction,
+            );
+            let package = |name: &str, kind: EntityKind| {
+                let fqn = format!("cargo:{name}:1.0");
+                mock_resolution_entity_with_kind(name, &fqn, None, "Cargo.toml", kind)
+            };
+            let mut entities = vec![
+                caller,
+                helper,
+                package("core-facade", EntityKind::CargoPackage),
+                package("serde", EntityKind::BuildDependency),
+            ];
+            resolve_reference_intents(&mut entities);
+            entities[0].relationships == [(entities[1].uuid, RelationshipType::Calls)]
+        };
+        assert!(call("core_facade::"));
+        assert!(!call("serde::"));
     }
 
     /// The `file:name` of the functions a bare `h()` call of `main.js` binds

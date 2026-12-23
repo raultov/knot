@@ -31,6 +31,19 @@ pub(crate) fn collect_rust_call_references(
     for (line, func_name, receiver) in call_intents {
         let target_idx = find_nearest_entity_by_line(entities, line);
         if target_idx < entities.len() {
+            if let Some(path) = receiver
+                .as_deref()
+                .and_then(|receiver| receiver.strip_suffix(GENERIC_PATH_END))
+            {
+                entities[target_idx]
+                    .reference_intents
+                    .push(ReferenceIntent::RustGenericPathCall {
+                        function: func_name,
+                        module_path: format!("{path}{MODULE_PATH_END}"),
+                        line,
+                    });
+                continue;
+            }
             // Translate `Self::method` to the enclosing class. Strategy 1 of
             // the resolver (local call) keys on `caller_enclosing_class`, not
             // the literal `Self` keyword, so we substitute here at parse time.
@@ -91,9 +104,14 @@ pub(crate) fn collect_call_nodes(
 
 /// The call a token of a macro body starts: an `identifier` (after the
 /// `seg::` tokens of its path, if any) or a `scoped_identifier` followed by
-/// a `token_tree` opening with `(` or `[`.
+/// a `token_tree` opening with `(` or `[`, with generic arguments in between
+/// (`parse::<u8>(…)`) or not.
 fn token_tree_call(token: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
-    let arguments = token.next_sibling().filter(|n| n.kind() == "token_tree")?;
+    let next = token.next_sibling()?;
+    let after_generics = after_generic_arguments(next);
+    let arguments = after_generics
+        .or(Some(next))
+        .filter(|n| n.kind() == "token_tree")?;
     let arguments = node_text(arguments, source);
     if !(arguments.starts_with('(') || arguments.starts_with('[')) {
         return None;
@@ -102,10 +120,43 @@ fn token_tree_call(token: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
         "identifier" => {
             let mut segments = token_path_before(token, source);
             segments.push(node_text(token, source).to_string());
-            path_call(segments)
+            if after_generics.is_none() {
+                return path_call(segments);
+            }
+            if segments.len() > 1 {
+                return generic_path_call(segments);
+            }
+            // `parse::<u8>(…)`, neither a method (`x.collect::<T>()`) nor a
+            // name behind a type that is no path (`<T as Make>::make::<u8>()`).
+            let is_bare = token
+                .prev_sibling()
+                .is_none_or(|previous| !matches!(previous.kind(), "." | "::"));
+            is_bare.then(|| path_call(segments)).flatten()
         }
         "scoped_identifier" => extract_from_scoped_identifier(token, source),
         _ => None,
+    }
+}
+
+/// The token following the generic arguments `separator` opens in a macro
+/// body (`::<Vec<u8>>`), `None` when it opens none.
+fn after_generic_arguments(separator: Node<'_>) -> Option<Node<'_>> {
+    let mut token = separator
+        .next_sibling()
+        .filter(|next| separator.kind() == "::" && matches!(next.kind(), "<" | "<<"))?;
+    let mut depth = 0_usize;
+    loop {
+        match token.kind() {
+            "<" => depth += 1,
+            "<<" => depth += 2,
+            ">" => depth = depth.saturating_sub(1),
+            ">>" => depth = depth.saturating_sub(2),
+            _ => {}
+        }
+        token = token.next_sibling()?;
+        if depth == 0 {
+            return Some(token);
+        }
     }
 }
 
@@ -126,14 +177,11 @@ fn extract_callee(callee: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
         }
         // Scoped call: scoped_identifier (Module::function or Type::method)
         "scoped_identifier" => extract_from_scoped_identifier(callee, source),
-        // Turbofish call: `x.collect::<Vec<_>>()`, `parse::<u32>()`. A
-        // module path (`serde_yaml::from_str::<T>()`) is left out: its
-        // lowercase module yields no receiver, and the bare name would fall
-        // through to the name-only fallback and bind to a user homonym.
+        // Turbofish call: `x.collect::<Vec<_>>()`, `Widget::make::<u8>()`.
         "generic_function" => {
             let function = callee.child_by_field_name("function")?;
             if function.kind() == "scoped_identifier" {
-                return None;
+                return generic_path_call(scoped_segments(function, source));
             }
             extract_callee(function, source)
         }
@@ -226,9 +274,14 @@ fn extract_from_scoped_identifier(
     node: Node<'_>,
     source: &[u8],
 ) -> Option<(String, Option<String>)> {
-    let mut identifiers: Vec<String> = Vec::new();
-    collect_scoped_identifiers(node, source, &mut identifiers);
-    path_call(identifiers)
+    path_call(scoped_segments(node, source))
+}
+
+/// The segments of the path a `scoped_identifier` writes.
+fn scoped_segments(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut segments = Vec::new();
+    collect_scoped_identifiers(node, source, &mut segments);
+    segments
 }
 
 /// The function and receiver of a call through the path `segments`: the
@@ -243,6 +296,23 @@ fn path_call(mut segments: Vec<String>) -> Option<(String, Option<String>)> {
         }
     });
     Some((method_name, receiver))
+}
+
+/// [`path_call`] for a path followed by generic arguments
+/// (`Widget::make::<u8>()`, issue #202). A module path that does not start
+/// at the crate may lead out of the index (`serde_yaml::from_str::<T>()`):
+/// its receiver ends with [`GENERIC_PATH_END`]. `None` without a path to
+/// bind by (`<T as Make>::make::<u8>()`), the bare name reaching any
+/// homonym.
+fn generic_path_call(segments: Vec<String>) -> Option<(String, Option<String>)> {
+    let starts_at_crate = matches!(segments.first()?.as_str(), "crate" | "self" | "super");
+    let (function, receiver) = path_call(segments)?;
+    let receiver = receiver?;
+    let receiver = match receiver.strip_suffix(MODULE_PATH_END) {
+        Some(path) if !starts_at_crate => format!("{path}{GENERIC_PATH_END}"),
+        _ => receiver,
+    };
+    Some((function, Some(receiver)))
 }
 
 /// The path segments written before `name` in a macro body, where
@@ -270,6 +340,10 @@ fn token_path_before(name: Node<'_>, source: &[u8]) -> Vec<String> {
 /// apart from a value or a type receiver.
 pub(crate) const MODULE_PATH_END: &str = "::";
 
+/// The end of the receiver [`collect_call_nodes`] gives a call that becomes
+/// a [`ReferenceIntent::RustGenericPathCall`] (`coreb::util::<>`).
+const GENERIC_PATH_END: &str = "::<>";
+
 /// Recursively walk a `scoped_identifier` (and its nested children) to
 /// collect every path segment in left-to-right order, the `crate`, `self`
 /// and `super` keywords included.
@@ -280,8 +354,9 @@ fn collect_scoped_identifiers(node: Node<'_>, source: &[u8], out: &mut Vec<Strin
             "identifier" | "type_identifier" | "crate" | "self" | "super" => {
                 out.push(node_text(child, source).to_string());
             }
-            "scoped_identifier" => {
-                // Recurse into nested scoped paths.
+            // Nested scoped paths, and a type with its generic arguments
+            // (`Widget::<u8>::make()`), which are left out.
+            "scoped_identifier" | "generic_type" => {
                 collect_scoped_identifiers(child, source, out);
             }
             _ => {}

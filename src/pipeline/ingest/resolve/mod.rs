@@ -6,6 +6,7 @@ pub mod http_calls;
 mod module_paths;
 pub mod non_calls;
 pub mod overrides;
+mod rust_paths;
 
 #[cfg(test)]
 mod test_utils;
@@ -358,6 +359,7 @@ struct LookupMaps {
     fqn_overloads: HashMap<String, Vec<Uuid>>,
     dependency_uuids: HashSet<Uuid>,
     local_type_names: HashSet<String>,
+    rust_crates: HashSet<String>,
     import_scopes: HashMap<String, Arc<ImportScope>>,
     file_representatives: HashMap<String, Uuid>,
 }
@@ -443,6 +445,13 @@ impl LookupMaps {
             uuids.dedup();
         }
 
+        let is_package = |uuid: &Uuid| uuid_to_kind.get(uuid) == Some(&EntityKind::CargoPackage);
+        let rust_crates: HashSet<String> = name_to_uuids
+            .iter()
+            .filter(|(_, uuids)| uuids.iter().any(is_package))
+            .map(|(name, _)| name.replace('-', "_"))
+            .collect();
+
         let alias_map = aliases::build_alias_map(entities, &uuid_to_file);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
         let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
@@ -462,6 +471,7 @@ impl LookupMaps {
             fqn_overloads,
             dependency_uuids,
             local_type_names,
+            rust_crates,
             import_scopes,
             file_representatives,
         };
@@ -499,6 +509,7 @@ impl LookupMaps {
             fqn_overloads: &self.fqn_overloads,
             dependency_uuids: &self.dependency_uuids,
             local_type_names: &self.local_type_names,
+            rust_crates: &self.rust_crates,
             import_scopes: &self.import_scopes,
             alias_map: &self.alias_map,
             file_representatives: &self.file_representatives,
@@ -651,6 +662,14 @@ fn resolve_intent(
             ..
         } => (
             resolve_call(method, receiver.as_deref(), *arg_count, entity, ctx),
+            RelationshipType::Calls,
+        ),
+        ReferenceIntent::RustGenericPathCall {
+            function,
+            module_path,
+            ..
+        } => (
+            calls::resolve_rust_generic_path_call(function, module_path, &entity.file_path, ctx),
             RelationshipType::Calls,
         ),
         ReferenceIntent::MemberAccess {

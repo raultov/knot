@@ -2502,14 +2502,113 @@ fn test_turbofish_method_call_is_captured() {
     );
 }
 
+/// Issue #202: a call writing its generic arguments is the one its plain
+/// form makes, in a macro body too, where they are raw tokens.
 #[test]
-fn test_turbofish_module_path_call_is_not_captured() {
-    // `serde_yaml::from_str::<T>()` would lose its module and bind by bare
-    // name to an unrelated user `from_str`.
+fn test_turbofish_path_call_is_its_plain_form() {
+    for (turbofish, plain) in [
+        ("Widget::make::<u8>();", "Widget::make();"),
+        (
+            "crate::model::Widget::make::<u8>();",
+            "crate::model::Widget::make();",
+        ),
+        ("Self::make::<Vec<u8>>(1);", "Self::make(1);"),
+        ("Widget::<u8>::make();", "Widget::make();"),
+        (
+            "model::Widget::<u8>::make::<u8>();",
+            "model::Widget::make();",
+        ),
+        ("crate::parse::<u8>();", "crate::parse();"),
+        ("self::util::parse::<u8>();", "self::util::parse();"),
+        ("super::parse::<u8>().run();", "super::parse().run();"),
+        (
+            "assert_eq!(crate::parse::<Vec<Vec<u8>>>(), Widget::make::<(u8, u8)>(1));",
+            "assert_eq!(crate::parse(), Widget::make(1));",
+        ),
+        (
+            "assert!(parse::<<T as Bits>::Out>(1));",
+            "assert!(parse(1));",
+        ),
+    ] {
+        let expected = method_call_intents(plain);
+        assert!(!expected.is_empty(), "{plain}");
+        assert_eq!(method_call_intents(turbofish), expected, "{turbofish}");
+    }
+    // No path to bind by: the bare name would reach any homonym.
+    for unbound in [
+        "<Widget as Make>::make::<u8>();",
+        "assert!(names.collect::<Vec<_>>());",
+        "assert!(<Widget as Make>::make::<u8>());",
+        "assert!(1 < 2);",
+        "assert!(parse::<u8>);",
+    ] {
+        assert_eq!(method_call_intents(unbound), vec![], "{unbound}");
+    }
+}
+
+/// Issue #202: a turbofish call through a module path not starting at the
+/// crate keeps that path, anchored where a `use` or a `mod` names a module
+/// of the crate, for the resolver to bind it within the crate it names.
+#[test]
+fn test_turbofish_module_path_call_keeps_its_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa-turbo");
+    let file = repo.join("src/lib.rs").to_string_lossy().into_owned();
+    let source = "\
+use crate::util;
+mod local;
+
+fn caller() {
+    coreb::util::parse::<u8>();
+    util::parse::<u8>();
+    local::inner::<u8>();
+    serde_yaml::from_str::<u8>(1);
+    assert_eq!(coreb::check::<u8>(), 1);
+}
+";
+    let mut entities = extract(source, &file);
+    qualify_in_repo(&mut entities, &file, repo, Some(source));
+    let caller = entities.iter().find(|e| e.name == "caller").unwrap();
+    let mut paths: Vec<String> = caller
+        .reference_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            ReferenceIntent::RustGenericPathCall {
+                function,
+                module_path,
+                line,
+            } => Some(format!("{line} {module_path}{function}")),
+            _ => None,
+        })
+        .collect();
+    paths.sort();
     assert_eq!(
-        method_call_intents("let v = serde_yaml::from_str::<Value>(src);"),
-        vec![]
+        paths,
+        [
+            "5 coreb::util::parse",
+            "6 qa_turbo::util::parse",
+            "7 qa_turbo::local::inner",
+            "8 serde_yaml::from_str",
+            "9 coreb::check",
+        ]
     );
+}
+
+/// Issue #202: the type a turbofish call goes through is referenced, as it
+/// is by the plain form.
+#[test]
+fn test_turbofish_path_call_references_its_type() {
+    let types = |body: &str| -> Vec<String> {
+        extract(&format!("fn caller() {{\n    {body}\n}}\n"), "/test.rs")
+            .iter()
+            .flat_map(|entity| type_ref_names(entity))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(types("Widget::make();"), ["Widget"]);
+    assert_eq!(types("Widget::make::<u8>();"), ["Widget"]);
+    assert_eq!(types("Widget::make::<Config>();"), ["Widget", "Config"]);
 }
 
 #[test]

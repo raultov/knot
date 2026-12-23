@@ -222,6 +222,9 @@ fn qualify_rust_references(
                     line,
                     ..
                 } if receiver.ends_with(MODULE_PATH_END) => (receiver, *line),
+                ReferenceIntent::RustGenericPathCall {
+                    module_path, line, ..
+                } => (module_path, *line),
                 _ => continue,
             };
             let (inline_path, _) = inline_module_path_for_entity(&scopes.modules, line);

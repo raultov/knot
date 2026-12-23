@@ -112,6 +112,20 @@ pub enum ReferenceIntent {
         /// Line number where this macro invocation occurs.
         line: usize,
     },
+    /// Rust: a function called through a module path, with its generic
+    /// arguments written out.
+    /// Example: `coreb::util::parse::<u8>()`
+    /// It binds as its plain form does, except that a path starting with no
+    /// crate of the index never binds by the function's name alone
+    /// (`serde_yaml::from_str::<T>()`, issue #202).
+    RustGenericPathCall {
+        /// The function name being called.
+        function: String,
+        /// The module path written before it, `::` included (`coreb::util::`).
+        module_path: String,
+        /// Line number where this call occurs.
+        line: usize,
+    },
     /// VCL subroutine call.
     /// Example: `call pipe_if_local;`
     VclSubCall {
