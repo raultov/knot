@@ -19,9 +19,7 @@ pub(crate) fn collect_rust_macro_references(
 ) {
     let mut macro_invocations: Vec<(usize, String)> = Vec::new();
 
-    if let Some(first_child) = root.child(0) {
-        collect_macro_nodes(&first_child, source, &mut macro_invocations);
-    }
+    collect_macro_nodes(&root, source, &mut macro_invocations);
 
     for (line, macro_name) in macro_invocations {
         let target_idx = find_nearest_entity_by_line(entities, line);
@@ -33,7 +31,11 @@ pub(crate) fn collect_rust_macro_references(
     }
 }
 
-/// Recursively collect macro invocation nodes from Rust AST.
+/// Collect the macro invocations under `node`, those written in the
+/// arguments of an invocation aside.
+///
+/// The siblings are walked in a loop: the recursion is as deep as the syntax
+/// tree, whose depth is checked, never as long as a literal (issue #197).
 pub(crate) fn collect_macro_nodes(
     node: &Node<'_>,
     source: &[u8],
@@ -45,10 +47,10 @@ pub(crate) fn collect_macro_nodes(
             let line = node.start_position().row + 1;
             macro_invocations.push((line, macro_name));
         }
-    } else if let Some(child) = node.child(0) {
-        collect_macro_nodes(&child, source, macro_invocations);
+        return;
     }
-    if let Some(sibling) = node.next_sibling() {
-        collect_macro_nodes(&sibling, source, macro_invocations);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_macro_nodes(&child, source, macro_invocations);
     }
 }

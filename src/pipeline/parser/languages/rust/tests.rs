@@ -234,6 +234,75 @@ fn test_find_nearest_entity_empty_list() {
     assert_eq!(idx, 0);
 }
 
+/// The names of the entities of `source` whose intents `picks` one, sorted.
+fn entities_with_intent(source: &str, picks: impl Fn(&ReferenceIntent) -> bool) -> Vec<String> {
+    let mut names: Vec<String> = extract(source, "/test.rs")
+        .into_iter()
+        .filter(|entity| entity.reference_intents.iter().any(&picks))
+        .map(|entity| entity.name)
+        .collect();
+    names.sort();
+    names
+}
+
+/// The entities of the Rust file `file`, before their qualification.
+fn extract(source: &str, file: &str) -> Vec<ParsedEntity> {
+    crate::pipeline::parser::extractor::extract_entities(
+        source,
+        tree_sitter_rust::LANGUAGE.into(),
+        include_str!("../../../../../queries/rust.scm"),
+        "rust",
+        file,
+        "test_repo",
+    )
+    .unwrap()
+}
+
+/// Issue #197: the elements of a long literal are siblings, so walking them
+/// must not deepen the stack. These overflowed the 2 MiB of a test thread;
+/// the 32 MiB of a parse thread took ten times as many.
+#[test]
+fn test_a_long_literal_does_not_exhaust_the_stack() {
+    let source = format!(
+        "static TABLE: [u8; 10000] = [\n{}];\nfn log_it() {{\n    note!(1);\n}}\n",
+        "0,".repeat(10_000)
+    );
+    assert_eq!(
+        entities_with_intent(&source, |intent| matches!(
+            intent,
+            ReferenceIntent::RustMacroCall { macro_name, .. } if macro_name == "note"
+        )),
+        ["log_it"]
+    );
+}
+
+/// The macros invoked under a node are those of its descendants, at any
+/// depth, an invocation's own arguments aside.
+#[test]
+fn test_macro_invocations_at_any_depth() {
+    let source = "\
+fn a() {
+    if ready() {
+        deep!(inside!());
+    }
+    last!()
+}
+mod m {
+    top!{}
+}
+";
+    let mut names: Vec<String> = extract(source, "/test.rs")
+        .iter()
+        .flat_map(|entity| &entity.reference_intents)
+        .filter_map(|intent| match intent {
+            ReferenceIntent::RustMacroCall { macro_name, .. } => Some(macro_name.clone()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["deep", "last", "top"]);
+}
+
 #[test]
 fn test_collect_rust_macro_references_simple() {
     let code = r#"
