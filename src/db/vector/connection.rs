@@ -130,7 +130,7 @@ impl VectorConnectExt for VectorDb {
 
 #[cfg(test)]
 mod tests {
-    use super::super::VectorDb;
+    use super::super::test_utils::connect_test_qdrant;
     use super::{VectorConnectExt, client_builder};
 
     #[test]
@@ -143,33 +143,25 @@ mod tests {
         assert_eq!(builder.uri, "http://localhost:6334");
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_connection() {
-        // This test requires a running Qdrant instance
-        // Run with: cargo test -- --ignored --test-threads=1
-        let result = VectorDb::connect("http://localhost:6334", "test_collection", 384).await;
-        assert!(result.is_ok(), "Should be able to connect to Qdrant");
+        connect_test_qdrant("test_collection").await;
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_ensure_collection() {
-        let vector_db = VectorDb::connect("http://localhost:6334", "test_collection_ensure", 384)
-            .await
-            .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_ensure").await;
 
         let result = vector_db.ensure_collection().await;
         assert!(result.is_ok(), "Should be able to ensure collection exists");
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_ensure_collection_idempotent() {
-        let vector_db =
-            VectorDb::connect("http://localhost:6334", "test_collection_idempotent", 384)
-                .await
-                .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_idempotent").await;
 
         let result1 = vector_db.ensure_collection().await;
         assert!(result1.is_ok());

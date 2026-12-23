@@ -49,13 +49,13 @@ fn measure_repo(repo_name: &str, dir_path: &Path) {
     let (map2, _run2) = parse_repo();
 
     assert_eq!(map1.len(), map2.len());
-    let mut diff_uuid_count = 0;
+    let mut changed_across_runs = 0;
     for (key, uuids1) in &map1 {
         let uuids2 = &map2[key];
         assert_eq!(uuids1.len(), uuids2.len());
         for (u1, u2) in uuids1.iter().zip(uuids2.iter()) {
             if u1 != u2 {
-                diff_uuid_count += 1;
+                changed_across_runs += 1;
             }
         }
     }
@@ -78,10 +78,10 @@ fn measure_repo(repo_name: &str, dir_path: &Path) {
     }
 
     println!(
-        "REPO {:12} | total_entities: {:5} | diff_uuid_across_runs: {} | collisions_in_run: {} | changed_from_base_formula: {}",
+        "REPO {:12} | total_entities: {:5} | changed_across_runs: {} | collisions_in_run: {} | changed_from_base_formula: {}",
         repo_name,
         run1.len(),
-        diff_uuid_count,
+        changed_across_runs,
         collision_count,
         changed_from_base_formula
     );

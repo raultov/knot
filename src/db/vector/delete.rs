@@ -84,27 +84,22 @@ impl VectorDeleteExt for VectorDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::vector::connection::VectorConnectExt;
+    use crate::db::vector::test_utils::connect_test_qdrant;
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_delete_by_repo() {
-        let vector_db = VectorDb::connect("http://localhost:6334", "test_collection_delete", 384)
-            .await
-            .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_delete").await;
 
         let result = vector_db.delete_by_repo("nonexistent-test-repo").await;
         // Should not fail even if repo doesn't exist
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_delete_by_file_paths() {
-        let vector_db =
-            VectorDb::connect("http://localhost:6334", "test_collection_delete_files", 384)
-                .await
-                .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_delete_files").await;
 
         let file_paths = vec![
             "/test/path/File1.java".to_string(),
@@ -118,13 +113,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_vector_db_delete_by_file_paths_empty() {
-        let vector_db =
-            VectorDb::connect("http://localhost:6334", "test_collection_delete_empty", 384)
-                .await
-                .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_delete_empty").await;
 
         let result = vector_db.delete_by_file_paths("test-repo", &[]).await;
         // Should return Ok immediately without querying

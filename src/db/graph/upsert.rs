@@ -771,23 +771,19 @@ mod tests {
         let cipher = super::build_contains_auto_link_cipher();
         assert!(cipher.contains("repo_name: $repo_name"));
     }
-    use super::super::GraphDb;
     use super::{
         RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, UpsertExt, relationship_chunks,
         relationship_groups,
     };
-    use crate::db::graph::connection::ConnectExt;
-    use crate::db::graph::test_utils::create_embedded_test_entity;
+    use crate::db::graph::test_utils::{connect_test_db, create_embedded_test_entity};
     use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
     use neo4rs::BoltType;
     use std::collections::HashMap;
     use uuid::Uuid;
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_load_entity_mappings_empty() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let result = graph_db
             .load_entity_mappings(&["nonexistent-repo".to_string()], "nonexistent-repo")
             .await;
@@ -797,12 +793,10 @@ mod tests {
         assert_eq!(mappings.fqn_to_uuid.len(), 0);
         assert_eq!(mappings.name_to_uuids.len(), 0);
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_entities() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let entities = vec![
             create_embedded_test_entity("UpsertTest1", EntityKind::Class),
             create_embedded_test_entity("UpsertTest2", EntityKind::Method),
@@ -810,22 +804,18 @@ mod tests {
         let result = graph_db.upsert_entities(&entities).await;
         assert!(result.is_ok());
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_entities_empty() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let result = graph_db.upsert_entities(&[]).await;
         // Should return Ok immediately without inserting anything
         assert!(result.is_ok());
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_relationships() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let entities = [create_embedded_test_entity("RelTest1", EntityKind::Class)];
         let res_entities: Vec<ResolutionEntity> =
             entities.iter().map(ResolutionEntity::from).collect();
@@ -833,32 +823,26 @@ mod tests {
         // Should not fail even if relationships are empty
         assert!(result.is_ok());
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_relationships_empty() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let result = graph_db.upsert_relationships(&[]).await;
         assert!(result.is_ok());
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_calls() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let entities = vec![create_embedded_test_entity("CallTest1", EntityKind::Method)];
         let result = graph_db.upsert_calls(&entities).await;
         // Should not fail even if calls list is empty
         assert!(result.is_ok());
     }
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_upsert_calls_empty() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
         let result = graph_db.upsert_calls(&[]).await;
         assert!(result.is_ok());
     }

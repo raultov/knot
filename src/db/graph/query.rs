@@ -1903,16 +1903,13 @@ fn partition_reference_rows(rows: &[serde_json::Value], results: &mut serde_json
 
 #[cfg(test)]
 mod tests {
-    use super::super::GraphDb;
     use super::QueryExt;
-    use crate::db::graph::connection::ConnectExt;
+    use crate::db::graph::test_utils::connect_test_db;
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entities_with_dependencies_empty() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db.get_entities_with_dependencies(&[], &[]).await;
         assert!(result.is_ok());
@@ -1921,12 +1918,10 @@ mod tests {
         assert_eq!(json.as_array().unwrap().len(), 0);
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entities_with_dependencies() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let uuids = vec!["550e8400-e29b-41d4-a716-446655440000".to_string()];
         let result = graph_db
@@ -1936,12 +1931,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_find_references() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .find_references("nonexistent_entity", &[], DEFAULT_MAX_TARGETS, None)
@@ -1955,12 +1948,10 @@ mod tests {
         assert!(json.get("references").is_some());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_find_references_with_repo() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .find_references(
@@ -1973,12 +1964,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_find_callers() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db.find_callers("nonexistent_entity", &[]).await;
         assert!(result.is_ok());
@@ -1986,12 +1975,10 @@ mod tests {
         assert!(json.is_array());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_find_callers_with_repo() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .find_callers("nonexistent_entity", &["test-repo".to_string()])
@@ -1999,12 +1986,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_file_entities() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_file_entities("/test/path/File.java", &[])
@@ -2014,12 +1999,10 @@ mod tests {
         assert!(json.is_array());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_file_entities_with_repo() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_file_entities("/test/path/File.java", &["test-repo".to_string()])
@@ -2027,16 +2010,14 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn param_binding_uses_repo_names_list() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let rows = graph_db
             .collect_reference_rows(
-                "MATCH (target:Entity) WHERE target.repo_name IN $repo_names RETURN target.name AS entity.name",
+                "MATCH (target:Entity) WHERE target.repo_name IN $repo_names RETURN target.name AS `entity.name`",
                 &["uuid-1".to_string()],
                 &["repo1".to_string(), "repo2".to_string()],
                 "test",

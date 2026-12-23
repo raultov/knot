@@ -278,7 +278,7 @@ impl VectorSearchExt for VectorDb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::vector::connection::VectorConnectExt;
+    use crate::db::vector::test_utils::connect_test_qdrant;
 
     fn repo_names(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_string()).collect()
@@ -302,12 +302,10 @@ mod tests {
         }
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_search_vector() {
-        let vector_db = VectorDb::connect("http://localhost:6334", "test_collection_search", 384)
-            .await
-            .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_search").await;
 
         let query_vector = vec![0.5; 384];
 
@@ -317,16 +315,10 @@ mod tests {
         assert!(results.is_empty() || !results.is_empty()); // Collection might be empty
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_search_vector_with_repo_filter() {
-        let vector_db = VectorDb::connect(
-            "http://localhost:6334",
-            "test_collection_search_filter",
-            384,
-        )
-        .await
-        .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_search_filter").await;
 
         let query_vector = vec![0.5; 384];
 
@@ -338,27 +330,22 @@ mod tests {
         assert!(results.is_empty() || !results.is_empty()); // Collection might be empty
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_search_zero_limit() {
-        let vector_db =
-            VectorDb::connect("http://localhost:6334", "test_collection_search_zero", 384)
-                .await
-                .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_search_zero").await;
 
         let query_vector = vec![0.5; 384];
 
         let result = vector_db.search(&query_vector, 0, &[], &[]).await;
-        assert!(result.is_ok());
+        // Refused by Qdrant: `resolve_max_results` floors the limit to 1.
+        assert!(result.is_err());
     }
 
-    #[ignore = "requires local Qdrant instance running on http://localhost:6334"]
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_search_large_limit() {
-        let vector_db =
-            VectorDb::connect("http://localhost:6334", "test_collection_search_large", 384)
-                .await
-                .expect("Failed to connect to Qdrant");
+        let vector_db = connect_test_qdrant("test_collection_search_large").await;
 
         let query_vector = vec![0.5; 384];
 

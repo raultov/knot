@@ -82,7 +82,7 @@ impl ConnectExt for GraphDb {
 
 #[cfg(test)]
 mod tests {
-    use super::super::GraphDb;
+    use super::super::test_utils::connect_test_db;
     use super::ConnectExt;
     use super::index_statements;
 
@@ -132,24 +132,19 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Integration tests (require local Neo4j on bolt://localhost:7687)
+    // Integration tests (require the E2E Neo4j)
     // -----------------------------------------------------------------------
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_graph_db_connection() {
-        // This test requires a running Neo4j instance
-        // Run with: cargo test -- --ignored --test-threads=1
-        let result = GraphDb::connect("bolt://localhost:7687", "neo4j", "password").await;
-        assert!(result.is_ok(), "Should be able to connect to Neo4j");
+        connect_test_db().await;
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_graph_db_ensure_indexes() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db.ensure_indexes().await;
         assert!(
@@ -159,13 +154,11 @@ mod tests {
         );
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_ensure_indexes_creates_entity_repo_fqn_index() {
         use neo4rs::query;
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         graph_db
             .ensure_indexes()
@@ -197,13 +190,11 @@ mod tests {
         );
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_contains_auto_link_explain_succeeds() {
         use neo4rs::query;
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         graph_db
             .ensure_indexes()

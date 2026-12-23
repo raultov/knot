@@ -394,7 +394,7 @@ fn plain_edge_query(uuids_str: &str) -> neo4rs::Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::graph::connection::ConnectExt;
+    use crate::db::graph::test_utils::connect_test_db;
 
     #[test]
     fn http_calls_and_routes_to_are_valid_subgraph_relationships() {
@@ -403,12 +403,10 @@ mod tests {
         assert!(error.to_string().contains("HTTP_CALLS"));
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_not_found() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -430,12 +428,10 @@ mod tests {
         assert_eq!(sub.total_nodes_found, 0);
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_valid_entity() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -454,12 +450,10 @@ mod tests {
         assert!(!sub.truncated);
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_invalid_relationship() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -476,12 +470,10 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_outgoing_only() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -498,12 +490,10 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_multiple_relationships() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -522,12 +512,10 @@ mod tests {
         assert!(!sub.truncated || sub.total_nodes_found > 0);
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_truncation() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -549,12 +537,10 @@ mod tests {
         }
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_with_visible_kinds() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {
@@ -581,12 +567,10 @@ mod tests {
         }
     }
 
-    #[ignore = "requires local Neo4j instance running on bolt://localhost:7687"]
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
     async fn test_get_entity_subgraph_connectivity() {
-        let graph_db = GraphDb::connect("bolt://localhost:7687", "neo4j", "password")
-            .await
-            .expect("Failed to connect to Neo4j");
+        let graph_db = connect_test_db().await;
 
         let result = graph_db
             .get_entity_subgraph(SubgraphQueryOptions {

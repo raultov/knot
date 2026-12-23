@@ -29,8 +29,25 @@ pub use upsert::VectorUpsertExt;
 
 #[cfg(test)]
 pub(crate) mod test_utils {
+    use super::{VectorConnectExt, VectorDb};
+    use crate::db::graph::test_utils::test_setting;
     use crate::models::{EmbeddedEntity, EntityKind, ParsedEntity};
     use uuid::Uuid;
+
+    /// `collection`, created when missing, in the Qdrant of the ignored
+    /// tests: the E2E one unless `KNOT_TEST_QDRANT_URL` names another, never
+    /// `KNOT_QDRANT_URL`, the developer's own (issue #196).
+    pub async fn connect_test_qdrant(collection: &str) -> VectorDb {
+        let url = test_setting("KNOT_TEST_QDRANT_URL", "http://localhost:16334");
+        let vector_db = VectorDb::connect(&url, collection, 384)
+            .await
+            .expect("Failed to connect to the test Qdrant");
+        vector_db
+            .ensure_collection()
+            .await
+            .expect("Failed to create the test collection");
+        vector_db
+    }
 
     /// Helper function to create a test entity
     pub fn create_test_entity(name: &str, kind: EntityKind, uuid: Uuid) -> ParsedEntity {
