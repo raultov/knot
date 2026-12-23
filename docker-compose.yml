@@ -1,15 +1,21 @@
 version: '3.8'
 
+# One stack serves every repository of the machine. To run it next to another
+# one (knot-server's publishes the same ports, and so does that of another
+# checkout), give it a project name, ports and a data directory of its own, in
+# an `.env` file beside this one:
+#   COMPOSE_PROJECT_NAME, KNOT_DATA_DIR, KNOT_NEO4J_HTTP_PORT,
+#   KNOT_NEO4J_BOLT_PORT, KNOT_QDRANT_REST_PORT, KNOT_QDRANT_GRPC_PORT
 services:
   # Neo4j Graph Database
   # Stores code entities as nodes with relationships (e.g. method calls)
   neo4j:
     image: neo4j:5
-    container_name: knot_neo4j
+    container_name: ${COMPOSE_PROJECT_NAME:-knot}_neo4j
     restart: unless-stopped
     ports:
-      - "7474:7474"   # Web interface (Neo4j Browser)
-      - "7687:7687"   # Bolt protocol (used by knot via neo4rs)
+      - "${KNOT_NEO4J_HTTP_PORT:-7474}:7474"   # Web interface (Neo4j Browser)
+      - "${KNOT_NEO4J_BOLT_PORT:-7687}:7687"   # Bolt protocol (used by knot via neo4rs)
     environment:
       # Authentication: username=neo4j, password=knot_secret_password
       NEO4J_AUTH: neo4j/knot_secret_password
@@ -35,11 +41,11 @@ services:
   # Stores high-dimensional embeddings of code entities for semantic search
   qdrant:
     image: qdrant/qdrant:latest
-    container_name: knot_qdrant
+    container_name: ${COMPOSE_PROJECT_NAME:-knot}_qdrant
     restart: unless-stopped
     ports:
-      - "6333:6333"   # REST API (for inspection/debugging)
-      - "6334:6334"   # gRPC API (used by knot via qdrant-client)
+      - "${KNOT_QDRANT_REST_PORT:-6333}:6333"   # REST API (for inspection/debugging)
+      - "${KNOT_QDRANT_GRPC_PORT:-6334}:6334"   # gRPC API (used by knot via qdrant-client)
     volumes:
       # Persist vector storage on the host machine
       - ${KNOT_DATA_DIR:-./data}/qdrant:/qdrant/storage
@@ -58,4 +64,4 @@ services:
 
 networks:
   default:
-    name: knot_network
+    name: ${COMPOSE_PROJECT_NAME:-knot}_network
