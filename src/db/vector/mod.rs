@@ -73,6 +73,7 @@ pub(crate) mod test_utils {
             rust_attributes: None,
             impl_trait: None,
             impl_target: None,
+            trait_impls: None,
             generics: None,
             lifetimes: None,
             alias_module_path: None,

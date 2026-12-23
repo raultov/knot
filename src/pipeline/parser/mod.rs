@@ -557,12 +557,18 @@ fn dispatch_rust(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
         tree_sitter_rust::LANGUAGE.into(),
         "rust",
     )?;
-    languages::rust::qualify_rust_fqns(
+    let trait_impls = languages::rust::qualify_rust_fqns(
         &mut rust_entities,
         &ctx.file_path,
         ctx.run_files.rust_repo().as_ref(),
         Some(&ctx.source),
     );
+    let implements_traits = trait_impls.as_ref().is_some_and(|found| !found.is_empty());
+    if implements_traits || !rust_entities.is_empty() {
+        let repo_name = &ctx.parse_cfg.repo_name;
+        orphans::first_entity(&mut rust_entities, "rust", &ctx.file_path, repo_name).trait_impls =
+            trait_impls;
+    }
     ctx.run_files.record_rust_crate(&ctx.file_path);
     Ok(rust_entities)
 }

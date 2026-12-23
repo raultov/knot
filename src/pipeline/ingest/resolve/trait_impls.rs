@@ -1,0 +1,206 @@
+//! `IMPLEMENTS` edges from the Rust types to the traits they implement.
+//!
+//! `impl Store for Disk {}` may be written in another file than `Disk`, and
+//! `Store` declared in a third one (issue #198). An incremental run
+//! re-indexes any of them alone, so the edges are not resolved with the
+//! references of its files: they are made again after every run from the
+//! implementations each file of the repository recorded, and those the graph
+//! holds are compared with them.
+
+use std::collections::{BTreeSet, HashSet};
+
+use anyhow::Result;
+use tracing::info;
+use uuid::Uuid;
+
+use super::rust_paths;
+use crate::config::Config;
+use crate::db::graph::{GraphDb, RustTypeRow, StoredEdge, TraitImplExt, TraitImplInputs};
+
+/// Make the `IMPLEMENTS` edges of the Rust types of `cfg`'s repository those
+/// its files write.
+pub async fn link_trait_impls(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
+    let repos = super::repos_in_scope(cfg, &super::auto_dependencies(graph_db, cfg).await);
+    let inputs = graph_db.trait_impl_inputs(&cfg.repo_name, &repos).await?;
+    let (added, stale) = differences(&inputs);
+    if !added.is_empty() || !stale.is_empty() {
+        info!(
+            "Rust trait implementations: {} edge(s) to create, {} to delete",
+            added.len(),
+            stale.len()
+        );
+    }
+    graph_db.write_trait_impls(&added, &stale).await
+}
+
+/// The `(type, trait)` edges the graph lacks, and those it holds that no
+/// file writes. None of the latter while a file has not recorded its
+/// implementations: it may be the one that writes them.
+fn differences(inputs: &TraitImplInputs) -> (Vec<(Uuid, Uuid)>, Vec<StoredEdge>) {
+    let written: BTreeSet<(Uuid, Uuid)> = inputs
+        .trait_impls
+        .iter()
+        .filter_map(|recorded| implementation(recorded, inputs))
+        .collect();
+    let stored: HashSet<(Uuid, Uuid)> = inputs
+        .stored
+        .iter()
+        .map(|edge| (edge.source, edge.target))
+        .collect();
+    let added = written.iter().filter(|edge| !stored.contains(edge));
+    let stale = inputs
+        .stored
+        .iter()
+        .filter(|edge| inputs.complete && !written.contains(&(edge.source, edge.target)));
+    (added.copied().collect(), stale.cloned().collect())
+}
+
+/// The `(type, trait)` edge of `recorded`, `<trait> for <type>`. `None` when
+/// the index does not hold both, or for a type of another repository, whose
+/// edges are its own.
+fn implementation(recorded: &str, inputs: &TraitImplInputs) -> Option<(Uuid, Uuid)> {
+    let (implemented, self_type) = recorded.split_once(" for ")?;
+    let implemented = declared(implemented, inputs, |found| found.is_trait)?;
+    let self_type =
+        declared(self_type, inputs, |found| !found.is_trait).filter(|found| found.is_local)?;
+    Some((self_type.uuid, implemented.uuid))
+}
+
+/// The type or trait `path` names among those `accepts` keeps, `None` when
+/// several match. A path from a crate outside the index names none
+/// (`std::error::Error` is no `Error` of the repository). In
+/// `qa::model::*::Disk`, a glob import brings `Disk` from `qa::model`, which
+/// may re-export it.
+fn declared<'a>(
+    path: &str,
+    inputs: &'a TraitImplInputs,
+    accepts: impl Fn(&RustTypeRow) -> bool,
+) -> Option<&'a RustTypeRow> {
+    let from_glob = path.contains(GLOB_SEGMENT);
+    let path = path.replace(GLOB_SEGMENT, "::");
+    let named: Vec<(&RustTypeRow, &str)> = inputs
+        .types
+        .get(path.rsplit("::").next()?)?
+        .iter()
+        .filter(|found| accepts(found))
+        .map(|found| (found, found.fqn.as_str()))
+        .collect();
+    let anywhere = from_glob || inputs.crates.contains(rust_paths::crate_of(&path));
+    let candidates = rust_paths::candidates(&path, &named, anywhere);
+    let (first, others) = candidates.split_first()?;
+    others
+        .iter()
+        .all(|other| other.fqn == first.fqn)
+        .then_some(*first)
+}
+
+/// The segment standing for the module a glob import brings a name from.
+const GLOB_SEGMENT: &str = "::*::";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DISK: u128 = 1;
+    const MEMORY: u128 = 2;
+    const TAPE: u128 = 3;
+    const OTHER_TAPE: u128 = 4;
+    const FOREIGN: u128 = 5;
+    const STORE: u128 = 10;
+    const ERROR: u128 = 11;
+    const LIB_STORE: u128 = 12;
+    const LIB_LOAD: u128 = 13;
+
+    /// Two crates, `qa` and `qa_util`, and the dependency `lib`.
+    fn inputs(trait_impls: &[&str]) -> TraitImplInputs {
+        let mut inputs = TraitImplInputs {
+            trait_impls: trait_impls.iter().map(|s| s.to_string()).collect(),
+            complete: true,
+            crates: ["qa", "qa_util", "lib"].map(str::to_string).into(),
+            ..TraitImplInputs::default()
+        };
+        for (uuid, fqn, is_trait, is_local) in [
+            (DISK, "qa::model::Disk", false, true),
+            (MEMORY, "qa::store::Memory", false, true),
+            (TAPE, "qa::tape::Tape", false, true),
+            (OTHER_TAPE, "qa::old::Tape", false, true),
+            (FOREIGN, "lib::Foreign", false, false),
+            (STORE, "qa::store::Store", true, true),
+            (ERROR, "qa::error::Error", true, true),
+            (LIB_STORE, "lib::store::Store", true, false),
+            (LIB_LOAD, "lib::load::Load", true, false),
+        ] {
+            let name = fqn.rsplit("::").next().unwrap_or(fqn);
+            let row = RustTypeRow {
+                uuid: Uuid::from_u128(uuid),
+                fqn: fqn.to_string(),
+                is_trait,
+                is_local,
+            };
+            inputs.types.entry(name.to_string()).or_default().push(row);
+        }
+        inputs
+    }
+
+    fn edge(source: u128, target: u128) -> StoredEdge {
+        StoredEdge {
+            source: Uuid::from_u128(source),
+            rel_type: "IMPLEMENTS".to_string(),
+            target: Uuid::from_u128(target),
+        }
+    }
+
+    #[test]
+    fn implementations_are_linked_by_fqn() {
+        for (recorded, expected) in [
+            ("qa::store::Store for qa::model::Disk", Some((DISK, STORE))),
+            // Both re-exported at the root of the crate.
+            ("qa::Store for qa::Disk", Some((DISK, STORE))),
+            // Brought in by glob imports, or a crate re-exporting another's.
+            (
+                "qa::store::*::Store for qa::model::*::Disk",
+                Some((DISK, STORE)),
+            ),
+            ("qa_util::Error for qa::*::Memory", Some((MEMORY, ERROR))),
+            ("lib::Load for qa::store::Memory", Some((MEMORY, LIB_LOAD))),
+            ("lib::Store for qa::model::Disk", Some((DISK, LIB_STORE))),
+            // A module of a glob import (`use super::*; impl store::Store`).
+            ("store::Memory for qa::model::Disk", None),
+            ("error::Error for tape::Tape", Some((TAPE, ERROR))),
+            // Homonyms: two types, or a trait of a crate outside the index.
+            ("qa::store::Store for qa::Tape", None),
+            ("std::error::Error for qa::model::Disk", None),
+            ("qa::store::Store for qa::store::Missing", None),
+            // The edges of a dependency's type are its own.
+            ("qa::store::Store for lib::Foreign", None),
+            ("malformed", None),
+        ] {
+            let expected = expected.map(|(s, t)| (Uuid::from_u128(s), Uuid::from_u128(t)));
+            assert_eq!(
+                implementation(recorded, &inputs(&[])),
+                expected,
+                "{recorded}"
+            );
+        }
+    }
+
+    /// The edges follow the files: an implementation removed from one deletes
+    /// its edge, unless another file still writes it or did not record its
+    /// implementations.
+    #[test]
+    fn only_the_differences_are_written() {
+        let mut inputs = inputs(&[
+            "qa::store::Store for qa::store::Memory",
+            "qa::store::Store for qa::model::Disk",
+            "qa::Store for qa::model::Disk",
+        ]);
+        inputs.stored = HashSet::from([edge(MEMORY, STORE), edge(MEMORY, ERROR)]);
+        let added = vec![(Uuid::from_u128(DISK), Uuid::from_u128(STORE))];
+        assert_eq!(
+            differences(&inputs),
+            (added.clone(), vec![edge(MEMORY, ERROR)])
+        );
+        inputs.complete = false;
+        assert_eq!(differences(&inputs), (added, vec![]));
+    }
+}

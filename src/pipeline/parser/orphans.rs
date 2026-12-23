@@ -37,31 +37,10 @@ pub(crate) fn collect_orphaned_references(
         return;
     }
 
-    // Create a synthetic <module> entity that spans the entire file (fallback for
-    // module-level orphans not contained by any real entity). Always present so
-    // find_nearest_entity_by_line containment pass can match it when needed.
-    let module_kind = match lang_name {
-        "python" => EntityKind::PythonModule,
-        "rust" => EntityKind::RustModule,
-        // C# top-level statements (C# 9 Program.cs with no class) live in a
-        // file-scoped, namespace-less context — surface the synthetic module
-        // as a namespace.
-        "csharp" => EntityKind::CSharpNamespace,
-        _ => EntityKind::Function,
-    };
-    let mut module_entity = ParsedEntity::new(
-        "<module>",
-        module_kind,
-        "<module>",
-        None,
-        None,
-        lang_name,
-        file_path,
-        1,
-        usize::MAX,
-        None,
-        repo_name,
-    );
+    // Fallback for module-level orphans not contained by any real entity.
+    // Always present so find_nearest_entity_by_line containment pass can
+    // match it when needed.
+    let mut module_entity = module_entity(lang_name, file_path, repo_name);
 
     if entities.is_empty() {
         module_entity.reference_intents = orphaned_intents;
@@ -100,6 +79,47 @@ pub(crate) fn collect_orphaned_references(
         let target_idx = find_nearest_entity_by_line(entities, orphan_line);
         entities[target_idx].reference_intents.push(intent);
     }
+}
+
+/// The first of the `entities` of `file_path`, which holds what is recorded
+/// for the file as a whole: a synthetic `<module>` one when the file declares
+/// none (nothing but `#include`s, or empty `impl` blocks).
+pub(crate) fn first_entity<'a>(
+    entities: &'a mut Vec<ParsedEntity>,
+    lang_name: &str,
+    file_path: &str,
+    repo_name: &str,
+) -> &'a mut ParsedEntity {
+    if entities.is_empty() {
+        entities.push(module_entity(lang_name, file_path, repo_name));
+    }
+    &mut entities[0]
+}
+
+/// A synthetic `<module>` entity spanning the whole of `file_path`.
+fn module_entity(lang_name: &str, file_path: &str, repo_name: &str) -> ParsedEntity {
+    let module_kind = match lang_name {
+        "python" => EntityKind::PythonModule,
+        "rust" => EntityKind::RustModule,
+        // C# top-level statements (C# 9 Program.cs with no class) live in a
+        // file-scoped, namespace-less context — surface the synthetic module
+        // as a namespace.
+        "csharp" => EntityKind::CSharpNamespace,
+        _ => EntityKind::Function,
+    };
+    ParsedEntity::new(
+        "<module>",
+        module_kind,
+        "<module>",
+        None,
+        None,
+        lang_name,
+        file_path,
+        1,
+        usize::MAX,
+        None,
+        repo_name,
+    )
 }
 
 /// Collect ALL call/new/jsx intents from the entire AST, paired with byte position.

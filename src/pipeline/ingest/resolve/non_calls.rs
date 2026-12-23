@@ -708,29 +708,29 @@ mod tests {
     #[test]
     fn test_extends_uses_same_ladder() {
         let parent_in_same_file = mock_resolution_entity_with_kind(
-            "MyTrait",
-            "MyTrait",
+            "MyInterface",
+            "MyInterface",
             None,
-            "src/lib.rs",
-            EntityKind::RustTrait,
+            "src/Child.java",
+            EntityKind::Interface,
         );
         let parent_other_file = mock_resolution_entity_with_kind(
-            "MyTrait",
-            "MyTrait",
+            "MyInterface",
+            "MyInterface",
             None,
-            "src/other.rs",
-            EntityKind::RustTrait,
+            "src/Other.java",
+            EntityKind::Interface,
         );
 
         let mut child = mock_resolution_entity_with_kind(
             "Child",
             "Child",
             None,
-            "src/lib.rs",
-            EntityKind::RustStruct,
+            "src/Child.java",
+            EntityKind::Class,
         );
         child.reference_intents = vec![ReferenceIntent::Implements {
-            interface: "MyTrait".to_string(),
+            interface: "MyInterface".to_string(),
             line: 5,
         }];
 

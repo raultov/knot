@@ -28,8 +28,8 @@ use crate::pipeline::{
     },
     ingest::{
         RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls,
-        link_http_calls_if_facts_changed, print_run_summary, resolve_relationships,
-        save_relationships,
+        link_http_calls_if_facts_changed, link_trait_impls, print_run_summary,
+        resolve_relationships, save_relationships,
     },
     input::discover_files,
     parser::{
@@ -294,6 +294,7 @@ async fn resolve_with_rebound(
         keep_new_edges(&mut entities[reindexed..], graph_db).await?;
     }
     save_relationships(&entities, graph_db, progress).await?;
+    link_trait_impls(graph_db, cfg).await?;
     Ok(metrics)
 }
 

@@ -16,6 +16,7 @@ mod query;
 mod query_repo;
 mod query_subgraph;
 mod supertypes;
+mod trait_impls;
 mod upsert;
 mod utils;
 
@@ -46,6 +47,7 @@ pub use query::QueryExt;
 pub use query_repo::{BuildDependencyRow, ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::SupertypeContextExt;
+pub use trait_impls::{RustTypeRow, TraitImplExt, TraitImplInputs};
 pub use upsert::{
     EntityMappings, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, StoredEntity, UpsertExt,
 };
@@ -101,6 +103,7 @@ pub(crate) mod test_utils {
             rust_attributes: None,
             impl_trait: None,
             impl_target: None,
+            trait_impls: None,
             generics: None,
             lifetimes: None,
             alias_module_path: None,

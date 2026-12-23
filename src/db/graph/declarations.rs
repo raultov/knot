@@ -69,7 +69,8 @@ pub trait DeclarationExt {
         file_paths: &[String],
     ) -> Result<BTreeSet<Declaration>>;
     /// The supertypes that the types of the files `file_paths` of
-    /// `repo_name` are linked to: those no repository declares are not.
+    /// `repo_name` are linked to: those no repository declares are not. The
+    /// traits of a Rust type are left out: no call binds through them.
     async fn supertypes_in_files(
         &self,
         repo_name: &str,
@@ -139,6 +140,7 @@ impl DeclarationExt for GraphDb {
                 query(
                     "MATCH (e:Entity)-[:EXTENDS|IMPLEMENTS]->(s:Entity)
                      WHERE e.repo_name = $repo_name AND e.file_path IN $file_paths
+                       AND e.language <> 'rust'
                      RETURN DISTINCT e.file_path AS file_path,
                             coalesce(e.fqn, e.name) AS fqn, s.name AS supertype",
                 )

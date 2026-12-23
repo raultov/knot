@@ -6,6 +6,7 @@
 //! written as a path (`impl super::Model { … }`) are collected too
 //! (issue #107).
 
+use super::impls::{impl_blocks, named_type_path};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
@@ -38,28 +39,18 @@ pub(super) struct ImplPath {
 /// Every `impl` block under `root` whose self type is a path
 /// (`impl super::Model`, `impl Trait for crate::model::Model<T>`).
 pub(super) fn collect_impl_paths(root: Node<'_>, source: &[u8]) -> Vec<ImplPath> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "impl_item"
-            && let Some(self_type) = node.child_by_field_name("type")
-        {
-            let named = match self_type.kind() {
-                "generic_type" => self_type.child_by_field_name("type"),
-                _ => Some(self_type),
-            };
-            if let Some(named) = named.filter(|n| n.kind() == "scoped_type_identifier") {
-                found.push(ImplPath {
-                    start_line: node.start_position().row + 1,
-                    end_line: node.end_position().row + 1,
-                    path: segments(&node_text(named, source)).collect(),
-                });
-            }
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    found
+    impl_blocks(root)
+        .into_iter()
+        .filter_map(|block| {
+            let path = named_type_path(block.child_by_field_name("type")?, source)?;
+            Some(ImplPath {
+                start_line: block.start_position().row + 1,
+                end_line: block.end_position().row + 1,
+                path,
+            })
+            .filter(|found| found.path.len() > 1)
+        })
+        .collect()
 }
 
 /// Every name the module-level `use` declarations under `root` bind: those
@@ -157,7 +148,7 @@ fn collect_use_clause(
     }
 }
 
-fn segments(path: &str) -> impl Iterator<Item = String> + '_ {
+pub(super) fn segments(path: &str) -> impl Iterator<Item = String> + '_ {
     path.split("::")
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -7,6 +7,7 @@
 //! self-type so `impl Foo { fn new() }` produces `Foo::new` instead of the
 //! bare `new` returned by the function pass.
 
+use super::uses::segments;
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
@@ -125,7 +126,10 @@ fn collect_method_lines_in_scope(
     }
 }
 
-/// Collect trait implementations from Rust impl blocks and attach to target structs/enums.
+/// Record on the structs, enums and unions of the file the traits its impl
+/// blocks implement for them. The `IMPLEMENTS` edges are not made from these
+/// intents: a type is also implemented in other files than its own (see
+/// [`collect_trait_impls`]).
 pub(crate) fn collect_rust_trait_implementations(
     root: Node<'_>,
     source: &[u8],
@@ -133,16 +137,17 @@ pub(crate) fn collect_rust_trait_implementations(
     _file_path: &str,
     _repo_name: &str,
 ) {
-    let mut implementations: Vec<(usize, String, String)> = Vec::new();
-
-    // Start from root, not first child
-    collect_impl_nodes(&root, source, &mut implementations);
-
-    // Attach IMPLEMENTS relationships to target entities
-    for (line, target_type, trait_name) in implementations {
-        // Find the struct/enum that is the target of the impl
+    for TraitImpl {
+        line,
+        trait_path,
+        self_type,
+    } in collect_trait_impls(root, source)
+    {
+        let (Some(interface), Some(target_type)) = (trait_path.last(), self_type.last()) else {
+            continue;
+        };
         if let Some(target_entity) = entities.iter_mut().find(|e| {
-            e.name == target_type
+            e.name == *target_type
                 && matches!(
                     e.kind,
                     EntityKind::RustStruct | EntityKind::RustEnum | EntityKind::RustUnion
@@ -151,11 +156,86 @@ pub(crate) fn collect_rust_trait_implementations(
             target_entity
                 .reference_intents
                 .push(ReferenceIntent::Implements {
-                    interface: trait_name,
+                    interface: interface.clone(),
                     line,
                 });
         }
     }
+}
+
+/// The header of an `impl Trait for Type` block: the paths it is written
+/// with, segment by segment, their generic arguments aside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TraitImpl {
+    pub(super) line: usize,
+    /// `["crate", "store", "Store"]`, or `["Store"]`.
+    pub(super) trait_path: Vec<String>,
+    pub(super) self_type: Vec<String>,
+}
+
+/// The trait implementations of the blocks under `root`, in source order,
+/// for the types an entity may declare. Left out: a negative one
+/// (`impl !Send for Disk`), one for a type parameter of the block
+/// (`impl<T> Store for T`) and one for a type without a name (`&Disk`,
+/// `[Disk]`, `dyn Store`).
+pub(super) fn collect_trait_impls(root: Node<'_>, source: &[u8]) -> Vec<TraitImpl> {
+    impl_blocks(root)
+        .into_iter()
+        .filter_map(|block| {
+            let implemented = block
+                .child_by_field_name("trait")
+                .filter(|node| node.prev_sibling().is_none_or(|s| s.kind() != "!"))?;
+            let self_type = named_type_path(block.child_by_field_name("type")?, source)?;
+            let is_type_parameter = matches!(
+                self_type.as_slice(),
+                [name] if type_parameters(block, source).contains(name)
+            );
+            (!is_type_parameter).then_some(TraitImpl {
+                line: block.start_position().row + 1,
+                trait_path: named_type_path(implemented, source)?,
+                self_type,
+            })
+        })
+        .collect()
+}
+
+/// Every `impl` block under `root`, in source order.
+pub(super) fn impl_blocks(root: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "impl_item" {
+            found.push(node);
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    found
+}
+
+/// The path a type or trait is named by, its generic arguments aside;
+/// `None` for one without a name (`&Disk`, `[u8]`).
+pub(super) fn named_type_path(node: Node<'_>, source: &[u8]) -> Option<Vec<String>> {
+    let named = match node.kind() {
+        "generic_type" => node.child_by_field_name("type")?,
+        _ => node,
+    };
+    matches!(named.kind(), "type_identifier" | "scoped_type_identifier")
+        .then(|| segments(&node_text(named, source)).collect())
+}
+
+/// The names of the generic parameters `block` declares.
+fn type_parameters(block: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(parameters) = block.child_by_field_name("type_parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = parameters.walk();
+    parameters
+        .named_children(&mut cursor)
+        .filter_map(|parameter| parameter.child_by_field_name("name"))
+        .map(|name| node_text(name, source).to_string())
+        .collect()
 }
 
 /// Extract the self-type base name from a Rust `impl_item` node.
@@ -253,54 +333,5 @@ fn extract_type_base_name(node: Node<'_>, source: &[u8]) -> Option<String> {
             None
         }
         _ => None,
-    }
-}
-
-/// Recursively collect impl_item nodes that implement traits.
-fn collect_impl_nodes(
-    node: &Node<'_>,
-    source: &[u8],
-    implementations: &mut Vec<(usize, String, String)>,
-) {
-    if node.kind() == "impl_item" {
-        let line = node.start_position().row + 1;
-        let impl_text = node_text(*node, source);
-
-        // Simple pattern matching for "impl Trait for Type"
-        // This handles the common case: impl TraitName for TypeName { ... }
-        if impl_text.contains(" for ") {
-            let mut type_identifiers: Vec<String> = Vec::new();
-
-            // Collect all type_identifier nodes in order
-            let mut child = node.child(0);
-            while let Some(c) = child {
-                if c.kind() == "type_identifier" {
-                    type_identifiers.push(node_text(c, source).to_string());
-                } else if c.kind() == "generic_type" {
-                    // For generic types like Container<T>, extract just the base name
-                    if let Some(name_node) = c.child_by_field_name("type")
-                        && name_node.kind() == "type_identifier"
-                    {
-                        type_identifiers.push(node_text(name_node, source).to_string());
-                    }
-                }
-                child = c.next_sibling();
-            }
-
-            // In "impl Trait for Type", we get [Trait, Type] as type_identifiers
-            if type_identifiers.len() >= 2 {
-                let trait_name = type_identifiers[0].clone();
-                let target_type = type_identifiers[1].clone();
-                implementations.push((line, target_type, trait_name));
-            }
-        }
-        // Note: We ignore inherent impls (impl Type without trait) for now
-    }
-
-    // Recurse into children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_impl_nodes(&c, source, implementations);
-        child = c.next_sibling();
     }
 }

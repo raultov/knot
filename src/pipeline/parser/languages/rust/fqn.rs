@@ -8,6 +8,7 @@
 //! production code.
 
 use super::calls::MODULE_PATH_END;
+use super::impls::{TraitImpl, collect_trait_impls};
 use super::uses::{
     GLOB, ImplPath, UseBinding, collect_impl_paths, collect_use_bindings, crate_relative_path,
 };
@@ -15,7 +16,7 @@ use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::context::RustFileKind;
 use crate::pipeline::parser::utils::node_text;
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -68,19 +69,17 @@ struct RustModuleContext {
 ///
 /// A `None` `repo`, a missing `Cargo.toml`, or a file outside any known
 /// crate `src/` directory is treated as a no-op for that file.
+///
+/// Returns the trait implementations of the file
+/// ([`ParsedEntity::trait_impls`]), `None` without a `repo`.
 pub(crate) fn qualify_rust_fqns(
     entities: &mut [ParsedEntity],
     file_path: &str,
     repo: Option<&RustRepo<'_>>,
     source: Option<&str>,
-) {
-    let Some(repo) = repo else {
-        return;
-    };
+) -> Option<Vec<String>> {
+    let repo = repo?;
     let repo_root = repo.root;
-    if entities.is_empty() {
-        return;
-    }
 
     let relative_path = std::path::Path::new(file_path);
     // §3.1 ordering constraint: crate discovery must use absolute paths.
@@ -179,7 +178,11 @@ pub(crate) fn qualify_rust_fqns(
         }
     }
 
-    qualify_rust_references(entities, &file_kind, crate_name, &scopes, &local_types);
+    let paths = FilePaths::new(entities, &file_kind, crate_name, &scopes, &local_types);
+    if matches!(file_kind, RustFileKind::CrateSrc { .. }) {
+        qualify_rust_references(entities, &paths);
+    }
+    Some(recorded_trait_impls(entities, &paths))
 }
 
 /// Anchor at their crate the paths the reference intents of the file's Rust
@@ -194,25 +197,7 @@ pub(crate) fn qualify_rust_fqns(
 /// A path into another crate stays as written, its FQNs being anchored at
 /// that crate's name; a type the module declares itself is left to the
 /// resolver.
-fn qualify_rust_references(
-    entities: &mut [ParsedEntity],
-    file_kind: &RustFileKind,
-    crate_name: &str,
-    scopes: &RustScopes,
-    local_types: &HashSet<(String, String)>,
-) {
-    let RustFileKind::CrateSrc { module_path } = file_kind else {
-        return;
-    };
-    // The modules each module of the file declares (`mod util;`).
-    let local_modules: HashSet<(String, String)> = entities
-        .iter()
-        .filter(|e| e.kind == EntityKind::RustModule)
-        .map(|e| {
-            let (module, _) = inline_module_path_for_entity(&scopes.modules, e.start_line);
-            (module, e.name.clone())
-        })
-        .collect();
+fn qualify_rust_references(entities: &mut [ParsedEntity], paths: &FilePaths<'_>) {
     for entity in entities.iter_mut().filter(|e| e.language == "rust") {
         for intent in &mut entity.reference_intents {
             let (written, line) = match intent {
@@ -227,20 +212,7 @@ fn qualify_rust_references(
                 } => (module_path, *line),
                 _ => continue,
             };
-            let (inline_path, _) = inline_module_path_for_entity(&scopes.modules, line);
-            let paths = PathScope {
-                crate_name,
-                current: module_path
-                    .split("::")
-                    .chain(inline_path.split("::"))
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-                inline_path: &inline_path,
-                uses: &scopes.uses,
-                local_types,
-                local_modules: &local_modules,
-            };
+            let paths = paths.at(line);
             let qualified = match written.strip_suffix(MODULE_PATH_END) {
                 Some(module) => paths
                     .anchor(&segments_of(module))
@@ -250,6 +222,95 @@ fn qualify_rust_references(
             if let Some(qualified) = qualified {
                 *written = qualified;
             }
+        }
+    }
+}
+
+/// The trait implementations of the file, sorted, as
+/// [`ParsedEntity::trait_impls`] holds them (issue #198).
+fn recorded_trait_impls(entities: &[ParsedEntity], paths: &FilePaths<'_>) -> Vec<String> {
+    let mut declared: HashMap<(String, String), &str> = HashMap::new();
+    for entity in entities.iter().filter(|e| is_rust_type_kind(&e.kind)) {
+        let (module, _) = inline_module_path_for_entity(&paths.scopes.modules, entity.start_line);
+        declared
+            .entry((module, entity.name.clone()))
+            .or_insert(&entity.fqn);
+    }
+    let recorded: BTreeSet<String> = paths
+        .scopes
+        .trait_impls
+        .iter()
+        .map(|found| {
+            let paths = paths.at(found.line);
+            let name = |written: &[String]| paths.impl_name(written, &declared);
+            format!("{} for {}", name(&found.trait_path), name(&found.self_type))
+        })
+        .collect();
+    recorded.into_iter().collect()
+}
+
+/// The paths a file writes, by the line they are written on.
+struct FilePaths<'a> {
+    /// What the FQNs of the file start with: its crate, or for a file
+    /// outside `src/` the synthetic path its entities are anchored at.
+    root: String,
+    module_path: &'a str,
+    scopes: &'a RustScopes,
+    local_types: &'a HashSet<(String, String)>,
+    /// `(inline module, name)` of the modules the file declares
+    /// (`mod util;`).
+    local_modules: HashSet<(String, String)>,
+}
+
+impl<'a> FilePaths<'a> {
+    fn new(
+        entities: &[ParsedEntity],
+        file_kind: &'a RustFileKind,
+        crate_name: &str,
+        scopes: &'a RustScopes,
+        local_types: &'a HashSet<(String, String)>,
+    ) -> Self {
+        let (root, module_path) = match file_kind {
+            RustFileKind::CrateSrc { module_path } => {
+                (crate_name.to_string(), module_path.as_str())
+            }
+            RustFileKind::Fixture { synthetic_path } => {
+                (format!("__fixture::{synthetic_path}"), "")
+            }
+            RustFileKind::Loose { synthetic_path } => (format!("__loose::{synthetic_path}"), ""),
+        };
+        let local_modules = entities
+            .iter()
+            .filter(|e| e.kind == EntityKind::RustModule)
+            .map(|e| {
+                let (module, _) = inline_module_path_for_entity(&scopes.modules, e.start_line);
+                (module, e.name.clone())
+            })
+            .collect();
+        Self {
+            root,
+            module_path,
+            scopes,
+            local_types,
+            local_modules,
+        }
+    }
+
+    fn at(&self, line: usize) -> PathScope<'_> {
+        let (inline_path, _) = inline_module_path_for_entity(&self.scopes.modules, line);
+        PathScope {
+            crate_name: &self.root,
+            current: self
+                .module_path
+                .split("::")
+                .chain(inline_path.split("::"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            inline_path,
+            uses: &self.scopes.uses,
+            local_types: self.local_types,
+            local_modules: &self.local_modules,
         }
     }
 }
@@ -264,7 +325,7 @@ struct PathScope<'a> {
     crate_name: &'a str,
     /// The crate-relative segments of that module.
     current: Vec<String>,
-    inline_path: &'a str,
+    inline_path: String,
     uses: &'a [UseBinding],
     /// `(inline module, name)` of the types the file declares.
     local_types: &'a HashSet<(String, String)>,
@@ -294,18 +355,44 @@ impl PathScope<'_> {
             path
         } else if self
             .local_modules
-            .contains(&(self.inline_path.to_string(), first.clone()))
+            .contains(&(self.inline_path.clone(), first.clone()))
         {
             self.current.iter().chain(&written).cloned().collect()
         } else {
             return (written.len() > 1).then(|| written.join("::"));
         };
-        Some(
-            std::iter::once(self.crate_name)
-                .chain(path.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("::"),
-        )
+        Some(self.in_crate(&path))
+    }
+
+    /// The path of the crate-relative segments `path`.
+    fn in_crate(&self, path: &[String]) -> String {
+        std::iter::once(self.crate_name)
+            .chain(path.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("::")
+    }
+
+    /// The FQN of the type or trait an impl block names `written`, `declared`
+    /// holding those of the file by inline module and name. A name the module
+    /// neither declares nor imports is one of a glob import, else of a scope
+    /// not read here (the prelude, the `use` of a function body): the module
+    /// it comes from is then [`GLOB`].
+    fn impl_name(&self, written: &[String], declared: &HashMap<(String, String), &str>) -> String {
+        let [name] = written else {
+            return self.anchor(written).unwrap_or_else(|| written.join("::"));
+        };
+        if let Some(fqn) = declared.get(&(self.inline_path.clone(), name.clone())) {
+            return fqn.to_string();
+        }
+        if let Some(binding) = self.binding(name) {
+            let path = &binding.path;
+            return self.anchor(path).unwrap_or_else(|| path.join("::"));
+        }
+        let mut path = glob_module(self.uses, &self.inline_path, &self.current)
+            .and_then(|module| crate_relative_path(module, &self.current))
+            .unwrap_or_default();
+        path.extend([GLOB.to_string(), name.clone()]);
+        self.in_crate(&path)
     }
 
     /// The FQN a type reference `name` denotes: a path, or a name a `use`
@@ -319,7 +406,7 @@ impl PathScope<'_> {
         }
         if self
             .local_types
-            .contains(&(self.inline_path.to_string(), name.to_string()))
+            .contains(&(self.inline_path.clone(), name.to_string()))
         {
             return None;
         }
@@ -377,6 +464,8 @@ struct RustScopes {
     uses: Vec<UseBinding>,
     /// Its impl blocks whose self type is written as a path.
     impl_paths: Vec<ImplPath>,
+    /// Its `impl Trait for Type` blocks.
+    trait_impls: Vec<TraitImpl>,
 }
 
 /// The module an impl block sits in: the inline module `inline_path` of a
@@ -440,7 +529,7 @@ fn foreign_self_type(method: &ParsedEntity, module: &ModuleScope<'_>) -> Option<
         .local_types
         .contains(&(module.inline_path.to_string(), class.to_string()))
     {
-        let mut path = glob_module(module, &current)?.clone();
+        let mut path = glob_module(&module.scopes.uses, module.inline_path, &current)?.clone();
         path.push(class.to_string());
         path
     } else {
@@ -455,14 +544,17 @@ fn foreign_self_type(method: &ParsedEntity, module: &ModuleScope<'_>) -> Option<
     )
 }
 
-/// The module of the crate a glob import of `module` brings names from:
-/// the only one, or with several the one of `super`.
-fn glob_module<'a>(module: &ModuleScope<'a>, current: &[String]) -> Option<&'a Vec<String>> {
-    let globs: Vec<&Vec<String>> = module
-        .scopes
-        .uses
+/// The module of the crate a glob import of the inline module `inline_path`,
+/// at `current` in the crate, brings names from: the only one, or with
+/// several the one of `super`.
+fn glob_module<'a>(
+    uses: &'a [UseBinding],
+    inline_path: &str,
+    current: &[String],
+) -> Option<&'a Vec<String>> {
+    let globs: Vec<&Vec<String>> = uses
         .iter()
-        .filter(|b| b.module == module.inline_path && b.name == GLOB)
+        .filter(|b| b.module == inline_path && b.name == GLOB)
         .map(|b| &b.path)
         .filter(|path| crate_relative_path(path, current).is_some())
         .collect();
@@ -500,6 +592,7 @@ fn extract_rust_scopes(source: &str) -> RustScopes {
         modules,
         uses: collect_use_bindings(tree.root_node(), source_bytes),
         impl_paths: collect_impl_paths(tree.root_node(), source_bytes),
+        trait_impls: collect_trait_impls(tree.root_node(), source_bytes),
     }
 }
 

@@ -14,7 +14,7 @@ pub(crate) use resolve::overrides::{
 };
 pub use resolve::{
     RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,
-    print_run_summary, resolve_and_save_relationships,
+    link_trait_impls, print_run_summary, resolve_and_save_relationships,
     resolve_and_save_relationships_with_progress, resolve_reference_intents,
     resolve_reference_intents_with_context,
 };

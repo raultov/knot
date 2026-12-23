@@ -436,6 +436,15 @@ pub struct ParsedEntity {
     /// e.g., "MyStruct" for `impl MyStruct { ... }`
     pub impl_target: Option<String>,
 
+    /// On the first entity of a Rust file, the `impl Trait for Type` blocks
+    /// of the whole file as `<trait> for <type>`, both by FQN
+    /// (`qa::store::Store for qa::Disk`); `None` on any other entity. In a
+    /// name brought in by a glob import, `*` stands for the module declaring
+    /// it (`qa::model::*::Disk`). Persisted, since the type may be declared
+    /// in another file: the `IMPLEMENTS` edges are made from these once every
+    /// file is indexed (issue #198).
+    pub trait_impls: Option<Vec<String>>,
+
     /// For Rust generic types: the full generic signature
     /// e.g., "<T: Clone, U: Default>" or "<'a, T>"
     pub generics: Option<String>,
@@ -635,6 +644,7 @@ impl ParsedEntity {
             rust_attributes: None,
             impl_trait: None,
             impl_target: None,
+            trait_impls: None,
             generics: None,
             lifetimes: None,
             alias_module_path: None,

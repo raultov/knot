@@ -577,6 +577,109 @@ impl Incrementable for Counter {
     }
 }
 
+/// Issue #198: the traits a type implements in its own file, their paths
+/// and the type's reduced to the name; not those of a block that implements
+/// nothing for a named type.
+#[test]
+fn test_trait_implementations_written_as_paths() {
+    let source = "\
+struct Disk;
+impl crate::store::Store for Disk {}
+impl Load<u8> for self::Disk {}
+impl<T> store::Convert<T> for crate::Disk
+where
+    T: Copy,
+{
+}
+unsafe impl !Send for Disk {}
+impl<Disk> Any for Disk {}
+impl Borrowed for &Disk {}
+impl Listed for [Disk] {}
+impl Disk {}
+";
+    let entities = extract(source, "/test.rs");
+    let implemented: Vec<(&str, usize)> = entities[0]
+        .reference_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            ReferenceIntent::Implements { interface, line } => Some((interface.as_str(), *line)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(implemented, [("Store", 2), ("Load", 3), ("Convert", 4)]);
+}
+
+/// Issue #198: the implementations a file records name the trait and the
+/// type by their FQNs, wherever they are declared; `*` stands for the module
+/// a glob import brings a name from.
+#[test]
+fn test_trait_impls_recorded_by_fqn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa-impls");
+    let recorded = |file: &str, source: &str| {
+        let file = repo.join(file).to_string_lossy().into_owned();
+        let mut entities = extract(source, &file);
+        qualify_in_repo(&mut entities, &file, repo, Some(source))
+    };
+    let source = "\
+use super::cloud::*;
+use crate::Disk;
+use crate::model;
+use crate::model::Tape as Reel;
+use std::fmt::Display;
+mod local;
+pub trait Store {}
+pub struct Memory;
+impl Store for Memory {}
+impl Store for Disk {}
+impl crate::store::Store for crate::Disk {}
+impl Store for model::Tape {}
+impl Store for Reel {}
+impl Display for Memory {}
+impl Store for Bucket<u8> {}
+impl Store for local::Inner {}
+impl<T> Store for T {}
+mod tests {
+    use super::*;
+    struct Fake;
+    impl Store for Fake {}
+    impl super::Store for super::Memory {}
+}
+";
+    assert_eq!(
+        recorded("src/store.rs", source),
+        [
+            "qa_impls::store::*::Store for qa_impls::store::tests::Fake",
+            "qa_impls::store::Store for qa_impls::Disk",
+            "qa_impls::store::Store for qa_impls::cloud::*::Bucket",
+            "qa_impls::store::Store for qa_impls::model::Tape",
+            "qa_impls::store::Store for qa_impls::store::Memory",
+            "qa_impls::store::Store for qa_impls::store::local::Inner",
+            "std::fmt::Display for qa_impls::store::Memory",
+        ]
+    );
+    // A file declaring nothing records its implementations too.
+    assert_eq!(
+        recorded(
+            "src/markers.rs",
+            "use crate::{Disk, Marker};\nimpl Marker for Disk {}\n"
+        ),
+        ["qa_impls::Marker for qa_impls::Disk"]
+    );
+    assert_eq!(
+        recorded(
+            "tests/fake.rs",
+            "use qa_impls::Store;\nstruct Fake;\nimpl Store for Fake {}\nmod inner {\n    \
+             impl Default for super::Fake {}\n}\n"
+        ),
+        [
+            "__fixture::tests::fake::*::Default for __fixture::tests::fake::Fake",
+            "qa_impls::Store for __fixture::tests::fake::Fake",
+        ]
+    );
+}
+
 #[test]
 fn test_collect_rust_call_references() {
     let code = r#"
@@ -1729,13 +1832,13 @@ fn qualify_in_repo(
     file: &str,
     repo: &std::path::Path,
     source: Option<&str>,
-) {
+) -> Vec<String> {
     let crates = CrateDiscovery::discover(repo);
     let repo = RustRepo {
         root: repo,
         crates: &crates,
     };
-    qualify_rust_fqns(entities, file, Some(&repo), source);
+    qualify_rust_fqns(entities, file, Some(&repo), source).unwrap_or_default()
 }
 
 /// Secondary diagnostic — dumps the tree-sitter AST around a macro

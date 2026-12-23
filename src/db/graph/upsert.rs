@@ -485,7 +485,8 @@ impl UpsertExt for GraphDb {
                      n.enclosing_class_fqn = e.enclosing_class_fqn,
                       n.alias_module_path = e.alias_module_path,
                      n.default_export = e.default_export,
-                     n.is_test_context = e.is_test_context"
+                     n.is_test_context = e.is_test_context,
+                     n.trait_impls = e.trait_impls"
             );
             self.graph
                 .run(query(&cipher).param("entities", entity_params))
@@ -734,6 +735,10 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
                 "is_test_context".to_string(),
                 e.entity.is_test_context.into(),
             );
+            // These hold for few entities: the property is not set on others.
+            if let Some(trait_impls) = &e.entity.trait_impls {
+                map.insert("trait_impls".to_string(), trait_impls.clone().into());
+            }
             map
         })
         .collect()

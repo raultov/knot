@@ -184,13 +184,19 @@ fn supertype_edits(
     edits
 }
 
-/// The simple names of the supertypes `entity` is written with.
+/// The simple names of the supertypes `entity` is written with. None for a
+/// Rust type: no call binds through the traits it implements.
 fn supertype_names(entity: &ResolutionEntity) -> BTreeSet<String> {
     entity
         .reference_intents
         .iter()
+        .filter(|_| !is_rust(entity))
         .filter_map(supertype_name)
         .collect()
+}
+
+fn is_rust(entity: &ResolutionEntity) -> bool {
+    entity.file_path.ends_with(".rs")
 }
 
 /// The simple name of the supertype `intent` names, if it names one.
@@ -459,7 +465,9 @@ pub(crate) async fn keep_new_edges(
 }
 
 /// Drop from the `relationships` of `entities` those among `stored`, and
-/// return the stored ones bound by name that they do not hold.
+/// return the stored ones bound by name that they do not hold. The traits a
+/// Rust type implements are not among them: they are linked from the files
+/// of its `impl` blocks (issue #198).
 fn keep_unstored(
     entities: &mut [ResolutionEntity],
     stored: HashSet<StoredEdge>,
@@ -468,8 +476,12 @@ fn keep_unstored(
         .into_iter()
         .map(|edge| ((edge.source, edge.rel_type.clone(), edge.target), edge))
         .collect();
+    let mut rust_sources = HashSet::new();
     for entity in entities {
         let source = entity.uuid;
+        if is_rust(entity) {
+            rust_sources.insert(source);
+        }
         entity
             .relationships
             .retain(|(target, rel_type): &(Uuid, RelationshipType)| {
@@ -481,6 +493,7 @@ fn keep_unstored(
     unbound
         .into_values()
         .filter(|edge| !UNNAMED_EDGES.contains(&edge.rel_type.as_str()))
+        .filter(|edge| edge.rel_type != "IMPLEMENTS" || !rust_sources.contains(&edge.source))
         .collect()
 }
 
@@ -727,6 +740,31 @@ mod tests {
         let mut changed = ChangedDeclarations::default();
         changed.rebase("Moved");
         assert!(mentions(&changed, "a.py", "class A(Moved): pass"));
+    }
+
+    /// Issue #198: a Rust type inherits nothing a call binds through, and the
+    /// `impl` blocks linking it to its traits may be in any file: editing the
+    /// type's file binds no other one again, and binding that file again
+    /// deletes none of these edges.
+    #[test]
+    fn the_traits_of_a_rust_type_are_not_its_own() {
+        let mut disk = ResolutionEntity {
+            uuid: Uuid::from_u128(1),
+            file_path: "src/disk.rs".to_string(),
+            ..parsed("Disk", &["Display"])
+        };
+        assert!(supertype_edits(&Supertypes::new(), std::slice::from_ref(&disk)).is_empty());
+        let edge = |rel_type: &str, target: u128| StoredEdge {
+            source: disk.uuid,
+            rel_type: rel_type.to_string(),
+            target: Uuid::from_u128(target),
+        };
+        let stored = HashSet::from([edge("IMPLEMENTS", 2), edge("REFERENCES", 2)]);
+        let references = edge("REFERENCES", 2);
+        assert_eq!(
+            keep_unstored(std::slice::from_mut(&mut disk), stored),
+            [references]
+        );
     }
 
     /// What a type inherits changes for every type below it, whatever the

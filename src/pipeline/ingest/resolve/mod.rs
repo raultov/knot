@@ -7,6 +7,7 @@ mod module_paths;
 pub mod non_calls;
 pub mod overrides;
 mod rust_paths;
+pub mod trait_impls;
 
 #[cfg(test)]
 mod test_utils;
@@ -30,6 +31,7 @@ use crate::pipeline::progress::{ProgressEvent, ProgressTracker};
 pub use context::{ResolutionContext, RunMetrics};
 pub use cross_repo::link_cross_repo_dependencies;
 pub use http_calls::{link_http_calls, link_http_calls_if_facts_changed};
+pub use trait_impls::link_trait_impls;
 
 pub async fn resolve_and_save_relationships(
     entities: &mut [ResolutionEntity],
@@ -51,7 +53,28 @@ pub async fn resolve_and_save_relationships_with_progress(
 ) -> Result<RunMetrics> {
     let metrics = resolve_relationships(entities, graph_db, cfg).await?;
     save_relationships(entities, graph_db, progress).await?;
+    link_trait_impls(graph_db, cfg).await?;
     Ok(metrics)
+}
+
+/// The repositories `cfg`'s build files make it depend on, up to three
+/// levels away.
+async fn auto_dependencies(graph_db: &GraphDb, cfg: &Config) -> Vec<String> {
+    graph_db
+        .find_repo_dependencies(&cfg.repo_name, 3)
+        .await
+        .unwrap_or_default()
+}
+
+/// The repositories whose entities the references of `cfg`'s may name: its
+/// own, the dependencies it is configured with and its `auto_deps`.
+fn repos_in_scope(cfg: &Config, auto_deps: &[String]) -> Vec<String> {
+    let mut repos = vec![cfg.repo_name.clone()];
+    repos.extend_from_slice(&cfg.dependency_repos);
+    repos.extend_from_slice(auto_deps);
+    repos.sort();
+    repos.dedup();
+    repos
 }
 
 /// Resolves the references of `entities` into their `relationships`, against
@@ -62,16 +85,8 @@ pub(crate) async fn resolve_relationships(
     cfg: &Config,
 ) -> Result<RunMetrics> {
     if !entities.is_empty() {
-        let auto_deps = graph_db
-            .find_repo_dependencies(&cfg.repo_name, 3)
-            .await
-            .unwrap_or_default();
-
-        let mut repos_to_load = vec![cfg.repo_name.clone()];
-        repos_to_load.extend(cfg.dependency_repos.clone());
-        repos_to_load.extend(auto_deps.clone());
-        repos_to_load.sort();
-        repos_to_load.dedup();
+        let auto_deps = auto_dependencies(graph_db, cfg).await;
+        let repos_to_load = repos_in_scope(cfg, &auto_deps);
 
         info!("Loading global entity context from Neo4j for relationship resolution...");
         let mut mappings = graph_db
@@ -679,6 +694,11 @@ fn resolve_intent(
             resolve_typed(parent, entity, ctx, metrics),
             RelationshipType::Extends,
         ),
+        // A Rust type is linked to its traits from the `impl` blocks of every
+        // file ([`link_trait_impls`]).
+        ReferenceIntent::Implements { .. } if entity.file_path.ends_with(".rs") => {
+            (None, RelationshipType::Implements)
+        }
         ReferenceIntent::Implements { interface, .. } => (
             resolve_typed(interface, entity, ctx, metrics),
             RelationshipType::Implements,

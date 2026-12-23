@@ -42,6 +42,7 @@ fn make_test_parsed_entity(id: u32) -> ParsedEntity {
         rust_attributes: None,
         impl_trait: None,
         impl_target: None,
+        trait_impls: None,
         generics: None,
         lifetimes: None,
         alias_module_path: None,
