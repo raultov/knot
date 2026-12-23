@@ -84,6 +84,8 @@ pub trait RepoQueryExt {
         &self,
         repo_names: &[String],
     ) -> Result<Vec<crate::startup_guard::RepoEmbedMarker>>;
+    /// Whether the graph holds any entity of `repo_name`.
+    async fn holds_repo(&self, repo_name: &str) -> Result<bool>;
     /// Shared traversal behind [`RepoQueryExt::find_repo_dependencies`] and
     /// [`RepoQueryExt::find_repo_dependents`]: the two directions differ only
     /// in the edge pattern.
@@ -354,6 +356,18 @@ impl RepoQueryExt for GraphDb {
             ));
         }
         Ok(markers)
+    }
+
+    async fn holds_repo(&self, repo_name: &str) -> Result<bool> {
+        let first = self
+            .column_strings(
+                query("MATCH (e:Entity {repo_name: $repo_name}) RETURN e.uuid AS uuid LIMIT 1")
+                    .param("repo_name", repo_name),
+                "uuid",
+                "Failed to look up this repository's entities",
+            )
+            .await?;
+        Ok(!first.is_empty())
     }
 
     /// Traverse the `DEPENDS_ON` graph from `repo_name` up to `max_depth`

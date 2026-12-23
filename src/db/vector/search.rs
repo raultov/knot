@@ -1,6 +1,8 @@
 use anyhow::Context;
 use anyhow::Result;
-use qdrant_client::qdrant::{Condition, Filter, SearchPoints, WithPayloadSelector};
+use qdrant_client::qdrant::{
+    Condition, Filter, ScrollPointsBuilder, SearchPoints, WithPayloadSelector,
+};
 
 use super::{VectorDb, utils};
 
@@ -156,6 +158,9 @@ pub trait VectorSearchExt {
     /// a graph query (without vectors) still need their true cosine to the
     /// query before re-ranking.
     async fn search_by_uuids(&self, probe: UuidProbe<'_>) -> Result<Vec<serde_json::Value>>;
+
+    /// Whether the collection holds any vector of `repo_name`.
+    async fn holds_repo(&self, repo_name: &str) -> Result<bool>;
 }
 
 /// Parameters for the UUID-restricted scored search — bundled in one
@@ -273,6 +278,22 @@ impl VectorSearchExt for VectorDb {
         }
         scored_search(self, probe.vector, probe.limit, Some(Filter::must(must))).await
     }
+
+    async fn holds_repo(&self, repo_name: &str) -> Result<bool> {
+        let of_repo = utils::exact_keyword_condition("repo_name", repo_name);
+        let first = self
+            .client
+            .scroll(
+                ScrollPointsBuilder::new(&self.collection)
+                    .filter(Filter::must([of_repo]))
+                    .limit(1)
+                    .with_payload(false)
+                    .with_vectors(false),
+            )
+            .await
+            .context("Failed to look up this repository's vectors")?;
+        Ok(!first.result.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +361,15 @@ mod tests {
         let result = vector_db.search(&query_vector, 0, &[], &[]).await;
         // Refused by Qdrant: `resolve_max_results` floors the limit to 1.
         assert!(result.is_err());
+    }
+
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn test_holds_repo_without_vectors() {
+        let vector_db = connect_test_qdrant("test_collection_holds_repo").await;
+
+        let result = vector_db.holds_repo("nonexistent-test-repo").await;
+        assert!(!result.unwrap());
     }
 
     #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]

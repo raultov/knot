@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::db::{
     graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::RepoQueryExt,
-    graph::RestoredEdges, graph::UpsertExt, vector::VectorDb,
+    graph::RestoredEdges, graph::UpsertExt, vector::VectorDb, vector::VectorSearchExt,
 };
 use crate::models::{EmbeddedEntity, ParsedEntity, ResolutionEntity};
 use crate::pipeline::{
@@ -41,6 +41,7 @@ use crate::pipeline::{
     rebind::{DeclaredBefore, UnchangedFiles, keep_new_edges},
     state::{FileDependencies, IndexState, ReadHashes},
 };
+use crate::startup_guard::RepoEmbedMarker;
 
 /// Existing entry point — unchanged signature. Creates a private throwaway
 /// tracker internally so progress *logging* always happens (knot-indexer
@@ -105,7 +106,7 @@ async fn run_pipeline_inner(
     if forget_state_of_other_repo(index_state, &cfg.repo_name) {
         log_state_of_other_repo(&cfg.repo_name);
     }
-    forget_state_if_repo_missing_from_graph(graph_db, cfg, index_state).await?;
+    forget_state_if_databases_replaced(vector_db, graph_db, cfg, index_state).await?;
     index_state.repo_name = Some(cfg.repo_name.clone());
 
     let PipelineInputs {
@@ -399,10 +400,9 @@ struct PipelineInputs {
 
 /// The state file can outlive the databases: emptied, replaced, or the
 /// repository deleted from them. Trusting it would classify every file as
-/// unchanged and index nothing, so when the graph has no `:Repository` node
-/// for this repository the run indexes every file instead (issue #57). Every
-/// completed run upserts that node before it saves the state.
-async fn forget_state_if_repo_missing_from_graph(
+/// unchanged and index nothing, so the run then indexes every file instead.
+async fn forget_state_if_databases_replaced(
+    vector_db: &VectorDb,
     graph_db: &GraphDb,
     cfg: &Config,
     index_state: &mut IndexState,
@@ -410,25 +410,54 @@ async fn forget_state_if_repo_missing_from_graph(
     if cfg.clean || index_state.file_hashes.is_empty() {
         return Ok(());
     }
-    let markers = graph_db
-        .repo_embed_markers(std::slice::from_ref(&cfg.repo_name))
-        .await
-        .context("Failed to look up this repository's :Repository node")?;
-    let tracked = index_state.file_hashes.len();
-    if forget_state_unless_repo_in_graph(index_state, !markers.is_empty()) {
-        log_state_without_repository(&cfg.repo_name, tracked);
+    if let Some(reason) = databases_replaced(vector_db, graph_db, cfg).await? {
+        log_state_without_databases(&cfg.repo_name, index_state.file_hashes.len(), &reason);
+        index_state.file_hashes.clear();
     }
     Ok(())
 }
 
-/// Drops the tracked file hashes when the repository is not in the graph, so
-/// the run classifies every file as added. Returns whether it did.
-fn forget_state_unless_repo_in_graph(index_state: &mut IndexState, repo_in_graph: bool) -> bool {
-    if repo_in_graph || index_state.file_hashes.is_empty() {
-        return false;
+/// What tells that the databases are not those the state file was saved for:
+/// the repository's `:Repository` node ([`marker_mismatch`]), or a collection
+/// without any vector of a repository the graph holds (issue #199).
+async fn databases_replaced(
+    vector_db: &VectorDb,
+    graph_db: &GraphDb,
+    cfg: &Config,
+) -> Result<Option<String>> {
+    let markers = graph_db
+        .repo_embed_markers(std::slice::from_ref(&cfg.repo_name))
+        .await
+        .context("Failed to look up this repository's :Repository node")?;
+    let mismatch = marker_mismatch(markers.first(), &cfg.qdrant_collection);
+    if mismatch.is_some()
+        || vector_db.holds_repo(&cfg.repo_name).await?
+        || !graph_db.holds_repo(&cfg.repo_name).await?
+    {
+        return Ok(mismatch);
     }
-    index_state.file_hashes.clear();
-    true
+    Ok(Some(format!(
+        "the Qdrant collection '{}' holds none of its vectors (collection emptied or replaced?)",
+        cfg.qdrant_collection
+    )))
+}
+
+/// Every completed run upserts the `:Repository` node before it saves the
+/// state: without one, the graph is another one (issue #57). It names the
+/// collection the run wrote to: the vectors another `collection` holds, if
+/// any, are of an earlier run.
+fn marker_mismatch(marker: Option<&RepoEmbedMarker>, collection: &str) -> Option<String> {
+    let Some(marker) = marker else {
+        return Some(
+            "the graph has no :Repository node for it (databases emptied or replaced?)".to_string(),
+        );
+    };
+    let indexed_into = marker.qdrant_collection.as_deref()?;
+    (indexed_into != collection).then(|| {
+        format!(
+            "it was last indexed into the Qdrant collection '{indexed_into}', not '{collection}'"
+        )
+    })
 }
 
 /// Drops the tracked file hashes when they were indexed under another
@@ -455,10 +484,10 @@ fn log_state_of_other_repo(repo_name: &str) {
     );
 }
 
-fn log_state_without_repository(repo_name: &str, tracked: usize) {
+fn log_state_without_databases(repo_name: &str, tracked: usize, reason: &str) {
     warn!(
-        "The index state tracks {tracked} file(s) of repository '{repo_name}', but the graph \
-         has no :Repository node for it (databases emptied or replaced?) — indexing every file"
+        "The index state tracks {tracked} file(s) of repository '{repo_name}', but {reason} \
+         — indexing every file"
     );
 }
 
@@ -1062,24 +1091,19 @@ mod tests {
         state
     }
 
+    /// The databases hold what the state describes when the graph has the
+    /// repository's node (issue #57) and the run writes to the collection it
+    /// names (issue #199), one written before it named any aside.
     #[test]
-    fn forget_state_when_repo_missing_from_graph() {
-        let mut state = state_tracking(&["src/a.rs", "src/b.rs"]);
-        assert!(forget_state_unless_repo_in_graph(&mut state, false));
-        assert!(state.file_hashes.is_empty());
-    }
-
-    #[test]
-    fn keep_state_when_repo_in_graph() {
-        let mut state = state_tracking(&["src/a.rs"]);
-        assert!(!forget_state_unless_repo_in_graph(&mut state, true));
-        assert_eq!(state.file_hashes.len(), 1);
-    }
-
-    #[test]
-    fn empty_state_has_nothing_to_forget() {
-        let mut state = IndexState::default();
-        assert!(!forget_state_unless_repo_in_graph(&mut state, false));
+    fn the_repository_node_tells_replaced_databases() {
+        let marker = |collection: &str| {
+            RepoEmbedMarker::from_row("repo".into(), String::new(), -1, collection.into())
+        };
+        let mismatch = |marker: Option<RepoEmbedMarker>| marker_mismatch(marker.as_ref(), "knot");
+        assert!(mismatch(None).is_some_and(|reason| reason.contains(":Repository")));
+        assert!(mismatch(Some(marker("old"))).is_some_and(|reason| reason.contains("'old'")));
+        assert_eq!(mismatch(Some(marker("knot"))), None);
+        assert_eq!(mismatch(Some(marker(""))), None);
     }
 
     #[test]
