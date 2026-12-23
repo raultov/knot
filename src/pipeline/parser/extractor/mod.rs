@@ -7,7 +7,8 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor};
 
 use crate::models::{ImportScope, ParsedEntity};
 use crate::pipeline::parser::context::{ClassContext, extract_class_contexts};
-use crate::pipeline::parser::languages::{java, javascript, kotlin, typescript};
+use crate::pipeline::parser::languages::{cpp, java, javascript, kotlin, typescript};
+use crate::pipeline::parser::orphans::first_entity;
 use crate::pipeline::parser::utils::*;
 
 /// Deterministic richness of one match's captures: how much of an entity's
@@ -97,6 +98,33 @@ mod post_passes;
 #[cfg(test)]
 mod tests;
 
+/// Keep one copy of each entity several patterns matched, the richest.
+///
+/// When duplicate matches exist (e.g. `rust.scm` alternates `function_item`
+/// into two patterns — one carrying `parameters: (parameters) @signature`,
+/// one fallback without), sort the copies of one identity so the *richest*
+/// match comes first: a match that captured the signature, the docstring
+/// and the decorators strictly carries more of the entity's real content
+/// than a bare name/line match. Without this tie-break, dedup silently
+/// keeps the thin copy and the signature never reaches `embed_text`.
+fn dedup_entities(entities: &mut Vec<ParsedEntity>) {
+    entities.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then(a.name.cmp(&b.name))
+            .then(format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)))
+            .then(a.start_line.cmp(&b.start_line))
+            .then(entity_richness(b).cmp(&entity_richness(a)))
+            .then(a.signature.is_some().cmp(&b.signature.is_some()))
+    });
+    entities.dedup_by(|a, b| {
+        a.file_path == b.file_path
+            && a.name == b.name
+            && a.kind == b.kind
+            && a.start_line == b.start_line
+    });
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "function is verbose but correct — extraction deferred"
@@ -152,6 +180,7 @@ pub(crate) fn extract_entities(
     // Second pass: extract entities and resolve their contexts
     let mut matches = cursor.matches(&query, tree.root_node(), source_bytes);
     let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut included_sources: Vec<String> = Vec::new();
 
     while let Some(m) = {
         matches.advance();
@@ -163,6 +192,9 @@ pub(crate) fn extract_entities(
             let cap_name = &capture_names[cap.index as usize];
             let node = cap.node;
             let text = node_text(node, source_bytes);
+            if cap_name == "preproc.include" {
+                included_sources.extend(cpp::included_source(&text));
+            }
 
             captures::process_capture(cap_name, text, node, source_bytes, lang_name, &mut state);
         }
@@ -180,30 +212,7 @@ pub(crate) fn extract_entities(
         );
     }
 
-    // Deduplication
-    //
-    // When duplicate matches exist (e.g. `rust.scm` alternates `function_item`
-    // into two patterns — one carrying `parameters: (parameters) @signature`,
-    // one fallback without), sort the copies of one identity so the *richest*
-    // match comes first: a match that captured the signature, the docstring
-    // and the decorators strictly carries more of the entity's real content
-    // than a bare name/line match. Without this tie-break, dedup silently
-    // keeps the thin copy and the signature never reaches `embed_text`.
-    entities.sort_by(|a, b| {
-        a.file_path
-            .cmp(&b.file_path)
-            .then(a.name.cmp(&b.name))
-            .then(format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)))
-            .then(a.start_line.cmp(&b.start_line))
-            .then(entity_richness(b).cmp(&entity_richness(a)))
-            .then(a.signature.is_some().cmp(&b.signature.is_some()))
-    });
-    entities.dedup_by(|a, b| {
-        a.file_path == b.file_path
-            && a.name == b.name
-            && a.kind == b.kind
-            && a.start_line == b.start_line
-    });
+    dedup_entities(&mut entities);
 
     post_passes::run_post_passes(
         tree.root_node(),
@@ -214,6 +223,11 @@ pub(crate) fn extract_entities(
         &mut entities,
         &covered_ranges,
     );
+
+    if !included_sources.is_empty() {
+        let first = first_entity(&mut entities, lang_name, file_path, repo_name);
+        first.included_sources = included_sources;
+    }
 
     let import_scope = match lang_name {
         "java" => Some(java::extract_import_scope(tree.root_node(), source_bytes)),

@@ -81,6 +81,50 @@ fn declarator_scope(node: Node<'_>, source: &[u8]) -> Vec<String> {
     scope
 }
 
+/// Extensions of the files compiled on their own, unlike a header.
+const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx"];
+
+/// Whether `path` names a C or C++ source file, not a header.
+fn is_source_file(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
+}
+
+/// The name of the source file an `#include` of `path` (`"../src/rt.c"`)
+/// compiles with the file it is written in, `None` for a header.
+pub(crate) fn included_source(path: &str) -> Option<String> {
+    let path = path.trim_matches(['"', '<', '>']);
+    let name = path.rsplit(['/', '\\']).next()?;
+    is_source_file(name).then(|| name.to_string())
+}
+
+/// Whether only `file_path` can call the function `node` declares or
+/// defines: it has internal linkage, being `static` outside a class or in an
+/// unnamed namespace, and the file is not a header (issue #200).
+pub(crate) fn has_internal_linkage(node: Node<'_>, source: &[u8], file_path: &str) -> bool {
+    if !is_source_file(file_path) {
+        return false;
+    }
+    let mut internal = node.children(&mut node.walk()).any(|child| {
+        child.kind() == "storage_class_specifier" && node_text(child, source) == "static"
+    });
+    let mut scope = node.parent();
+    while let Some(enclosing) = scope {
+        match enclosing.kind() {
+            // A `static` member belongs to its class, not to the file.
+            "class_specifier" | "struct_specifier" | "union_specifier" => return false,
+            "namespace_definition" => {
+                internal |= enclosing.child_by_field_name("name").is_none();
+            }
+            _ => {}
+        }
+        scope = enclosing.parent();
+    }
+    internal
+}
+
 /// The name a qualified function declarator declares: its innermost `name`
 /// (`run` for `a::b::C::D::run`, `~Pump` for `Pump::~Pump`), when it names a
 /// function, a method, an operator or a destructor (issue #157).
@@ -382,6 +426,69 @@ mod tests {
             .iter()
             .map(|(name, fqn)| (name.to_string(), fqn.to_string()))
             .collect()
+    }
+
+    /// Issue #200: the functions of a source file no other file can call, and
+    /// the source files compiled with it.
+    #[test]
+    fn test_internal_linkage() {
+        use crate::pipeline::parser::extractor::extract_entities;
+        let c = "\
+#include \"util.h\"
+#include \"parts/rt.c\"
+#ifdef EXTRA
+#include <extra.c>
+#endif
+static int scale(int x) { return x; }
+inline static char **names(void) { return 0; }
+int run(void) { static int count = 0; return count; }
+";
+        let cpp = "\
+static int proto(int x);
+template <typename T> static T twice(T x) { return x + x; }
+namespace { int hidden() { return 1; } }
+namespace shop { static int local() { return 1; } int open() { return 2; } }
+struct Motor { static int count(); static int make() { return 1; } };
+int Motor::count() { return 0; }
+";
+        let extracted = |source: &str, file: &str| {
+            let (language, query, lang_name) = if file.ends_with(".c") {
+                let query = include_str!("../../../../queries/c.scm");
+                (tree_sitter_c::LANGUAGE.into(), query, "c")
+            } else {
+                let query = include_str!("../../../../queries/cpp.scm");
+                (tree_sitter_cpp::LANGUAGE.into(), query, "cpp")
+            };
+            extract_entities(source, language, query, lang_name, file, "repo").expect("extraction")
+        };
+        let internal = |source: &str, file: &str| -> Vec<String> {
+            let mut names: Vec<String> = extracted(source, file)
+                .into_iter()
+                .filter(|e| e.internal_linkage)
+                .map(|e| e.name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(internal(c, "src/a.c"), ["names", "scale"]);
+        assert_eq!(
+            internal(cpp, "src/a.cpp"),
+            ["hidden", "local", "proto", "twice"]
+        );
+        // The files including a header can call what it defines.
+        assert!(internal(c, "src/a.h").is_empty());
+        assert!(internal(cpp, "src/a.hpp").is_empty());
+
+        let included = |source: &str, file: &str| -> Vec<String> {
+            extracted(source, file)
+                .into_iter()
+                .flat_map(|e| e.included_sources)
+                .collect()
+        };
+        assert_eq!(included(c, "src/a.c"), ["rt.c", "extra.c"]);
+        // A file of `#include`s only, compiling the others as one.
+        let unity = "#include \"rt.c\"\n#include \"dl.c\"\n";
+        assert_eq!(included(unity, "src/all.c"), ["rt.c", "dl.c"]);
     }
 
     /// Issue #110: a function-like macro is a macro definition like an

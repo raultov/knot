@@ -253,6 +253,10 @@ pub(crate) struct ChangedDeclarations {
     /// The JavaScript and TypeScript modules added, removed or with another
     /// default export, by the last segment they are imported with.
     modules: BTreeSet<String>,
+    /// The names of the C and C++ source files a file with other `#include`s
+    /// than before includes: they are compiled with it, or were, so they can
+    /// call other `static` functions (issue #200).
+    compiled: BTreeSet<String>,
 }
 
 impl ChangedDeclarations {
@@ -267,6 +271,8 @@ impl ChangedDeclarations {
     }
 
     fn add(&mut self, declaration: &Declaration) {
+        self.compiled
+            .extend(declaration.included_sources.iter().cloned());
         let kind = declaration.kind.as_str();
         if declaration.name.is_empty()
             || UNREFERRED_KINDS.contains(&kind)
@@ -314,7 +320,7 @@ impl ChangedDeclarations {
     }
 
     fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.modules.is_empty()
+        self.names.is_empty() && self.modules.is_empty() && self.compiled.is_empty()
     }
 }
 
@@ -326,6 +332,7 @@ struct Mentions<'a> {
     /// The names holding no identifier (puppeteer's `$`).
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
+    compiled: &'a BTreeSet<String>,
 }
 
 impl<'a> Mentions<'a> {
@@ -344,13 +351,16 @@ impl<'a> Mentions<'a> {
             words,
             symbols,
             modules: &changed.modules,
+            compiled: &changed.compiled,
         }
     }
 
     /// Whether `text`, the content of `path`, mentions a changed name or
-    /// imports a changed module.
+    /// imports a changed module, or is compiled with other files.
     fn found_in(&self, text: &str, path: &Path) -> bool {
-        identifiers(text).any(|word| self.words.contains(word))
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        file_name.is_some_and(|name| self.compiled.contains(name))
+            || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
             || (!self.modules.is_empty()
                 && has_extension(path, MODULE_EXTENSIONS)
@@ -562,6 +572,8 @@ mod tests {
             name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
             kind: kind.to_string(),
             signature: signature.to_string(),
+            internal_linkage: false,
+            included_sources: Vec::new(),
             default_export: String::new(),
             alias_module_path: String::new(),
         }
@@ -587,6 +599,10 @@ mod tests {
         let old = declaration("a.py", "helper", "python_function", "(x)");
         let new = declaration("a.py", "helper", "python_function", "(x, y=2)");
         let moved = declaration("b.py", "helper", "python_function", "(x)");
+        let made_static = Declaration {
+            internal_linkage: true,
+            ..old.clone()
+        };
         let route = declaration("a.py", "GET /items", "http_endpoint", "");
         let helper = BTreeSet::from(["helper".to_string()]);
         let none =
@@ -598,7 +614,7 @@ mod tests {
         let heading = declaration("README.md", "helper", "markdown_section", "");
         let after = [keep.clone(), route, heading];
         assert!(none(std::slice::from_ref(&keep), &after));
-        for after in [vec![], vec![new], vec![moved]] {
+        for after in [vec![], vec![new], vec![moved], vec![made_static]] {
             assert_eq!(changed(std::slice::from_ref(&old), &after).names, helper);
         }
         assert_eq!(changed(&[], &[old]).names, helper);
@@ -646,6 +662,23 @@ mod tests {
         }
         let line = vcl("/etc/varnish/other.vcl", "/etc/varnish/other.vcl");
         assert!(changed(&[], &[line]).is_empty());
+    }
+
+    /// Issue #200: the source files another one includes are compiled with it,
+    /// and call each other's `static` functions: with one more or less, they
+    /// are all bound again, whatever they mention.
+    #[test]
+    fn the_files_compiled_together_are_bound_again() {
+        let unity = |sources: &[&str]| Declaration {
+            included_sources: sources.iter().map(|source| source.to_string()).collect(),
+            ..declaration("all.c", "<module>", "function", "")
+        };
+        let before = [unity(&["rt.c"])];
+        assert!(changed(&before, &before).is_empty());
+        let changed = changed(&before, &[unity(&["rt.c", "dl.c"])]);
+        for (file, expected) in [("src/rt.c", true), ("dl.c", true), ("src/other.c", false)] {
+            assert_eq!(mentions(&changed, file, "int x;"), expected, "{file}");
+        }
     }
 
     /// `import f from "./a"` binds to the default export of `a`, whatever its

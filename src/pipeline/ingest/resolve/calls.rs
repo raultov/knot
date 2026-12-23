@@ -213,8 +213,8 @@ fn lookup_local_fqn(
         let uuid = *ctx.fqn_to_uuid.get(&fqn)?;
         Some((fqn, uuid))
     })?;
-    let declared = overloads_of(&fqn, &first, ctx);
-    find_entity_in_same_file(declared, caller_file_path, ctx.uuid_to_file)
+    let declared = ctx.callable_from(overloads_of(&fqn, &first, ctx), caller_file_path);
+    find_entity_in_same_file(&declared, caller_file_path, ctx.uuid_to_file)
         .or_else(|| declared.first().copied())
         .filter(|uuid| !ctx.is_shadowed_dependency(uuid, class))
 }
@@ -347,6 +347,9 @@ pub(crate) fn redirect_class_call_to_constructor(
 /// Fallback ladder for homonym candidates that share the callee's method name
 /// (neither FQN nor receiver lookup matched).
 ///
+/// A function the caller's file cannot call is no candidate (a C `static`
+/// one of another file, issue #200).
+///
 /// When the call's argument count is known, candidates whose declared arity
 /// contradicts it are discarded first. Arity only narrows the candidates; it
 /// is never evidence on its own: "the only `isEmpty` with one parameter" in
@@ -377,6 +380,7 @@ fn resolve_homonym_fallback(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
+    let uuids: &[Uuid] = &ctx.callable_from(uuids, caller_file_path);
     let declared_arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|arities| arities.get(uuid));
     let receiver_types = receiver.map(receiver_type_names);
     let unshadowed: Vec<Uuid> = uuids
@@ -732,6 +736,7 @@ fn lookup_method_by_class_and_name(
         .filter(|(fqn, uuid)| {
             (fqn.ends_with(&suffix_dot) || fqn.ends_with(&suffix_colon))
                 && !ctx.is_shadowed_dependency(uuid, class_name)
+                && ctx.is_callable_from(uuid, caller_file_path)
         })
         .map(|(fqn, uuid)| (fqn.as_str(), *uuid))
         .collect();
@@ -987,6 +992,7 @@ fn resolve_receiver_call(
                     .iter()
                     .any(|needle| contains_on_segment_boundary(fqn, needle))
                     && !shadowed(uuid)
+                    && ctx.is_callable_from(uuid, caller_file_path)
             })
             .collect();
         if let Some(uuid) =
@@ -1708,6 +1714,117 @@ mod tests {
                 .relationships
                 .contains(&(foo_helper_uuid, RelationshipType::Calls))
         );
+    }
+
+    /// Issue #200: a function with internal linkage is called from its own
+    /// file and from those compiled with it, whatever other file calls a
+    /// function of its name.
+    #[test]
+    fn test_internal_function_is_called_from_its_translation_unit() {
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+
+        let function = |name: &str, file: &str| {
+            mock_resolution_entity_with_kind(name, name, None, file, EntityKind::CFunction)
+        };
+        // The file the call of `caller` binds to, `includes` being the source
+        // files each file includes.
+        let target = |caller: &str, defined: &[&str], includes: Option<(&str, &[&str])>| {
+            let mut entities = vec![ResolutionEntity {
+                reference_intents: vec![ReferenceIntent::Call {
+                    method: "scale".to_string(),
+                    receiver: None,
+                    line: 1,
+                    arg_count: Some(1),
+                }],
+                ..function("run", caller)
+            }];
+            entities.extend(defined.iter().map(|definition| {
+                let file = definition.trim_start_matches("static ");
+                ResolutionEntity {
+                    internal_linkage: file != *definition,
+                    ..function("scale", file)
+                }
+            }));
+            entities.extend(includes.map(|(file, sources)| ResolutionEntity {
+                included_sources: sources.iter().map(|source| source.to_string()).collect(),
+                ..function("<module>", file)
+            }));
+            let files: HashMap<Uuid, String> = entities
+                .iter()
+                .map(|e| (e.uuid, e.file_path.clone()))
+                .collect();
+            resolve_reference_intents(&mut entities);
+            entities[0]
+                .relationships
+                .first()
+                .map(|(uuid, _)| files[uuid].clone())
+        };
+        for (caller, defined, includes, expected) in [
+            ("b.c", &["static a.c"][..], None, None),
+            ("a.c", &["static a.c"], None, Some("a.c")),
+            ("b.c", &["static a.c", "static b.c"], None, Some("b.c")),
+            ("b.c", &["static a.c", "static c.c"], None, None),
+            // The one other files can call, whatever file comes first.
+            ("b.c", &["static a.c", "z.c"], None, Some("z.c")),
+            ("b.c", &["include/util.h"], None, Some("include/util.h")),
+            // One of the files includes the other, or a third one both.
+            (
+                "test/b.c",
+                &["static src/a.c"],
+                Some(("test/b.c", &["a.c"][..])),
+                Some("src/a.c"),
+            ),
+            (
+                "part.c",
+                &["static a.c"],
+                Some(("a.c", &["part.c"])),
+                Some("a.c"),
+            ),
+            (
+                "rt.c",
+                &["static dl.c"],
+                Some(("all.c", &["rt.c", "dl.c"])),
+                Some("dl.c"),
+            ),
+            ("rt.c", &["static dl.c"], Some(("all.c", &["rt.c"])), None),
+        ] {
+            assert_eq!(
+                target(caller, defined, includes).as_deref(),
+                expected,
+                "{caller} calls {defined:?}"
+            );
+        }
+
+        // One of a dependency, or read from the graph.
+        for (caller, stored_file, expected) in [
+            ("b.c", Some("a.c"), 0),
+            ("a.c", Some("a.c"), 1),
+            ("a.c", None, 0),
+        ] {
+            let (mut mappings, uuids) =
+                stored_mappings(&[("scale", "scale", EntityKind::CFunction)]);
+            mappings.internal_functions.insert(uuids[0]);
+            if let Some(file) = stored_file {
+                let stored = crate::db::graph::StoredEntity {
+                    name: "scale".to_string(),
+                    fqn: "scale".to_string(),
+                    file_path: file.to_string(),
+                    ..Default::default()
+                };
+                mappings.local_entities.insert(uuids[0], stored);
+            }
+            let mut entities = vec![ResolutionEntity {
+                reference_intents: vec![ReferenceIntent::Call {
+                    method: "scale".to_string(),
+                    receiver: None,
+                    line: 1,
+                    arg_count: Some(1),
+                }],
+                ..function("run", caller)
+            }];
+            resolve_reference_intents_with_mappings(&mut entities, mappings);
+            assert_eq!(entities[0].relationships.len(), expected, "{caller}");
+        }
     }
 
     /// A crate-anchored Rust method (`<crate>::<module>::<Type>::<method>`)

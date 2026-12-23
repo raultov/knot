@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +78,11 @@ pub struct ResolutionContext<'a> {
     /// Repo-relative path → the first entity of that file, for the files
     /// the batch's HTML files import scripts and stylesheets from.
     pub file_representatives: &'a HashMap<String, Uuid>,
+    /// The C and C++ functions with internal linkage of source files.
+    pub internal_functions: &'a HashSet<Uuid>,
+    /// Repo-relative path → the names of the C and C++ source files this
+    /// file includes.
+    pub included_sources: &'a HashMap<String, Vec<String>>,
 }
 
 impl ResolutionContext<'_> {
@@ -90,6 +96,45 @@ impl ResolutionContext<'_> {
     pub(crate) fn is_shadowed_dependency(&self, uuid: &Uuid, type_name: &str) -> bool {
         self.dependency_uuids.contains(uuid)
             && self.local_type_names.contains(simple_type_name(type_name))
+    }
+
+    /// Whether code of `caller_file` can call `uuid`: always, except for a C
+    /// or C++ function with internal linkage, which only its own file and
+    /// those compiled with it can (issue #200).
+    pub(crate) fn is_callable_from(&self, uuid: &Uuid, caller_file: &str) -> bool {
+        !self.internal_functions.contains(uuid)
+            || self
+                .uuid_to_file
+                .get(uuid)
+                .is_some_and(|file| self.are_compiled_together(file, caller_file))
+    }
+
+    /// Whether `a` and `b` are one file, or one of them includes the other,
+    /// or a third file includes both (`#include "rt.c"`). An included file is
+    /// known by its name.
+    fn are_compiled_together(&self, a: &str, b: &str) -> bool {
+        let includes = |sources: &[String], file: &str| {
+            let name = file.rsplit('/').next();
+            sources.iter().any(|source| Some(source.as_str()) == name)
+        };
+        a == b
+            || self.included_sources.iter().any(|(file, sources)| {
+                (file == a || includes(sources, a)) && (file == b || includes(sources, b))
+            })
+    }
+
+    /// Those of `uuids` that code of `caller_file` can call.
+    pub(crate) fn callable_from<'u>(
+        &self,
+        uuids: &'u [Uuid],
+        caller_file: &str,
+    ) -> Cow<'u, [Uuid]> {
+        let is_callable = |uuid: &Uuid| self.is_callable_from(uuid, caller_file);
+        if uuids.iter().all(is_callable) {
+            Cow::Borrowed(uuids)
+        } else {
+            uuids.iter().copied().filter(is_callable).collect()
+        }
     }
 }
 

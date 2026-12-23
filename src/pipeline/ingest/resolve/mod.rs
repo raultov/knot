@@ -377,6 +377,8 @@ struct LookupMaps {
     rust_crates: HashSet<String>,
     import_scopes: HashMap<String, Arc<ImportScope>>,
     file_representatives: HashMap<String, Uuid>,
+    internal_functions: HashSet<Uuid>,
+    included_sources: HashMap<String, Vec<String>>,
 }
 
 impl LookupMaps {
@@ -390,6 +392,8 @@ impl LookupMaps {
             extends_map: stored_extends,
             local_entities,
             file_representatives,
+            mut internal_functions,
+            mut included_sources,
         } = mappings;
         // The batch is always the local repository.
         local_type_names.extend(
@@ -441,6 +445,12 @@ impl LookupMaps {
             .collect();
 
         for e in entities.iter() {
+            if e.internal_linkage {
+                internal_functions.insert(e.uuid);
+            }
+            if !e.included_sources.is_empty() {
+                included_sources.insert(e.file_path.clone(), e.included_sources.clone());
+            }
             if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
                 fqn_to_uuid.insert(e.fqn.clone(), *first);
             }
@@ -489,6 +499,8 @@ impl LookupMaps {
             rust_crates,
             import_scopes,
             file_representatives,
+            internal_functions,
+            included_sources,
         };
         let batch_extends = maps.qualify_batch_parents(entities);
         maps.extends_map.extend(batch_extends);
@@ -528,6 +540,8 @@ impl LookupMaps {
             import_scopes: &self.import_scopes,
             alias_map: &self.alias_map,
             file_representatives: &self.file_representatives,
+            internal_functions: &self.internal_functions,
+            included_sources: &self.included_sources,
         }
     }
 }

@@ -33,6 +33,10 @@ pub struct Declaration {
     pub kind: String,
     /// `""` for an entity without a signature.
     pub signature: String,
+    /// Whether only its own file can call it (a C `static` function).
+    pub internal_linkage: bool,
+    /// On the first entity of a C or C++ file, the source files it includes.
+    pub included_sources: Vec<String>,
     /// The default export of a JavaScript or TypeScript module, `""` for
     /// anything else.
     pub default_export: String,
@@ -48,6 +52,8 @@ impl From<&ResolutionEntity> for Declaration {
             name: entity.name.clone(),
             kind: entity.kind.to_string(),
             signature: entity.signature.clone().unwrap_or_default(),
+            internal_linkage: entity.internal_linkage,
+            included_sources: entity.included_sources.clone(),
             default_export: entity.default_export.clone().unwrap_or_default(),
             alias_module_path: entity.alias_module_path.clone().unwrap_or_default(),
         }
@@ -102,6 +108,8 @@ impl DeclarationExt for GraphDb {
                      RETURN e.file_path AS file_path, coalesce(e.fqn, e.name) AS fqn,
                             e.name AS name, coalesce(e.kind, '') AS kind,
                             coalesce(e.signature, '') AS signature,
+                            coalesce(e.internal_linkage, false) AS internal_linkage,
+                            coalesce(e.included_sources, []) AS included_sources,
                             coalesce(e.default_export, '') AS default_export,
                             coalesce(e.alias_module_path, '') AS alias_module_path",
                 )
@@ -118,6 +126,8 @@ impl DeclarationExt for GraphDb {
                 name: column("name"),
                 kind: column("kind"),
                 signature: column("signature"),
+                internal_linkage: row.get("internal_linkage").unwrap_or_default(),
+                included_sources: row.get("included_sources").unwrap_or_default(),
                 default_export: column("default_export"),
                 alias_module_path: column("alias_module_path"),
             });

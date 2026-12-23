@@ -124,6 +124,8 @@ fn entity_from_row(row: &Row) -> Option<ResolutionEntity> {
         original_export_name: None,
         default_export: None,
         is_test_context: false,
+        internal_linkage: false,
+        included_sources: Vec::new(),
         import_scope: None,
     })
 }

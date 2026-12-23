@@ -32,6 +32,11 @@ pub struct EntityMappings {
     /// read: FQN, file and signature. An overload outside the batch is then
     /// told apart by arity as one of the batch is (issue #112).
     pub local_entities: HashMap<Uuid, StoredEntity>,
+    /// The C and C++ functions only their own file can call, and the names of
+    /// the source files each local file includes, which are compiled with it
+    /// (issue #200).
+    pub internal_functions: HashSet<Uuid>,
+    pub included_sources: HashMap<String, Vec<String>>,
     /// The first entity of each file the batch's HTML files import a script
     /// or a stylesheet from (`UpsertExt::first_entities_of_files`), keyed by
     /// repo-relative path (issue #142).
@@ -61,6 +66,10 @@ impl EntityMappings {
             if crate::cli_tools::kinds::TYPE_KINDS.contains(&row.kind.as_str()) {
                 self.local_type_names.insert(row.name.clone());
             }
+            if !row.included_sources.is_empty() {
+                self.included_sources
+                    .insert(row.file_path.clone(), row.included_sources);
+            }
             self.local_entities.insert(
                 row.uuid,
                 StoredEntity {
@@ -74,6 +83,9 @@ impl EntityMappings {
         }
         if let Some(kind) = EntityKind::from_wire(&row.kind) {
             self.target_kinds.insert(row.uuid, kind);
+        }
+        if row.internal_linkage {
+            self.internal_functions.insert(row.uuid);
         }
         self.fqn_to_uuid.entry(row.fqn).or_insert(row.uuid);
         // Multiple entities can have the same name.
@@ -95,6 +107,8 @@ struct MappingRow {
     file_path: String,
     start_line: usize,
     signature: Option<String>,
+    internal_linkage: bool,
+    included_sources: Vec<String>,
 }
 
 impl MappingRow {
@@ -368,7 +382,8 @@ impl UpsertExt for GraphDb {
                     COALESCE(e.fqn, e.name) AS fqn,
                     e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
                     COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
-                    e.signature AS signature"
+                    e.signature AS signature, e.internal_linkage AS internal_linkage,
+                    e.included_sources AS included_sources"
                 .to_string()
         } else {
             "MATCH (e:Entity)
@@ -377,7 +392,8 @@ impl UpsertExt for GraphDb {
                     COALESCE(e.fqn, e.name) AS fqn,
                     e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
                     COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
-                    e.signature AS signature"
+                    e.signature AS signature, e.internal_linkage AS internal_linkage,
+                    e.included_sources AS included_sources"
                 .to_string()
         };
         let mut stream = self
@@ -402,6 +418,8 @@ impl UpsertExt for GraphDb {
                 file_path: row.get("file_path").unwrap_or_default(),
                 start_line: utils::start_line(&row),
                 signature: row.get::<Option<String>>("signature").ok().flatten(),
+                internal_linkage: row.get("internal_linkage").unwrap_or_default(),
+                included_sources: row.get("included_sources").unwrap_or_default(),
             });
         }
         let mut mappings = EntityMappings::from_rows(rows, local_repo);
@@ -486,7 +504,9 @@ impl UpsertExt for GraphDb {
                       n.alias_module_path = e.alias_module_path,
                      n.default_export = e.default_export,
                      n.is_test_context = e.is_test_context,
-                     n.trait_impls = e.trait_impls"
+                     n.trait_impls = e.trait_impls,
+                     n.internal_linkage = e.internal_linkage,
+                     n.included_sources = e.included_sources"
             );
             self.graph
                 .run(query(&cipher).param("entities", entity_params))
@@ -739,6 +759,13 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
             if let Some(trait_impls) = &e.entity.trait_impls {
                 map.insert("trait_impls".to_string(), trait_impls.clone().into());
             }
+            if e.entity.internal_linkage {
+                map.insert("internal_linkage".to_string(), true.into());
+            }
+            if !e.entity.included_sources.is_empty() {
+                let included = e.entity.included_sources.clone();
+                map.insert("included_sources".to_string(), included.into());
+            }
             map
         })
         .collect()
@@ -756,6 +783,8 @@ mod tests {
             file_path: file.to_string(),
             start_line: line,
             signature: None,
+            internal_linkage: false,
+            included_sources: Vec::new(),
         }
     }
 

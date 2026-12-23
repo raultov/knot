@@ -445,6 +445,17 @@ pub struct ParsedEntity {
     /// file is indexed (issue #198).
     pub trait_impls: Option<Vec<String>>,
 
+    /// For C and C++: a function only its own source file can call, `static`
+    /// or of an unnamed namespace (issue #200). `false` for one a header
+    /// defines, which every file including it can call. Persisted.
+    pub internal_linkage: bool,
+
+    /// On the first entity of a C or C++ file, the names of the source files
+    /// it includes (`rt.c`): they are compiled with it, so each can call the
+    /// functions with internal linkage of the others. Empty on any other
+    /// entity. Persisted.
+    pub included_sources: Vec<String>,
+
     /// For Rust generic types: the full generic signature
     /// e.g., "<T: Clone, U: Default>" or "<'a, T>"
     pub generics: Option<String>,
@@ -554,6 +565,8 @@ pub struct ResolutionEntity {
     pub original_export_name: Option<String>,
     pub default_export: Option<String>,
     pub is_test_context: bool,
+    pub internal_linkage: bool,
+    pub included_sources: Vec<String>,
     pub import_scope: Option<Arc<ImportScope>>,
 }
 
@@ -575,6 +588,8 @@ impl From<&ParsedEntity> for ResolutionEntity {
             original_export_name: entity.original_export_name.clone(),
             default_export: entity.default_export.clone(),
             is_test_context: entity.is_test_context,
+            internal_linkage: entity.internal_linkage,
+            included_sources: entity.included_sources.clone(),
             import_scope: entity.import_scope.clone(),
         }
     }
@@ -645,6 +660,8 @@ impl ParsedEntity {
             impl_trait: None,
             impl_target: None,
             trait_impls: None,
+            internal_linkage: false,
+            included_sources: Vec::new(),
             generics: None,
             lifetimes: None,
             alias_module_path: None,

@@ -125,11 +125,12 @@ pub(crate) fn enrich_and_create_entity<'a>(
         let end_line = entity_node.map_or(start_line, |node| node.end_position().row + 1);
 
         // Extract C++ signature from entity_node if not captured by query
-        if signature.is_none()
-            && matches!(kind, EntityKind::CppMethod | EntityKind::CFunction)
+        let mut internal_linkage = false;
+        if matches!(kind, EntityKind::CppMethod | EntityKind::CFunction)
             && let Some(node) = entity_node
         {
-            signature = cpp::extract_cpp_signature(node, source_bytes);
+            signature = signature.or_else(|| cpp::extract_cpp_signature(node, source_bytes));
+            internal_linkage = cpp::has_internal_linkage(node, source_bytes, file_path);
         }
 
         let mut entity = ParsedEntity::new(
@@ -156,6 +157,7 @@ pub(crate) fn enrich_and_create_entity<'a>(
         // types) so the CONTAINS auto-link in Neo4j can match by FQN instead
         // of by bare name (mirrors the Rust post-pass).
         entity.enclosing_class_fqn = enclosing_class_fqn;
+        entity.internal_linkage = internal_linkage;
 
         // Extract text below header/document entity for each markdown entity
         set_markdown_embed_text(&mut entity, lang_name, entity_node, source_bytes);
