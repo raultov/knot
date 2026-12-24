@@ -98,10 +98,10 @@ knot deps auth-lib --reverse
 # my-app, admin-portal, mobile-app all depend on this
 ```
 
-Then for each consumer, trace which specific functions they call:
+Then for each consumer, trace who calls a specific function of the library:
 
 ```bash
-knot callers "TokenVerifier" --repo my-app
+knot callers "TokenVerifier.verify" --repo my-app
 ```
 
 ### 3. Verifying Auto-Discovered Dependencies
@@ -124,19 +124,21 @@ If a transitive query shows a cycle (e.g. `A` depends on `B` and `B` depends on
 ## Cross-Repository Call Resolution
 
 `DEPENDS_ON` edges are not just informational — they enable **cross-repository
-call resolution**. When `knot callers` follows a CALLS edge and the target
-entity is not in the current repository, knot automatically looks up matching
-entities in any of the directly-depended-on repositories.
+call resolution**. When no entity of the repositories in scope has the name
+`knot callers` is given, knot looks it up in the repositories they depend on
+(up to three levels away), and lists only the references made from the scope.
 
 This means that if you have:
 
 - `auth-lib` indexed (defines `TokenVerifier.verify()`)
 - `my-app` indexed, with a `DEPENDS_ON` edge to `auth-lib`
 
-Then `knot callers "TokenVerifier" --repo my-app` will show calls to
-`TokenVerifier.verify()` that come from `my-app` *and* any repository `my-app`
-depends on. The result is grouped by target so you can see exactly which
-specific entity each caller references.
+Then `knot callers "TokenVerifier.verify" --repo my-app` shows the calls to
+`TokenVerifier.verify()` made from `my-app`, with a note saying that a
+dependency declares it. Name the method: `knot callers "TokenVerifier"` lists
+who references the class itself, not the calls to its methods. To see the
+callers in every consumer, search the library instead
+(`--repo auth-lib`).
 
 ## Workflow Patterns
 

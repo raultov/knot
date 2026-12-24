@@ -21,6 +21,10 @@ Find all places where a specific entity is used, referenced, extended, or implem
   - Defaults to auto-detecting the current directory's repository name
   - Accepts a single name (`my-repo`), a comma-separated list (`"repo-a,repo-b"`), or the sentinel `all`/`*` (every indexed repo); MCP also accepts a JSON array `["repo-a", "repo-b"]`
   - Use when working with multiple indexed repositories
+  - When no entity of the scope has the name, it is looked up in the
+    repositories the scope depends on (`knot deps`), and only the references
+    made from the scope are listed, with a note saying so
+    (`resolution.in_dependencies_of` in the JSON)
 
 - **`--kinds <spec>`**: Entity-kind scope for target resolution (optional; MCP `kinds`)
   - Default: **code-only** — documentation, configuration, build-system and
@@ -187,11 +191,11 @@ knot callers "process(Event"            # Process that takes an Event
 knot callers "handle(Request"           # Handle that takes a Request
 
 # With multiple parameter hints
-knot callers "transform(List,String"    # Even more specific
-knot callers "create(User,boolean"      # Clear which overload you want
+knot callers "transform(List,String)"   # The whole parameter list, types only
+knot callers "create(User,boolean)"     # Clear which overload you want
 
-# By return type (if known)
-knot callers "get()LookupService"       # Get that returns LookupService
+# By declaring type
+knot callers "LookupService.get"        # The get() of LookupService
 ```
 
 ### Why This Works

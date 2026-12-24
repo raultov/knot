@@ -149,7 +149,7 @@ so you know which `--repo` values are valid.
 ```bash
 knot repos
 # Confirms that auth-lib is indexed
-knot callers "TokenVerifier" --repo my-app
+knot callers "TokenVerifier.verify" --repo my-app
 # Cross-repo resolution works because my-app has a DEPENDS_ON edge to auth-lib
 ```
 

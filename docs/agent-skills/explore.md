@@ -284,14 +284,14 @@ the wording says so instead of claiming emptiness)
 - Verify repository name: `--repo my-repo`
 - Ensure Qdrant and Neo4j are running
 - Check environment variables (`KNOT_QDRANT_URL`, `KNOT_NEO4J_URI`, `KNOT_NEO4J_PASSWORD`, etc.)
-- Re-index the repository: `knot-indexer index <repo-path>`
+- Re-index the repository: `knot-indexer --repo-path <repo-path>`
 
 ### Missing decorators or documentation
 
 **Cause:** Index may be out of date or doesn't include comments
 
 **Solutions:**
-- Re-index: `knot-indexer index <repo-path>`
+- Re-index: `knot-indexer --repo-path <repo-path>`
 - Some language support may not extract all decorators (language-specific)
 - Check the original file for documentation format
 

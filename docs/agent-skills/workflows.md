@@ -404,7 +404,7 @@ Found 3 entity(entities):
 1. Try different keywords: "login" vs "authentication"
 2. Use simpler language: "database" vs "persistence layer"
 3. Check repository name: `--repo my-repo`
-4. Re-index: `knot-indexer index <repo-path>`
+4. Re-index: `knot-indexer --repo-path <repo-path>`
 
 ### "Results are too noisy"
 

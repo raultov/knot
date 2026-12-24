@@ -241,7 +241,7 @@ knot search "Hilt dependency injection" --repo android
 **Solutions:**
 - Try broader semantic query: "authentication" instead of "OAuth2 JWT bearer token validation"
 - Use simpler language: "error handling" instead of "exception management strategy"
-- Ensure index is current: `knot-indexer index <repo-path>`
+- Ensure index is current: `knot-indexer --repo-path <repo-path>`
 - Try different keywords: "login" instead of "authentication"
 
 ### "Too many results (1000+)"
@@ -258,6 +258,6 @@ knot search "Hilt dependency injection" --repo android
 **Cause:** Index may be stale or repository name is incorrect
 
 **Solutions:**
-- Re-index: `knot-indexer index <repo-path>`
+- Re-index: `knot-indexer --repo-path <repo-path>`
 - Verify repository name: Use `--repo my-actual-repo-name`
 - Check connection: Ensure `KNOT_QDRANT_URL` and `KNOT_NEO4J_URI` are correct
