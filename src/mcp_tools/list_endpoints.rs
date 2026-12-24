@@ -66,7 +66,7 @@ impl ListEndpointsTool {
         let args = params.arguments.unwrap_or_default();
         let method = args.get("method").and_then(|v| v.as_str());
         let path = args.get("path").and_then(|v| v.as_str());
-        let repo = repo_scope_from_args(&args);
+        let repo = repo_scope_from_args(&args)?;
 
         let Some(graph_db) = handler.graph_db.as_ref() else {
             return Err(CallToolError::from_message(

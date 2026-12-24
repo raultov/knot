@@ -74,18 +74,28 @@ impl RepoScope {
     /// Accepts:
     /// - `None` or `null` -> `All`.
     /// - JSON string -> parsed via `RepoScope::parse`.
-    /// - JSON array of strings -> tokens joined in order then parsed (non-string items are skipped).
-    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
+    /// - non-empty JSON array of strings -> tokens joined in order then parsed.
+    ///
+    /// Any other value is refused, naming what is expected: read as `All`, a
+    /// scope of the wrong type would answer from every repository (issue #216).
+    pub fn from_json(value: Option<&serde_json::Value>) -> Result<Self, String> {
         match value {
-            None | Some(serde_json::Value::Null) => Self::All,
-            Some(serde_json::Value::String(s)) => Self::parse(s),
-            Some(serde_json::Value::Array(arr)) => {
-                let string_items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                let joined = string_items.join(",");
-                Self::parse(&joined)
-            }
-            Some(_) => Self::All,
+            None | Some(serde_json::Value::Null) => Some(Self::All),
+            Some(serde_json::Value::String(s)) => Some(Self::parse(s)),
+            Some(serde_json::Value::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(serde_json::Value::as_str)
+                .collect::<Option<Vec<&str>>>()
+                .map(|names| Self::parse(&names.join(","))),
+            Some(_) => None,
         }
+        .ok_or_else(|| {
+            let received = value.unwrap_or(&serde_json::Value::Null);
+            format!(
+                "Invalid 'repo_name': {received}. Expected a repository name, a comma-separated \
+                 list, a non-empty array of names, or 'all' for every repository"
+            )
+        })
     }
 
     /// Return the list of repository names to filter by.
@@ -223,7 +233,7 @@ mod tests {
         let val = json!("a,b");
         assert_eq!(
             RepoScope::from_json(Some(&val)),
-            RepoScope::Many(vec!["a".to_string(), "b".to_string()])
+            Ok(RepoScope::Many(vec!["a".to_string(), "b".to_string()]))
         );
     }
 
@@ -232,24 +242,31 @@ mod tests {
         let val = json!(["a", "b"]);
         assert_eq!(
             RepoScope::from_json(Some(&val)),
-            RepoScope::Many(vec!["a".to_string(), "b".to_string()])
+            Ok(RepoScope::Many(vec!["a".to_string(), "b".to_string()]))
         );
     }
 
     #[test]
     fn from_json_absent_is_all() {
-        assert_eq!(RepoScope::from_json(None), RepoScope::All);
+        assert_eq!(RepoScope::from_json(None), Ok(RepoScope::All));
         let null_val = json!(null);
-        assert_eq!(RepoScope::from_json(Some(&null_val)), RepoScope::All);
+        assert_eq!(RepoScope::from_json(Some(&null_val)), Ok(RepoScope::All));
     }
 
+    /// Issue #216: a value the schema forbids never widens the scope.
     #[test]
-    fn from_json_non_string_items_skipped() {
-        let val = json!(["a", 42]);
-        assert_eq!(
-            RepoScope::from_json(Some(&val)),
-            RepoScope::One("a".to_string())
-        );
+    fn from_json_refuses_what_names_no_repository() {
+        for value in [
+            json!([]),
+            json!([42]),
+            json!(["a", 42]),
+            json!(42),
+            json!(true),
+            json!({"name": "a"}),
+        ] {
+            let refused = RepoScope::from_json(Some(&value)).expect_err("refused");
+            assert!(refused.contains(&value.to_string()), "{refused}");
+        }
     }
 
     #[test]

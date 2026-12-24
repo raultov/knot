@@ -107,7 +107,7 @@ impl FindCallersTool {
                 CallToolError::from_message("Missing 'entity_name' parameter".to_string())
             })?;
 
-        let repo = repo_scope_from_args(&args);
+        let repo = repo_scope_from_args(&args)?;
 
         let max_targets = parse_max_targets(&args);
         let kinds = args.get("kinds").and_then(|v| v.as_str());

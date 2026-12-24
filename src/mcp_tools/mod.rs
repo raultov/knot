@@ -9,13 +9,16 @@ pub mod list_repositories;
 pub mod search_hybrid_context;
 
 use crate::models::RepoScope;
-use rust_mcp_sdk::schema::Tool;
+use rust_mcp_sdk::schema::{Tool, schema_utils::CallToolError};
 
 /// Extract the repository scope from tool-call arguments.
 /// Accepts: absent/null → All · string (comma-separated, "all"/"*" sentinel) → parse
-/// · array of strings → joined then parsed.
-pub(crate) fn repo_scope_from_args(args: &serde_json::Map<String, serde_json::Value>) -> RepoScope {
-    RepoScope::from_json(args.get("repo_name"))
+/// · non-empty array of strings → joined then parsed. Anything else is an
+/// error, never a wider scope (issue #216).
+pub(crate) fn repo_scope_from_args(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> Result<RepoScope, CallToolError> {
+    RepoScope::from_json(args.get("repo_name")).map_err(CallToolError::from_message)
 }
 
 /// An argument the schema declares `integer`, read as the caller wrote it:
@@ -93,14 +96,14 @@ mod tests {
     #[test]
     fn repo_scope_from_args_absent_is_all() {
         let args = serde_json::Map::new();
-        assert_eq!(repo_scope_from_args(&args), RepoScope::All);
+        assert_eq!(repo_scope_from_args(&args).unwrap(), RepoScope::All);
     }
 
     #[test]
     fn repo_scope_from_args_string_all() {
         let mut args = serde_json::Map::new();
         args.insert("repo_name".to_string(), serde_json::json!("all"));
-        assert_eq!(repo_scope_from_args(&args), RepoScope::All);
+        assert_eq!(repo_scope_from_args(&args).unwrap(), RepoScope::All);
     }
 
     #[test]
@@ -108,7 +111,7 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert("repo_name".to_string(), serde_json::json!("a,b"));
         assert_eq!(
-            repo_scope_from_args(&args),
+            repo_scope_from_args(&args).unwrap(),
             RepoScope::Many(vec!["a".to_string(), "b".to_string()])
         );
     }
@@ -118,7 +121,7 @@ mod tests {
         let mut args = serde_json::Map::new();
         args.insert("repo_name".to_string(), serde_json::json!(["a", "b"]));
         assert_eq!(
-            repo_scope_from_args(&args),
+            repo_scope_from_args(&args).unwrap(),
             RepoScope::Many(vec!["a".to_string(), "b".to_string()])
         );
     }
@@ -145,7 +148,7 @@ mod tests {
     fn repo_scope_from_args_null_is_all() {
         let mut args = serde_json::Map::new();
         args.insert("repo_name".to_string(), serde_json::Value::Null);
-        assert_eq!(repo_scope_from_args(&args), RepoScope::All);
+        assert_eq!(repo_scope_from_args(&args).unwrap(), RepoScope::All);
     }
 
     #[test]

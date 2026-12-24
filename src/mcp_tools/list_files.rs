@@ -72,7 +72,7 @@ impl ListFilesTool {
         let args = params.arguments.unwrap_or_default();
 
         let path = args.get("path").and_then(|v| v.as_str());
-        let repo = repo_scope_from_args(&args);
+        let repo = repo_scope_from_args(&args)?;
 
         if handler.graph_db.is_none() {
             return Err(CallToolError::from_message(

@@ -153,7 +153,7 @@ impl SearchHybridContextTool {
         // resolver so the handler can never drift from the schema.
         let limit = parse_max_results(&args);
 
-        let repo = repo_scope_from_args(&args);
+        let repo = repo_scope_from_args(&args)?;
         let kinds = args.get("kinds").and_then(|v| v.as_str());
         let path = args.get("path").and_then(|v| v.as_str());
         let search_format = parse_search_format(&args).map_err(CallToolError::from_message)?;

@@ -79,7 +79,7 @@ impl ExploreFileTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let repo = repo_scope_from_args(&args);
+        let repo = repo_scope_from_args(&args)?;
 
         // Check if in offline mode
         if handler.graph_db.is_none() {
