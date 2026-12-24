@@ -125,6 +125,10 @@ pub(crate) const PACKAGE_DEPENDENCY: &str = "jvm-package:";
 /// keeping the name (a version or dependency bump) re-parses nothing.
 pub(crate) const RUST_CRATE_DEPENDENCY: &str = "rust-crate:";
 
+/// The hash of a file an unfinished run was indexing: that of no content, so
+/// the file is never classified as unchanged (see [`IndexState::begin_run`]).
+const PENDING_HASH: &str = "";
+
 /// Persistent index state tracking file hashes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexState {
@@ -318,13 +322,21 @@ impl IndexState {
         Ok(())
     }
 
-    /// Record that an incremental run starts, until [`Self::save`] is called
-    /// with its outcome; returns whether the previous one did not end.
-    pub fn begin_run(&mut self, repo_path: &str) -> Result<bool> {
+    /// Record that an incremental run starts on the files `pending`
+    /// (repo-relative), until [`Self::save`] is called with its outcome;
+    /// returns whether the previous one did not end.
+    ///
+    /// The run deletes what the databases hold of these files, or writes some
+    /// of it, before it ends: each gets [`PENDING_HASH`], so that after a run
+    /// cut short the next one indexes it again, or deletes it when it is
+    /// gone, whatever its content is by then (issue #210).
+    pub fn begin_run(&mut self, repo_path: &str, pending: &[String]) -> Result<bool> {
         let unfinished = std::mem::replace(&mut self.unfinished_run, true);
-        if !unfinished {
-            self.save(repo_path)?;
+        for file in pending {
+            self.file_hashes
+                .insert(file.clone(), PENDING_HASH.to_string());
         }
+        self.save(repo_path)?;
         Ok(unfinished)
     }
 
@@ -1471,6 +1483,34 @@ mod tests {
         assert_eq!(loaded.repo_name.as_deref(), Some("repo-a"));
     }
 
+    /// Issue #210: what a run cut short deleted or wrote is indexed again by
+    /// the next one, whatever became of the files: reverted, restored, or
+    /// added and deleted since.
+    #[test]
+    fn the_files_of_an_unfinished_run_are_never_unchanged() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let repo_path = root.to_str().unwrap();
+        let files = ["kept.py", "reverted.py", "restored.py"].map(|name| root.join(name));
+        let mut state = IndexState::default();
+        for file in &files {
+            fs::write(file, "x = 1").unwrap();
+            state.file_hashes.insert(
+                to_repo_relative(file, root),
+                IndexState::hash_bytes(b"x = 1"),
+            );
+        }
+        let pending = ["reverted.py", "restored.py", "added.py"].map(str::to_string);
+        state.begin_run(repo_path, &pending).unwrap();
+
+        let next = IndexState::load(repo_path).unwrap();
+        let (unchanged, modified, added, deleted) = next.classify_files(&files, root).unwrap();
+        assert_eq!(unchanged, files[..1]);
+        assert_eq!(modified, files[1..]);
+        assert!(added.is_empty());
+        assert_eq!(deleted, ["added.py"]);
+    }
+
     /// A run that starts and never saves its outcome is known to the next
     /// one, however many are cut short.
     #[test]
@@ -1480,17 +1520,17 @@ mod tests {
         let mut state = IndexState::default();
         state.file_hashes.insert("a.rs".into(), "h".into());
 
-        assert!(!state.begin_run(repo_path).unwrap());
+        assert!(!state.begin_run(repo_path, &[]).unwrap());
         for _ in 0..2 {
             let mut next = IndexState::load(repo_path).unwrap();
             assert_eq!(next.file_hashes, state.file_hashes);
-            assert!(next.begin_run(repo_path).unwrap());
+            assert!(next.begin_run(repo_path, &[]).unwrap());
         }
 
         state.unfinished_run = false;
         state.save(repo_path).unwrap();
         let mut next = IndexState::load(repo_path).unwrap();
-        assert!(!next.begin_run(repo_path).unwrap());
+        assert!(!next.begin_run(repo_path, &[]).unwrap());
     }
 
     #[test]

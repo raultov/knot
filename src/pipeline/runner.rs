@@ -103,11 +103,7 @@ async fn run_pipeline_inner(
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
     ensure_run_limits_in_range(cfg)?;
-    if forget_state_of_other_repo(index_state, &cfg.repo_name) {
-        log_state_of_other_repo(&cfg.repo_name);
-    }
-    forget_state_if_databases_replaced(vector_db, graph_db, cfg, index_state).await?;
-    index_state.repo_name = Some(cfg.repo_name.clone());
+    let state_dropped = forget_foreign_state(vector_db, graph_db, cfg, index_state).await?;
 
     let PipelineInputs {
         unchanged_files,
@@ -115,7 +111,7 @@ async fn run_pipeline_inner(
         added_files,
         deleted_files,
         repo_root,
-    } = match classify_pipeline_inputs(cfg, index_state, progress)? {
+    } = match classify_pipeline_inputs(cfg, index_state, state_dropped, progress)? {
         RunInputs::Changed(inputs) => inputs,
         RunInputs::Unchanged => {
             refresh_unchanged_repository(graph_db, cfg).await?;
@@ -150,7 +146,11 @@ async fn run_pipeline_inner(
         None
     } else {
         let files = calculate_files_to_delete(&deleted_files, &modified_files, &repo_root);
-        let after_unfinished_run = index_state.begin_run(&cfg.repo_path)?;
+        let added = added_files
+            .iter()
+            .map(|path| to_repo_relative(path, &repo_root));
+        let pending: Vec<String> = files.iter().cloned().chain(added).collect();
+        let after_unfinished_run = index_state.begin_run(&cfg.repo_path, &pending)?;
         Some(DeclaredBefore::read(graph_db, &cfg.repo_name, &files, after_unfinished_run).await?)
     };
 
@@ -398,23 +398,43 @@ struct PipelineInputs {
     repo_root: PathBuf,
 }
 
+/// Drop the tracked hashes of a state saved for another repository name or
+/// for other databases, and name `cfg`'s in it. Returns whether it did.
+async fn forget_foreign_state(
+    vector_db: &VectorDb,
+    graph_db: &GraphDb,
+    cfg: &Config,
+    index_state: &mut IndexState,
+) -> Result<bool> {
+    let of_other_repo = forget_state_of_other_repo(index_state, &cfg.repo_name);
+    if of_other_repo {
+        log_state_of_other_repo(&cfg.repo_name);
+    }
+    let of_other_databases =
+        forget_state_if_databases_replaced(vector_db, graph_db, cfg, index_state).await?;
+    index_state.repo_name = Some(cfg.repo_name.clone());
+    Ok(of_other_repo || of_other_databases)
+}
+
 /// The state file can outlive the databases: emptied, replaced, or the
 /// repository deleted from them. Trusting it would classify every file as
 /// unchanged and index nothing, so the run then indexes every file instead.
+/// Returns whether it dropped the tracked hashes.
 async fn forget_state_if_databases_replaced(
     vector_db: &VectorDb,
     graph_db: &GraphDb,
     cfg: &Config,
     index_state: &mut IndexState,
-) -> Result<()> {
+) -> Result<bool> {
     if cfg.clean || index_state.file_hashes.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    if let Some(reason) = databases_replaced(vector_db, graph_db, cfg).await? {
-        log_state_without_databases(&cfg.repo_name, index_state.file_hashes.len(), &reason);
-        index_state.file_hashes.clear();
-    }
-    Ok(())
+    let Some(reason) = databases_replaced(vector_db, graph_db, cfg).await? else {
+        return Ok(false);
+    };
+    log_state_without_databases(&cfg.repo_name, index_state.file_hashes.len(), &reason);
+    index_state.file_hashes.clear();
+    Ok(true)
 }
 
 /// What tells that the databases are not those the state file was saved for:
@@ -537,18 +557,23 @@ fn log_file_classification(unchanged_count: usize, modified: usize, added: usize
     );
 }
 
-/// Stage 1: file discovery + classification.
+/// Stage 1: file discovery + classification. `state_dropped` tells that the
+/// state tracked files of another index, whose hashes were dropped.
 fn classify_pipeline_inputs(
     cfg: &Config,
     index_state: &IndexState,
+    state_dropped: bool,
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunInputs> {
     let all_files = discover_files(&cfg.repo_path, cfg.include_config_files)?;
     // A state that still tracks files has their deletion to apply, even when
-    // none is left (issue #62), and `--clean` its wipe (issue #117).
+    // none is left (issue #62), and `--clean` its wipe (issue #117). So does
+    // the full index a dropped state calls for: the databases selected may
+    // hold what the deleted files declared (issue #214).
+    let wipes_repository = cfg.clean || state_dropped;
     if all_files.is_empty() && index_state.file_hashes.is_empty() {
         log_nothing_to_index("No supported source files found.");
-        if !cfg.clean {
+        if !wipes_repository {
             return Ok(RunInputs::Nothing);
         }
     }
@@ -565,7 +590,10 @@ fn classify_pipeline_inputs(
         deleted_files.len(),
     );
 
-    if !cfg.clean && modified_files.is_empty() && added_files.is_empty() && deleted_files.is_empty()
+    if !wipes_repository
+        && modified_files.is_empty()
+        && added_files.is_empty()
+        && deleted_files.is_empty()
     {
         log_nothing_to_index("No files changed — index is up to date!");
         return Ok(RunInputs::Unchanged);
@@ -1234,26 +1262,30 @@ mod tests {
 
     /// With no supported file and no tracked state, an incremental run has
     /// nothing to do, but `--clean` still runs to wipe what the repository
-    /// held (issue #117).
+    /// held (issue #117), and so does a run whose state was dropped, the
+    /// databases being others (issue #214).
     #[test]
-    fn empty_tree_is_a_no_op_unless_clean() {
+    fn empty_tree_is_a_no_op_unless_the_repository_is_wiped() {
         let dir = tempfile::tempdir().unwrap();
         let repo_path = dir.path().to_str().unwrap();
         let progress = Arc::new(ProgressTracker::new());
         let state = IndexState::default();
 
         let incremental =
-            classify_pipeline_inputs(&config_for(repo_path, false), &state, &progress);
+            classify_pipeline_inputs(&config_for(repo_path, false), &state, false, &progress);
         assert!(matches!(incremental.unwrap(), RunInputs::Nothing));
 
-        let RunInputs::Changed(clean) =
-            classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress).unwrap()
-        else {
-            panic!("a --clean run goes on to its wipe");
-        };
-        assert!(clean.added_files.is_empty());
-        assert!(clean.modified_files.is_empty());
-        assert!(clean.deleted_files.is_empty());
+        for (clean, state_dropped) in [(true, false), (false, true)] {
+            let cfg = config_for(repo_path, clean);
+            let RunInputs::Changed(inputs) =
+                classify_pipeline_inputs(&cfg, &state, state_dropped, &progress).unwrap()
+            else {
+                panic!("the run goes on to its wipe: {clean}, {state_dropped}");
+            };
+            assert!(inputs.added_files.is_empty());
+            assert!(inputs.modified_files.is_empty());
+            assert!(inputs.deleted_files.is_empty());
+        }
     }
 
     /// A run with no file changed is told apart from one with nothing to
@@ -1273,11 +1305,12 @@ mod tests {
         );
 
         let incremental =
-            classify_pipeline_inputs(&config_for(repo_path, false), &state, &progress);
+            classify_pipeline_inputs(&config_for(repo_path, false), &state, false, &progress);
         assert!(matches!(incremental.unwrap(), RunInputs::Unchanged));
 
         let RunInputs::Changed(clean) =
-            classify_pipeline_inputs(&config_for(repo_path, true), &state, &progress).unwrap()
+            classify_pipeline_inputs(&config_for(repo_path, true), &state, false, &progress)
+                .unwrap()
         else {
             panic!("a --clean run re-indexes every file");
         };
