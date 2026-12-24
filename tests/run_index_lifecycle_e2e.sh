@@ -53,6 +53,11 @@
 #     (issue #189)
 # 29. KNOT_FASTEMBED_CACHE_DIR=~/… names a directory below the home directory
 #     (issue #191)
+# 31. The files a failed run was indexing are indexed by the next one, even
+#     reverted or restored to what the state file knew (issue #210)
+# 32. A repository whose last file is gone is emptied by a run into other
+#     databases (issue #214)
+# 33. Only `knot search` needs the embedding model and Qdrant (issue #215)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -1133,6 +1138,66 @@ index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
 grep -q "No files changed" "$INDEX_LOG" || fail "a repository without entities is indexed again" "$(cat "$INDEX_LOG")"
 echo -e "${GREEN}✓ A new collection and a deleted one get every vector back, once${NC}"
 
+echo ""
+echo "Test 31: what a failed run deleted is indexed again, whatever became of the files (#210)..."
+REPO_NAME="lifecycle_failed_revert_e2e"
+REPO="$(new_dir)"
+BLOCKED_CACHE="$(new_dir)/file"
+touch "$BLOCKED_CACHE"
+failing_run() {
+    if KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" index "$REPO" "$REPO_NAME"; then
+        fail "a run without its model was expected to fail" "$(cat "$INDEX_LOG")"
+    fi
+}
+expect_files() { # <files> <what>
+    index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    [ "$(indexed_files "$REPO_NAME")" = "$1" ] || fail "$2: expected [$1], got [$(indexed_files "$REPO_NAME")]" "$(cat "$INDEX_LOG")"
+}
+printf 'def helper():\n    return 1\n' > "$REPO/b.py"
+printf 'def other():\n    return 2\n' > "$REPO/c.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+# Edited, then reverted.
+printf 'def helper():\n    return 100\n' > "$REPO/b.py"
+failing_run
+printf 'def helper():\n    return 1\n' > "$REPO/b.py"
+expect_files "b.py,c.py" "an edit reverted"
+index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+grep -q "No files changed" "$INDEX_LOG" || fail "the run after it had nothing to index" "$(cat "$INDEX_LOG")"
+# Deleted, then restored. The run fails for the file added with it.
+rm "$REPO/b.py"
+printf 'def late():\n    return 3\n' > "$REPO/late.py"
+failing_run
+printf 'def helper():\n    return 1\n' > "$REPO/b.py"
+rm "$REPO/late.py"
+expect_files "b.py,c.py" "a deletion undone"
+echo -e "${GREEN}✓ A file edited or deleted during a failed run, then as it was, is in the index${NC}"
+
+echo ""
+echo "Test 32: the last file deleted leaves the index when the databases are others (#214)..."
+REPO_NAME="lifecycle_empty_switch_e2e"
+REPO="$(new_dir)"
+printf 'def alpha():\n    return 1\n' > "$REPO/a.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(cat "$INDEX_LOG")"
+rm "$REPO/a.py"
+for run in first second; do
+    KNOT_QDRANT_COLLECTION="$OTHER_COLLECTION" index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    [ "$(entity_count "$REPO_NAME" "true")" = "0" ] || fail "a.py is still in the index after the $run run" "$(cat "$INDEX_LOG")"
+done
+drop_other_collection
+echo -e "${GREEN}✓ The run into another collection removes what a deleted file declared${NC}"
+
+echo ""
+echo "Test 33: knot loads the embedding model for search alone (#215)..."
+for command in repos "files -r $REPO_NAME" "deps $REPO_NAME" "callers alpha -r $REPO_NAME" "explore a.py -r $REPO_NAME"; do
+    # shellcheck disable=SC2086
+    KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" KNOT_QDRANT_URL="http://127.0.0.1:1" "$KNOT_CLI_BIN" $command > "$INDEX_LOG" 2>&1 \
+        || fail "knot $command needs the model or Qdrant" "$(tail -n 5 "$INDEX_LOG")"
+done
+if KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" "$KNOT_CLI_BIN" search alpha > "$INDEX_LOG" 2>&1; then
+    fail "knot search was expected to need the model" "$(cat "$INDEX_LOG")"
+fi
+echo -e "${GREEN}✓ repos, files, deps, callers and explore run without a model nor Qdrant${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1168,6 +1233,9 @@ echo "  ✓ A tree without .git follows its own .gitignore files (#188)"
 echo "  ✓ --watch keeps every readable directory watched beside an unreadable one (#189)"
 echo "  ✓ KNOT_FASTEMBED_CACHE_DIR=~/… is below the home directory (#191)"
 echo "  ✓ A new or deleted Qdrant collection is filled by the next run (#199)"
+echo "  ✓ What a failed run deleted is indexed again by the next one (#210)"
+echo "  ✓ The last file deleted leaves the index when the databases are others (#214)"
+echo "  ✓ knot loads the embedding model for search alone (#215)"
 echo ""
 
 exit 0

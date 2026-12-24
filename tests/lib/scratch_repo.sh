@@ -26,14 +26,23 @@ scratch_fail() {
     exit 1
 }
 
+# The binaries fall back to the developer's configuration: a suite that does
+# not export the databases of the run would index into theirs.
+_scratch_check_databases() {
+    [ "${KNOT_NEO4J_URI:-}" = "$E2E_NEO4J_URI" ] && [ "${KNOT_QDRANT_URL:-}" = "$E2E_QDRANT_URL" ] \
+        || scratch_fail "export KNOT_NEO4J_URI and KNOT_QDRANT_URL with the databases of the E2E run first"
+}
+
 scratch_index() {
     local dir=$1 name=$2
     shift 2
+    _scratch_check_databases
     KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" "$KNOT_INDEXER_BIN" "$@" > /dev/null 2>&1 \
         || scratch_fail "indexer failed on $name"
 }
 
 scratch_callers() {
+    _scratch_check_databases
     "$KNOT_CLI_BIN" callers "$1" -r "$2" -o json 2>/dev/null \
         | jq -r '[.calls[]?.name] | sort | join(",")'
 }

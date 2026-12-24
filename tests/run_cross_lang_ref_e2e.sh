@@ -13,6 +13,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TMP_REPO_DIR="$SCRIPT_DIR/.e2e_crosslang_repo"
 
@@ -362,6 +364,52 @@ else
     echo -e "${RED}✗ FAIL: StringUtils.kt NOT explored correctly${NC}"
     FAILED=1
 fi
+
+# 4m: calls stay within the languages that call each other (issue #205)
+echo -e "\n${BLUE}Test M: a call binds to no homonym of another language, and none hides its target (#205)${NC}"
+export KNOT_NEO4J_URI="$NEO4J_URI" KNOT_NEO4J_USER="$NEO4J_USER" KNOT_NEO4J_PASSWORD="$NEO4J_PASSWORD"
+export KNOT_QDRANT_URL="$QDRANT_URL" KNOT_QDRANT_COLLECTION="$QDRANT_COLLECTION"
+LANG_DIR="$(mktemp -d)"
+mkdir -p "$LANG_DIR/lib" "$LANG_DIR/app/docs" "$LANG_DIR/homonym" "$LANG_DIR/ffi/src" "$LANG_DIR/ffi/c"
+printf 'pub struct Pcm {\n    data: Vec<f32>,\n}\n\nimpl Pcm {\n    pub fn len(&self) -> usize {\n        self.data.len()\n    }\n}\n\npub fn range(n: u64) -> u64 {\n    n\n}\n' > "$LANG_DIR/lib/pcm.rs"
+printf 'def left(found):\n    return len(found)\n' > "$LANG_DIR/lib/tool.py"
+printf 'def app_left(found, pcm):\n    range(3)\n    pcm.len()\n    return len(found)\n' > "$LANG_DIR/app/app.py"
+printf '# lib.frame.page\n\nThe page of a frame.\n' > "$LANG_DIR/app/docs/lib.frame.page.md"
+printf 'export function show(frame: any) {\n  return frame.page();\n}\n' > "$LANG_DIR/app/show.ts"
+scratch_index "$LANG_DIR/lib" cross-lang-lib --clean
+scratch_index "$LANG_DIR/app" cross-lang-app --clean --dependencies cross-lang-lib
+scratch_expect "$(scratch_callers len cross-lang-lib,cross-lang-app)" "" "callers of Pcm::len"
+scratch_expect "$(scratch_edges cross-lang-app CALLS)" "" "calls of the Python and TypeScript files"
+printf 'def helper(x):\n    return x\n' > "$LANG_DIR/homonym/b.py"
+printf 'from b import helper\n\n\ndef run():\n    return helper(1)\n' > "$LANG_DIR/homonym/a.py"
+scratch_index "$LANG_DIR/homonym" cross-lang-homonym --clean
+scratch_expect "$(scratch_callers helper cross-lang-homonym)" "run" "callers of helper"
+printf 'pub fn helper(a: u64) -> u64 {\n    a\n}\npub fn rust_run() -> u64 {\n    helper(1)\n}\n' > "$LANG_DIR/homonym/lib.rs"
+for flag in "" --clean; do
+    # shellcheck disable=SC2086
+    scratch_index "$LANG_DIR/homonym" cross-lang-homonym $flag
+    scratch_expect "$(scratch_callers helper cross-lang-homonym)" "run,rust_run" "callers of both helpers (${flag:-incremental})"
+done
+# Rust and C call each other by the names an extern block declares or
+# #[no_mangle] exports.
+printf '[package]\nname = "qa-ffi"\nversion = "0.1.0"\nedition = "2024"\n' > "$LANG_DIR/ffi/Cargo.toml"
+printf 'unsafe extern "C" {\n    fn c_add(a: i32) -> i32;\n}\npub fn rust_add() -> i32 {\n    unsafe { c_add(1) }\n}\npub fn rust_other() -> i32 {\n    c_other(1)\n}\n#[unsafe(no_mangle)]\npub extern "C" fn rs_add(a: i32) -> i32 {\n    a\n}\npub fn rs_hidden(a: i32) -> i32 {\n    a\n}\n' > "$LANG_DIR/ffi/src/lib.rs"
+printf 'int c_add(int a) {\n    return rs_add(a);\n}\nint c_other(int a) {\n    return rs_hidden(a);\n}\n' > "$LANG_DIR/ffi/c/add.c"
+scratch_index "$LANG_DIR/ffi" cross-lang-ffi --clean
+scratch_expect "$(scratch_edges cross-lang-ffi CALLS)" "c_add CALLS qa_ffi::rs_add,qa_ffi::rust_add CALLS c_add" "calls between Rust and C"
+# A name an extern block declares opens no static homonym, and an export is
+# known by the name it is exported under, by the language it is exported to.
+printf 'unsafe extern "C" {\n    fn reset();\n}\npub fn rust_reset() {\n    unsafe { reset() }\n}\n#[unsafe(export_name = "rs_sym")]\nextern "C" fn renamed() {}\n#[pyfunction]\nfn fast_sum() {}\n' > "$LANG_DIR/ffi/src/lib.rs"
+printf 'static void reset(void) {}\nvoid a_run(void) {\n    reset();\n}\n' > "$LANG_DIR/ffi/c/add.c"
+printf 'void b_run(void) {\n    reset();\n    rs_sym();\n    fast_sum();\n}\n' > "$LANG_DIR/ffi/c/run.c"
+printf 'def py_run():\n    return fast_sum()\n' > "$LANG_DIR/ffi/run.py"
+for flag in "" --clean; do
+    # shellcheck disable=SC2086
+    scratch_index "$LANG_DIR/ffi" cross-lang-ffi $flag
+    scratch_expect "$(scratch_edges cross-lang-ffi CALLS)" "a_run CALLS reset,b_run CALLS qa_ffi::renamed,py_run CALLS qa_ffi::fast_sum" "calls into what Rust exports (${flag:-incremental})"
+done
+rm -rf "$LANG_DIR"
+echo -e "${GREEN}✓ PASS: calls bind within their languages, and between Rust and C by their FFI names${NC}"
 
 # Final
 if [ "${FAILED:-0}" -eq 0 ]; then

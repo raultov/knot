@@ -1164,6 +1164,123 @@ rm -rf "$TF_DIR"
 echo -e "${GREEN}✓ Type::f::<T>(), Self::f::<T>() and crate::m::f::<T>() are calls; serde_yaml::from_str::<T>() binds to no homonym${NC}"
 
 echo ""
+echo "Test 59: the written type of a variable decides the method called on it (#206)..."
+TYPED_DIR=$(mktemp -d)
+mkdir -p "$TYPED_DIR/src/rebind"
+printf '[package]\nname = "sound"\nversion = "0.1.0"\nedition = "2024"\n' > "$TYPED_DIR/Cargo.toml"
+cat > "$TYPED_DIR/src/pcm.rs" <<'RS'
+pub struct Pcm {
+    data: Vec<f32>,
+}
+impl Pcm {
+    pub fn new() -> Self {
+        Pcm { data: Vec::new() }
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+}
+RS
+cat > "$TYPED_DIR/src/calls.rs" <<'RS'
+use crate::pcm::Pcm;
+use crate::store::{Store, StrExt};
+use std::sync::Arc;
+
+pub fn of_vec(v: &Vec<u8>) -> usize { v.len() }
+pub fn of_str(s: &str) -> usize { s.len() }
+pub fn of_slice(s: &[Pcm]) -> usize { s.len() }
+pub fn of_literal() -> usize { let s = "abc"; s.len() }
+pub fn of_iter(i: impl ExactSizeIterator<Item = u8>) -> usize { i.len() }
+pub fn of_pcm(p: &Pcm) -> usize { p.len() }
+pub fn of_pcm_named_ring(ring: &Pcm) -> usize { ring.len() }
+pub fn of_arc(p: Arc<Pcm>) -> usize { p.len() }
+pub fn of_let() -> usize { let p = Pcm::new(); p.len() }
+pub fn of_chain() -> usize { Pcm::new().len() }
+pub fn in_macro(p: &Pcm) { assert!(p.len() > 0); }
+pub fn vec_in_macro(p: &Vec<u8>) { assert!(p.len() > 0); }
+pub fn shouts(s: &str) { s.shout(); }
+pub fn no_shout(v: &Vec<u8>) { v.shout(); }
+pub fn describes(p: &Pcm) { p.describe(); }
+pub fn stores(s: &dyn Store) { s.save(); }
+RS
+cat > "$TYPED_DIR/src/store.rs" <<'RS'
+use crate::pcm::Pcm;
+pub trait Store {
+    fn save(&self);
+    fn describe(&self) {}
+}
+impl Store for Pcm {
+    fn save(&self) {}
+}
+pub trait StrExt {
+    fn shout(&self);
+}
+impl StrExt for str {
+    fn shout(&self) {}
+}
+RS
+# A private method is called from its module and those below it.
+cat > "$TYPED_DIR/src/rebind.rs" <<'RS'
+mod below;
+pub struct Changed;
+impl Changed {
+    fn settle(&self) {}
+}
+pub fn same_file(all: Vec<Changed>) {
+    for x in all { x.settle(); }
+}
+RS
+printf 'pub fn from_below() { for x in super::all() { x.settle(); } }\n' > "$TYPED_DIR/src/rebind/below.rs"
+printf 'pub fn from_elsewhere() { for x in names() { x.settle(); } }\n' > "$TYPED_DIR/src/other.rs"
+typed_lib() { printf 'pub mod %s;\n' calls other pcm rebind store "$@" > "$TYPED_DIR/src/lib.rs"; }
+OF_PCM="in_macro,of_arc,of_chain,of_let,of_pcm,of_pcm_named_ring"
+typed_lib
+scratch_index "$TYPED_DIR" qa-rstyped --clean
+scratch_expect "$(scratch_callers Pcm::len qa-rstyped)" "$OF_PCM" "callers of Pcm::len, the only len"
+for pair in "shout:shouts" "describe:describes" "save:stores" "Changed::settle:from_below,same_file"; do
+    scratch_expect "$(scratch_callers "${pair%:*}" qa-rstyped)" "${pair##*:}" "callers of ${pair%:*}"
+done
+typed_lib ring
+printf 'pub struct Ring {\n    n: usize,\n}\nimpl Ring {\n    pub fn len(&self) -> usize {\n        self.n\n    }\n}\n' > "$TYPED_DIR/src/ring.rs"
+for flag in "" --clean; do
+    # shellcheck disable=SC2086
+    scratch_index "$TYPED_DIR" qa-rstyped $flag
+    scratch_expect "$(scratch_callers Pcm::len qa-rstyped)" "$OF_PCM" "callers of Pcm::len, Ring declaring len (${flag:-incremental})"
+    scratch_expect "$(scratch_callers Ring::len qa-rstyped)" "" "callers of Ring::len (${flag:-incremental})"
+done
+rm -rf "$TYPED_DIR"
+echo -e "${GREEN}✓ p.len() with p: &Pcm calls Pcm::len whatever other types declare; std calls and private methods bind to nothing else${NC}"
+
+echo ""
+echo "Test 60: a trait or type imported from a pub use is told from its homonyms (#219)..."
+REEXPORT_DIR=$(mktemp -d)
+mkdir -p "$REEXPORT_DIR/src"
+printf '[package]\nname = "qa-alias"\nversion = "0.1.0"\nedition = "2021"\n' > "$REEXPORT_DIR/Cargo.toml"
+printf 'pub mod disk;\npub mod other;\npub mod prelude;\npub mod store;\npub mod tape;\npub use prelude::*;\n' > "$REEXPORT_DIR/src/lib.rs"
+printf 'pub trait Store {}\npub struct Meter;\nimpl Meter {\n    pub fn read(&self) {}\n}\n' > "$REEXPORT_DIR/src/store.rs"
+printf 'pub trait Store {}\npub struct Meter;\nimpl Meter {\n    pub fn read(&self) {}\n}\n' > "$REEXPORT_DIR/src/other.rs"
+printf 'pub use crate::store::{Meter, Store};\n' > "$REEXPORT_DIR/src/prelude.rs"
+printf 'use crate::prelude::{Meter, Store};\npub struct Disk;\nimpl Store for Disk {}\npub fn disk_read(m: &Meter) { m.read(); }\n' > "$REEXPORT_DIR/src/disk.rs"
+printf 'use crate::*;\npub struct Tape;\nimpl Store for Tape {}\npub fn tape_read(m: &Meter) { m.read(); }\n' > "$REEXPORT_DIR/src/tape.rs"
+implementers() {
+    scratch_edges qa-rsreexport IMPLEMENTS
+}
+reexported() { # <module the prelude re-exports> <flag> <what>
+    # shellcheck disable=SC2086
+    scratch_index "$REEXPORT_DIR" qa-rsreexport $2
+    scratch_expect "$(implementers)" \
+        "qa_alias::disk::Disk IMPLEMENTS qa_alias::$1::Store,qa_alias::tape::Tape IMPLEMENTS qa_alias::$1::Store" "$3: implementers"
+    scratch_expect "$(scratch_callers "qa_alias::$1::Meter::read" qa-rsreexport)" "disk_read,tape_read" "$3: callers of $1::Meter::read"
+}
+reexported store --clean "prelude of store"
+# The importers are unchanged: they follow the edited prelude.
+printf 'pub use crate::other::{Meter, Store};\n' > "$REEXPORT_DIR/src/prelude.rs"
+reexported other "" "prelude of other, incremental"
+reexported other --clean "prelude of other, full index"
+rm -rf "$REEXPORT_DIR"
+echo -e "${GREEN}✓ prelude::Store and crate::* lead to the module the prelude re-exports, also once it is edited${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1203,6 +1320,8 @@ echo "  - a file holding a very long array literal is indexed (#197)"
 echo "  - IMPLEMENTS edges of impl blocks in other files, traits and types written as paths (#198)"
 echo "  - calls after an item declared in a function body belong to the function (#201)"
 echo "  - path calls with explicit generic arguments bind like their plain form (#202)"
+echo "  - the written type of a variable decides the method called on it (#206)"
+echo "  - traits and types imported from a pub use are told from their homonyms (#219)"
 echo ""
 
 # Step 5: Summarize

@@ -1665,6 +1665,38 @@ rm -rf "$DOTLESS_DIR"
 echo -e "${GREEN}✓ The consumer depends on the Maven library, not on the crate named like its group${NC}"
 
 echo ""
+echo "Scratch: the callers of a library's method in one consumer (#207)..."
+CONSUMER_DIR="$(mktemp -d)"
+mkdir -p "$CONSUMER_DIR/lib" "$CONSUMER_DIR/app" "$CONSUMER_DIR/admin"
+stale_pom com.qatoken qa-token-lib "" > "$CONSUMER_DIR/lib/pom.xml"
+printf 'package qa.auth;\npublic class TokenVerifier {\n    public boolean verify(String token) { return true; }\n    public boolean self(String token) { return verify(token); }\n}\n' > "$CONSUMER_DIR/lib/TokenVerifier.java"
+scratch_index "$CONSUMER_DIR/lib" token-lib --clean
+for pair in app:login admin:audit; do
+    repo=${pair%%:*}
+    stale_pom com.qatoken "qa-token-$repo" "$(stale_dependency com.qatoken qa-token-lib)" > "$CONSUMER_DIR/$repo/pom.xml"
+    printf 'package qa.%s;\nimport qa.auth.TokenVerifier;\npublic class Handler {\n    private TokenVerifier verifier;\n    boolean %s(String t) { return verifier.verify(t); }\n}\n' "$repo" "${pair##*:}" > "$CONSUMER_DIR/$repo/Handler.java"
+    scratch_index "$CONSUMER_DIR/$repo" "token-$repo" --clean
+done
+for name in TokenVerifier.verify qa.auth.TokenVerifier.verify; do
+    scratch_expect "$(scratch_callers "$name" token-app)" "login" "callers of $name in token-app"
+done
+scratch_expect "$(scratch_callers TokenVerifier.verify token-lib)" "audit,login,self" "callers in the library's scope"
+scratch_expect "$(scratch_callers TokenVerifier.verify token-app,token-admin)" "audit,login" "callers in both consumers"
+for format in table markdown; do
+    "$KNOT_CLI_BIN" callers TokenVerifier.verify -r token-app -o "$format" 2>/dev/null | grep -q "only the references made from token-app are listed" \
+        || scratch_fail "the $format output does not tell that a dependency declares the target"
+done
+"$KNOT_CLI_BIN" callers TokenVerifier.verify -r token-lib 2>/dev/null | grep -q "Declared in a dependency" \
+    && scratch_fail "the library's own entity is said to be a dependency's"
+# The scope's own entity is the one named.
+printf 'package qa.app;\npublic class TokenVerifier {\n    public boolean verify(String token) { return false; }\n}\n' > "$CONSUMER_DIR/app/TokenVerifier.java"
+scratch_index "$CONSUMER_DIR/app" token-app
+scratch_expect "$("$KNOT_CLI_BIN" callers TokenVerifier.verify -r token-app -o json 2>/dev/null | jq -r '[.resolution.targets[].repo_name] | unique | join(",")')" \
+    "token-app" "repositories of the targets once token-app declares one"
+rm -rf "$CONSUMER_DIR"
+echo -e "${GREEN}✓ Those of the consumer alone, with a note naming the scope${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

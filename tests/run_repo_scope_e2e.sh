@@ -620,6 +620,32 @@ if echo "$DEPTH_TEXT" | grep -qF '`max_depth` was clamped from 1000.0 to the adv
 else
     fail "H5. max_depth 1000.0 got no clamp notice: $DEPTH_TEXT"
 fi
+# H6 (#216): a scope of a type the schema forbids is an error, never every
+# repository. An absent or null one is every repository.
+MANY_FOUND='any(.result.content[]?.text; contains("func_"))'
+scope_search() {
+    call_mcp "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+}
+WIDENED=""
+for value in '[]' '[42]' '["scope_many",42]' 42 true '{"name":"scope_many"}'; do
+    for call in "search_hybrid_context|{\"query\":\"func_\",\"repo_name\":$value}" \
+        "find_callers|{\"entity_name\":\"func_\",\"repo_name\":$value}" "list_files|{\"repo_name\":$value}"; do
+        RESP=$(scope_search "${call%%|*}" "${call#*|}")
+        [ "$(echo "$RESP" | jq -r '.result.isError')" = "true" ] && echo "$RESP" | grep -q "Invalid 'repo_name'" \
+            || WIDENED="$WIDENED ${call%%|*}:$value"
+    done
+done
+if [ -z "$WIDENED" ]; then
+    pass "H6. a repo_name of a wrong type is refused by every tool (#216)"
+else
+    fail "H6. repo_name accepted:$WIDENED"
+fi
+if [ "$(scope_search search_hybrid_context '{"query":"func_","repo_name":["scope_many"]}' | jq "$MANY_FOUND")" = "true" ] \
+    && [ "$(scope_search search_hybrid_context '{"query":"func_","repo_name":null}' | jq -r '.result.isError // false')" = "false" ]; then
+    pass "H7. an array of names and null are still scopes (#216)"
+else
+    fail "H7. an array of names or null is refused"
+fi
 rm -rf "$MANY_DIR"
 
 # ── Group I: same-layout repositories ────────────────────────────────────────

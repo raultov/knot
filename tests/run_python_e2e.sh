@@ -864,6 +864,39 @@ rm -rf "$META_SCRATCH"
 echo -e "${GREEN}✓ Model extends Base alone, and Model() calls Root.__init__${NC}"
 
 echo ""
+echo "Test 38: search --path returns what is under the path, however close the rest (#208)..."
+PATH_REPO="python_scratch_search_path_e2e"
+PATH_SCRATCH="$(mktemp -d)"
+mkdir -p "$PATH_SCRATCH/src/app" "$PATH_SCRATCH/generated"
+printf 'def parse_invoice_total_from_vendor_record(rows):\n    """Convert the payable field of a supplier record to a number."""\n    return rows\n' > "$PATH_SCRATCH/src/app/billing.py"
+for i in $(seq -w 1 200); do
+    printf 'def parse_invoice_total_%s(text):\n    """Parse the invoice total from the text."""\n    return text\n\n\n' "$i"
+done > "$PATH_SCRATCH/generated/bulk.py"
+scratch_index "$PATH_SCRATCH" "$PATH_REPO" --clean
+search_files() { # <query> <flags...>
+    "$KNOT_CLI_BIN" search "$@" -o json 2>/dev/null | jq -r '[.. | objects | select(.start_line) | .file_path] | unique | join(",")'
+}
+for path in src/app 'src/**/*.py' src/app/billing.py; do
+    scratch_expect "$(search_files parse_invoice_total -r "$PATH_REPO" --path "$path")" "src/app/billing.py" "search --path $path"
+done
+scratch_expect "$(search_files parse_invoice_total -r "$PATH_REPO" --path missing/)" "" "search --path missing/"
+scratch_expect "$(search_files parse_invoice_total -r "$PATH_REPO")" "generated/bulk.py" "search without a path"
+rm -rf "$PATH_SCRATCH"
+echo -e "${GREEN}✓ The one function under src/app is found beside 200 closer ones${NC}"
+
+echo ""
+echo "Test 39: search returns the homonyms two files declare at the same line (#209)..."
+TWICE_REPO="python_scratch_homonyms_line_e2e"
+TWICE_SCRATCH="$(mktemp -d)"
+mkdir -p "$TWICE_SCRATCH/billing" "$TWICE_SCRATCH/shipping"
+printf 'class RetrySettings:\n    limit = 3\n' > "$TWICE_SCRATCH/billing/conf.py"
+printf 'class RetrySettings:\n    limit = 5\n' > "$TWICE_SCRATCH/shipping/conf.py"
+scratch_index "$TWICE_SCRATCH" "$TWICE_REPO" --clean
+scratch_expect "$(search_files RetrySettings -r "$TWICE_REPO")" "billing/conf.py,shipping/conf.py" "files of RetrySettings"
+rm -rf "$TWICE_SCRATCH"
+echo -e "${GREEN}✓ Both RetrySettings are returned${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Python E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"

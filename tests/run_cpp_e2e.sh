@@ -710,6 +710,24 @@ for pair in "scale:a_run,unity_run" "probe:rt_run" "clamp:clamp_run" "hidden:x_r
     scratch_expect "$(scratch_callers "${pair%%:*}" "$LINK_REPO")" "${pair#*:}" "callers of ${pair%%:*}"
 done
 echo -e "${GREEN}✓ static and unnamed-namespace functions keep the callers that see them${NC}"
+
+echo -n "Test 24: a static function is called through any depth of included source files (#212)... "
+DEPTH_REPO="cpp_scratch_include_depth_e2e"
+mkdir -p "$CPP_SCRATCH/depth"
+printf 'static int leaf_scale(int x) {\n    return x;\n}\n' > "$CPP_SCRATCH/depth/leaf.c"
+printf '#include "leaf.c"\nint mid_run(void) {\n    return leaf_scale(2);\n}\n' > "$CPP_SCRATCH/depth/mid.c"
+printf '#include "mid.c"\nint unity_run(void) {\n    return leaf_scale(3);\n}\n' > "$CPP_SCRATCH/depth/unity.c"
+printf 'int apart_run(void) {\n    return leaf_scale(4);\n}\n' > "$CPP_SCRATCH/depth/apart.c"
+scratch_index "$CPP_SCRATCH/depth" "$DEPTH_REPO" --clean
+scratch_expect "$(scratch_callers leaf_scale "$DEPTH_REPO")" "mid_run,unity_run" "callers of leaf_scale"
+# unity.c is unchanged: it follows the edited include of mid.c.
+printf 'int mid_run(void) {\n    return leaf_scale(2);\n}\n' > "$CPP_SCRATCH/depth/mid.c"
+scratch_index "$CPP_SCRATCH/depth" "$DEPTH_REPO"
+scratch_expect "$(scratch_callers leaf_scale "$DEPTH_REPO")" "" "callers once mid.c no longer includes leaf.c"
+printf '#include "leaf.c"\nint mid_run(void) {\n    return leaf_scale(2);\n}\n' > "$CPP_SCRATCH/depth/mid.c"
+scratch_index "$CPP_SCRATCH/depth" "$DEPTH_REPO"
+scratch_expect "$(scratch_callers leaf_scale "$DEPTH_REPO")" "mid_run,unity_run" "callers once it does again"
+echo -e "${GREEN}✓ unity.c calls leaf_scale through mid.c, and follows its includes${NC}"
 rm -rf "$CPP_SCRATCH"
 
 echo -e "\n${GREEN}✓ All C/C++ E2E tests passed!${NC}"

@@ -1144,6 +1144,68 @@ vcl_step "configurations/default.vcl $VCL_ETC/plain.vcl" "extra.vcl deleted"
 echo -e "${GREEN}✓ default.vcl and site.vcl include the files added later, as in a full index${NC}"
 
 echo ""
+echo "Test 32: a file re-indexed alone keeps its edges through an import under another name (#204)..."
+ALIAS_DIR="$WORK_DIR/alias"
+ALIAS_REPO="incremental_alias_e2e_repo"
+mkdir -p "$ALIAS_DIR"
+printf 'class Engine {\n  start() { return 1; }\n}\nmodule.exports = Engine;\n' > "$ALIAS_DIR/engine.js"
+printf 'function makeEngine() {\n  return 1;\n}\nmodule.exports = makeEngine;\n' > "$ALIAS_DIR/make.js"
+printf 'const { Engine: Part } = require("./engine");\nmodule.exports = { Part };\n' > "$ALIAS_DIR/index.js"
+printf 'const Motor = require("./engine");\nconst build = require("./make");\nfunction run() {\n  build();\n  return new Motor();\n}\n' > "$ALIAS_DIR/app.js"
+printf 'const Base = require("./engine");\nclass Car extends Base {}\n' > "$ALIAS_DIR/car.js"
+printf 'export class Pump {}\n' > "$ALIAS_DIR/pump.ts"
+printf 'import { Pump as Inlet } from "./pump";\nexport function open(): Inlet {\n  return new Inlet();\n}\n' > "$ALIAS_DIR/open.ts"
+index_repo "$ALIAS_DIR" "$ALIAS_REPO" --clean
+ALIAS_EDGES="$(edges_of "$ALIAS_REPO")"
+for edge in "run CALLS Engine" "run CALLS makeEngine" "Car EXTENDS Engine" "open CALLS Pump" "open REFERENCES Pump"; do
+    from=${edge%% *} type=$(echo "$edge" | cut -d' ' -f2) to=${edge##* }
+    [ "$(neo4j_query_rows "MATCH (a:Entity {repo_name: '$ALIAS_REPO', name: '$from'})-[:$type]->(b:Entity {name: '$to'}) RETURN count(b) > 0")" = "true" ] \
+        || fail "full index: no edge $edge in [$ALIAS_EDGES]"
+done
+for files in "app.js car.js index.js open.ts" "engine.js pump.ts make.js"; do
+    for file in $files; do echo >> "$ALIAS_DIR/$file"; done
+    index_repo "$ALIAS_DIR" "$ALIAS_REPO"
+    [ "$(edges_of "$ALIAS_REPO")" = "$ALIAS_EDGES" ] || fail "a blank line added to $files changes the edges:
+$(diff <(echo "$ALIAS_EDGES") <(edges_of "$ALIAS_REPO") || true)"
+done
+expect_full_index_edges "$ALIAS_DIR" "$ALIAS_REPO" "importers and modules saved"
+echo -e "${GREEN}✓ const Motor = require(\"./engine\") and import { Pump as Inlet } keep their targets${NC}"
+
+echo ""
+echo "Test 33: calls follow what the Rust files say of their types, traits and visibility (#205, #206)..."
+RSCALL_DIR="$WORK_DIR/rscall"
+RSCALL_REPO="incremental_rust_calls_e2e_repo"
+mkdir -p "$RSCALL_DIR/src"
+printf '[package]\nname = "qa-calls"\nversion = "0.1.0"\nedition = "2021"\n' > "$RSCALL_DIR/Cargo.toml"
+printf 'pub mod app;\npub mod disk;\npub mod store;\npub mod tape;\n' > "$RSCALL_DIR/src/lib.rs"
+printf 'use crate::disk::Disk;\nuse crate::store::Store;\npub fn sized(d: &Disk) { d.size(); }\npub fn described(d: &Disk) { d.describe(); }\npub fn looped() { for x in all() { x.spin(); } }\npub fn native() { unsafe { c_probe(1) } }\n' > "$RSCALL_DIR/src/app.rs"
+printf 'pub struct Disk;\nimpl Disk {\n    pub fn size(&self) {}\n}\n' > "$RSCALL_DIR/src/disk.rs"
+printf 'pub trait Store {\n    fn describe(&self) {}\n}\n' > "$RSCALL_DIR/src/store.rs"
+printf 'pub struct Tape;\nimpl Tape {\n    fn spin(&self) {}\n}\n' > "$RSCALL_DIR/src/tape.rs"
+printf 'int c_probe(int x) {\n    return x;\n}\n' > "$RSCALL_DIR/probe.c"
+rust_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$RSCALL_REPO'})-[:CALLS]->(b:Entity)
+        WITH a.name + ' ' + b.fqn AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+rust_step() { # <calls> <what>
+    index_repo "$RSCALL_DIR" "$RSCALL_REPO"
+    [ "$(rust_calls)" = "$1" ] || fail "$2: expected [$1], got [$(rust_calls)]"
+}
+SIZED="sized qa_calls::disk::Disk::size"
+index_repo "$RSCALL_DIR" "$RSCALL_REPO" --clean
+[ "$(rust_calls)" = "$SIZED" ] || fail "full index: expected [$SIZED], got [$(rust_calls)]"
+# app.rs, unchanged, calls what each edit gives it.
+printf 'pub trait Store {\n    fn describe(&self) {}\n}\nimpl Store for crate::disk::Disk {}\n' > "$RSCALL_DIR/src/store.rs"
+DESCRIBED="described qa_calls::store::describe,$SIZED"
+rust_step "$DESCRIBED" "the trait implemented for Disk"
+printf 'pub struct Tape;\nimpl Tape {\n    pub fn spin(&self) {}\n}\n' > "$RSCALL_DIR/src/tape.rs"
+rust_step "described qa_calls::store::describe,looped qa_calls::tape::Tape::spin,$SIZED" "a method made public"
+printf 'pub mod app;\npub mod disk;\npub mod store;\npub mod tape;\nextern "C" {\n    fn c_probe(x: i32) -> i32;\n}\n' > "$RSCALL_DIR/src/lib.rs"
+rust_step "described qa_calls::store::describe,looped qa_calls::tape::Tape::spin,native c_probe,$SIZED" "a C function declared"
+expect_full_index_edges "$RSCALL_DIR" "$RSCALL_REPO" "a trait implemented, a method made public and a C function declared"
+echo -e "${GREEN}✓ An unchanged caller is bound again when a trait, a visibility or an extern block changes${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1177,6 +1239,8 @@ echo "  ✓ A reference to what several files declare always goes to the same on
 echo "  ✓ The traits of a Rust type follow the impl blocks of the other files (#198)"
 echo "  ✓ Calls follow a C function that becomes static, or visible again (#200)"
 echo "  ✓ A VCL file added after the files including it is linked to them (#203)"
+echo "  ✓ JavaScript and TypeScript imports under another name keep their targets (#204)"
+echo "  ✓ Calls follow the traits, visibility and extern blocks of other Rust files (#205, #206)"
 echo ""
 
 exit 0
