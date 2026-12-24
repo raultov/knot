@@ -704,20 +704,6 @@ fn trace_ranked(facts: &RowFacts, sem: f32, score: f32) {
     );
 }
 
-/// Whether an entity passes the search's optional path filter.
-///
-/// Delegates to the shared matcher ([`crate::cli_tools::list_files`]):
-/// empty/`.` keeps everything, a directory prefix must match on a `/`
-/// boundary (`src/api` never matches `src/api-notes.md`), and `*`/`?`/`**`
-/// switch to glob matching. Applies to name-prefix hits and vector hits
-/// alike so CLI and MCP behave identically.
-pub fn path_allows(pattern: Option<&str>, file_path: &str) -> bool {
-    match pattern {
-        None => true,
-        Some(p) => crate::cli_tools::list_files::path_matches(p, file_path),
-    }
-}
-
 /// Over-fetch window for the vector search: wide enough that a definition
 /// sitting below prose in pure cosine order still enters the candidate set
 /// and can be promoted by the re-rank.
@@ -734,38 +720,28 @@ pub fn candidate_limit(max_results: usize) -> usize {
 /// Deduplicate enriched entities by identity.
 ///
 /// Primary key is the entity UUID (the Qdrant↔Neo4j bridge); as a defensive
-/// second pass, rows sharing `(repo_name, fqn, start_line)` collapse to the
-/// first occurrence — the UUID identity is exactly
-/// `repo:file:fqn:start_line`, so this can only merge the same entity.
+/// second pass, rows sharing `(repo_name, file_path, fqn, start_line)`
+/// collapse to the first occurrence — the UUID identity is exactly
+/// `repo:file:fqn:start_line`, so this can only merge the same entity. The
+/// file tells apart what two files declare under one FQN at the same line
+/// (a class of two Python modules, issue #209).
 /// Rows without a usable FQN keep their (already unique) UUID as key.
 pub fn dedup_by_identity(entities: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     let mut seen: HashSet<String> = HashSet::new();
     entities
         .into_iter()
         .filter(|entity| {
-            let uuid = entity
-                .get("uuid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let fqn = entity
-                .get("fqn")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let repo = entity
-                .get("repo_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let text = |field: &str| entity.get(field).and_then(|v| v.as_str()).unwrap_or("");
+            let fqn = text("fqn");
             let line = entity
                 .get("start_line")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
             let key = if fqn.is_empty() {
-                uuid
+                text("uuid").to_string()
             } else {
-                format!("{repo}\u{0}{fqn}\u{0}{line}")
+                let (repo, file) = (text("repo_name"), text("file_path"));
+                format!("{repo}\u{0}{file}\u{0}{fqn}\u{0}{line}")
             };
             seen.insert(key)
         })
@@ -2484,6 +2460,25 @@ mod tests {
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0]["uuid"], "1");
         assert_eq!(deduped[1]["uuid"], "3");
+    }
+
+    /// Issue #209: two Python modules declaring one class at the same line.
+    #[test]
+    fn dedup_keeps_the_homonyms_of_two_files() {
+        let class = |uuid: &str, file: &str| {
+            json!({"uuid": uuid, "name": "RetrySettings", "fqn": "RetrySettings",
+                   "repo_name": "r", "file_path": file, "start_line": 1})
+        };
+        let entities = vec![
+            class("1", "billing/conf.py"),
+            class("2", "shipping/conf.py"),
+            class("3", "billing/conf.py"),
+        ];
+        let uuids: Vec<_> = dedup_by_identity(entities)
+            .iter()
+            .map(|e| e["uuid"].clone())
+            .collect();
+        assert_eq!(uuids, ["1", "2"]);
     }
 
     #[test]

@@ -1188,6 +1188,7 @@ pub trait QueryExt {
         &self,
         prefix: &str,
         repo_names: &[String],
+        files: &[String],
         limit: usize,
     ) -> Result<serde_json::Value>;
     async fn get_file_outgoing_references(
@@ -1546,6 +1547,7 @@ impl QueryExt for GraphDb {
         &self,
         prefix: &str,
         repo_names: &[String],
+        files: &[String],
         limit: usize,
     ) -> Result<serde_json::Value> {
         let repo_clause = if !repo_names.is_empty() {
@@ -1553,10 +1555,15 @@ impl QueryExt for GraphDb {
         } else {
             ""
         };
+        let file_clause = if files.is_empty() {
+            ""
+        } else {
+            " AND m.file_path IN $files"
+        };
 
         let query_str = format!(
             "MATCH (m:Entity)
-             WHERE toLower(m.name) STARTS WITH toLower($prefix){repo_clause}
+             WHERE toLower(m.name) STARTS WITH toLower($prefix){repo_clause}{file_clause}
              OPTIONAL MATCH (m)-[:CALLS]->(dep:Entity)
              RETURN m.uuid AS uuid, m.name, m.kind, m.fqn, m.signature, m.docstring,
                     m.file_path, m.start_line, m.repo_name AS repo_name,
@@ -1570,6 +1577,7 @@ impl QueryExt for GraphDb {
 
         let mut q = query(&query_str)
             .param("prefix", prefix)
+            .param("files", files.to_vec())
             .param("limit", limit as i64);
         if !repo_names.is_empty() {
             q = q.param("repo_names", repo_names.to_vec());

@@ -28,6 +28,7 @@
 //! - When truncated, the rendered markdown surfaces a notice indicating the
 //!   truncation while still rendering the first [`MAX_FILES`] matches.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -314,6 +315,42 @@ where
     Ok(ScanOutcome { rows, exhausted })
 }
 
+/// Every file of `repo_names` (empty = all) under the normalized `path`, a
+/// directory prefix or a glob ([`path_matches`]).
+pub(crate) async fn files_matching(
+    path: &str,
+    repo_names: &[String],
+    graph_db: &GraphDb,
+) -> Result<Vec<String>> {
+    let fetch_page = |prefix: String, repo_names: Vec<String>, skip, limit| async move {
+        graph_db.list_files(&prefix, &repo_names, skip, limit).await
+    };
+    let scan = scan_matching_files(
+        &fetch_page,
+        ScanParams {
+            query_prefix: literal_prefix(path),
+            filter: path,
+            repo_names,
+            page_size: MAX_FILES,
+            stop_after: usize::MAX,
+        },
+    )
+    .await?;
+    let files: BTreeSet<String> = scan
+        .rows
+        .iter()
+        .filter_map(|row| row.get("file_path")?.as_str())
+        .map(str::to_string)
+        .collect();
+    Ok(files.into_iter().collect())
+}
+
+/// What the files matching the normalized `path` start with: a glob
+/// constrains nothing before the graph is read.
+fn literal_prefix(path: &str) -> &str {
+    if path.contains(['*', '?']) { "" } else { path }
+}
+
 /// Run the file listing shared by `knot files` and the `list_files` MCP
 /// tool. Returns `{"files": [...], "truncated": bool}` or `null` when
 /// nothing matched.
@@ -345,14 +382,10 @@ where
         .unwrap_or_default();
     let repo_names = repo.filter_names();
 
-    let is_glob = normalized.contains('*') || normalized.contains('?');
-
-    let query_prefix = if is_glob { "" } else { normalized.as_str() };
-
     let scan = scan_matching_files(
         &fetch_page,
         ScanParams {
-            query_prefix,
+            query_prefix: literal_prefix(&normalized),
             filter: &normalized,
             repo_names: &repo_names,
             page_size: MAX_FILES,

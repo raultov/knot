@@ -28,9 +28,10 @@ pub mod limits;
 pub mod rank;
 pub mod recall;
 
+use crate::cli_tools::list_files::files_matching;
 use crate::db::{
     graph::{GraphDb, QueryExt as _, RepoQueryExt as _},
-    vector::{VectorDb, VectorSearchExt as _},
+    vector::{KindScopeSearch, VectorDb, VectorSearchExt as _},
 };
 use crate::models::RepoScope;
 use crate::pipeline::embed::Embedder;
@@ -91,17 +92,34 @@ pub async fn run_search_hybrid_context(
 
     let expanded_kinds = rank::parse_kinds(filters.kinds);
     let normalized_path = recall::normalized_path(filters.path);
-    let pool_window = recall::pool_window(max_results, normalized_path.is_some());
+    let pool_window = rank::candidate_limit(max_results);
+    // The files under the path restrict every query: filtering their first
+    // rows would let closer matches elsewhere hide the ones under it (issue
+    // #208).
+    let files = match &normalized_path {
+        Some(path) => files_matching(path, &repo_names, ctx.graph_db).await?,
+        None => Vec::new(),
+    };
+    if normalized_path.is_some() && files.is_empty() {
+        return Ok(nothing_found(mismatch_note));
+    }
 
     let search_results = ctx
         .vector_db
-        .search(&vector, pool_window, &repo_names, &expanded_kinds)
+        .search_excluding_kinds(KindScopeSearch {
+            vector: &vector,
+            limit: pool_window,
+            repo_names: &repo_names,
+            kinds: &expanded_kinds,
+            exclude_kinds: &[],
+            files: &files,
+        })
         .await?;
 
     // Boost: prepend entities whose name matches the query as a case-insensitive prefix
     let prefix_results = ctx
         .graph_db
-        .find_entities_by_name_prefix(query, &repo_names, max_results)
+        .find_entities_by_name_prefix(query, &repo_names, &files, max_results)
         .await
         .unwrap_or_else(|_| json!([]));
 
@@ -114,14 +132,12 @@ pub async fn run_search_hybrid_context(
     let rejected_prefix_uuids = recall::merge_prefix_hits(
         &prefix_results,
         &expanded_kinds,
-        normalized_path.as_deref(),
         &mut seen_uuids,
         &mut combined,
     );
 
     // Vector hits: dedup, name/token probe recall and the caller bridge,
-    // merged into one candidate pool for the kind-aware re-rank; the path
-    // filter applies to every channel when one is set.
+    // merged into one candidate pool for the kind-aware re-rank.
     let pool = recall::CandidatePool {
         vector: &vector,
         query,
@@ -129,19 +145,12 @@ pub async fn run_search_hybrid_context(
         seen_uuids: &mut seen_uuids,
         repo_names: &repo_names,
         expanded_kinds: &expanded_kinds,
+        files: &files,
         candidate_limit: pool_window,
         scored_prefix_uuids: &rejected_prefix_uuids,
         ctx,
     };
-    let mut vector_hits = pool.collect().await;
-    if let Some(pattern) = &normalized_path {
-        vector_hits.retain(|hit| {
-            rank::path_allows(
-                Some(pattern),
-                hit.get("file_path").and_then(|v| v.as_str()).unwrap_or(""),
-            )
-        });
-    }
+    let vector_hits = pool.collect().await;
 
     combined.extend(rank::rerank(vector_hits, query));
 
@@ -150,11 +159,7 @@ pub async fn run_search_hybrid_context(
     recall::strip_internal_fields(&mut combined);
 
     if combined.is_empty() {
-        // Never a silent empty result when a model mismatch explains it.
-        return Ok(match mismatch_note {
-            Some(note) => json!({ "note": note }),
-            None => serde_json::Value::Null,
-        });
+        return Ok(nothing_found(mismatch_note));
     }
 
     combined.truncate(max_results);
@@ -186,6 +191,15 @@ pub async fn run_search_hybrid_context(
         .unwrap_or(context);
 
     Ok(enriched_context)
+}
+
+/// The answer of a search without results: never a silent one when a model
+/// mismatch explains it.
+fn nothing_found(mismatch_note: Option<String>) -> serde_json::Value {
+    match mismatch_note {
+        Some(note) => json!({ "note": note }),
+        None => serde_json::Value::Null,
+    }
 }
 
 /// Query-time guard (§F4.5): a repository indexed with another model never

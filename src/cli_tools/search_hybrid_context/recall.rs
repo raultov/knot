@@ -54,9 +54,9 @@ pub(super) fn merge_hits(
 }
 
 /// Normalize the caller's `path` input with the shared `explore_file`
-/// resolver (`None`/empty → no restriction).
+/// resolver (`None`, empty or the repository root → no restriction).
 pub(super) fn normalized_path(path: Option<&str>) -> Option<String> {
-    path.filter(|p| !p.trim().is_empty()).map(|p| {
+    let normalize = |p: &str| {
         crate::cli_tools::list_files::normalize_list_path(
             p,
             std::env::current_dir().ok().as_deref(),
@@ -65,7 +65,10 @@ pub(super) fn normalized_path(path: Option<&str>) -> Option<String> {
                 .as_deref()
                 .map(Path::new),
         )
-    })
+    };
+    path.filter(|p| !p.trim().is_empty())
+        .map(normalize)
+        .filter(|p| !crate::cli_tools::list_files::path_matches(p, ""))
 }
 
 /// Whether the definition channel should run for this request.
@@ -92,26 +95,8 @@ fn should_run_definition_channel(user_kinds: &[String]) -> bool {
     !(any_user_kind(true) || any_user_kind(false))
 }
 
-/// Candidate window for the Qdrant pass.
-///
-/// Path-restricted searches oversample: a large share of the cosine window
-/// may fall outside the path, so the re-rank needs a wider pool to fill
-/// `max_results` from matching files alone. The oversample is capped so the
-/// widened pool cannot turn into an oversized Qdrant round-trip at the top
-/// of the `max_results` range.
-pub(crate) fn pool_window(max_results: usize, path_restricted: bool) -> usize {
-    const PATH_POOL_CEILING: usize = 600;
-    if path_restricted {
-        rank::candidate_limit(max_results)
-            .saturating_mul(3)
-            .min(PATH_POOL_CEILING)
-    } else {
-        rank::candidate_limit(max_results)
-    }
-}
-
-/// Merge name-prefix hits into the leading slots, honoring the kind and
-/// path filters, and collect the *rejected* rows' UUIDs for the pool.
+/// Merge name-prefix hits into the leading slots, honoring the kind filter,
+/// and collect the *rejected* rows' UUIDs for the pool.
 ///
 /// Scope of the name-match contract (sharpened): a query whose tokens match
 /// an entity's whole name earns leading slots only for **definition and
@@ -133,7 +118,6 @@ pub(crate) fn pool_window(max_results: usize, path_restricted: bool) -> usize {
 pub(crate) fn merge_prefix_hits(
     prefix_results: &serde_json::Value,
     expanded_kinds: &[String],
-    normalized_path: Option<&str>,
     seen_uuids: &mut HashSet<String>,
     combined: &mut Vec<serde_json::Value>,
 ) -> Vec<String> {
@@ -141,13 +125,7 @@ pub(crate) fn merge_prefix_hits(
     if let Some(arr) = prefix_results.as_array() {
         for entity in arr {
             let kind = entity.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            let file_path = entity
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if !rank::kinds_allow(expanded_kinds, kind)
-                || !rank::path_allows(normalized_path, file_path)
-            {
+            if !rank::kinds_allow(expanded_kinds, kind) {
                 continue;
             }
             if crate::cli_tools::kinds::is_non_code_kind(kind) {
@@ -184,35 +162,6 @@ pub(crate) fn merge_prefix_hits(
 /// of the cost without a ranked benefit once the pool window dominates.)
 const PROBE_RESULT_LIMIT: usize = 48;
 
-/// Run the name/token probe against Qdrant: entities whose name equals a
-/// significant query token (lowercase + PascalCase variants, ≤ 4 tokens)
-/// or whose identifier shares a query token, carrying their true cosine so
-/// the re-rank can promote them. Best effort — fails to an empty list.
-async fn name_probe_hits(
-    vector: &[f32],
-    query: &str,
-    repo_names: &[String],
-    expanded_kinds: &[String],
-    ctx: &SearchContext<'_>,
-) -> Vec<serde_json::Value> {
-    let probe_tokens = rank::significant_query_tokens(query);
-    if probe_tokens.is_empty() {
-        return Vec::new();
-    }
-    let probe_names = rank::probe_name_variants(&probe_tokens);
-    ctx.vector_db
-        .search_exact_names(ExactNameProbe {
-            vector,
-            names: &probe_names,
-            tokens: &probe_tokens,
-            limit: PROBE_RESULT_LIMIT,
-            repo_names,
-            kinds: expanded_kinds,
-        })
-        .await
-        .unwrap_or_default()
-}
-
 /// Merge the raw vector hits with the recall channels into one candidate
 /// pool, deduplicated against `seen_uuids` in place:
 ///
@@ -238,6 +187,8 @@ pub(crate) struct CandidatePool<'a> {
     pub repo_names: &'a [String],
     /// Wire-format entity kinds to restrict hits to (empty = all).
     pub expanded_kinds: &'a [String],
+    /// Files to restrict hits to (empty = all).
+    pub files: &'a [String],
     /// Over-fetch window size (also caps the caller bridge).
     pub candidate_limit: usize,
     /// UUIDs of prose/config/test prefix hits demoted by
@@ -249,6 +200,31 @@ pub(crate) struct CandidatePool<'a> {
 }
 
 impl CandidatePool<'_> {
+    /// Run the name/token probe against Qdrant: entities whose name equals a
+    /// significant query token (lowercase + PascalCase variants, ≤ 4 tokens)
+    /// or whose identifier shares a query token, carrying their true cosine
+    /// so the re-rank can promote them. Best effort — fails to an empty list.
+    async fn name_probe_hits(&self) -> Vec<serde_json::Value> {
+        let probe_tokens = rank::significant_query_tokens(self.query);
+        if probe_tokens.is_empty() {
+            return Vec::new();
+        }
+        let probe_names = rank::probe_name_variants(&probe_tokens);
+        self.ctx
+            .vector_db
+            .search_exact_names(ExactNameProbe {
+                vector: self.vector,
+                names: &probe_names,
+                tokens: &probe_tokens,
+                limit: PROBE_RESULT_LIMIT,
+                repo_names: self.repo_names,
+                kinds: self.expanded_kinds,
+                files: self.files,
+            })
+            .await
+            .unwrap_or_default()
+    }
+
     pub async fn collect(self) -> Vec<serde_json::Value> {
         let mut vector_hits: Vec<serde_json::Value> = Vec::new();
         merge_hits(
@@ -276,6 +252,7 @@ impl CandidatePool<'_> {
                     repo_names: self.repo_names,
                     kinds: self.expanded_kinds,
                     exclude_kinds: &non_code,
+                    files: self.files,
                 })
                 .await
                 .unwrap_or_default();
@@ -287,14 +264,7 @@ impl CandidatePool<'_> {
             );
         }
 
-        let probe_hits = name_probe_hits(
-            self.vector,
-            self.query,
-            self.repo_names,
-            self.expanded_kinds,
-            self.ctx,
-        )
-        .await;
+        let probe_hits = self.name_probe_hits().await;
         merge_hits(&probe_hits, self.seen_uuids, &mut vector_hits, "probe");
 
         // Demoted prose/config/test prefix hits: scored through the UUID
@@ -311,6 +281,7 @@ impl CandidatePool<'_> {
                     uuids: self.scored_prefix_uuids,
                     repo_names: self.repo_names,
                     kinds: self.expanded_kinds,
+                    files: self.files,
                     limit: self.scored_prefix_uuids.len(),
                 })
                 .await
@@ -330,6 +301,7 @@ impl CandidatePool<'_> {
             seen_uuids: self.seen_uuids,
             repo_names: self.repo_names,
             expanded_kinds: self.expanded_kinds,
+            files: self.files,
             ctx: self.ctx,
         }
         .run(self.candidate_limit)
@@ -509,7 +481,7 @@ mod tests {
         ]);
         let mut seen = HashSet::new();
         let mut combined = Vec::new();
-        let rejected = merge_prefix_hits(&prefix_rows, &[], None, &mut seen, &mut combined);
+        let rejected = merge_prefix_hits(&prefix_rows, &[], &mut seen, &mut combined);
         let names: Vec<&str> = combined
             .iter()
             .filter_map(|e| e.get("name").and_then(|v| v.as_str()))

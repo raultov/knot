@@ -73,6 +73,21 @@ pub(crate) fn build_probe_filter(
     (!must.is_empty()).then(|| Filter::must(must))
 }
 
+/// `filter` restricted to the entities of `files` (repo-relative paths), or
+/// as it is when there are none: a search scoped to a path passes the files
+/// under it, so that closer matches outside it never use up the limit (issue
+/// #208).
+pub(crate) fn within_files(filter: Option<Filter>, files: &[String]) -> Option<Filter> {
+    if files.is_empty() {
+        return filter;
+    }
+    let mut filter = filter.unwrap_or_default();
+    filter
+        .must
+        .push(utils::any_keyword_condition("file_path", files));
+    Some(filter)
+}
+
 /// Parameters for the name-exact probe search — bundled in one struct to
 /// keep [`VectorSearchExt::search_exact_names`] within clippy's arity
 /// threshold.
@@ -96,6 +111,8 @@ pub struct ExactNameProbe<'a> {
     pub repo_names: &'a [String],
     /// Wire-format entity kinds to restrict hits to (empty = all kinds).
     pub kinds: &'a [String],
+    /// Repo-relative files to restrict hits to (empty = all files).
+    pub files: &'a [String],
 }
 
 /// Parameters for a kind-scoped cosine search with an optional exclusion —
@@ -112,6 +129,8 @@ pub struct KindScopeSearch<'a> {
     pub kinds: &'a [String],
     /// Wire-format entity kinds to exclude (`must_not`); empty = none.
     pub exclude_kinds: &'a [String],
+    /// Repo-relative files to restrict hits to (empty = all files).
+    pub files: &'a [String],
 }
 
 /// Extension trait for query and search operations.
@@ -175,6 +194,8 @@ pub struct UuidProbe<'a> {
     pub repo_names: &'a [String],
     /// Wire-format entity kinds to restrict hits to (empty = all kinds).
     pub kinds: &'a [String],
+    /// Repo-relative files to restrict hits to (empty = all files).
+    pub files: &'a [String],
     /// Maximum number of hits to return.
     pub limit: usize,
 }
@@ -242,6 +263,7 @@ impl VectorSearchExt for VectorDb {
             repo_names,
             kinds,
             exclude_kinds: &[],
+            files: &[],
         })
         .await
     }
@@ -252,6 +274,7 @@ impl VectorSearchExt for VectorDb {
         request: KindScopeSearch<'_>,
     ) -> Result<Vec<serde_json::Value>> {
         let filter = build_search_filter(request.repo_names, request.kinds, request.exclude_kinds);
+        let filter = within_files(filter, request.files);
         scored_search(self, request.vector, request.limit, filter).await
     }
 
@@ -261,6 +284,7 @@ impl VectorSearchExt for VectorDb {
         probe: ExactNameProbe<'_>,
     ) -> Result<Vec<serde_json::Value>> {
         let filter = build_probe_filter(probe.names, probe.tokens, probe.repo_names, probe.kinds);
+        let filter = within_files(filter, probe.files);
         scored_search(self, probe.vector, probe.limit, filter).await
     }
 
@@ -276,7 +300,8 @@ impl VectorSearchExt for VectorDb {
         if !probe.kinds.is_empty() {
             must.push(utils::any_keyword_condition("kind", probe.kinds));
         }
-        scored_search(self, probe.vector, probe.limit, Some(Filter::must(must))).await
+        let filter = within_files(Some(Filter::must(must)), probe.files);
+        scored_search(self, probe.vector, probe.limit, filter).await
     }
 
     async fn holds_repo(&self, repo_name: &str) -> Result<bool> {
@@ -456,6 +481,24 @@ mod tests {
     }
 
     // --- build_probe_filter (token-level lexical recall) ---
+
+    /// Issue #208: the files of a path are a condition of the search itself.
+    #[test]
+    fn within_files_adds_a_keyword_condition() {
+        assert!(within_files(None, &[]).is_none());
+        let files = repo_names(&["src/app/a.py", "src/app/b.py"]);
+        let only = within_files(None, &files).expect("filter should be Some");
+        assert_eq!(only.must.len(), 1);
+        let of_repo = build_search_filter(&repo_names(&["r"]), &[], &repo_names(&["class"]));
+        let combined = within_files(of_repo, &files).expect("filter should be Some");
+        assert_eq!(combined.must.len(), 2);
+        assert_eq!(combined.must_not.len(), 1);
+        assert_keyword_condition(
+            &combined.must[1],
+            "file_path",
+            &["src/app/a.py", "src/app/b.py"],
+        );
+    }
 
     fn probe_names(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_string()).collect()

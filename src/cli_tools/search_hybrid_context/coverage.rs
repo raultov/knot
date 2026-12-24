@@ -158,6 +158,8 @@ pub(super) struct CallerBridge<'a> {
     pub repo_names: &'a [String],
     /// Wire-format entity kinds to restrict hits to (empty = all).
     pub expanded_kinds: &'a [String],
+    /// Files to restrict hits to (empty = all).
+    pub files: &'a [String],
     /// Bounded shared handles (vector + graph databases).
     pub ctx: &'a super::SearchContext<'a>,
 }
@@ -240,6 +242,7 @@ impl CallerBridge<'_> {
                 uuids: &visible,
                 repo_names: self.repo_names,
                 kinds: self.expanded_kinds,
+                files: self.files,
                 limit,
             })
             .await
