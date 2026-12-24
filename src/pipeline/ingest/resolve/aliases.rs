@@ -2,64 +2,95 @@ use std::collections::{HashMap, HashSet};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::db::graph::StoredEntity;
 use crate::models::ResolutionEntity;
 
-fn index_file_entities(entities: &[ResolutionEntity]) -> HashMap<&str, Vec<&ResolutionEntity>> {
-    let mut file_entities: HashMap<&str, Vec<&ResolutionEntity>> = HashMap::new();
-    for e in entities {
+/// What an alias is followed by: an entity of the batch, or one the graph
+/// holds for a file outside it, so that a file re-indexed alone has its
+/// aliases followed as a `--clean` run follows them (issue #204).
+#[derive(Clone, Copy)]
+struct Exported<'a> {
+    uuid: Uuid,
+    name: &'a str,
+    file_path: &'a str,
+    default_export: Option<&'a str>,
+    alias_module_path: Option<&'a str>,
+    original_export_name: Option<&'a str>,
+}
+
+impl<'a> Exported<'a> {
+    fn of_batch(entity: &'a ResolutionEntity) -> Self {
+        Self {
+            uuid: entity.uuid,
+            name: &entity.name,
+            file_path: &entity.file_path,
+            default_export: entity.default_export.as_deref(),
+            alias_module_path: entity.alias_module_path.as_deref(),
+            original_export_name: entity.original_export_name.as_deref(),
+        }
+    }
+
+    fn of_graph(uuid: Uuid, entity: &'a StoredEntity) -> Self {
+        Self {
+            uuid,
+            name: &entity.name,
+            file_path: &entity.file_path,
+            default_export: entity.default_export.as_deref(),
+            alias_module_path: entity.alias_module_path.as_deref(),
+            original_export_name: entity.original_export_name.as_deref(),
+        }
+    }
+}
+
+/// The entities of each file, in declaration order.
+type FileEntities<'a> = HashMap<&'a str, Vec<Exported<'a>>>;
+
+fn index_file_entities<'a>(entities: &[Exported<'a>]) -> FileEntities<'a> {
+    let mut file_entities = FileEntities::new();
+    for entity in entities {
         file_entities
-            .entry(e.file_path.as_str())
+            .entry(entity.file_path)
             .or_default()
-            .push(e);
+            .push(*entity);
     }
     file_entities
 }
 
 fn build_file_defaults<'a>(
-    entities: &'a [ResolutionEntity],
-    file_entities: &HashMap<&'a str, Vec<&'a ResolutionEntity>>,
+    entities: &[Exported<'a>],
+    file_entities: &FileEntities<'a>,
 ) -> HashMap<&'a str, Uuid> {
     let mut file_defaults: HashMap<&'a str, Uuid> = HashMap::new();
     for e in entities {
-        if let Some(ref default_name) = e.default_export
-            && let Some(ents) = file_entities.get(e.file_path.as_str())
-            && let Some(target) = ents.iter().find(|en| en.name == *default_name)
+        if let Some(default_name) = e.default_export
+            && let Some(ents) = file_entities.get(e.file_path)
+            && let Some(target) = ents.iter().find(|en| en.name == default_name)
         {
-            file_defaults.insert(e.file_path.as_str(), target.uuid);
+            file_defaults.insert(e.file_path, target.uuid);
         }
     }
     file_defaults
 }
 
 fn resolve_entity_aliases<'a>(
-    entities: &'a [ResolutionEntity],
-    uuid_to_file: &HashMap<Uuid, String>,
-    file_entities: &HashMap<&'a str, Vec<&'a ResolutionEntity>>,
+    entities: &[Exported<'a>],
+    file_entities: &FileEntities<'a>,
     file_defaults: &HashMap<&'a str, Uuid>,
 ) -> HashMap<Uuid, Uuid> {
     let mut alias_map: HashMap<Uuid, Uuid> = HashMap::new();
     for entity in entities {
-        if let Some(ref module_path) = entity.alias_module_path
+        if let Some(module_path) = entity.alias_module_path
             && !module_path.is_empty()
-            && let Some(source_file) = uuid_to_file.get(&entity.uuid)
-            && let Some(target_file) = resolve_module_path(source_file, module_path, file_entities)
+            && let Some(target_file) =
+                resolve_module_path(entity.file_path, module_path, file_entities)
             && let Some(target_entities) = file_entities.get(target_file.as_str())
         {
-            let target = target_entities
-                .iter()
-                .find(|e| e.name == entity.name)
+            let named = |name: &str| target_entities.iter().find(|e| e.name == name);
+            let target = named(entity.name)
+                .or_else(|| entity.original_export_name.and_then(named))
                 .or_else(|| {
-                    entity
-                        .original_export_name
-                        .as_ref()
-                        .and_then(|original| target_entities.iter().find(|e| e.name == *original))
-                })
-                .or_else(|| {
-                    file_defaults
-                        .get(target_file.as_str())
-                        .and_then(|&default_uuid| {
-                            target_entities.iter().find(|e| e.uuid == default_uuid)
-                        })
+                    let default_uuid = file_defaults.get(target_file.as_str())?;
+                    target_entities.iter().find(|e| e.uuid == *default_uuid)
                 });
             if let Some(t) = target {
                 if entity.uuid == t.uuid {
@@ -146,14 +177,25 @@ fn collapse_alias_cycles(alias_map: &mut HashMap<Uuid, Uuid>) {
     }
 }
 
-pub fn build_alias_map(
+/// The JavaScript and TypeScript import aliases of the repository, each with
+/// what it stands for. `stored` are its entities outside the batch, and
+/// `order` the place of each in declaration order.
+pub(super) fn build_alias_map(
     entities: &[ResolutionEntity],
-    uuid_to_file: &HashMap<Uuid, String>,
+    stored: &HashMap<Uuid, StoredEntity>,
+    order: &HashMap<Uuid, usize>,
 ) -> HashMap<Uuid, Uuid> {
-    let file_entities = index_file_entities(entities);
-    let file_defaults = build_file_defaults(entities, &file_entities);
-    let mut alias_map =
-        resolve_entity_aliases(entities, uuid_to_file, &file_entities, &file_defaults);
+    let batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+    let mut exported: Vec<Exported<'_>> = stored
+        .iter()
+        .filter(|(uuid, _)| !batch.contains(uuid))
+        .map(|(uuid, entity)| Exported::of_graph(*uuid, entity))
+        .chain(entities.iter().map(Exported::of_batch))
+        .collect();
+    exported.sort_by_key(|e| order.get(&e.uuid).copied().unwrap_or(usize::MAX));
+    let file_entities = index_file_entities(&exported);
+    let file_defaults = build_file_defaults(&exported, &file_entities);
+    let mut alias_map = resolve_entity_aliases(&exported, &file_entities, &file_defaults);
     collapse_alias_cycles(&mut alias_map);
     alias_map
 }
@@ -161,7 +203,7 @@ pub fn build_alias_map(
 fn resolve_module_path(
     from_file: &str,
     module_spec: &str,
-    file_entities: &HashMap<&str, Vec<&ResolutionEntity>>,
+    file_entities: &FileEntities<'_>,
 ) -> Option<String> {
     use std::path::{Component, Path, PathBuf};
 
@@ -239,6 +281,7 @@ mod tests {
             is_test_context: false,
             internal_linkage: false,
             included_sources: Vec::new(),
+            rust_file: Default::default(),
             import_scope: None,
         }
     }
@@ -256,11 +299,8 @@ mod tests {
     }
 
     fn build_alias_map_for_test(entities: &[ResolutionEntity]) -> HashMap<Uuid, Uuid> {
-        let uuid_to_file: HashMap<Uuid, String> = entities
-            .iter()
-            .map(|e| (e.uuid, e.file_path.clone()))
-            .collect();
-        build_alias_map(entities, &uuid_to_file)
+        let order = entities.iter().enumerate().map(|(i, e)| (e.uuid, i));
+        build_alias_map(entities, &HashMap::new(), &order.collect())
     }
 
     #[test]
@@ -452,5 +492,44 @@ mod tests {
                 "collapsed aliases must be fully path-compressed: {map:?}"
             );
         }
+    }
+
+    /// Issue #204: an alias re-indexed alone stands for what a file outside
+    /// the batch exports, through a third file too.
+    #[test]
+    fn an_alias_is_followed_outside_the_batch() {
+        let motor = mock_entity_with_alias("Motor", "app.js", Some("./engine"), None);
+        let shop = ResolutionEntity {
+            original_export_name: Some("Engine".to_string()),
+            ..mock_entity_with_alias("Shop", "app.js", Some("./index"), None)
+        };
+        let stored = |name: &str, file: &str| StoredEntity {
+            name: name.to_string(),
+            fqn: name.to_string(),
+            file_path: file.to_string(),
+            ..StoredEntity::default()
+        };
+        let engine = Uuid::new_v4();
+        let outside = HashMap::from([
+            (engine, stored("Engine", "engine.js")),
+            (
+                Uuid::new_v4(),
+                StoredEntity {
+                    default_export: Some("Engine".to_string()),
+                    ..stored("<module>", "engine.js")
+                },
+            ),
+            (
+                Uuid::new_v4(),
+                StoredEntity {
+                    alias_module_path: Some("./engine".to_string()),
+                    ..stored("Engine", "index.js")
+                },
+            ),
+        ]);
+        let entities = [motor, shop];
+        let map = build_alias_map(&entities, &outside, &HashMap::new());
+        assert_eq!(map.get(&entities[0].uuid), Some(&engine));
+        assert_eq!(map.get(&entities[1].uuid), Some(&engine));
     }
 }

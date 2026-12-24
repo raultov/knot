@@ -126,6 +126,21 @@ pub enum ReferenceIntent {
         /// Line number where this call occurs.
         line: usize,
     },
+    /// Rust: a method called on a variable whose declaration writes its type.
+    /// Example: `pcm.len()` with `pcm: &Pcm`
+    /// The type decides the target, never the method's name alone nor the
+    /// name of the variable (issue #206).
+    RustTypedCall {
+        /// The method name being called.
+        method: String,
+        /// The paths of the types its declaration writes, references and
+        /// smart pointers aside: the type itself, the bounds of a type
+        /// parameter, of `impl Trait` or of `dyn Trait`. Empty for a type
+        /// without a name (`(u8, u8)`, `T` without bounds).
+        receiver_types: Vec<String>,
+        /// Line number where this call occurs.
+        line: usize,
+    },
     /// VCL subroutine call.
     /// Example: `call pipe_if_local;`
     VclSubCall {

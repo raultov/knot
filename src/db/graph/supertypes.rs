@@ -126,6 +126,7 @@ fn entity_from_row(row: &Row) -> Option<ResolutionEntity> {
         is_test_context: false,
         internal_linkage: false,
         included_sources: Vec::new(),
+        rust_file: Default::default(),
         import_scope: None,
     })
 }

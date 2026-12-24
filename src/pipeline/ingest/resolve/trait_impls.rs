@@ -13,7 +13,7 @@ use anyhow::Result;
 use tracing::info;
 use uuid::Uuid;
 
-use super::rust_paths;
+use super::rust_paths::{Reexports, WrittenPath};
 use crate::config::Config;
 use crate::db::graph::{GraphDb, RustTypeRow, StoredEdge, TraitImplExt, TraitImplInputs};
 
@@ -37,10 +37,11 @@ pub async fn link_trait_impls(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
 /// file writes. None of the latter while a file has not recorded its
 /// implementations: it may be the one that writes them.
 fn differences(inputs: &TraitImplInputs) -> (Vec<(Uuid, Uuid)>, Vec<StoredEdge>) {
+    let reexports = Reexports::new(&inputs.reexports);
     let written: BTreeSet<(Uuid, Uuid)> = inputs
         .trait_impls
         .iter()
-        .filter_map(|recorded| implementation(recorded, inputs))
+        .filter_map(|recorded| implementation(recorded, inputs, &reexports))
         .collect();
     let stored: HashSet<(Uuid, Uuid)> = inputs
         .stored
@@ -58,44 +59,44 @@ fn differences(inputs: &TraitImplInputs) -> (Vec<(Uuid, Uuid)>, Vec<StoredEdge>)
 /// The `(type, trait)` edge of `recorded`, `<trait> for <type>`. `None` when
 /// the index does not hold both, or for a type of another repository, whose
 /// edges are its own.
-fn implementation(recorded: &str, inputs: &TraitImplInputs) -> Option<(Uuid, Uuid)> {
+fn implementation(
+    recorded: &str,
+    inputs: &TraitImplInputs,
+    reexports: &Reexports,
+) -> Option<(Uuid, Uuid)> {
     let (implemented, self_type) = recorded.split_once(" for ")?;
-    let implemented = declared(implemented, inputs, |found| found.is_trait)?;
-    let self_type =
-        declared(self_type, inputs, |found| !found.is_trait).filter(|found| found.is_local)?;
+    let implemented = declared(implemented, inputs, reexports, |found| found.is_trait)?;
+    let self_type = declared(self_type, inputs, reexports, |found| !found.is_trait)
+        .filter(|found| found.is_local)?;
     Some((self_type.uuid, implemented.uuid))
 }
 
-/// The type or trait `path` names among those `accepts` keeps, `None` when
-/// several match. A path from a crate outside the index names none
-/// (`std::error::Error` is no `Error` of the repository). In
-/// `qa::model::*::Disk`, a glob import brings `Disk` from `qa::model`, which
-/// may re-export it.
+/// The type or trait `path` names among those `accepts` keeps
+/// ([`WrittenPath::names`]), `None` when several match.
 fn declared<'a>(
     path: &str,
     inputs: &'a TraitImplInputs,
+    reexports: &Reexports,
     accepts: impl Fn(&RustTypeRow) -> bool,
 ) -> Option<&'a RustTypeRow> {
-    let from_glob = path.contains(GLOB_SEGMENT);
-    let path = path.replace(GLOB_SEGMENT, "::");
-    let named: Vec<(&RustTypeRow, &str)> = inputs
-        .types
-        .get(path.rsplit("::").next()?)?
-        .iter()
-        .filter(|found| accepts(found))
-        .map(|found| (found, found.fqn.as_str()))
-        .collect();
-    let anywhere = from_glob || inputs.crates.contains(rust_paths::crate_of(&path));
-    let candidates = rust_paths::candidates(&path, &named, anywhere);
+    let written = WrittenPath {
+        path,
+        reexports,
+        crates: &inputs.crates,
+    };
+    let candidates = written.names(|name| {
+        let named = inputs.types.get(name).into_iter().flatten();
+        named
+            .filter(|found| accepts(found))
+            .map(|found| (found, found.fqn.as_str()))
+            .collect()
+    });
     let (first, others) = candidates.split_first()?;
     others
         .iter()
         .all(|other| other.fqn == first.fqn)
         .then_some(*first)
 }
-
-/// The segment standing for the module a glob import brings a name from.
-const GLOB_SEGMENT: &str = "::*::";
 
 #[cfg(test)]
 mod tests {
@@ -177,10 +178,41 @@ mod tests {
         ] {
             let expected = expected.map(|(s, t)| (Uuid::from_u128(s), Uuid::from_u128(t)));
             assert_eq!(
-                implementation(recorded, &inputs(&[])),
+                implementation(recorded, &inputs(&[]), &Reexports::default()),
                 expected,
                 "{recorded}"
             );
+        }
+    }
+
+    /// Issue #219: the trait a `pub use` names is told from its homonyms.
+    #[test]
+    fn a_reexported_trait_is_not_its_homonym() {
+        let mut inputs = inputs(&[]);
+        let homonym = RustTypeRow {
+            uuid: Uuid::from_u128(99),
+            fqn: "qa::other::Store".to_string(),
+            is_trait: true,
+            is_local: true,
+        };
+        inputs
+            .types
+            .entry("Store".to_string())
+            .or_default()
+            .push(homonym);
+        let expected = Some((Uuid::from_u128(DISK), Uuid::from_u128(STORE)));
+        for recorded in [
+            "qa::prelude::Store for qa::model::Disk",
+            "qa::prelude::*::Store for qa::model::Disk",
+            "qa::prelude::Shop for qa::model::Disk",
+        ] {
+            let none = Reexports::default();
+            assert_eq!(implementation(recorded, &inputs, &none), None);
+            let reexports = Reexports::new(&[
+                "qa::prelude::Store=qa::store::Store".to_string(),
+                "qa::prelude::Shop=qa::store::Store".to_string(),
+            ]);
+            assert_eq!(implementation(recorded, &inputs, &reexports), expected);
         }
     }
 

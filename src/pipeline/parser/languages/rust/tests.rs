@@ -3,7 +3,7 @@
 //! Tests are kept in a single file to keep cross-submodule integration cases
 //! (e.g. `collect_rust_*` + `qualify_rust_fqns`) easy to read top-to-bottom.
 
-use super::calls::{collect_call_nodes, collect_rust_call_references};
+use super::calls::{calls_of, collect_rust_call_references};
 use super::capture::handle_rust_capture;
 use super::fqn::{RustRepo, qualify_rust_fqns};
 use super::impls::collect_rust_trait_implementations;
@@ -650,12 +650,12 @@ mod tests {
     assert_eq!(
         recorded("src/store.rs", source),
         [
-            "qa_impls::store::*::Store for qa_impls::store::tests::Fake",
             "qa_impls::store::Store for qa_impls::Disk",
             "qa_impls::store::Store for qa_impls::cloud::*::Bucket",
             "qa_impls::store::Store for qa_impls::model::Tape",
             "qa_impls::store::Store for qa_impls::store::Memory",
             "qa_impls::store::Store for qa_impls::store::local::Inner",
+            "qa_impls::store::Store for qa_impls::store::tests::Fake",
             "std::fmt::Display for qa_impls::store::Memory",
         ]
     );
@@ -1418,14 +1418,7 @@ fn find_call_with_name<'a>(
 fn test_extract_scoped_call_returns_receiver() {
     // `KnotMcpHandler::new(...)` should yield (method="new", receiver=Some("KnotMcpHandler")).
     let code = "fn main() { let _ = KnotMcpHandler::new(); }";
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .unwrap();
-    let tree = parser.parse(code, None).unwrap();
-
-    let mut calls: Vec<(usize, String, Option<String>)> = Vec::new();
-    collect_call_nodes(&tree.root_node(), code.as_bytes(), &mut calls);
+    let calls = calls_of(code);
 
     let entry = find_call_with_name(&calls, "new")
         .expect("expected a call to `new` from KnotMcpHandler::new");
@@ -1437,14 +1430,7 @@ fn test_extract_scoped_call_multi_segment_uppercase() {
     // `crate::mcp_handler::KnotMcpHandler::new(...)` → only the
     // penultimate segment (`KnotMcpHandler`) is used as the receiver.
     let code = "fn main() { let _ = crate::mcp_handler::KnotMcpHandler::new(); }";
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .unwrap();
-    let tree = parser.parse(code, None).unwrap();
-
-    let mut calls: Vec<(usize, String, Option<String>)> = Vec::new();
-    collect_call_nodes(&tree.root_node(), code.as_bytes(), &mut calls);
+    let calls = calls_of(code);
 
     let entry = find_call_with_name(&calls, "new")
         .expect("expected a call to `new` from crate::mcp_handler::KnotMcpHandler::new");
@@ -1457,14 +1443,7 @@ fn test_extract_scoped_call_lowercase_module_keeps_its_path() {
     // the receiver is the module path, ending with `::`, keywords included
     // (issue #150).
     let code = "fn main() { std::env::set_var(\"FOO\", \"1\"); crate::util::helper(); super::up(); assert!(coreb::util::helper()); }";
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .unwrap();
-    let tree = parser.parse(code, None).unwrap();
-
-    let mut calls: Vec<(usize, String, Option<String>)> = Vec::new();
-    collect_call_nodes(&tree.root_node(), code.as_bytes(), &mut calls);
+    let calls = calls_of(code);
 
     let receivers: Vec<(String, Option<String>)> = calls
         .into_iter()
@@ -1838,7 +1817,8 @@ fn qualify_in_repo(
         root: repo,
         crates: &crates,
     };
-    qualify_rust_fqns(entities, file, Some(&repo), source).unwrap_or_default()
+    let qualified = qualify_rust_fqns(entities, file, Some(&repo), source);
+    qualified.map_or_else(Vec::new, |qualified| qualified.trait_impls)
 }
 
 /// Secondary diagnostic — dumps the tree-sitter AST around a macro
@@ -1900,13 +1880,8 @@ fn body() {
     eprintln!("Total `call_expression` nodes found in tree: {}", n);
 
     // Also exercise the production helper to confirm coverage.
-    let mut calls: Vec<(usize, String, Option<String>)> = Vec::new();
-    collect_call_nodes(&tree.root_node(), bytes, &mut calls);
-    eprintln!(
-        "Calls reported by collect_call_nodes: {} → {:?}",
-        calls.len(),
-        calls
-    );
+    let calls = calls_of(code);
+    eprintln!("Calls reported by calls_of: {} → {:?}", calls.len(), calls);
 }
 
 /// Diagnostic — runs the full Rust extractor against a snippet that
@@ -2629,6 +2604,10 @@ fn test_turbofish_path_call_is_its_plain_form() {
             "assert_eq!(crate::parse(), Widget::make(1));",
         ),
         (
+            "assert!(names.iter().collect::<Vec<_>>());",
+            "assert!(names.iter().collect());",
+        ),
+        (
             "assert!(parse::<<T as Bits>::Out>(1));",
             "assert!(parse(1));",
         ),
@@ -2640,7 +2619,6 @@ fn test_turbofish_path_call_is_its_plain_form() {
     // No path to bind by: the bare name would reach any homonym.
     for unbound in [
         "<Widget as Make>::make::<u8>();",
-        "assert!(names.collect::<Vec<_>>());",
         "assert!(<Widget as Make>::make::<u8>());",
         "assert!(1 < 2);",
         "assert!(parse::<u8>);",
@@ -2722,4 +2700,455 @@ fn test_opaque_receiver_still_emits_call() {
     assert_eq!(intents.len(), 1);
     assert_eq!(intents[0].0, "run");
     assert_eq!(intents[0].1.as_deref(), Some("boxed"));
+}
+
+/// Issue #206: a method called in a macro body, where tree-sitter leaves raw
+/// tokens, has the receiver it has outside one.
+#[test]
+fn test_method_calls_in_macros_have_their_receiver() {
+    for call in [
+        "pcm.len()",
+        "self.repo.save(1)",
+        "self.build().finish()",
+        "pcm.items[0].len()",
+        "pcm.open()?.read().await?.close()",
+        "vec![1].len()",
+        "pcm.0.len()",
+        "crate::POOL.get()",
+        "lines.iter().map(|x| x.trim())",
+        "(a + b).max(1)",
+        "\"abc\".len()",
+    ] {
+        let mut expected = method_call_intents(&format!("{call};"));
+        let mut found = method_call_intents(&format!("assert!({call});"));
+        expected.sort();
+        found.sort();
+        assert!(!expected.is_empty(), "{call}");
+        assert_eq!(found, expected, "{call}");
+    }
+}
+
+/// The types the receiver of the only call of `probe` in `source` is declared
+/// with, `None` when it stays named by its variable.
+fn probe_types(source: &str) -> Option<Vec<String>> {
+    let mut found: Vec<Option<Vec<String>>> = extract(source, "/test.rs")
+        .into_iter()
+        .flat_map(|entity| entity.reference_intents)
+        .filter_map(|intent| match intent {
+            ReferenceIntent::RustTypedCall {
+                method,
+                receiver_types,
+                ..
+            } if method == "probe" => Some(Some(receiver_types)),
+            ReferenceIntent::Call { method, .. } if method == "probe" => Some(None),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    found.pop().flatten()
+}
+
+/// Issue #206: the type a parameter is declared with.
+#[test]
+fn test_receiver_type_of_a_parameter() {
+    for (written, expected) in [
+        ("Pcm", Some(vec!["Pcm"])),
+        ("&Pcm", Some(vec!["Pcm"])),
+        ("&'a mut crate::pcm::Pcm<u8>", Some(vec!["crate::pcm::Pcm"])),
+        ("&Vec<Pcm>", Some(vec!["Vec"])),
+        ("&str", Some(vec!["str"])),
+        ("u64", Some(vec!["u64"])),
+        // The pointer too, which may implement a trait.
+        ("std::sync::Arc<Pcm>", Some(vec!["Pcm", "std::sync::Arc"])),
+        ("Rc<RefCell<Pcm>>", Some(vec!["RefCell", "Rc"])),
+        (
+            "RwLockReadGuard<'_, Pcm>",
+            Some(vec!["Pcm", "RwLockReadGuard"]),
+        ),
+        ("Box<dyn Store + Send>", Some(vec!["Store", "Send", "Box"])),
+        ("&dyn store::Store", Some(vec!["store::Store"])),
+        ("impl Store<u8> + 'static", Some(vec!["Store"])),
+        ("T", Some(vec!["Store", "Load"])),
+        ("&U", Some(vec![])),
+        ("Self", Some(vec!["Tape"])),
+        // No type to name.
+        ("&[Pcm]", Some(vec![])),
+        ("(Pcm, u8)", Some(vec![])),
+        ("fn(u8) -> Pcm", Some(vec![])),
+        // Not read.
+        ("T::Item", None),
+        ("<T as Store>::Item", None),
+    ] {
+        let source = format!(
+            "impl<T: Store> Tape<T> {{\n    fn run<'a, U>(&self, x: {written})\n    \
+             where\n        T: Load,\n    {{\n        x.probe();\n    }}\n}}\n"
+        );
+        let expected = expected.map(|types| types.into_iter().map(str::to_string).collect());
+        assert_eq!(probe_types(&source), expected, "{written}");
+    }
+}
+
+/// Issue #206: the type a variable is given in the body, and the nearer
+/// declaration hiding the outer one, whether it writes a type or not.
+#[test]
+fn test_receiver_type_of_a_variable() {
+    for (body, expected) in [
+        ("p.probe();", Some(vec!["Pcm"])),
+        ("(&p).probe();", Some(vec!["Pcm"])),
+        ("(*p).probe();", Some(vec!["Pcm"])),
+        ("assert!(p.probe());", Some(vec!["Pcm"])),
+        ("assert_eq!(1, f(p.probe()));", Some(vec!["Pcm"])),
+        ("let x: Ring = f(); x.probe();", Some(vec!["Ring"])),
+        ("let mut x: &Ring = f(); x.probe();", Some(vec!["Ring"])),
+        ("let x = Ring::new(1); x.probe();", Some(vec!["Ring"])),
+        ("let x = ring::Ring::<u8>::open(); x.probe();", None),
+        (
+            "let x = &ring::Ring::with_capacity(1)?; x.probe();",
+            Some(vec!["ring::Ring"]),
+        ),
+        (
+            "let x = Ring::new().await.unwrap(); x.probe();",
+            Some(vec!["Ring"]),
+        ),
+        (
+            "let x = Arc::new(Ring::default()); x.probe();",
+            Some(vec!["Ring", "Arc"]),
+        ),
+        ("let x = Ring { n: 1 }; x.probe();", Some(vec!["Ring"])),
+        ("let x = Mode::Fast; x.probe();", Some(vec!["Mode"])),
+        (
+            "let x = Mode::Slow { n: 1 }; x.probe();",
+            Some(vec!["Mode"]),
+        ),
+        ("let x = Mode::Load(1); x.probe();", Some(vec!["Mode"])),
+        ("let x = LIMITS::MAX; x.probe();", None),
+        ("let x = \"a\"; x.probe();", Some(vec!["str"])),
+        ("let x = vec![1]; x.probe();", Some(vec!["Vec"])),
+        ("let x = format!(\"a\"); x.probe();", Some(vec!["String"])),
+        ("POOL.probe();", Some(vec!["Pool", "LazyLock"])),
+        ("ring::Ring::new(1)?.probe();", Some(vec!["ring::Ring"])),
+        ("assert!(Ring::new(1).probe());", Some(vec!["Ring"])),
+        ("Mode::Load(1).probe();", Some(vec!["Mode"])),
+        ("Ring::open(1).probe();", None),
+        ("Arc::new(p).probe();", None),
+        ("Default::default().probe();", None),
+        ("Ring::new(1).n.probe();", None),
+        ("Ring::from_env().client().probe();", None),
+        ("assert!(Ring::with_a(1).client().probe());", None),
+        ("let x = Ring::new_builder(); x.probe();", None),
+        (
+            "LOCAL.probe(); const LOCAL: Ring = f();",
+            Some(vec!["Ring"]),
+        ),
+        // A nearer declaration.
+        ("let p = f(); p.probe();", None),
+        ("let p: Ring = p.probe();", Some(vec!["Pcm"])),
+        ("{ let p = f(); } p.probe();", Some(vec!["Pcm"])),
+        ("for p in f() { p.probe(); }", None),
+        ("for x in p.probe() {}", Some(vec!["Pcm"])),
+        ("if let Some(p) = f() { p.probe(); }", None),
+        ("if let Some(p) = f() && p.probe() {}", None),
+        ("if let Some(p) = f() {} p.probe();", Some(vec!["Pcm"])),
+        ("while let Some(p) = f() { p.probe(); }", None),
+        ("let Some(p) = f() else { return; }; p.probe();", None),
+        ("match f() { Some(p) if p.probe() => 1, _ => 2 };", None),
+        (
+            "match f() { Some(p) => 1, _ => p.probe() };",
+            Some(vec!["Pcm"]),
+        ),
+        ("f(|p| p.probe());", None),
+        ("f(|p: &Ring| p.probe());", Some(vec!["Ring"])),
+        ("f(|(a, p)| p.probe());", None),
+        ("f(move || p.probe());", Some(vec!["Pcm"])),
+        ("let Pair { p, .. } = f(); p.probe();", None),
+        ("fn inner() { p.probe(); }", None),
+        // Declared in the macro.
+        ("select! { p = f() => p.probe() }", None),
+        ("select! { Some(p) = f() => p.probe() }", None),
+        ("run!(|p| p.probe());", None),
+        ("run!({ let p = 1; p.probe() });", None),
+        ("run!({ for p in f() { p.probe() } });", None),
+        // The name of an argument.
+        ("info!(p = p.probe(), \"x\");", Some(vec!["Pcm"])),
+        ("info!(p = 1, q = p.probe());", Some(vec!["Pcm"])),
+    ] {
+        let source =
+            format!("static POOL: LazyLock<Pool> = f();\nfn run(p: &Pcm) {{\n    {body}\n}}\n");
+        let expected = expected.map(|types| types.into_iter().map(str::to_string).collect());
+        assert_eq!(probe_types(&source), expected, "{body}");
+    }
+}
+
+/// `Arc::clone` copies the pointer, `Box::clone` what it points to.
+#[test]
+fn test_clone_of_a_shared_pointer_is_its_own() {
+    for (written, expected) in [("Arc<Pcm>", vec!["Arc"]), ("Box<Pcm>", vec!["Pcm", "Box"])] {
+        let source = format!("fn run(p: {written}) {{\n    p.clone();\n}}\n");
+        let entities = extract(&source, "/test.rs");
+        let types = entities[0].reference_intents.iter().find_map(|i| match i {
+            ReferenceIntent::RustTypedCall { receiver_types, .. } => Some(receiver_types.clone()),
+            _ => None,
+        });
+        let expected = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(types, Some(expected), "{written}");
+    }
+}
+
+/// Issue #206: the types of receivers are named by their FQN, those a file
+/// neither declares nor imports through `*`.
+#[test]
+fn test_receiver_types_are_qualified() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa-types");
+    let file = repo.join("src/calls.rs").to_string_lossy().into_owned();
+    let source = "\
+use crate::pcm::Pcm;
+use std::collections::HashMap as Map;
+struct Local;
+fn run(a: Pcm, b: Map<u8, u8>, c: Local, d: Vec<u8>, e: &str, f: crate::ring::Ring) {
+    a.probe();
+    b.probe();
+    c.probe();
+    d.probe();
+    e.probe();
+    f.probe();
+}
+mod tests {
+    use super::*;
+    fn run(a: Pcm, c: Local) {
+        a.probe();
+        c.probe();
+    }
+}
+";
+    let mut entities = extract(source, &file);
+    qualify_in_repo(&mut entities, &file, repo, Some(source));
+    let mut types: Vec<(usize, String)> = entities
+        .iter()
+        .flat_map(|entity| &entity.reference_intents)
+        .filter_map(|intent| match intent {
+            ReferenceIntent::RustTypedCall {
+                receiver_types,
+                line,
+                ..
+            } => Some((*line, receiver_types.join("+"))),
+            _ => None,
+        })
+        .collect();
+    types.sort();
+    let types: Vec<String> = types.into_iter().map(|(_, types)| types).collect();
+    assert_eq!(
+        types,
+        [
+            "qa_types::pcm::Pcm",
+            "std::collections::HashMap",
+            "qa_types::calls::Local",
+            "qa_types::*::Vec",
+            "str",
+            "qa_types::ring::Ring",
+            "qa_types::pcm::Pcm",
+            "qa_types::calls::Local",
+        ]
+    );
+}
+
+/// Issues #205, #206 and #219: what a file says for the calls of others.
+#[test]
+fn test_facts_recorded_for_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa-facts");
+    let file = repo.join("src/prelude.rs").to_string_lossy().into_owned();
+    let source = "\
+pub use crate::store::Store;
+pub(crate) use super::disk::{Disk as Drive, *};
+use crate::hidden::Hidden;
+use std::io::prelude::*;
+mod util;
+pub use util::helper;
+#[path = \"../shared/checks.rs\"]
+mod checks;
+include!(\"tables.rs\");
+unsafe extern \"C\" {
+    fn c_add(a: i32) -> i32;
+}
+/// Exported.
+#[unsafe(no_mangle)]
+pub extern \"C\" fn rs_add() {}
+pub trait Shout {
+    fn name(&self);
+    fn shout(&self) {}
+}
+impl Shout for str {
+    fn name(&self) {}
+}
+impl<T> Shout for Vec<T> {}
+impl Shout for &Shape {}
+impl<T: Copy> crate::store::Load for T {
+    fn load(&self) {}
+}
+fn private() {}
+mod inner {
+    pub use super::Shout;
+    use super::*;
+}
+fn body() {
+    use crate::late::Late;
+}
+";
+    let mut entities = extract(source, &file);
+    let private: Vec<&str> = entities
+        .iter()
+        .filter(|e| e.internal_linkage)
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(private, ["body", "private"]);
+
+    let crates = CrateDiscovery::discover(repo);
+    let repo = RustRepo {
+        root: repo,
+        crates: &crates,
+    };
+    let found = qualify_rust_fqns(&mut entities, &file, Some(&repo), Some(source)).unwrap();
+    let facts = found.facts;
+    assert_eq!(
+        facts.reexports,
+        [
+            "qa_facts::prelude::*=qa_facts::disk",
+            "qa_facts::prelude::Drive=qa_facts::disk::Disk",
+            "qa_facts::prelude::Store=qa_facts::store::Store",
+            "qa_facts::prelude::helper=qa_facts::prelude::util::helper",
+            "qa_facts::prelude::inner::Shout=qa_facts::prelude::Shout",
+        ]
+    );
+    assert_eq!(
+        facts.ffi_names,
+        ["c rs_add=qa_facts::prelude::rs_add", "c_add"]
+    );
+    assert_eq!(
+        facts.trait_methods,
+        [
+            "=Load for *",
+            "=Shout for Shape",
+            "=Shout for Vec",
+            "=Shout for str",
+            "qa_facts::disk::T::load=Load for *",
+            "qa_facts::prelude::Shout::name=Shout for str",
+            "qa_facts::prelude::shout=Shout",
+        ]
+    );
+    assert_eq!(
+        facts.imported,
+        [
+            "*", "Disk", "Drive", "Hidden", "Late", "Shout", "Store", "helper",
+        ]
+    );
+}
+
+/// Issue #205: the functions a file exports, with the language and the name
+/// they are called by.
+#[test]
+fn test_exports_recorded_for_a_file() {
+    let source = "\
+#[unsafe(export_name = \"rs_sym\")]
+extern \"C\" fn renamed() {}
+#[pyfunction]
+#[pyo3(signature = (a, b))]
+fn fast_sum() {}
+#[wasm_bindgen]
+pub fn draw() {}
+struct Shape;
+#[pymethods]
+impl Shape {
+    fn area(&self) {}
+}
+#[doc = \"no export_name here\"]
+fn plain() {}
+";
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path();
+    write_min_cargo_toml(repo, "qa");
+    let crates = CrateDiscovery::discover(repo);
+    let repo = RustRepo {
+        root: repo,
+        crates: &crates,
+    };
+    let mut entities = extract(source, "src/lib.rs");
+    let found = qualify_rust_fqns(&mut entities, "src/lib.rs", Some(&repo), Some(source)).unwrap();
+    assert_eq!(
+        found.facts.ffi_names,
+        [
+            "c rs_sym=qa::renamed",
+            "javascript draw=qa::draw",
+            "python area=qa::Shape::area",
+            "python fast_sum=qa::fast_sum",
+        ]
+    );
+}
+
+/// Issue #206: the files compiled as a part of a module, by their paths.
+#[test]
+fn test_included_sources_are_repo_relative() {
+    for (file, source, expected) in [
+        ("src/lib.rs", "#[path = \"x.rs\"] mod x;", Some("src/x.rs")),
+        (
+            "src/a.rs",
+            "#[path = \"imp/mod.rs\"] mod x;",
+            Some("src/imp/mod.rs"),
+        ),
+        (
+            "src/a.rs",
+            "mod b { #[cfg_attr(unix, path = \"x.rs\")] mod x; }",
+            Some("src/a/b/x.rs"),
+        ),
+        (
+            "src/a/mod.rs",
+            "mod b { #[path = \"../x.rs\"] mod x; }",
+            Some("src/a/x.rs"),
+        ),
+        ("a.rs", "include!(\"gen/./t.rs\");", Some("gen/t.rs")),
+        ("a.rs", "#[path = \"../out.rs\"] mod x;", None),
+        ("a.rs", "#[path = \"/etc/x.rs\"] mod x;", None),
+        ("a.rs", "include!(\"table.in\");", None),
+        ("a.rs", "mod x;", None),
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let facts = super::facts::collect_facts(tree.root_node(), source.as_bytes());
+        let found: Vec<String> = facts
+            .included_sources
+            .iter()
+            .filter_map(|included| included.path_from(file))
+            .collect();
+        assert_eq!(found, Vec::from_iter(expected), "{file}: {source}");
+    }
+}
+
+/// Issue #206: calling a variable runs the closure it holds, whatever
+/// function has its name.
+#[test]
+fn test_a_call_of_a_variable_names_no_function() {
+    for (body, called) in [
+        ("let build = |x| x; build(1);", false),
+        ("let build = |x| x; assert!(build(1));", false),
+        ("f(|build| build(1));", false),
+        ("{ let build = 1; } build(1);", true),
+        ("if let Some(build) = f() {} build(1);", true),
+        ("if let build(x) = f() { build(x); }", true),
+        ("let build = build(1);", true),
+        ("fn build() {} build(1);", true),
+        ("crate::build(1);", true),
+        ("let build = 1; crate::build(1);", true),
+        ("info!(build = build(1));", true),
+        ("info!(build = 1, x = build(1));", true),
+        ("select! { build = f() => build(1) }", true),
+    ] {
+        let calls = method_call_intents(body);
+        let found = calls.iter().any(|(name, _)| name == "build");
+        assert_eq!(found, called, "{body}: {calls:?}");
+    }
 }

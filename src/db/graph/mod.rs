@@ -50,7 +50,7 @@ pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::SupertypeContextExt;
 pub use trait_impls::{RustTypeRow, TraitImplExt, TraitImplInputs};
 pub use upsert::{
-    EntityMappings, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, StoredEntity, UpsertExt,
+    EntityMappings, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, RustType, StoredEntity, UpsertExt,
 };
 
 #[cfg(test)]
@@ -106,6 +106,7 @@ pub(crate) mod test_utils {
             trait_impls: None,
             internal_linkage: false,
             included_sources: vec![],
+            rust_file: Default::default(),
             generics: None,
             lifetimes: None,
             alias_module_path: None,

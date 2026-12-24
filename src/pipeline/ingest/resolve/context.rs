@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
-use crate::models::{EntityKind, ImportScope};
+use super::rust_calls::RustIndex;
+use crate::models::{EntityKind, ImportScope, LanguageFamily, RustFileFacts};
 
 pub struct RunMetrics {
     pub entities_indexed: AtomicU64,
@@ -56,6 +57,9 @@ pub struct ResolutionContext<'a> {
     /// FQN ends that way. Turns the "method of a type named `Class`" lookup
     /// into a hash probe instead of a scan over every FQN.
     pub class_member_index: &'a HashMap<String, Vec<(String, Uuid)>>,
+    /// The Rust functions of an `impl` block without `self` (`Pcm::load`),
+    /// which no value is a receiver of.
+    pub associated_functions: &'a HashSet<Uuid>,
     /// Every FQN by each of its segments, to search them for a path.
     pub fqn_segments: &'a FqnSegments,
     /// FQN → every entity declaring it, for FQNs shared by several overloads
@@ -78,11 +82,121 @@ pub struct ResolutionContext<'a> {
     /// Repo-relative path → the first entity of that file, for the files
     /// the batch's HTML files import scripts and stylesheets from.
     pub file_representatives: &'a HashMap<String, Uuid>,
-    /// The C and C++ functions with internal linkage of source files.
+    /// The C and C++ functions with internal linkage of source files, and the
+    /// Rust functions and methods without `pub`.
     pub internal_functions: &'a HashSet<Uuid>,
-    /// Repo-relative path → the names of the C and C++ source files this
-    /// file includes.
-    pub included_sources: &'a HashMap<String, Vec<String>>,
+    /// Repo-relative path → the names of the source files compiled with this
+    /// file, those they include in turn among them ([`compiled_sources`]).
+    pub included_sources: &'a HashMap<String, HashSet<String>>,
+    /// The languages of the entities, dependencies' included.
+    pub families: &'a HashMap<Uuid, LanguageFamily>,
+    /// The languages calling a function besides its own: see
+    /// [`foreign_callers`].
+    pub foreign_callers: &'a HashMap<Uuid, Vec<LanguageFamily>>,
+    pub(crate) rust: &'a RustIndex,
+}
+
+/// What each file compiles with it: the names of the source files `included`
+/// says it includes, those included by them, and so on (issue #212), each
+/// named as [`included_as`] does.
+pub(crate) fn compiled_sources(
+    included: &HashMap<String, Vec<String>>,
+) -> HashMap<String, HashSet<String>> {
+    let mut by_name: HashMap<&str, Vec<&String>> = HashMap::new();
+    for (file, sources) in included {
+        by_name
+            .entry(included_as(file))
+            .or_default()
+            .extend(sources);
+    }
+    included
+        .iter()
+        .map(|(file, sources)| {
+            let mut compiled: HashSet<String> = HashSet::new();
+            let mut pending: Vec<&String> = sources.iter().collect();
+            while let Some(source) = pending.pop() {
+                if compiled.insert(source.clone()) {
+                    pending.extend(by_name.get(source.as_str()).into_iter().flatten().copied());
+                }
+            }
+            (file.clone(), compiled)
+        })
+        .collect()
+}
+
+/// How the files including `path` name it: by its file name alone for a C or
+/// C++ one, whose directory depends on the include paths of the compiler, and
+/// by its path for a Rust one, many of which are called `mod.rs`.
+fn included_as(path: &str) -> &str {
+    if path.ends_with(".rs") {
+        path
+    } else {
+        file_name(path)
+    }
+}
+
+/// The functions other languages call, with those languages, by what the Rust
+/// files record ([`RustFileFacts::ffi_names`]): the C ones an `extern` block
+/// declares, but for those with internal linkage, and the Rust ones a file
+/// exports. One exported under another name (`#[export_name = "x"]`) is added
+/// to `name_to_uuids` by that name.
+pub(crate) fn foreign_callers(
+    rust_files: &[RustFileFacts],
+    fqn_to_uuid: &HashMap<String, Uuid>,
+    name_to_uuids: &mut HashMap<String, Vec<Uuid>>,
+    families: &HashMap<Uuid, LanguageFamily>,
+    internal_functions: &HashSet<Uuid>,
+) -> HashMap<Uuid, Vec<LanguageFamily>> {
+    let mut callers: HashMap<Uuid, Vec<LanguageFamily>> = HashMap::new();
+    for fact in rust_files.iter().flat_map(|facts| &facts.ffi_names) {
+        let Some((exported, fqn)) = fact.split_once('=') else {
+            let declared = name_to_uuids.get(fact).into_iter().flatten();
+            for uuid in declared {
+                let is_c = families.get(uuid) == Some(&LanguageFamily::C);
+                if is_c && !internal_functions.contains(uuid) {
+                    callers.entry(*uuid).or_default().push(LanguageFamily::Rust);
+                }
+            }
+            continue;
+        };
+        let exported = exported.split_once(' ').and_then(|(language, symbol)| {
+            let language = LanguageFamily::of_export(language)?;
+            Some((language, symbol, *fqn_to_uuid.get(fqn)?))
+        });
+        if let Some((language, symbol, uuid)) = exported {
+            callers.entry(uuid).or_default().push(language);
+            let named = name_to_uuids.entry(symbol.to_string()).or_default();
+            if !named.contains(&uuid) {
+                named.push(uuid);
+            }
+        }
+    }
+    callers
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether the module of the Rust file `caller` is that of `declaring`, or
+/// one below it, by the layout of the files: those below `foo.rs` and
+/// `foo/mod.rs` are in `foo/`, those below the root of a crate beside it.
+fn is_module_below(declaring: &str, caller: &str) -> bool {
+    let (directory, name) = declaring.rsplit_once('/').unwrap_or(("", declaring));
+    let is_root = matches!(name, "mod.rs" | "lib.rs" | "main.rs" | "build.rs")
+        || matches!(
+            file_name(directory),
+            "bin" | "tests" | "examples" | "benches"
+        );
+    let modules = if is_root {
+        directory
+    } else {
+        declaring.strip_suffix(".rs").unwrap_or(declaring)
+    };
+    modules.is_empty()
+        || caller
+            .strip_prefix(modules)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl ResolutionContext<'_> {
@@ -98,29 +212,61 @@ impl ResolutionContext<'_> {
             && self.local_type_names.contains(simple_type_name(type_name))
     }
 
-    /// Whether code of `caller_file` can call `uuid`: always, except for a C
-    /// or C++ function with internal linkage, which only its own file and
-    /// those compiled with it can (issue #200).
+    /// Whether code of `caller_file` can call `uuid`: one its language can
+    /// call, except for a function only its own file and those compiled with
+    /// it can: a C or C++ one with internal linkage (issue #200), or a Rust
+    /// one without `pub`, callable from the modules below its own too (issue
+    /// #206).
     pub(crate) fn is_callable_from(&self, uuid: &Uuid, caller_file: &str) -> bool {
-        !self.internal_functions.contains(uuid)
-            || self
-                .uuid_to_file
-                .get(uuid)
-                .is_some_and(|file| self.are_compiled_together(file, caller_file))
+        self.is_of_callable_language(uuid, caller_file)
+            && (!self.internal_functions.contains(uuid)
+                // `#[no_mangle] extern "C" fn` needs no `pub`.
+                || self.is_exported_to(uuid, LanguageFamily::of_file(caller_file))
+                || self.uuid_to_file.get(uuid).is_some_and(|file| {
+                    self.are_compiled_together(file, caller_file)
+                        || (file.ends_with(".rs") && is_module_below(file, caller_file))
+                }))
+    }
+
+    /// Whether `uuid` is a function code in another language, `caller`, calls.
+    fn is_exported_to(&self, uuid: &Uuid, caller: Option<LanguageFamily>) -> bool {
+        caller.is_some_and(|caller| {
+            let callers = self.foreign_callers.get(uuid);
+            callers.is_some_and(|callers| callers.contains(&caller))
+        })
+    }
+
+    /// Whether the language of `caller_file` calls that of `uuid` by name
+    /// (issue #205): one of its own family, or a function exported to it. A
+    /// file or an entity of an unknown language rules nothing out. No call
+    /// names a Rust module.
+    pub(crate) fn is_of_callable_language(&self, uuid: &Uuid, caller_file: &str) -> bool {
+        let kind = self.uuid_to_kind.and_then(|kinds| kinds.get(uuid));
+        if kind == Some(&EntityKind::RustModule) {
+            return false;
+        }
+        let (Some(caller), Some(target)) = (
+            LanguageFamily::of_file(caller_file),
+            self.families.get(uuid).copied(),
+        ) else {
+            return true;
+        };
+        caller == target
+            || caller == LanguageFamily::Data
+            || self.is_exported_to(uuid, Some(caller))
     }
 
     /// Whether `a` and `b` are one file, or one of them includes the other,
-    /// or a third file includes both (`#include "rt.c"`). An included file is
-    /// known by its name.
+    /// or a third file includes both (`#include "rt.c"`).
     fn are_compiled_together(&self, a: &str, b: &str) -> bool {
-        let includes = |sources: &[String], file: &str| {
-            let name = file.rsplit('/').next();
-            sources.iter().any(|source| Some(source.as_str()) == name)
+        let compiles = |file: &str, sources: &HashSet<String>, compiled: &str| {
+            file == compiled || sources.contains(included_as(compiled))
         };
         a == b
-            || self.included_sources.iter().any(|(file, sources)| {
-                (file == a || includes(sources, a)) && (file == b || includes(sources, b))
-            })
+            || self
+                .included_sources
+                .iter()
+                .any(|(file, sources)| compiles(file, sources, a) && compiles(file, sources, b))
     }
 
     /// Those of `uuids` that code of `caller_file` can call.
@@ -214,6 +360,55 @@ impl FqnSegments {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #212: what an included source file includes is compiled too.
+    #[test]
+    fn included_sources_are_followed() {
+        let included = HashMap::from([
+            ("src/unity.c".to_string(), vec!["mid.c".to_string()]),
+            ("src/mid.c".to_string(), vec!["leaf.c".to_string()]),
+            // Two files including each other.
+            ("a.c".to_string(), vec!["b.c".to_string()]),
+            ("b.c".to_string(), vec!["a.c".to_string()]),
+        ]);
+        let compiled = compiled_sources(&included);
+        let names = |file: &str| {
+            let mut names: Vec<&str> = compiled[file].iter().map(String::as_str).collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(names("src/unity.c"), ["leaf.c", "mid.c"]);
+        assert_eq!(names("src/mid.c"), ["leaf.c"]);
+        assert_eq!(names("a.c"), ["a.c", "b.c"]);
+    }
+
+    /// Issue #206: a private Rust function is visible in the modules below
+    /// its own.
+    #[test]
+    fn rust_modules_are_below_their_file() {
+        for (declaring, caller, below) in [
+            (
+                "src/pipeline/rebind.rs",
+                "src/pipeline/rebind/tests.rs",
+                true,
+            ),
+            ("src/pipeline/rebind.rs", "src/pipeline/rebinding.rs", false),
+            ("src/pipeline/rebind.rs", "src/pipeline/runner.rs", false),
+            ("src/pipeline/mod.rs", "src/pipeline/runner.rs", true),
+            ("src/pipeline/mod.rs", "src/db/mod.rs", false),
+            ("src/lib.rs", "src/db/mod.rs", true),
+            ("src/lib.rs", "tests/api.rs", false),
+            ("tests/api.rs", "tests/common/mod.rs", true),
+            ("lib.rs", "pcm.rs", true),
+            ("pcm.rs", "lib.rs", false),
+        ] {
+            assert_eq!(
+                is_module_below(declaring, caller),
+                below,
+                "{declaring} {caller}"
+            );
+        }
+    }
     use crate::pipeline::ingest::resolve::calls::contains_on_segment_boundary;
 
     /// The search through the segments finds what a scan of every FQN finds.

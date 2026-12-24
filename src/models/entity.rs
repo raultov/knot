@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{ImportScope, ReferenceIntent, RelationshipType};
+use super::{ImportScope, ReferenceIntent, RelationshipType, RustFileFacts};
 
 /// Namespace UUID for knot entity generation.
 /// All entity UUIDs are derived from this namespace using UUID v5.
@@ -447,7 +447,9 @@ pub struct ParsedEntity {
 
     /// For C and C++: a function only its own source file can call, `static`
     /// or of an unnamed namespace (issue #200). `false` for one a header
-    /// defines, which every file including it can call. Persisted.
+    /// defines, which every file including it can call. For Rust: a function
+    /// or inherent method without `pub`, which only its module and those
+    /// below it can call (issue #206). Persisted.
     pub internal_linkage: bool,
 
     /// On the first entity of a C or C++ file, the names of the source files
@@ -455,6 +457,10 @@ pub struct ParsedEntity {
     /// functions with internal linkage of the others. Empty on any other
     /// entity. Persisted.
     pub included_sources: Vec<String>,
+
+    /// On the first entity of a Rust file, what the calls of other files are
+    /// resolved with.
+    pub rust_file: RustFileFacts,
 
     /// For Rust generic types: the full generic signature
     /// e.g., "<T: Clone, U: Default>" or "<'a, T>"
@@ -567,6 +573,7 @@ pub struct ResolutionEntity {
     pub is_test_context: bool,
     pub internal_linkage: bool,
     pub included_sources: Vec<String>,
+    pub rust_file: RustFileFacts,
     pub import_scope: Option<Arc<ImportScope>>,
 }
 
@@ -590,6 +597,7 @@ impl From<&ParsedEntity> for ResolutionEntity {
             is_test_context: entity.is_test_context,
             internal_linkage: entity.internal_linkage,
             included_sources: entity.included_sources.clone(),
+            rust_file: entity.rust_file.clone(),
             import_scope: entity.import_scope.clone(),
         }
     }
@@ -662,6 +670,7 @@ impl ParsedEntity {
             trait_impls: None,
             internal_linkage: false,
             included_sources: Vec::new(),
+            rust_file: RustFileFacts::default(),
             generics: None,
             lifetimes: None,
             alias_module_path: None,

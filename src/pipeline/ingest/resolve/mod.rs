@@ -6,6 +6,7 @@ pub mod http_calls;
 mod module_paths;
 pub mod non_calls;
 pub mod overrides;
+mod rust_calls;
 mod rust_paths;
 pub mod trait_impls;
 
@@ -21,9 +22,13 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::graph::{
-    EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt, SupertypeContextExt, UpsertExt,
+    DEPENDENCY_DEPTH, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt, RustType,
+    SupertypeContextExt, UpsertExt,
 };
-use crate::models::{EntityKind, ImportScope, ReferenceIntent, RelationshipType, ResolutionEntity};
+use crate::models::{
+    EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType, ResolutionEntity,
+    RustFileFacts,
+};
 use crate::pipeline::parser::K8S_FQN_PREFIX;
 use crate::pipeline::parser::languages::html::import_target_candidates;
 use crate::pipeline::progress::{ProgressEvent, ProgressTracker};
@@ -57,11 +62,11 @@ pub async fn resolve_and_save_relationships_with_progress(
     Ok(metrics)
 }
 
-/// The repositories `cfg`'s build files make it depend on, up to three
-/// levels away.
+/// The repositories `cfg`'s build files make it depend on, up to
+/// [`DEPENDENCY_DEPTH`] levels away.
 async fn auto_dependencies(graph_db: &GraphDb, cfg: &Config) -> Vec<String> {
     graph_db
-        .find_repo_dependencies(&cfg.repo_name, 3)
+        .find_repo_dependencies(&cfg.repo_name, DEPENDENCY_DEPTH)
         .await
         .unwrap_or_default()
 }
@@ -279,6 +284,8 @@ struct Known<'a> {
 struct DeclarationMaps {
     uuid_to_file: HashMap<Uuid, String>,
     uuid_to_arg_count: HashMap<Uuid, usize>,
+    /// The Rust functions of an `impl` block without `self`.
+    associated_functions: HashSet<Uuid>,
     uuid_to_fqn: HashMap<Uuid, String>,
     /// The entities declaring each FQN, in declaration order.
     declared: HashMap<String, Vec<Uuid>>,
@@ -339,6 +346,12 @@ impl DeclarationMaps {
             })
             .collect();
 
+        let takes_no_self = |e: &&Known<'_>| {
+            kinds.get(&e.uuid) == Some(&EntityKind::RustMethod)
+                && e.signature.is_some_and(|signature| !takes_self(signature))
+        };
+        let associated_functions = known.iter().filter(takes_no_self).map(|e| e.uuid).collect();
+
         let mut declared: HashMap<String, Vec<Uuid>> = HashMap::new();
         for e in &known {
             declared.entry(e.fqn.to_string()).or_default().push(e.uuid);
@@ -350,6 +363,7 @@ impl DeclarationMaps {
                 .map(|e| (e.uuid, e.file_path.to_string()))
                 .collect(),
             uuid_to_arg_count,
+            associated_functions,
             uuid_to_fqn: known.iter().map(|e| (e.uuid, e.fqn.to_string())).collect(),
             declared,
             order: known.iter().enumerate().map(|(i, e)| (e.uuid, i)).collect(),
@@ -364,6 +378,7 @@ struct LookupMaps {
     name_to_uuids: HashMap<String, Vec<Uuid>>,
     uuid_to_file: HashMap<Uuid, String>,
     uuid_to_arg_count: HashMap<Uuid, usize>,
+    associated_functions: HashSet<Uuid>,
     uuid_to_fqn: HashMap<Uuid, String>,
     uuid_to_kind: HashMap<Uuid, EntityKind>,
     uuid_to_name: HashMap<Uuid, String>,
@@ -378,46 +393,112 @@ struct LookupMaps {
     import_scopes: HashMap<String, Arc<ImportScope>>,
     file_representatives: HashMap<String, Uuid>,
     internal_functions: HashSet<Uuid>,
-    included_sources: HashMap<String, Vec<String>>,
+    included_sources: HashMap<String, HashSet<String>>,
+    families: HashMap<Uuid, LanguageFamily>,
+    foreign_callers: HashMap<Uuid, Vec<LanguageFamily>>,
+    rust: rust_calls::RustIndex,
+}
+
+/// Add to `mappings`, read from the graph, what the entities of the batch,
+/// always those of the local repository, say. `declared` holds the entities
+/// of each FQN, in declaration order.
+fn add_batch(
+    mappings: &mut EntityMappings,
+    entities: &[ResolutionEntity],
+    declared: &HashMap<String, Vec<Uuid>>,
+) {
+    for e in entities {
+        let kind = e.kind.to_string();
+        if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
+            mappings.local_type_names.insert(e.name.clone());
+        }
+        let family = LanguageFamily::of_file(&e.file_path);
+        mappings
+            .families
+            .extend(family.map(|family| (e.uuid, family)));
+        mappings
+            .rust_types
+            .extend(RustType::declared(&e.name, &e.fqn, &e.kind));
+        if e.rust_file != RustFileFacts::default() {
+            mappings.rust_files.push(e.rust_file.clone());
+        }
+        if e.internal_linkage {
+            mappings.internal_functions.insert(e.uuid);
+        }
+        if !e.included_sources.is_empty() {
+            mappings
+                .included_sources
+                .insert(e.file_path.clone(), e.included_sources.clone());
+        }
+        if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
+            mappings.fqn_to_uuid.insert(e.fqn.clone(), *first);
+        }
+        mappings
+            .name_to_uuids
+            .entry(e.name.clone())
+            .or_default()
+            .push(e.uuid);
+    }
 }
 
 impl LookupMaps {
-    fn build(entities: &[ResolutionEntity], mappings: EntityMappings) -> Self {
-        let EntityMappings {
-            mut fqn_to_uuid,
-            mut name_to_uuids,
-            dependency_uuids,
-            mut local_type_names,
-            target_kinds,
-            extends_map: stored_extends,
-            local_entities,
-            file_representatives,
-            mut internal_functions,
-            mut included_sources,
-        } = mappings;
-        // The batch is always the local repository.
-        local_type_names.extend(
-            entities
-                .iter()
-                .filter(|e| {
-                    crate::cli_tools::kinds::TYPE_KINDS.contains(&e.kind.to_string().as_str())
-                })
-                .map(|e| e.name.clone()),
-        );
+    fn build(entities: &[ResolutionEntity], mut mappings: EntityMappings) -> Self {
         // The kinds read from the graph, then the batch's: a target outside
         // the batch keeps its kind, so a type (issue #67), HTML id or CSS
         // class (issue #88), method or constant (issue #96) resolves as it
         // does when the batch holds it.
-        let mut uuid_to_kind: HashMap<Uuid, EntityKind> = target_kinds;
-        uuid_to_kind.extend(entities.iter().map(|e| (e.uuid, e.kind.clone())));
-
+        let kinds = entities.iter().map(|e| (e.uuid, e.kind.clone()));
+        mappings.target_kinds.extend(kinds);
         let DeclarationMaps {
             uuid_to_file,
             uuid_to_arg_count,
+            associated_functions,
             uuid_to_fqn,
             declared,
             order,
-        } = DeclarationMaps::build(entities, &local_entities, &uuid_to_kind);
+        } = DeclarationMaps::build(entities, &mappings.local_entities, &mappings.target_kinds);
+        add_batch(&mut mappings, entities, &declared);
+        let EntityMappings {
+            fqn_to_uuid,
+            mut name_to_uuids,
+            dependency_uuids,
+            local_type_names,
+            target_kinds: uuid_to_kind,
+            // The supertypes stored in the graph; the batch's replace those of
+            // a type it re-parsed (`qualify_batch_parents`): a hierarchy walk
+            // goes on past a type outside the batch (issue #89).
+            extends_map,
+            local_entities,
+            file_representatives,
+            internal_functions,
+            included_sources,
+            families,
+            rust_files,
+            rust_types,
+        } = mappings;
+
+        let import_scopes: HashMap<String, Arc<ImportScope>> = entities
+            .iter()
+            .filter_map(|e| Some((e.file_path.clone(), Arc::clone(e.import_scope.as_ref()?))))
+            .collect();
+        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
+        // them; this map keeps them all (issue #35).
+        let mut fqn_overloads = declared;
+        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
+
+        let foreign_callers = context::foreign_callers(
+            &rust_files,
+            &fqn_to_uuid,
+            &mut name_to_uuids,
+            &families,
+            &internal_functions,
+        );
+
+        // The local entities first, then the dependencies', as they are read.
+        for uuids in name_to_uuids.values_mut() {
+            uuids.sort_by_key(|uuid| order.get(uuid).copied().unwrap_or(usize::MAX));
+            uuids.dedup();
+        }
 
         // The names of the classes read from the graph, then the batch's:
         // instantiating a class outside the batch is redirected to its
@@ -434,42 +515,6 @@ impl LookupMaps {
             .collect();
         uuid_to_name.extend(entities.iter().map(|e| (e.uuid, e.name.clone())));
 
-        // The supertypes stored in the graph; the batch's replace those of
-        // a type it re-parsed (`qualify_batch_parents`): a hierarchy walk
-        // goes on past a type outside the batch (issue #89).
-        let extends_map = stored_extends;
-
-        let import_scopes: HashMap<String, Arc<ImportScope>> = entities
-            .iter()
-            .filter_map(|e| Some((e.file_path.clone(), Arc::clone(e.import_scope.as_ref()?))))
-            .collect();
-
-        for e in entities.iter() {
-            if e.internal_linkage {
-                internal_functions.insert(e.uuid);
-            }
-            if !e.included_sources.is_empty() {
-                included_sources.insert(e.file_path.clone(), e.included_sources.clone());
-            }
-            if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
-                fqn_to_uuid.insert(e.fqn.clone(), *first);
-            }
-            name_to_uuids
-                .entry(e.name.clone())
-                .or_default()
-                .push(e.uuid);
-        }
-        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
-        // them; this map keeps them all (issue #35).
-        let mut fqn_overloads = declared;
-        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
-
-        // The local entities first, then the dependencies', as they are read.
-        for uuids in name_to_uuids.values_mut() {
-            uuids.sort_by_key(|uuid| order.get(uuid).copied().unwrap_or(usize::MAX));
-            uuids.dedup();
-        }
-
         let is_package = |uuid: &Uuid| uuid_to_kind.get(uuid) == Some(&EntityKind::CargoPackage);
         let rust_crates: HashSet<String> = name_to_uuids
             .iter()
@@ -477,7 +522,10 @@ impl LookupMaps {
             .map(|(name, _)| name.replace('-', "_"))
             .collect();
 
-        let alias_map = aliases::build_alias_map(entities, &uuid_to_file);
+        let rust = rust_calls::RustIndex::new(rust_types, &rust_files, entities);
+        let included_sources = context::compiled_sources(&included_sources);
+
+        let alias_map = aliases::build_alias_map(entities, &local_entities, &order);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
         let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
 
@@ -486,6 +534,7 @@ impl LookupMaps {
             name_to_uuids,
             uuid_to_file,
             uuid_to_arg_count,
+            associated_functions,
             uuid_to_fqn,
             uuid_to_kind,
             uuid_to_name,
@@ -501,6 +550,9 @@ impl LookupMaps {
             file_representatives,
             internal_functions,
             included_sources,
+            families,
+            foreign_callers,
+            rust,
         };
         let batch_extends = maps.qualify_batch_parents(entities);
         maps.extends_map.extend(batch_extends);
@@ -528,6 +580,7 @@ impl LookupMaps {
             uuid_to_file: &self.uuid_to_file,
             extends_map: &self.extends_map,
             uuid_to_arg_count: Some(&self.uuid_to_arg_count),
+            associated_functions: &self.associated_functions,
             uuid_to_fqn: Some(&self.uuid_to_fqn),
             uuid_to_kind: Some(&self.uuid_to_kind),
             uuid_to_name: Some(&self.uuid_to_name),
@@ -542,6 +595,9 @@ impl LookupMaps {
             file_representatives: &self.file_representatives,
             internal_functions: &self.internal_functions,
             included_sources: &self.included_sources,
+            families: &self.families,
+            foreign_callers: &self.foreign_callers,
+            rust: &self.rust,
         }
     }
 }
@@ -693,12 +749,8 @@ fn resolve_intent(
             resolve_call(method, receiver.as_deref(), *arg_count, entity, ctx),
             RelationshipType::Calls,
         ),
-        ReferenceIntent::RustGenericPathCall {
-            function,
-            module_path,
-            ..
-        } => (
-            calls::resolve_rust_generic_path_call(function, module_path, &entity.file_path, ctx),
+        ReferenceIntent::RustGenericPathCall { .. } | ReferenceIntent::RustTypedCall { .. } => (
+            resolve_rust_call(intent, &entity.file_path, ctx),
             RelationshipType::Calls,
         ),
         ReferenceIntent::MemberAccess {
@@ -783,6 +835,27 @@ fn resolve_intent(
             RelationshipType::DeclaredUnused,
         ),
         ReferenceIntent::RoutesTo { handler, .. } => (Some(*handler), RelationshipType::RoutesTo),
+    }
+}
+
+/// The target of a call only the Rust parser makes.
+fn resolve_rust_call(
+    intent: &ReferenceIntent,
+    caller_file: &str,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    match intent {
+        ReferenceIntent::RustGenericPathCall {
+            function,
+            module_path,
+            ..
+        } => calls::resolve_rust_generic_path_call(function, module_path, caller_file, ctx),
+        ReferenceIntent::RustTypedCall {
+            method,
+            receiver_types,
+            ..
+        } => rust_calls::resolve_typed_call(method, receiver_types, caller_file, ctx),
+        _ => None,
     }
 }
 
@@ -913,8 +986,9 @@ fn resolve_web_reference(
 
 /// A type reference of a Rust file names the FQN the parser qualified it to
 /// (`qa::beta::Config`, issue #146): the type of that FQN, not the `impl`
-/// block sharing it. When no type has it (a re-export, a crate outside the
-/// index) the simple name is resolved as before.
+/// block sharing it, or the one it leads to through `pub use` (issue #219).
+/// When there is none (a crate outside the index) the simple name is resolved
+/// as before.
 fn resolve_type_reference(
     name: &str,
     entity: &ResolutionEntity,
@@ -944,7 +1018,8 @@ fn resolve_type_reference(
             .into_iter()
             .find(|uuid| kinds.get(uuid).is_some_and(EntityKind::is_type_like)),
         None => ctx.fqn_to_uuid.get(name).copied(),
-    };
+    }
+    .or_else(|| ctx.rust.reexported_type(name, ctx));
     match exact {
         Some(uuid) => {
             metrics
@@ -1051,6 +1126,14 @@ pub fn resolve_reference_intents(entities: &mut [ResolutionEntity]) -> RunMetric
     }
 
     resolve_reference_intents_with_context(entities, fqn_to_uuid, name_to_uuids)
+}
+
+/// Whether the first parameter of a Rust `signature` is `self`, by value or
+/// by reference, with a lifetime, `mut` or a type or not.
+fn takes_self(signature: &str) -> bool {
+    let parameters = signature.split_once('(').map_or("", |(_, after)| after);
+    let first = parameters.split([',', ':', ')']).next().unwrap_or("");
+    first.rsplit([' ', '&', '\n', '\t']).next() == Some("self")
 }
 
 fn count_params_from_signature(sig: &str) -> Option<usize> {
@@ -1768,6 +1851,24 @@ mod tests {
                 e.relationships[0],
                 (callee_uuid, RelationshipType::References)
             );
+        }
+    }
+
+    #[test]
+    fn takes_self_reads_the_first_parameter() {
+        for (signature, expected) in [
+            ("(&self)", true),
+            ("(self)", true),
+            ("(mut self, other: u8)", true),
+            ("(&'a mut self)", true),
+            ("(\n        &self,\n        limit: usize,\n    )", true),
+            ("(self: Box<Self>)", true),
+            ("()", false),
+            ("(path: &Path)", false),
+            ("(myself: u8)", false),
+            ("(other: &Self, this: u8)", false),
+        ] {
+            assert_eq!(takes_self(signature), expected, "{signature}");
         }
     }
 }

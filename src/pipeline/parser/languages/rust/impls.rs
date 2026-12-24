@@ -226,7 +226,7 @@ pub(super) fn named_type_path(node: Node<'_>, source: &[u8]) -> Option<Vec<Strin
 }
 
 /// The names of the generic parameters `block` declares.
-fn type_parameters(block: Node<'_>, source: &[u8]) -> Vec<String> {
+pub(super) fn type_parameters(block: Node<'_>, source: &[u8]) -> Vec<String> {
     let Some(parameters) = block.child_by_field_name("type_parameters") else {
         return Vec::new();
     };

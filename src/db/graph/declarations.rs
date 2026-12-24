@@ -37,6 +37,9 @@ pub struct Declaration {
     pub internal_linkage: bool,
     /// On the first entity of a C or C++ file, the source files it includes.
     pub included_sources: Vec<String>,
+    /// On the first entity of a Rust file, what it says for the calls of
+    /// others ([`crate::models::RustFileFacts::persisted`]), sorted.
+    pub rust_facts: Vec<String>,
     /// The default export of a JavaScript or TypeScript module, `""` for
     /// anything else.
     pub default_export: String,
@@ -54,6 +57,11 @@ impl From<&ResolutionEntity> for Declaration {
             signature: entity.signature.clone().unwrap_or_default(),
             internal_linkage: entity.internal_linkage,
             included_sources: entity.included_sources.clone(),
+            rust_facts: {
+                let mut facts: Vec<String> = entity.rust_file.persisted().cloned().collect();
+                facts.sort();
+                facts
+            },
             default_export: entity.default_export.clone().unwrap_or_default(),
             alias_module_path: entity.alias_module_path.clone().unwrap_or_default(),
         }
@@ -84,6 +92,9 @@ pub trait DeclarationExt {
     ) -> Result<Supertypes>;
     /// Those of `names` that a type of `repo_name` has.
     async fn declared_types(&self, repo_name: &str, names: &[String]) -> Result<Vec<String>>;
+    /// The source files each file of `repo_name` compiles with it
+    /// ([`Declaration::included_sources`]).
+    async fn included_sources(&self, repo_name: &str) -> Result<Vec<(String, Vec<String>)>>;
     /// The edges leaving the entities `sources`.
     async fn edges_from(&self, sources: &[Uuid]) -> Result<HashSet<StoredEdge>>;
     async fn delete_edges(&self, edges: &[StoredEdge]) -> Result<()>;
@@ -110,6 +121,8 @@ impl DeclarationExt for GraphDb {
                             coalesce(e.signature, '') AS signature,
                             coalesce(e.internal_linkage, false) AS internal_linkage,
                             coalesce(e.included_sources, []) AS included_sources,
+                            coalesce(e.reexports, []) + coalesce(e.ffi_names, [])
+                              + coalesce(e.trait_methods, []) AS rust_facts,
                             coalesce(e.default_export, '') AS default_export,
                             coalesce(e.alias_module_path, '') AS alias_module_path",
                 )
@@ -120,6 +133,8 @@ impl DeclarationExt for GraphDb {
             .context("Failed to read the declarations of the files to re-index")?;
         while let Some(row) = rows.next().await.context("Failed to fetch a declaration")? {
             let column = |name: &str| row.get::<String>(name).unwrap_or_default();
+            let mut rust_facts: Vec<String> = row.get("rust_facts").unwrap_or_default();
+            rust_facts.sort();
             declarations.insert(Declaration {
                 file_path: column("file_path"),
                 fqn: column("fqn"),
@@ -128,6 +143,7 @@ impl DeclarationExt for GraphDb {
                 signature: column("signature"),
                 internal_linkage: row.get("internal_linkage").unwrap_or_default(),
                 included_sources: row.get("included_sources").unwrap_or_default(),
+                rust_facts,
                 default_export: column("default_export"),
                 alias_module_path: column("alias_module_path"),
             });
@@ -193,6 +209,32 @@ impl DeclarationExt for GraphDb {
             "Failed to look up the new supertypes",
         )
         .await
+    }
+
+    async fn included_sources(&self, repo_name: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Entity {repo_name: $repo_name})
+                     WHERE e.included_sources IS NOT NULL
+                     RETURN e.file_path AS file_path, e.included_sources AS included_sources",
+                )
+                .param("repo_name", repo_name),
+            )
+            .await
+            .context("Failed to read the included source files")?;
+        let mut included = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .context("Failed to fetch an included source file")?
+        {
+            if let (Ok(file), Ok(sources)) = (row.get("file_path"), row.get("included_sources")) {
+                included.push((file, sources));
+            }
+        }
+        Ok(included)
     }
 
     async fn edges_from(&self, sources: &[Uuid]) -> Result<HashSet<StoredEdge>> {

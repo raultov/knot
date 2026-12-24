@@ -2,7 +2,7 @@ use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::comments::{extract_comments, extract_decorators};
 use crate::pipeline::parser::context::{ClassContext, compute_fqn_and_context};
 use crate::pipeline::parser::languages::{
-    cpp, csharp, java, javascript, kotlin, markdown, python, typescript,
+    cpp, csharp, java, javascript, kotlin, markdown, python, rust, typescript,
 };
 use crate::pipeline::parser::utils::{
     extract_decorator_references, extract_type_references, find_parent_by_kind_any,
@@ -131,6 +131,11 @@ pub(crate) fn enrich_and_create_entity<'a>(
         {
             signature = signature.or_else(|| cpp::extract_cpp_signature(node, source_bytes));
             internal_linkage = cpp::has_internal_linkage(node, source_bytes, file_path);
+        }
+        if kind == EntityKind::RustFunction
+            && let Some(node) = entity_node
+        {
+            internal_linkage = rust::is_private_function(node);
         }
 
         let mut entity = ParsedEntity::new(

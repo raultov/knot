@@ -9,16 +9,20 @@
 mod cli_args;
 mod entity;
 mod imports;
+mod language_family;
 mod relationship;
 mod repo_scope;
+mod rust_file;
 mod subgraph;
 
 pub use cli_args::{Cli, Commands};
 pub(crate) use entity::EntityIdentity;
 pub use entity::{EmbeddedEntity, EntityKind, NAMESPACE_KNOT, ParsedEntity, ResolutionEntity};
 pub use imports::ImportScope;
+pub use language_family::LanguageFamily;
 pub use relationship::{CallIntent, ReferenceIntent, RelationshipType};
 pub use repo_scope::RepoScope;
+pub use rust_file::RustFileFacts;
 pub use subgraph::{
     RootCandidateLite, RootResolution, SubgraphDirection, SubgraphEdge, SubgraphNode,
     SubgraphQueryOptions, SubgraphResult,

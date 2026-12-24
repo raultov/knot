@@ -76,6 +76,7 @@ pub(crate) mod test_utils {
             trait_impls: None,
             internal_linkage: false,
             included_sources: vec![],
+            rust_file: Default::default(),
             generics: None,
             lifetimes: None,
             alias_module_path: None,

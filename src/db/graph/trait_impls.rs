@@ -40,6 +40,9 @@ pub struct TraitImplInputs {
     pub types: HashMap<String, Vec<RustTypeRow>>,
     /// The crates they declare, named as paths name them (`my_crate`).
     pub crates: HashSet<String>,
+    /// What their files re-export
+    /// ([`crate::models::RustFileFacts::reexports`]).
+    pub reexports: Vec<String>,
     /// The edges the graph holds.
     pub stored: HashSet<StoredEdge>,
 }
@@ -55,6 +58,11 @@ const TYPES_QUERY: &str = "MATCH (e:Entity)
      RETURN e.uuid AS uuid, e.name AS name, coalesce(e.fqn, e.name) AS fqn, e.kind AS kind,
             e.repo_name = $repo_name AS is_local
      ORDER BY e.file_path, e.start_line, uuid";
+
+const REEXPORTS_QUERY: &str = "MATCH (e:Entity)
+     WHERE e.repo_name IN $repo_names AND e.reexports IS NOT NULL
+     UNWIND e.reexports AS reexport
+     RETURN reexport";
 
 const STORED_QUERY: &str = "MATCH (s:Entity {repo_name: $repo_name})-[:IMPLEMENTS]->(t:Entity)
      WHERE s.language = 'rust' AND t.repo_name IN $repo_names
@@ -125,6 +133,14 @@ impl TraitImplExt for GraphDb {
         while let Some(row) = rows.next().await? {
             inputs.add_declaration(&row);
         }
+
+        inputs.reexports = self
+            .column_strings(
+                query(REEXPORTS_QUERY).param("repo_names", repo_names),
+                "reexport",
+                "Failed to read what the Rust files re-export",
+            )
+            .await?;
 
         let mut rows = self
             .graph

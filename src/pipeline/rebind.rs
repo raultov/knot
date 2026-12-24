@@ -122,6 +122,9 @@ impl DeclaredBefore {
             self.declarations
         };
         let mut changed = ChangedDeclarations::between(&before, &after);
+        if !changed.compiled.is_empty() {
+            changed.follow_included(&graph_db.included_sources(repo_name).await?);
+        }
         let edits = supertype_edits(&self.supertypes, reindexed);
         // A supertype no file declares was not linked before either.
         let added: Vec<String> = edits
@@ -253,9 +256,9 @@ pub(crate) struct ChangedDeclarations {
     /// The JavaScript and TypeScript modules added, removed or with another
     /// default export, by the last segment they are imported with.
     modules: BTreeSet<String>,
-    /// The names of the C and C++ source files a file with other `#include`s
-    /// than before includes: they are compiled with it, or were, so they can
-    /// call other `static` functions (issue #200).
+    /// The names of the source files compiled with a file including others
+    /// than before, or that were: they can call other `static` functions
+    /// (issue #200).
     compiled: BTreeSet<String>,
 }
 
@@ -267,12 +270,50 @@ impl ChangedDeclarations {
         for declaration in before.symmetric_difference(after) {
             changed.add(declaration);
         }
+        let facts = |declarations: &BTreeSet<Declaration>| -> BTreeSet<String> {
+            let facts = declarations.iter().flat_map(|found| &found.rust_facts);
+            facts.cloned().collect()
+        };
+        for fact in facts(before).symmetric_difference(&facts(after)) {
+            changed.names.extend(names_of_fact(fact));
+        }
         changed
     }
 
-    fn add(&mut self, declaration: &Declaration) {
+    /// Complete `compiled` with what includes them or is included by them, at
+    /// any depth, `included` being what each file includes (issue #212).
+    fn follow_included(&mut self, included: &[(String, Vec<String>)]) {
+        let mut others: Vec<&(String, Vec<String>)> = included.iter().collect();
+        loop {
+            let (compiled, rest): (Vec<_>, Vec<_>) =
+                others.into_iter().partition(|(file, sources)| {
+                    self.compiled.contains(file_name(file))
+                        || sources
+                            .iter()
+                            .any(|source| self.compiled.contains(file_name(source)))
+                });
+            if compiled.is_empty() {
+                return;
+            }
+            for (file, sources) in compiled {
+                self.compiled.insert(file_name(file).to_string());
+                self.add_compiled(sources);
+            }
+            others = rest;
+        }
+    }
+
+    fn add_compiled(&mut self, sources: &[String]) {
         self.compiled
-            .extend(declaration.included_sources.iter().cloned());
+            .extend(sources.iter().map(|source| file_name(source).to_string()));
+    }
+
+    fn add(&mut self, declaration: &Declaration) {
+        if !declaration.included_sources.is_empty() {
+            let file = file_name(&declaration.file_path).to_string();
+            self.compiled.insert(file);
+            self.add_compiled(&declaration.included_sources);
+        }
         let kind = declaration.kind.as_str();
         if declaration.name.is_empty()
             || UNREFERRED_KINDS.contains(&kind)
@@ -322,6 +363,35 @@ impl ChangedDeclarations {
     fn is_empty(&self) -> bool {
         self.names.is_empty() && self.modules.is_empty() && self.compiled.is_empty()
     }
+}
+
+/// The names a file affected by `fact`, one a Rust file recorded for the
+/// calls of others ([`crate::models::RustFileFacts::persisted`]), may
+/// mention: those its paths end with, or the module a glob brings in the
+/// names of.
+fn names_of_fact(fact: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for path in fact.split('=').flat_map(|side| side.split(" for ")) {
+        // `c rs_add=qa::rs_add`: the language it is exported to aside.
+        let path = path.rsplit(' ').next().unwrap_or(path);
+        let mut segments = path.rsplit("::");
+        let Some(last) = segments.next().filter(|last| !last.is_empty()) else {
+            continue;
+        };
+        match segments.next().filter(|_| last == "*") {
+            // Within the crate, its root is `crate`.
+            Some(module) if segments.next().is_none() => {
+                names.extend([module.to_string(), "crate".to_string()]);
+            }
+            Some(module) => names.push(module.to_string()),
+            None => names.push(last.to_string()),
+        }
+    }
+    names
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// How the files referring to [`ChangedDeclarations`] are told from others.
@@ -574,6 +644,7 @@ mod tests {
             signature: signature.to_string(),
             internal_linkage: false,
             included_sources: Vec::new(),
+            rust_facts: Vec::new(),
             default_export: String::new(),
             alias_module_path: String::new(),
         }
@@ -853,5 +924,60 @@ mod tests {
         let deleted = keep_unstored(&mut entities, stored);
         assert_eq!(deleted, [edge("CALLS", 10)]);
         assert_eq!(entities[0].relationships, calls(&[3]));
+    }
+
+    /// Issue #212: an edited `#include` binds again every file compiled with
+    /// those it names, whatever the depth.
+    #[test]
+    fn an_include_binds_again_what_is_compiled_together() {
+        let mid = Declaration {
+            included_sources: vec!["leaf.c".to_string()],
+            ..declaration("src/mid.c", "mid_run", "c_function", "(void)")
+        };
+        let without = Declaration {
+            included_sources: Vec::new(),
+            ..mid.clone()
+        };
+        let mut changed = changed(&[mid], &[without]);
+        let includes = |file: &str, sources: &[&str]| {
+            let sources = sources.iter().map(|source| source.to_string()).collect();
+            (file.to_string(), sources)
+        };
+        changed.follow_included(&[
+            includes("src/top.c", &["unity.c"]),
+            includes("src/unity.c", &["mid.c", "other.c"]),
+            includes("src/apart.c", &["alone.c"]),
+        ]);
+        let compiled: Vec<&str> = changed.compiled.iter().map(String::as_str).collect();
+        assert_eq!(compiled, ["leaf.c", "mid.c", "other.c", "top.c", "unity.c"]);
+    }
+
+    /// Issues #205, #206 and #219: what a Rust file says for the calls of
+    /// others changed the names those mention.
+    #[test]
+    fn a_changed_rust_fact_changes_the_names_it_tells() {
+        for (fact, expected) in [
+            ("qa::prelude::Shop=qa::store::Store", vec!["Shop", "Store"]),
+            ("qa::prelude::*=qa::store", vec!["prelude", "store"]),
+            ("qa::*=qa::store", vec!["crate", "qa", "store"]),
+            ("c_add", vec!["c_add"]),
+            ("c rs_sym=qa::rs_add", vec!["rs_add", "rs_sym"]),
+            ("=Store for Disk", vec!["Disk", "Store"]),
+            (
+                "qa::ext::Vec::cry=Shout for Vec",
+                vec!["Shout", "Vec", "cry"],
+            ),
+        ] {
+            let mut names = names_of_fact(fact);
+            names.sort();
+            assert_eq!(names, expected, "{fact}");
+        }
+        let with = |facts: &[&str]| Declaration {
+            rust_facts: facts.iter().map(|fact| fact.to_string()).collect(),
+            ..declaration("src/lib.rs", "helper", "rust_function", "()")
+        };
+        let changed = changed(&[with(&["c_add", "c_sub"])], &[with(&["c_add"])]);
+        assert!(changed.names.contains("c_sub"));
+        assert!(!changed.names.contains("c_add"));
     }
 }

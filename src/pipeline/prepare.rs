@@ -171,7 +171,8 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
             break;
         }
         let name = match intent {
-            ReferenceIntent::Call { method, .. } => method.as_str(),
+            ReferenceIntent::Call { method, .. }
+            | ReferenceIntent::RustTypedCall { method, .. } => method.as_str(),
             ReferenceIntent::RustGenericPathCall { function, .. } => function.as_str(),
             ReferenceIntent::TypeReference { type_name, .. } => type_name.as_str(),
             ReferenceIntent::Extends { parent, .. } => parent.as_str(),

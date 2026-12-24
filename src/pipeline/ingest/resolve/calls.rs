@@ -70,6 +70,21 @@ pub(crate) fn overloads_of<'a>(
         .map_or(std::slice::from_ref(uuid), Vec::as_slice)
 }
 
+/// The first declaration of `fqn` that code of `caller_file` can call: the
+/// maps by FQN hold a single one, that of another language perhaps (issue
+/// #205).
+pub(super) fn first_callable(
+    fqn: &str,
+    uuid: &Uuid,
+    caller_file: &str,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    overloads_of(fqn, uuid, ctx)
+        .iter()
+        .find(|uuid| ctx.is_callable_from(uuid, caller_file))
+        .copied()
+}
+
 /// Breadth-first over the supertypes of the class declaring `method_fqn`:
 /// the nearest supertype declaring `method` with a matching overload wins.
 /// Several same-named supertypes (in different packages) are ranked by
@@ -344,6 +359,117 @@ pub(crate) fn redirect_class_call_to_constructor(
     lookup_in_type_hierarchy(class, "__init__", caller_file_path, ctx).unwrap_or(uuid)
 }
 
+/// The methods the values of std types are called with most: one of these
+/// names alone says little of the receiver's type.
+const STD_METHODS: &[&str] = &[
+    "all",
+    "and_then",
+    "any",
+    "append",
+    "as_bytes",
+    "as_mut",
+    "as_ref",
+    "as_str",
+    "borrow",
+    "borrow_mut",
+    "bytes",
+    "chain",
+    "chars",
+    "clear",
+    "clone",
+    "cloned",
+    "cmp",
+    "collect",
+    "contains",
+    "contains_key",
+    "copied",
+    "count",
+    "drain",
+    "entry",
+    "enumerate",
+    "eq",
+    "expect",
+    "extend",
+    "filter",
+    "filter_map",
+    "find",
+    "first",
+    "flat_map",
+    "flatten",
+    "flush",
+    "fold",
+    "get",
+    "get_mut",
+    "insert",
+    "into",
+    "into_iter",
+    "is_empty",
+    "is_none",
+    "is_some",
+    "iter",
+    "iter_mut",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "lines",
+    "load",
+    "lock",
+    "map",
+    "max",
+    "min",
+    "next",
+    "ok",
+    "parse",
+    "pop",
+    "position",
+    "push",
+    "push_str",
+    "read",
+    "recv",
+    "remove",
+    "replace",
+    "retain",
+    "rev",
+    "send",
+    "skip",
+    "sort",
+    "spawn",
+    "split",
+    "starts_with",
+    "store",
+    "sum",
+    "swap",
+    "take",
+    "to_string",
+    "to_vec",
+    "trim",
+    "unwrap",
+    "values",
+    "wait",
+    "write",
+    "zip",
+];
+
+/// Whether `uuid` is named like a method of std types.
+fn is_std_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+    let fqn = ctx.uuid_to_fqn.and_then(|fqns| fqns.get(uuid));
+    fqn.is_some_and(|fqn| STD_METHODS.contains(&rust_paths::simple_name(fqn)))
+}
+
+/// Whether the receiver of a Rust call is a value (`x`, `self.items`,
+/// `Pcm::new()`), not a type (`Pcm`) nor a module path (`util::`).
+fn is_rust_value(receiver: &str) -> bool {
+    let name = receiver.rsplit(['.', ':']).next().unwrap_or(receiver);
+    let is_type = name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase);
+    name.ends_with([')', ']']) || !(name.is_empty() || is_type)
+}
+
+/// Whether `uuid` is a method of an `impl` block, not a function.
+fn is_rust_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+    ctx.uuid_to_kind.and_then(|kinds| kinds.get(uuid)) == Some(&EntityKind::RustMethod)
+}
+
 /// Fallback ladder for homonym candidates that share the callee's method name
 /// (neither FQN nor receiver lookup matched).
 ///
@@ -373,14 +499,35 @@ pub(crate) fn redirect_class_call_to_constructor(
 /// no longer counts as declared once: the discarded candidate proves the
 /// receiver's real member is not indexed, so the one left over belongs to
 /// some other type.
-fn resolve_homonym_fallback(
+pub(super) fn resolve_homonym_fallback(
     uuids: &[Uuid],
     arg_count: Option<usize>,
     receiver: Option<&str>,
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let uuids: &[Uuid] = &ctx.callable_from(uuids, caller_file_path);
+    let is_method_call = receiver.is_some() && caller_file_path.ends_with(".rs");
+    let named = uuids;
+    let mut uuids = ctx.callable_from(named, caller_file_path);
+    if is_method_call && receiver.is_some_and(is_rust_value) {
+        uuids
+            .to_mut()
+            .retain(|uuid| !ctx.associated_functions.contains(uuid));
+    }
+    let uuids: &[Uuid] = &uuids;
+    // A private Rust method another module cannot call still tells that the
+    // name is that of several methods: which one `x.collect()` calls, with
+    // `x` of an unknown type, is as unknown as if they were all public. So
+    // does any homonym of a method std types have too.
+    let tells_apart = |uuid: &Uuid| {
+        let is_method = is_rust_method(uuid, ctx) && !ctx.associated_functions.contains(uuid);
+        ctx.is_of_callable_language(uuid, caller_file_path)
+            && (is_method || is_std_method(uuid, ctx))
+    };
+    let hides_methods = is_method_call
+        && named
+            .iter()
+            .any(|uuid| !uuids.contains(uuid) && tells_apart(uuid));
     let declared_arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|arities| arities.get(uuid));
     let receiver_types = receiver.map(receiver_type_names);
     let unshadowed: Vec<Uuid> = uuids
@@ -393,7 +540,8 @@ fn resolve_homonym_fallback(
             })
         })
         .collect();
-    let declared_once = is_single_declaration(uuids, ctx) && unshadowed.len() == uuids.len();
+    let declared_once =
+        is_single_declaration(uuids, ctx) && unshadowed.len() == uuids.len() && !hides_methods;
     let candidates: Vec<Uuid> = unshadowed
         .into_iter()
         .filter(|uuid| match (arg_count, declared_arity(uuid)) {
@@ -566,14 +714,16 @@ fn is_rust_compound_receiver(receiver: &str) -> bool {
 /// keeps the path as the receiver, `<path>::`, anchored at the crate when
 /// it names a module of the caller's crate (issue #150). When the crate the
 /// path starts with declares no such name (a crate outside the index), the
-/// name lookup runs as for a bare call.
+/// name lookup runs as for a bare call, unless that crate is the standard
+/// library's: `std::thread::spawn` is no `spawn` of the repository.
 fn resolve_rust_module_path_call(
     intent: &CallIntent,
     module_path: &str,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    resolve_rust_path(&intent.method, module_path, true, caller.file_path, ctx)
+    let is_std = matches!(rust_paths::crate_of(module_path), "std" | "core" | "alloc");
+    resolve_rust_path(&intent.method, module_path, !is_std, caller.file_path, ctx)
 }
 
 /// A Rust call through a module path followed by its generic arguments
@@ -601,7 +751,13 @@ fn resolve_rust_path(
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let path = format!("{module_path}{name}");
-    if let Some(&uuid) = ctx.fqn_to_uuid.get(&path) {
+    // The path is proof enough that the caller sees the function.
+    let exact = ctx.fqn_to_uuid.get(&path).and_then(|uuid| {
+        overloads_of(&path, uuid, ctx)
+            .iter()
+            .find(|uuid| ctx.is_of_callable_language(uuid, caller_file_path))
+    });
+    if let Some(&uuid) = exact {
         return Some(uuid);
     }
     let fqn_of = |uuid: &Uuid| {
@@ -670,6 +826,22 @@ fn resolve_rust_compound_receiver_call(
     Some(disambiguate_overload(uuid, intent, ctx))
 }
 
+/// A Rust call on a variable whose type is not written, named after it in
+/// more than one word: `index_state.save()` → `IndexState::save`. A one-word
+/// name is tried with every language's ([`receiver_type_names`]).
+fn resolve_snake_case_receiver_call(
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let receiver = intent.receiver.as_deref()?;
+    if !caller.is_rust || !receiver.contains('_') {
+        return None;
+    }
+    let type_name = snake_to_camel(receiver);
+    lookup_method_by_class_and_name(&type_name, &intent.method, caller.file_path, ctx)
+}
+
 fn resolve_implicit_this_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
@@ -736,9 +908,13 @@ fn lookup_method_by_class_and_name(
         .filter(|(fqn, uuid)| {
             (fqn.ends_with(&suffix_dot) || fqn.ends_with(&suffix_colon))
                 && !ctx.is_shadowed_dependency(uuid, class_name)
-                && ctx.is_callable_from(uuid, caller_file_path)
         })
-        .map(|(fqn, uuid)| (fqn.as_str(), *uuid))
+        .filter_map(|(fqn, uuid)| {
+            Some((
+                fqn.as_str(),
+                first_callable(fqn, uuid, caller_file_path, ctx)?,
+            ))
+        })
         .collect();
     pick_deterministic_candidate(&candidates, Some((caller_file_path, ctx.uuid_to_file)))
 }
@@ -992,7 +1168,9 @@ fn resolve_receiver_call(
                     .iter()
                     .any(|needle| contains_on_segment_boundary(fqn, needle))
                     && !shadowed(uuid)
-                    && ctx.is_callable_from(uuid, caller_file_path)
+            })
+            .filter_map(|(fqn, uuid)| {
+                Some((fqn, first_callable(fqn, &uuid, caller_file_path, ctx)?))
             })
             .collect();
         if let Some(uuid) =
@@ -1166,6 +1344,15 @@ fn resolve_bare_call(
             ctx,
         );
     }
+    if caller_file_path.ends_with(".rs") {
+        // `m()` is a function, never a method.
+        let functions: Vec<Uuid> = uuids
+            .iter()
+            .copied()
+            .filter(|uuid| !is_rust_method(uuid, ctx))
+            .collect();
+        return resolve_homonym_fallback(&functions, None, None, caller_file_path, ctx);
+    }
     resolve_homonym_fallback(uuids, intent.arg_count, None, caller_file_path, ctx)
 }
 
@@ -1195,6 +1382,7 @@ pub(crate) fn resolve_single_call_intent(
     }
     resolve_implicit_this_call(intent, caller, ctx)
         .or_else(|| resolve_static_receiver_call(intent, caller_file_path, ctx))
+        .or_else(|| resolve_snake_case_receiver_call(intent, caller, ctx))
         .or_else(|| resolve_receiver_call(intent, caller_file_path, ctx))
         .or_else(|| resolve_bare_call(intent, caller, ctx))
 }
@@ -2467,7 +2655,10 @@ mod tests {
         target_fqn: &str,
     ) -> Vec<String> {
         let owner = target_fqn.rsplit_once('.').unwrap().0;
-        let target = jvm_entity(target_fqn, owner, EntityKind::Method);
+        let mut target = jvm_entity(target_fqn, owner, EntityKind::Method);
+        if caller_file.ends_with(".py") {
+            target.file_path = "src/other/converter.py".to_string();
+        }
         let mut caller = mock_resolution_entity_with_kind(
             "read",
             "com.x.app.Resource.read",
@@ -2671,6 +2862,12 @@ mod tests {
         arg_count: usize,
     ) -> Vec<String> {
         let mut caller = java_method("com.app.App", "main", "()");
+        if targets
+            .iter()
+            .any(|target| target.file_path.ends_with(".ts"))
+        {
+            caller.file_path = "src/app.ts".to_string();
+        }
         caller.reference_intents.push(ReferenceIntent::Call {
             method: method.to_string(),
             receiver: Some(receiver.to_string()),
@@ -4635,6 +4832,7 @@ mod tests {
                         file_path: "motor.hpp".to_string(),
                         start_line: 1,
                         signature: Some(format!("probe{params}")),
+                        ..StoredEntity::default()
                     },
                 );
             }
@@ -4645,6 +4843,211 @@ mod tests {
                 vec![(uuids[arity - 1], RelationshipType::Calls)],
                 "arity {arity}"
             );
+        }
+    }
+
+    /// Issue #205: a call binds to what its own language can call, and a
+    /// homonym in another one hides nothing.
+    #[test]
+    fn a_call_stays_within_its_language() {
+        let call = |file: &str, receiver: Option<&str>, method: &str| {
+            let mut caller = mock_resolution_entity_with_kind(
+                "caller",
+                "caller",
+                None,
+                file,
+                EntityKind::Function,
+            );
+            caller.reference_intents.push(ReferenceIntent::Call {
+                method: method.to_string(),
+                receiver: receiver.map(str::to_string),
+                line: 1,
+                arg_count: None,
+            });
+            caller
+        };
+        let declared = |file: &str, fqn: &str| {
+            let name = fqn.rsplit(['.', ':']).next().unwrap_or(fqn);
+            mock_resolution_entity_with_kind(name, fqn, None, file, EntityKind::Method)
+        };
+        let bound = |caller: ResolutionEntity, targets: &[(&str, &str)]| {
+            let mut entities = vec![caller];
+            entities.extend(targets.iter().map(|(file, fqn)| declared(file, fqn)));
+            resolve_reference_intents(&mut entities);
+            let targets: Vec<Uuid> = entities[0].relationships.iter().map(|r| r.0).collect();
+            let files = entities.iter().filter(|e| targets.contains(&e.uuid));
+            files.map(|e| e.file_path.clone()).collect::<Vec<_>>()
+        };
+        let none: [&str; 0] = [];
+        for (file, receiver, method) in [
+            ("tool.py", None, "len"),
+            ("tool.py", Some("found"), "len"),
+            ("tool.py", Some("pcm"), "len"),
+            ("tool.cpp", None, "len"),
+            ("tool.java", Some("pcm"), "len"),
+        ] {
+            let caller = call(file, receiver, method);
+            assert_eq!(bound(caller, &[("pcm.rs", "qa::Pcm::len")]), none, "{file}");
+        }
+        // The document `docs/lib.frame.page.md`.
+        let document = [("docs/lib.frame.page.md", "lib.frame.page")];
+        assert_eq!(bound(call("a.ts", Some("frame"), "page"), &document), none);
+
+        let homonyms = [("lib.rs", "helper"), ("b.py", "helper"), ("b.c", "helper")];
+        for (caller, target) in [("a.py", "b.py"), ("a.rs", "lib.rs"), ("a.cpp", "b.c")] {
+            assert_eq!(bound(call(caller, None, "helper"), &homonyms), [target]);
+        }
+        let types = [("p.rs", "qa::Pcm::len"), ("P.java", "a.Pcm.len")];
+        assert_eq!(bound(call("A.kt", Some("pcm"), "len"), &types), ["P.java"]);
+    }
+
+    /// Issue #205: Rust and C call each other's functions by the names an
+    /// `extern` block declares or `#[no_mangle]` exports, and no other.
+    #[test]
+    fn rust_and_c_call_each_other_by_their_ffi_names() {
+        let function = |name: &str, file: &str, called: &str| {
+            let mut entity =
+                mock_resolution_entity_with_kind(name, name, None, file, EntityKind::RustFunction);
+            entity.reference_intents.push(ReferenceIntent::Call {
+                method: called.to_string(),
+                receiver: None,
+                line: 1,
+                arg_count: None,
+            });
+            entity
+        };
+        let mut entities = vec![
+            function("rust_run", "src/lib.rs", "c_add"),
+            function("rust_other", "src/lib.rs", "c_hidden"),
+            function("rs_add", "src/lib.rs", "missing"),
+            function("c_run", "c/add.c", "rs_add"),
+            function("c_other", "c/add.c", "rust_run"),
+            function("c_add", "c/add.c", "missing"),
+            function("c_hidden", "c/add.c", "missing"),
+        ];
+        entities[0].rust_file.ffi_names = vec!["c rs_add=rs_add".to_string(), "c_add".to_string()];
+        // `extern "C" fn rs_add` needs no `pub`.
+        entities[2].internal_linkage = true;
+        resolve_reference_intents(&mut entities);
+        let calls = |uuid: Uuid| vec![(uuid, RelationshipType::Calls)];
+        assert_eq!(entities[0].relationships, calls(entities[5].uuid));
+        assert_eq!(entities[1].relationships, vec![]);
+        assert_eq!(entities[3].relationships, calls(entities[2].uuid));
+        assert_eq!(entities[4].relationships, vec![]);
+    }
+
+    /// Issue #206: a Rust function without `pub` is called only from its
+    /// module and those below it, or from a file its `#[path]` names.
+    #[test]
+    fn a_private_rust_method_is_called_from_its_module() {
+        for (file, is_caller) in [
+            ("src/rebind.rs", true),
+            ("src/rebind/mentions.rs", true),
+            ("src/rebind_tests.rs", true),
+            ("src/other/rebind_tests.rs", false),
+            ("src/runner.rs", false),
+        ] {
+            let mut is_empty = mock_resolution_entity_with_kind(
+                "is_empty",
+                "qa::rebind::Changed::is_empty",
+                Some("Changed"),
+                "src/rebind.rs",
+                EntityKind::RustMethod,
+            );
+            is_empty.internal_linkage = true;
+            is_empty.included_sources = vec!["src/rebind_tests.rs".to_string()];
+            let mut caller = mock_resolution_entity_with_kind(
+                "caller",
+                "qa::caller",
+                None,
+                file,
+                EntityKind::RustFunction,
+            );
+            caller.reference_intents.push(ReferenceIntent::Call {
+                method: "is_empty".to_string(),
+                receiver: Some("names".to_string()),
+                line: 1,
+                arg_count: None,
+            });
+            let expected = is_caller.then_some((is_empty.uuid, RelationshipType::Calls));
+            let mut entities = vec![is_empty, caller];
+            resolve_reference_intents(&mut entities);
+            let found = entities[1].relationships.first().copied();
+            assert_eq!(found, expected, "{file}");
+        }
+    }
+
+    /// Issue #206: what a Rust call may name by its name alone.
+    #[test]
+    fn a_rust_name_alone_binds_to_what_it_can_call() {
+        let build = ("build", "qa::fqn::Segments::build", EntityKind::RustMethod);
+        let module = ("scope", "qa::java::scope", EntityKind::RustModule);
+        let scope = ("scope", "qa::run::scope", EntityKind::RustFunction);
+        let public = ("collect", "qa::pool::Pool::collect", EntityKind::RustMethod);
+        let private = ("collect", "qa::list::List::collect", EntityKind::RustMethod);
+        let function = ("collect", "qa::list::collect", EntityKind::RustFunction);
+        let open = ("open", "qa::pool::Pool::open", EntityKind::RustMethod);
+        let opens = ("open", "qa::ring::Ring::open", EntityKind::RustMethod);
+        let summary = ("summary", "qa::view::View::summary", EntityKind::RustMethod);
+        let summarize = ("summary", "qa::list::summary", EntityKind::RustFunction);
+        for (receiver, method, targets, expected) in [
+            // `build()` is a function, `x.build()` a method.
+            (None, "build", vec![build.clone()], None),
+            (Some("x"), "build", vec![build], Some(0)),
+            (None, "scope", vec![module.clone()], None),
+            (None, "scope", vec![module, scope.clone()], Some(1)),
+            (Some("std::thread::"), "scope", vec![scope.clone()], None),
+            (Some("qa::"), "scope", vec![scope], Some(0)),
+            // Two types declare it, though one is private.
+            (Some("x"), "collect", vec![public.clone()], Some(0)),
+            (Some("x"), "collect", vec![public.clone(), private], None),
+            // `x.open()` is not `Pool::open(path)`, which it does not hide.
+            (Some("x"), "open", vec![open.clone()], None),
+            (Some("Pool"), "open", vec![open.clone()], Some(0)),
+            (Some("x"), "open", vec![opens, open], Some(0)),
+            // It never is a function.
+            (Some("x"), "summary", vec![summary, summarize], Some(0)),
+            // But `x` may well be an iterator.
+            (Some("x"), "collect", vec![public, function], None),
+        ] {
+            let mut entities: Vec<ResolutionEntity> = targets
+                .into_iter()
+                .map(|(name, fqn, kind)| {
+                    let file = format!("src/{}.rs", fqn.split("::").nth(1).unwrap_or(""));
+                    mock_resolution_entity_with_kind(name, fqn, None, &file, kind)
+                })
+                .collect();
+            for entity in &mut entities {
+                entity.internal_linkage = entity.file_path == "src/list.rs";
+                let takes_no_self = entity.fqn == "qa::pool::Pool::open";
+                let signature = if takes_no_self {
+                    "(path: &Path)"
+                } else {
+                    "(&self)"
+                };
+                entity.signature = Some(signature.to_string());
+            }
+            let mut caller = mock_resolution_entity_with_kind(
+                "caller",
+                "qa::app::caller",
+                None,
+                "src/app.rs",
+                EntityKind::RustFunction,
+            );
+            caller.reference_intents.push(ReferenceIntent::Call {
+                method: method.to_string(),
+                receiver: receiver.map(str::to_string),
+                line: 1,
+                arg_count: None,
+            });
+            let expected: Vec<_> = expected
+                .map(|target: usize| (entities[target].uuid, RelationshipType::Calls))
+                .into_iter()
+                .collect();
+            entities.push(caller);
+            resolve_reference_intents(&mut entities);
+            let found = &entities[entities.len() - 1].relationships;
+            assert_eq!(found, &expected, "{receiver:?} {method}");
         }
     }
 }

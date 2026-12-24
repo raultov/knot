@@ -1,5 +1,7 @@
 use super::{GraphDb, utils};
-use crate::models::{EmbeddedEntity, EntityKind, RelationshipType, ResolutionEntity};
+use crate::models::{
+    EmbeddedEntity, EntityKind, LanguageFamily, RelationshipType, ResolutionEntity, RustFileFacts,
+};
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +39,13 @@ pub struct EntityMappings {
     /// (issue #200).
     pub internal_functions: HashSet<Uuid>,
     pub included_sources: HashMap<String, Vec<String>>,
+    /// The languages of the entities read, for a call to bind to those its
+    /// own language can call (issue #205).
+    pub families: HashMap<Uuid, LanguageFamily>,
+    /// What the Rust files read say for the calls of others, and the types
+    /// and traits they declare (issues #205, #206, #219).
+    pub rust_files: Vec<RustFileFacts>,
+    pub rust_types: Vec<RustType>,
     /// The first entity of each file the batch's HTML files import a script
     /// or a stylesheet from (`UpsertExt::first_entities_of_files`), keyed by
     /// repo-relative path (issue #142).
@@ -60,6 +69,7 @@ impl EntityMappings {
     }
 
     fn add(&mut self, row: MappingRow, is_local: bool) {
+        let family = LanguageFamily::of_file(&row.file_path);
         if !is_local {
             self.dependency_uuids.insert(row.uuid);
         } else {
@@ -78,11 +88,22 @@ impl EntityMappings {
                     file_path: row.file_path,
                     start_line: row.start_line,
                     signature: row.signature,
+                    default_export: row.default_export,
+                    alias_module_path: row.alias_module_path,
+                    original_export_name: row.original_export_name,
                 },
             );
         }
+        if let Some(family) = family {
+            self.families.insert(row.uuid, family);
+        }
         if let Some(kind) = EntityKind::from_wire(&row.kind) {
+            self.rust_types
+                .extend(RustType::declared(&row.name, &row.fqn, &kind));
             self.target_kinds.insert(row.uuid, kind);
+        }
+        if row.rust_file != RustFileFacts::default() {
+            self.rust_files.push(row.rust_file);
         }
         if row.internal_linkage {
             self.internal_functions.insert(row.uuid);
@@ -109,6 +130,10 @@ struct MappingRow {
     signature: Option<String>,
     internal_linkage: bool,
     included_sources: Vec<String>,
+    rust_file: RustFileFacts,
+    default_export: Option<String>,
+    alias_module_path: Option<String>,
+    original_export_name: Option<String>,
 }
 
 impl MappingRow {
@@ -132,7 +157,56 @@ pub struct StoredEntity {
     pub file_path: String,
     pub start_line: usize,
     pub signature: Option<String>,
+    /// What a JavaScript or TypeScript import alias is followed by, as the
+    /// batch's are (issue #204).
+    pub default_export: Option<String>,
+    pub alias_module_path: Option<String>,
+    pub original_export_name: Option<String>,
 }
+
+/// A type or trait a Rust file declares.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RustType {
+    pub name: String,
+    pub fqn: String,
+    pub is_trait: bool,
+    /// Whether it is another name of a type (`type Shared = Arc<State>;`).
+    pub is_alias: bool,
+}
+
+impl RustType {
+    /// The type an entity declares, `None` for one that declares none.
+    pub(crate) fn declared(name: &str, fqn: &str, kind: &EntityKind) -> Option<Self> {
+        matches!(
+            kind,
+            EntityKind::RustStruct
+                | EntityKind::RustEnum
+                | EntityKind::RustUnion
+                | EntityKind::RustTrait
+                | EntityKind::RustTypeAlias
+        )
+        .then(|| Self {
+            name: name.to_string(),
+            fqn: fqn.to_string(),
+            is_trait: *kind == EntityKind::RustTrait,
+            is_alias: *kind == EntityKind::RustTypeAlias,
+        })
+    }
+}
+
+/// The entities of `$repo_names`, as [`MappingRow`]s.
+const MAPPINGS_QUERY: &str = "MATCH (e:Entity)
+     WHERE e.repo_name IN $repo_names
+     RETURN e.name AS name, e.uuid AS uuid_str,
+            COALESCE(e.fqn, e.name) AS fqn,
+            e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
+            COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
+            e.signature AS signature, e.internal_linkage AS internal_linkage,
+            e.included_sources AS included_sources, e.reexports AS reexports,
+            e.ffi_names AS ffi_names, e.trait_methods AS trait_methods,
+            e.default_export AS default_export,
+            e.alias_module_path AS alias_module_path,
+            e.original_export_name AS original_export_name";
 
 /// Every `EXTENDS` edge leaving an entity of `$repo_names`.
 const EXTENDS_QUERY: &str = "MATCH (c:Entity)-[:EXTENDS]->(p:Entity)
@@ -374,31 +448,9 @@ impl UpsertExt for GraphDb {
             repo_names.len(),
             repo_names.join(", ")
         );
-        // Build Cipher query that filters by multiple repo names
-        let cipher = if repo_names.len() == 1 {
-            "MATCH (e:Entity)
-             WHERE e.repo_name = $repo_names[0]
-             RETURN e.name AS name, e.uuid AS uuid_str, 
-                    COALESCE(e.fqn, e.name) AS fqn,
-                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
-                    COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
-                    e.signature AS signature, e.internal_linkage AS internal_linkage,
-                    e.included_sources AS included_sources"
-                .to_string()
-        } else {
-            "MATCH (e:Entity)
-             WHERE e.repo_name IN $repo_names
-             RETURN e.name AS name, e.uuid AS uuid_str, 
-                    COALESCE(e.fqn, e.name) AS fqn,
-                    e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
-                    COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
-                    e.signature AS signature, e.internal_linkage AS internal_linkage,
-                    e.included_sources AS included_sources"
-                .to_string()
-        };
         let mut stream = self
             .graph
-            .execute(query(&cipher).param("repo_names", repo_names.to_vec()))
+            .execute(query(MAPPINGS_QUERY).param("repo_names", repo_names.to_vec()))
             .await
             .context("Failed to query entity mappings from Neo4j")?;
         let mut rows = Vec::new();
@@ -408,6 +460,11 @@ impl UpsertExt for GraphDb {
             .context("Failed to fetch row from Neo4j")?
         {
             let uuid_str: String = row.get("uuid_str").context("Missing 'uuid_str' field")?;
+            // Stored as "" by the entities without one.
+            let written = |column: &str| {
+                let value = row.get::<Option<String>>(column).ok().flatten();
+                value.filter(|value| !value.is_empty())
+            };
             rows.push(MappingRow {
                 uuid: Uuid::parse_str(&uuid_str)
                     .with_context(|| format!("Invalid UUID string: {}", uuid_str))?,
@@ -420,6 +477,15 @@ impl UpsertExt for GraphDb {
                 signature: row.get::<Option<String>>("signature").ok().flatten(),
                 internal_linkage: row.get("internal_linkage").unwrap_or_default(),
                 included_sources: row.get("included_sources").unwrap_or_default(),
+                rust_file: RustFileFacts {
+                    reexports: row.get("reexports").unwrap_or_default(),
+                    ffi_names: row.get("ffi_names").unwrap_or_default(),
+                    trait_methods: row.get("trait_methods").unwrap_or_default(),
+                    imported: Vec::new(),
+                },
+                default_export: written("default_export"),
+                alias_module_path: written("alias_module_path"),
+                original_export_name: written("original_export_name"),
             });
         }
         let mut mappings = EntityMappings::from_rows(rows, local_repo);
@@ -506,7 +572,10 @@ impl UpsertExt for GraphDb {
                      n.is_test_context = e.is_test_context,
                      n.trait_impls = e.trait_impls,
                      n.internal_linkage = e.internal_linkage,
-                     n.included_sources = e.included_sources"
+                     n.included_sources = e.included_sources,
+                     n.original_export_name = e.original_export_name,
+                     n.reexports = e.reexports, n.ffi_names = e.ffi_names,
+                     n.trait_methods = e.trait_methods"
             );
             self.graph
                 .run(query(&cipher).param("entities", entity_params))
@@ -762,9 +831,18 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
             if e.entity.internal_linkage {
                 map.insert("internal_linkage".to_string(), true.into());
             }
-            if !e.entity.included_sources.is_empty() {
-                let included = e.entity.included_sources.clone();
-                map.insert("included_sources".to_string(), included.into());
+            if let Some(original) = &e.entity.original_export_name {
+                map.insert("original_export_name".to_string(), original.clone().into());
+            }
+            for (property, values) in [
+                ("included_sources", &e.entity.included_sources),
+                ("reexports", &e.entity.rust_file.reexports),
+                ("ffi_names", &e.entity.rust_file.ffi_names),
+                ("trait_methods", &e.entity.rust_file.trait_methods),
+            ] {
+                if !values.is_empty() {
+                    map.insert(property.to_string(), values.clone().into());
+                }
             }
             map
         })
@@ -785,6 +863,10 @@ mod tests {
             signature: None,
             internal_linkage: false,
             included_sources: Vec::new(),
+            rust_file: super::RustFileFacts::default(),
+            default_export: None,
+            alias_module_path: None,
+            original_export_name: None,
         }
     }
 

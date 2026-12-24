@@ -67,6 +67,7 @@ pub(crate) fn collect_orphaned_references(
             ReferenceIntent::CssFileImport { line, .. } => *line,
             ReferenceIntent::RustMacroCall { line, .. } => *line,
             ReferenceIntent::RustGenericPathCall { line, .. } => *line,
+            ReferenceIntent::RustTypedCall { line, .. } => *line,
             ReferenceIntent::VclSubCall { line, .. } => *line,
             ReferenceIntent::VclBackendRef { line, .. } => *line,
             ReferenceIntent::VclProbeRef { line, .. } => *line,

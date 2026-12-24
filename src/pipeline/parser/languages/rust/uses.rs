@@ -25,6 +25,8 @@ pub(super) struct UseBinding {
     /// The path as written, segment by segment (`["super", "Model"]`); for
     /// a glob, the module whose names it brings in (`["super"]`).
     pub(super) path: Vec<String>,
+    /// Whether other modules see it: `pub use`, `pub(crate) use`.
+    pub(super) is_reexport: bool,
 }
 
 /// An `impl` block whose self type is written as a path.
@@ -67,15 +69,16 @@ fn collect_in_module(items: Node<'_>, source: &[u8], module: &str, out: &mut Vec
     for item in items.named_children(&mut cursor) {
         match item.kind() {
             "use_declaration" => {
-                if let Some(argument) = item.child_by_field_name("argument") {
-                    let mut found = Vec::new();
-                    collect_use_clause(argument, source, &[], &mut found);
-                    out.extend(found.into_iter().map(|(name, path)| UseBinding {
-                        module: module.to_string(),
-                        name,
-                        path,
-                    }));
-                }
+                let is_reexport = item
+                    .children(&mut item.walk())
+                    .any(|child| child.kind() == "visibility_modifier");
+                let found = use_clause_bindings(item, source);
+                out.extend(found.into_iter().map(|(name, path)| UseBinding {
+                    module: module.to_string(),
+                    name,
+                    path,
+                    is_reexport,
+                }));
             }
             "mod_item" => {
                 let name = item.child_by_field_name("name");
@@ -93,6 +96,15 @@ fn collect_in_module(items: Node<'_>, source: &[u8], module: &str, out: &mut Vec
             _ => {}
         }
     }
+}
+
+/// The `(name, path)` pairs the `use` declaration `item` binds.
+pub(super) fn use_clause_bindings(item: Node<'_>, source: &[u8]) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    if let Some(argument) = item.child_by_field_name("argument") {
+        collect_use_clause(argument, source, &[], &mut found);
+    }
+    found
 }
 
 /// The `(name, path)` pairs one use clause binds, under `prefix`.

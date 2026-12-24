@@ -5,10 +5,63 @@
 //! The result is a [`ReferenceIntent::Call`] entry attached to the nearest
 //! enclosing entity.
 
+use super::receivers::Variables;
 use super::utils::find_nearest_entity_by_line;
 use crate::models::{ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
+
+/// A call as the source writes it.
+#[derive(Debug)]
+struct RustCall {
+    line: usize,
+    name: String,
+    receiver: Option<String>,
+    /// The types the receiver is declared with, when it is a variable whose
+    /// declaration writes one ([`Variables::types_of`]).
+    receiver_types: Option<Vec<String>>,
+}
+
+impl RustCall {
+    /// The intent the call becomes on `caller`.
+    fn into_intent(self, caller: &ParsedEntity) -> ReferenceIntent {
+        let Self {
+            line,
+            name,
+            receiver,
+            receiver_types,
+        } = self;
+        match (receiver, receiver_types) {
+            (_, Some(receiver_types)) => ReferenceIntent::RustTypedCall {
+                method: name,
+                receiver_types,
+                line,
+            },
+            (Some(receiver), None) if receiver.ends_with(GENERIC_PATH_END) => {
+                let path = receiver.trim_end_matches(GENERIC_PATH_END);
+                ReferenceIntent::RustGenericPathCall {
+                    function: name,
+                    module_path: format!("{path}{MODULE_PATH_END}"),
+                    line,
+                }
+            }
+            (receiver, _) => {
+                // Translate `Self::method` to the enclosing class. Strategy 1
+                // of the resolver (local call) keys on `caller_enclosing_class`,
+                // not the literal `Self` keyword, so we substitute here at
+                // parse time.
+                let is_self_type = receiver.as_deref() == Some("Self");
+                let enclosing = caller.enclosing_class.clone().filter(|_| is_self_type);
+                ReferenceIntent::Call {
+                    method: name,
+                    receiver: enclosing.or(receiver),
+                    line,
+                    arg_count: None,
+                }
+            }
+        }
+    }
+}
 
 /// Collect function calls from Rust source and attach to nearest entities.
 ///
@@ -23,100 +76,146 @@ pub(crate) fn collect_rust_call_references(
     _file_path: &str,
     _repo_name: &str,
 ) {
-    let mut call_intents: Vec<(usize, String, Option<String>)> = Vec::new();
-
+    let mut calls = Vec::new();
     // Start from root, not first child (to process all top-level items)
-    collect_call_nodes(&root, source, &mut call_intents);
+    collect_calls(root, source, &mut Variables::default(), &mut calls);
 
-    for (line, func_name, receiver) in call_intents {
-        let target_idx = find_nearest_entity_by_line(entities, line);
-        if target_idx < entities.len() {
-            if let Some(path) = receiver
-                .as_deref()
-                .and_then(|receiver| receiver.strip_suffix(GENERIC_PATH_END))
-            {
-                entities[target_idx]
-                    .reference_intents
-                    .push(ReferenceIntent::RustGenericPathCall {
-                        function: func_name,
-                        module_path: format!("{path}{MODULE_PATH_END}"),
-                        line,
-                    });
-                continue;
-            }
-            // Translate `Self::method` to the enclosing class. Strategy 1 of
-            // the resolver (local call) keys on `caller_enclosing_class`, not
-            // the literal `Self` keyword, so we substitute here at parse time.
-            let receiver = if receiver.as_deref() == Some("Self")
-                && let Some(enclosing) = entities[target_idx].enclosing_class.clone()
-            {
-                Some(enclosing)
-            } else {
-                receiver
-            };
-            entities[target_idx]
-                .reference_intents
-                .push(ReferenceIntent::Call {
-                    method: func_name,
-                    receiver,
-                    line,
-                    arg_count: None,
-                });
+    for call in calls {
+        let caller = find_nearest_entity_by_line(entities, call.line);
+        if let Some(caller) = entities.get_mut(caller) {
+            let intent = call.into_intent(caller);
+            caller.reference_intents.push(intent);
         }
     }
 }
 
-/// Recursively collect call_expression nodes from the AST.
-pub(crate) fn collect_call_nodes(
-    node: &Node<'_>,
+/// Recursively collect the calls under `node`, with the variables in scope
+/// at each of them.
+fn collect_calls<'t>(
+    node: Node<'t>,
     source: &[u8],
-    calls: &mut Vec<(usize, String, Option<String>)>,
+    variables: &mut Variables<'t>,
+    calls: &mut Vec<RustCall>,
 ) {
-    if node.kind() == "call_expression" {
-        let line = node.start_position().row + 1;
-
-        // Try to extract function name and optional receiver
-        if let Some((func_name, receiver)) = extract_call_details(*node, source) {
-            calls.push((line, func_name, receiver));
-        }
-    } else if node.kind() == "token_tree" {
-        // Special case: tree-sitter does not parse the inside of macro invocations.
-        // It exposes the contents as a `token_tree` of raw tokens.
-        // To recover function calls inside `assert!(...)`, `vec![...]`, etc.,
-        // we manually scan for the pattern: `identifier` (or `scoped_identifier`)
-        // immediately followed by a `token_tree` that starts with `(` or `[`.
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            if let Some(call) = token_tree_call(c, source) {
-                calls.push((c.start_position().row + 1, call.0, call.1));
-            }
-            child = c.next_sibling();
-        }
+    let mark = variables.mark();
+    variables.enter(node, source);
+    if node.kind() == "call_expression"
+        && let Some((name, receiver)) = extract_call_details(node, source)
+        && !(receiver.is_none() && variables.holds_closure(&name))
+    {
+        let receiver_types = match called_variable(node) {
+            Some(variable) => variables.types_of(&node_text(variable, source), &name, source),
+            None => receiver
+                .as_deref()
+                .and_then(|receiver| variables.types_built_by(receiver, &name, source)),
+        };
+        calls.push(RustCall {
+            line: node.start_position().row + 1,
+            name,
+            receiver,
+            receiver_types,
+        });
     }
 
-    // Recurse to children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_call_nodes(&c, source, calls);
-        child = c.next_sibling();
+    // tree-sitter does not parse the inside of macro invocations: it exposes
+    // the contents as a `token_tree` of raw tokens. To recover function calls
+    // inside `assert!(...)`, `vec![...]`, etc., we scan for the pattern:
+    // `identifier` (or `scoped_identifier`) followed by a `token_tree` that
+    // starts with `(`.
+    let is_token_tree = node.kind() == "token_tree";
+    let mut cursor = node.walk();
+    let mut has_child = cursor.goto_first_child();
+    while has_child {
+        let child = cursor.node();
+        if is_token_tree {
+            variables.declare_in_macro(child, source);
+            if let Some((name, receiver)) = token_tree_call(child, source)
+                && !(receiver.is_none() && variables.holds_closure(&name))
+            {
+                let receiver_types = receiver.as_deref().and_then(|receiver| {
+                    variables
+                        .types_of(receiver, &name, source)
+                        .or_else(|| variables.types_built_by(receiver, &name, source))
+                });
+                calls.push(RustCall {
+                    line: child.start_position().row + 1,
+                    name,
+                    receiver,
+                    receiver_types,
+                });
+            }
+        }
+        collect_calls(child, source, variables, calls);
+        variables.declare_after(node, child, source);
+        has_child = cursor.goto_next_sibling();
+    }
+    if Variables::is_scope(node.kind()) {
+        variables.leave(mark);
+    }
+}
+
+/// The line, name and receiver of the calls of `code`.
+#[cfg(test)]
+pub(super) fn calls_of(code: &str) -> Vec<(usize, String, Option<String>)> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .expect("rust grammar");
+    let tree = parser.parse(code, None).expect("parse");
+    let mut calls = Vec::new();
+    collect_calls(
+        tree.root_node(),
+        code.as_bytes(),
+        &mut Variables::default(),
+        &mut calls,
+    );
+    calls
+        .into_iter()
+        .map(|call| (call.line, call.name, call.receiver))
+        .collect()
+}
+
+/// The variable a call is made on: `pcm` in `pcm.len()` and `(&pcm).len()`.
+fn called_variable(call: Node<'_>) -> Option<Node<'_>> {
+    let mut function = call.child_by_field_name("function")?;
+    if function.kind() == "generic_function" {
+        function = function.child_by_field_name("function")?;
+    }
+    if function.kind() != "field_expression" {
+        return None;
+    }
+    let mut receiver = function.child_by_field_name("value")?;
+    loop {
+        receiver = match receiver.kind() {
+            "identifier" => return Some(receiver),
+            "parenthesized_expression" => receiver.named_child(0)?,
+            "reference_expression" => receiver.child_by_field_name("value")?,
+            "unary_expression" if receiver.child(0)?.kind() == "*" => receiver.named_child(0)?,
+            _ => return None,
+        };
     }
 }
 
 /// The call a token of a macro body starts: an `identifier` (after the
 /// `seg::` tokens of its path, if any) or a `scoped_identifier` followed by
-/// a `token_tree` opening with `(` or `[`, with generic arguments in between
-/// (`parse::<u8>(…)`) or not.
+/// a `token_tree` opening with `(`, with generic arguments in between
+/// (`parse::<u8>(…)`) or not. `items[0]` is an index.
 fn token_tree_call(token: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
     let next = token.next_sibling()?;
     let after_generics = after_generic_arguments(next);
     let arguments = after_generics
         .or(Some(next))
         .filter(|n| n.kind() == "token_tree")?;
-    let arguments = node_text(arguments, source);
-    if !(arguments.starts_with('(') || arguments.starts_with('[')) {
+    if !node_text(arguments, source).starts_with('(') {
         return None;
     }
+    let method_of = token.prev_sibling().filter(|dot| dot.kind() == ".");
     match token.kind() {
+        // `pcm.len()`, `lines.collect::<T>()`
+        "identifier" if let Some(dot) = method_of => {
+            let receiver = token_receiver(dot, source).unwrap_or_else(|| OPAQUE_RECEIVER.into());
+            Some((node_text(token, source).to_string(), Some(receiver)))
+        }
         "identifier" => {
             let mut segments = token_path_before(token, source);
             segments.push(node_text(token, source).to_string());
@@ -126,15 +225,59 @@ fn token_tree_call(token: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
             if segments.len() > 1 {
                 return generic_path_call(segments);
             }
-            // `parse::<u8>(…)`, neither a method (`x.collect::<T>()`) nor a
-            // name behind a type that is no path (`<T as Make>::make::<u8>()`).
+            // `parse::<u8>(…)`, not a name behind a type that is no path
+            // (`<T as Make>::make::<u8>()`).
             let is_bare = token
                 .prev_sibling()
-                .is_none_or(|previous| !matches!(previous.kind(), "." | "::"));
+                .is_none_or(|previous| previous.kind() != "::");
             is_bare.then(|| path_call(segments)).flatten()
         }
         "scoped_identifier" => extract_from_scoped_identifier(token, source),
         _ => None,
+    }
+}
+
+/// The receiver written before the `.` token `dot` in a macro body, as
+/// [`render_receiver`] writes that of a parsed call.
+fn token_receiver(dot: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut token = dot.prev_sibling()?;
+    let mut rendered = String::new();
+    loop {
+        let previous = token.prev_sibling();
+        let after = |kind: &str| previous.filter(|previous| previous.kind() == kind);
+        match token.kind() {
+            "?" => token = previous?,
+            "await" => token = after(".")?.prev_sibling()?,
+            // Call arguments or an index, not an expression in parentheses.
+            "token_tree" => {
+                if let Some(bang) = after("!") {
+                    let name = node_text(bang.prev_sibling()?, source);
+                    return Some(format!("{name}!(){rendered}"));
+                }
+                let arguments = node_text(token, source).starts_with('(');
+                token = previous.filter(|value| match value.kind() {
+                    "identifier" => true,
+                    "metavariable" | "token_tree" | "?" => !arguments,
+                    _ => false,
+                })?;
+                rendered.insert_str(0, if arguments { "()" } else { "[]" });
+            }
+            // `$log` in the body of a `macro_rules!`.
+            "metavariable" => return Some(format!("{}{rendered}", node_text(token, source))),
+            "identifier" | "self" | "integer_literal" => {
+                let name = node_text(token, source);
+                if let Some(dot) = after(".") {
+                    rendered = format!(".{name}{rendered}");
+                    token = dot.prev_sibling()?;
+                    continue;
+                }
+                let mut path = token_path_before(token, source);
+                path.push(name.to_string());
+                return (token.kind() != "integer_literal")
+                    .then(|| format!("{}{rendered}", path.join("::")));
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -340,7 +483,7 @@ fn token_path_before(name: Node<'_>, source: &[u8]) -> Vec<String> {
 /// apart from a value or a type receiver.
 pub(crate) const MODULE_PATH_END: &str = "::";
 
-/// The end of the receiver [`collect_call_nodes`] gives a call that becomes
+/// The end of the receiver [`extract_callee`] gives a call that becomes
 /// a [`ReferenceIntent::RustGenericPathCall`] (`coreb::util::<>`).
 const GENERIC_PATH_END: &str = "::<>";
 
