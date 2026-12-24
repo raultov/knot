@@ -23,6 +23,9 @@ pub(crate) struct ResolutionView<'a> {
     kind_filter: &'a str,
     hidden_kinds: Vec<&'a str>,
     hidden_non_code: i64,
+    /// `resolution.in_dependencies_of`: the repositories queried, when the
+    /// targets are declared by their dependencies (issue #207).
+    dependents: Vec<&'a str>,
     /// `resolution.overload`, present when the query carried a parameter
     /// list (`Foo.bar(int, int)`, issue #37).
     overload: Option<&'a Value>,
@@ -73,6 +76,11 @@ impl<'a> ResolutionView<'a> {
                 .get("hidden_non_code")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            dependents: resolution
+                .get("in_dependencies_of")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default(),
             overload: resolution.get("overload"),
         })
     }
@@ -165,6 +173,22 @@ impl<'a> ResolutionView<'a> {
     /// `explicit`).
     pub(crate) fn kind_filter(&self) -> &'a str {
         self.kind_filter
+    }
+
+    /// What tells that the targets belong to dependencies of the repositories
+    /// queried, whose references alone are listed. Empty otherwise.
+    pub(crate) fn dependency_notice(&self, markdown: bool) -> String {
+        if self.dependents.is_empty() {
+            return String::new();
+        }
+        let repos = self.dependents.join(", ");
+        let headline = "Declared in a dependency";
+        let headline = if markdown {
+            format!("**{headline}**")
+        } else {
+            headline.to_string()
+        };
+        format!("{headline} — only the references made from {repos} are listed.")
     }
 
     /// Shared wording for the hidden-matches disclosure. Empty when there is
@@ -321,6 +345,23 @@ mod tests {
                 "overload": overload
             }
         })
+    }
+
+    /// Issue #207: the answer says that its targets are a dependency's.
+    #[test]
+    fn dependency_notice_names_the_repositories_queried() {
+        let mut refs = overload_resolution(json!(null), json!([]));
+        let notice = |refs: &Value, markdown| {
+            ResolutionView::from_references(refs)
+                .unwrap()
+                .dependency_notice(markdown)
+        };
+        assert_eq!(notice(&refs, true), "");
+        refs["resolution"]["in_dependencies_of"] = json!(["my-app"]);
+        let expected =
+            "Declared in a dependency — only the references made from my-app are listed.";
+        assert_eq!(notice(&refs, false), expected);
+        assert!(notice(&refs, true).starts_with("**Declared in a dependency**"));
     }
 
     /// Issue #37: overloads sharing an FQN are labelled by parameter list.

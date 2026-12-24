@@ -220,9 +220,10 @@ fn callers_resolution_detail(references: &Value) -> String {
 
     // Markdown parity: the hidden-matches disclosure has to reach the table
     // output too, or CLI table readers would see a silently narrowed view.
-    let hidden = view.hidden_notice(false);
-    if !hidden.is_empty() {
-        out.push_str(&format!("NOTE: {hidden}\n\n"));
+    for notice in [view.dependency_notice(false), view.hidden_notice(false)] {
+        if !notice.is_empty() {
+            out.push_str(&format!("NOTE: {notice}\n\n"));
+        }
     }
 
     out
@@ -255,9 +256,10 @@ fn callers_resolution_header(entity_name: &str, references: &Value, total_refs: 
         out.push_str(&format!("{}\n", view.partial_counts_caveat()));
     }
 
-    let hidden = view.hidden_notice(false);
-    if !hidden.is_empty() {
-        out.push_str(&format!("NOTE: {hidden}\n"));
+    for notice in [view.dependency_notice(false), view.hidden_notice(false)] {
+        if !notice.is_empty() {
+            out.push_str(&format!("NOTE: {notice}\n"));
+        }
     }
 
     out

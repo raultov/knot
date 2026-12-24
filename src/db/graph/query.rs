@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use neo4rs::query;
 
-use super::GraphDb;
+use super::{GraphDb, RepoQueryExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -745,6 +745,31 @@ pub(crate) struct ResolvedTargets {
     pub hidden_kinds: Vec<String>,
 }
 
+impl ResolvedTargets {
+    /// Whether a target has the name queried: a substring or prefix match is
+    /// only a suggestion.
+    fn is_named(&self) -> bool {
+        !self.targets.is_empty() && !matches!(self.tier, MatchTier::Fuzzy | MatchTier::NamePrefix)
+    }
+}
+
+/// Leave in the buckets of `results` the references made from `repo_names`.
+fn retain_rows_of(results: &mut serde_json::Value, repo_names: &[String]) {
+    let Some(buckets) = results.as_object_mut() else {
+        return;
+    };
+    for rows in buckets
+        .values_mut()
+        .filter_map(serde_json::Value::as_array_mut)
+    {
+        rows.retain(|row| {
+            row.get("repo_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|repo| repo_names.iter().any(|name| name == repo))
+        });
+    }
+}
+
 /// Cap a resolved target list, preserving the true pre-truncation total.
 ///
 /// Mirrors `finalize_nodes` in `query_subgraph.rs`: the length must be
@@ -822,7 +847,27 @@ fn fold_hidden(
     newly_hidden
 }
 
+/// How many `DEPENDS_ON` levels the calls of a repository are resolved
+/// through.
+pub(crate) const DEPENDENCY_DEPTH: u32 = 3;
+
 impl GraphDb {
+    /// The repositories those of `repo_names` depend on, themselves aside;
+    /// none for the scope of every repository.
+    async fn dependencies_of_scope(&self, repo_names: &[String]) -> Result<Vec<String>> {
+        let mut dependencies = std::collections::BTreeSet::new();
+        for repo_name in repo_names {
+            dependencies.extend(
+                self.find_repo_dependencies(repo_name, DEPENDENCY_DEPTH)
+                    .await?,
+            );
+        }
+        Ok(dependencies
+            .into_iter()
+            .filter(|name| !repo_names.contains(name))
+            .collect())
+    }
+
     /// Shared Cypher execution for both caller-bridge depths (`depth2`
     /// selects `caller_links_depth2_query` over `caller_links_query`).
     /// Inherent implementation helper behind [`QueryExt::find_caller_links`]
@@ -1358,21 +1403,42 @@ impl QueryExt for GraphDb {
         let max_targets = max_targets.clamp(1, MAX_TARGETS_CEILING);
 
         // Stage 1: Resolve targets
-        let (resolved, overload) = self
-            .resolve_query_targets(
-                strip_decorator_sigil(entity_name),
-                repo_names,
-                max_targets,
-                &kind_filter,
-            )
+        let name = strip_decorator_sigil(entity_name);
+        let (mut resolved, mut overload) = self
+            .resolve_query_targets(name, repo_names, max_targets, &kind_filter)
             .await?;
+
+        // What the scope calls but does not declare is a dependency's (issue
+        // #207).
+        let mut dependencies = Vec::new();
+        if !resolved.is_named() {
+            let candidates = self.dependencies_of_scope(repo_names).await?;
+            if !candidates.is_empty() {
+                let found = self
+                    .resolve_query_targets(name, &candidates, max_targets, &kind_filter)
+                    .await?;
+                if found.0.is_named() {
+                    (resolved, overload) = found;
+                    dependencies = candidates;
+                }
+            }
+        }
 
         let target_uuids: Vec<String> = resolved.targets.iter().map(|t| t.uuid.clone()).collect();
 
         // Stages 2 and 3: the buckets of the resolved targets.
+        let in_dependencies = !dependencies.is_empty();
+        let target_repos = if in_dependencies {
+            &dependencies
+        } else {
+            repo_names
+        };
         let mut results = self
-            .find_references_for_targets(&target_uuids, repo_names)
+            .find_references_for_targets(&target_uuids, target_repos)
             .await?;
+        if in_dependencies {
+            retain_rows_of(&mut results, repo_names);
+        }
 
         // Add the resolution info — `total_targets` is the real pre-truncation
         // entity count so downstream formatters can quantify truncation; the
@@ -1388,6 +1454,9 @@ impl QueryExt for GraphDb {
             "hidden_kinds": resolved.hidden_kinds,
             "targets": resolved.targets
         });
+        if in_dependencies {
+            results["resolution"]["in_dependencies_of"] = serde_json::json!(repo_names);
+        }
         if let Some(overload) = overload {
             results["resolution"]["overload"] = serde_json::json!({
                 "params": overload.params,
@@ -2262,6 +2331,28 @@ mod tests {
                 assert!(!pred.contains("toLower"));
             }
         }
+    }
+
+    /// Issue #207: of the references to a dependency's entity, those of the
+    /// repositories queried are kept.
+    #[test]
+    fn retain_rows_of_keeps_the_references_of_the_scope() {
+        let mut results = serde_json::json!({
+            "calls": [
+                {"name": "login", "repo_name": "my-app"},
+                {"name": "check", "repo_name": "auth-lib"},
+                {"name": "orphan"},
+            ],
+            "extends": [],
+        });
+        super::retain_rows_of(&mut results, &["my-app".to_string()]);
+        assert_eq!(
+            results,
+            serde_json::json!({
+                "calls": [{"name": "login", "repo_name": "my-app"}],
+                "extends": [],
+            })
+        );
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub use http_links::{
     HttpClientCallRow, HttpEndpointRow, HttpLinkExt, HttpLinkInputs, RelinkSummary, RepoHttpFacts,
 };
 pub use incoming::{IncomingEdge, IncomingEdgeExt, RestoredEdges};
+pub(crate) use query::DEPENDENCY_DEPTH;
 pub use query::QueryExt;
 pub use query_repo::{BuildDependencyRow, ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;

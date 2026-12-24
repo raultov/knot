@@ -270,10 +270,11 @@ fn format_resolution_markdown(references: &serde_json::Value) -> String {
         ));
     }
 
-    let hidden = view.hidden_notice(true);
-    if !hidden.is_empty() {
-        // The Markdown variant already carries its own `**bold**` headline.
-        output.push_str(&format!("> {hidden}\n\n"));
+    // The Markdown variants already carry their own `**bold**` headline.
+    for notice in [view.dependency_notice(true), view.hidden_notice(true)] {
+        if !notice.is_empty() {
+            output.push_str(&format!("> {notice}\n\n"));
+        }
     }
 
     // When the caller overrode the default code-only scope, state it — an
