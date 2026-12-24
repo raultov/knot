@@ -18,6 +18,60 @@ use knot::{
     utils,
 };
 
+/// `knot search`: the only command that embeds its query, so the only one that
+/// needs the embedding model and the vector database (issue #215).
+async fn run_search(
+    command: Commands,
+    cfg: &Config,
+    graph_db: &Arc<GraphDb>,
+) -> anyhow::Result<()> {
+    let Commands::Search {
+        query,
+        max_results,
+        repo,
+        kinds,
+        path,
+        detail,
+        include_tests,
+        output,
+    } = command
+    else {
+        return Ok(());
+    };
+    let vector_db = Arc::new(
+        knot::db::vector::VectorDb::connect(&cfg.qdrant_url, &cfg.qdrant_collection, cfg.embed_dim)
+            .await?,
+    );
+    let embedder = Arc::new(Mutex::new(Embedder::init(
+        knot::pipeline::state::fastembed_cache_dir(&cfg.repo_path),
+    )?));
+
+    report_search_clamp(max_results);
+    let target_repo = build_repo_scope(repo.as_deref(), &cfg.repo_name);
+    let json_result = cli_tools::run_search_hybrid_context(
+        &query,
+        max_results,
+        &target_repo,
+        cli_tools::SearchFilters {
+            kinds: kinds.as_deref(),
+            path: path.as_deref(),
+        },
+        &cli_tools::SearchContext {
+            vector_db: &vector_db,
+            graph_db,
+            embedder: &embedder,
+        },
+    )
+    .await?;
+    let search_format = cli_tools::formatters::SearchFormat {
+        detail: cli_tools::formatters::Detail::parse(&detail).unwrap_or_default(),
+        include_tests,
+    };
+    let formatted = utils::format_output(json_result, output, search_format);
+    utils::print_with_pager(&formatted);
+    Ok(())
+}
+
 /// `knot callers`: the references of an entity, in the requested format.
 async fn run_callers(
     command: Commands,
@@ -71,11 +125,6 @@ async fn main() -> anyhow::Result<()> {
         return print_embed_model(&cfg);
     }
 
-    let vector_db = Arc::new(
-        knot::db::vector::VectorDb::connect(&cfg.qdrant_url, &cfg.qdrant_collection, cfg.embed_dim)
-            .await?,
-    );
-
     let graph_db =
         Arc::new(GraphDb::connect(&cfg.neo4j_uri, &cfg.neo4j_user, &cfg.neo4j_password).await?);
 
@@ -83,45 +132,8 @@ async fn main() -> anyhow::Result<()> {
     // or abort on a model/collection mismatch before serving queries.
     knot::startup_guard::verify_startup(&cfg).await?;
 
-    let embedder = Arc::new(Mutex::new(Embedder::init(
-        knot::pipeline::state::fastembed_cache_dir(&cfg.repo_path),
-    )?));
-
     match cli.command {
-        Commands::Search {
-            query,
-            max_results,
-            repo,
-            kinds,
-            path,
-            detail,
-            include_tests,
-            output,
-        } => {
-            report_search_clamp(max_results);
-            let target_repo = build_repo_scope(repo.as_deref(), &cfg.repo_name);
-            let json_result = cli_tools::run_search_hybrid_context(
-                &query,
-                max_results,
-                &target_repo,
-                cli_tools::SearchFilters {
-                    kinds: kinds.as_deref(),
-                    path: path.as_deref(),
-                },
-                &cli_tools::SearchContext {
-                    vector_db: &vector_db,
-                    graph_db: &graph_db,
-                    embedder: &embedder,
-                },
-            )
-            .await?;
-            let search_format = cli_tools::formatters::SearchFormat {
-                detail: cli_tools::formatters::Detail::parse(&detail).unwrap_or_default(),
-                include_tests,
-            };
-            let formatted = utils::format_output(json_result, output, search_format);
-            utils::print_with_pager(&formatted);
-        }
+        command @ Commands::Search { .. } => run_search(command, &cfg, &graph_db).await?,
 
         command @ Commands::Callers { .. } => run_callers(command, &cfg, &graph_db).await?,
 
