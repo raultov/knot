@@ -202,6 +202,27 @@ pub(crate) fn leading_string_literal(s: &str) -> Option<String> {
     None
 }
 
+/// The types a dotted `path` names, each as it is written: `qa.ann.Audit`,
+/// or `Outer` and `Outer.Inner`. By its simple name alone, a type written
+/// with its package was taken for a same-named one the file imports (issue
+/// #229). None for what is not a path of identifiers (`Outer<T>.Inner`).
+pub(crate) fn types_of_path(path: &str) -> Vec<String> {
+    let segments: Vec<&str> = path.split('.').map(str::trim).collect();
+    let is_identifier = |segment: &&str| {
+        !segment.is_empty()
+            && segment
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    };
+    if !segments.iter().all(is_identifier) {
+        return Vec::new();
+    }
+    (0..segments.len())
+        .filter(|&last| is_capitalized(segments[last]))
+        .map(|last| segments[..=last].join("."))
+        .collect()
+}
+
 /// Recursively extracts TypeReference intents from `type_identifier` AST nodes.
 ///
 /// Used by Java, TypeScript, and Kotlin parsers to capture type annotations
@@ -212,6 +233,18 @@ pub(crate) fn extract_type_references(
     intents: &mut Vec<ReferenceIntent>,
 ) {
     let line = node.start_position().row + 1;
+
+    // Java: `qa.model.User`, `Map.Entry`.
+    if node.kind() == "scoped_type_identifier" {
+        let types = types_of_path(&node_text(node, source));
+        if !types.is_empty() {
+            let references = types
+                .into_iter()
+                .map(|type_name| ReferenceIntent::TypeReference { type_name, line });
+            intents.extend(references);
+            return;
+        }
+    }
 
     if node.kind() == "type_identifier" {
         let type_name = node_text(node, source);

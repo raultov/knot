@@ -1,7 +1,7 @@
 mod scope;
 
 use crate::models::{CallIntent, ImportScope, ReferenceIntent};
-use crate::pipeline::parser::utils::{extract_new_expression_name, node_text};
+use crate::pipeline::parser::utils::{extract_new_expression_name, node_text, types_of_path};
 use scope::{call_receiver_of_new, resolve_receiver_type_if_declared};
 use tree_sitter::Node;
 
@@ -171,6 +171,8 @@ pub(crate) fn extract_annotation_references(
 }
 
 /// Extract capitalized identifiers from annotation arguments (likely class references).
+/// The annotation itself and the types of its arguments keep the package they
+/// are written with (`@qa.ann.Audit`, issue #229).
 fn extract_identifiers_from_annotation(
     annotation_node: Node<'_>,
     source: &[u8],
@@ -181,6 +183,12 @@ fn extract_identifiers_from_annotation(
     let mut child = annotation_node.child(0);
     while let Some(c) = child {
         match c.kind() {
+            "scoped_identifier" | "scoped_type_identifier" => {
+                let types = types_of_path(&node_text(c, source)).into_iter();
+                intents.extend(
+                    types.map(|type_name| ReferenceIntent::TypeReference { type_name, line }),
+                );
+            }
             "identifier" | "type_identifier" => {
                 let name = node_text(c, source);
                 // Only capture capitalized identifiers (likely classes/components)
@@ -247,7 +255,8 @@ fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent>
     let arg_count = argument_count(node);
 
     // Parse method_invocation structure:
-    // - Has optional receiver (identifier or "this")
+    // - Has optional receiver (identifier, "this" or "super", after a type
+    //   or not: `Left.super.save()`)
     // - Has "." separator if receiver exists
     // - Has identifier for method name
     let mut child = node.child(0);
@@ -266,6 +275,12 @@ fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent>
             }
             "this" => {
                 receiver = Some("this".to_string());
+            }
+            "super" => {
+                receiver = Some(receiver.map_or_else(
+                    || "super".to_string(),
+                    |qualifier| format!("{qualifier}.super"),
+                ));
             }
             "." => {
                 found_dot = true;

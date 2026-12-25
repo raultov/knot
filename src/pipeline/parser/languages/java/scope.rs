@@ -24,7 +24,9 @@ use crate::pipeline::parser::utils::node_text;
 type Binding = Option<Option<String>>;
 
 /// Replace a `receiver` / `this.receiver` text with the receiver's declared
-/// simple type when it is known; otherwise return the text unchanged.
+/// simple type when it is known, and a `super` one with the form naming the
+/// type it starts from (`resolve_super_call`, issue #221); otherwise return
+/// the text unchanged.
 pub(super) fn resolve_receiver_type_if_declared(
     call_node: Node<'_>,
     raw: &str,
@@ -36,12 +38,28 @@ pub(super) fn resolve_receiver_type_if_declared(
         } else {
             None
         }
-    } else if raw != "this" && raw != "super" && is_identifier(raw) {
+    } else if raw == "super" {
+        anonymous_class_type(call_node, source).map(|created| format!("super<{created}>"))
+    } else if let Some(qualifier) = raw.strip_suffix(".super") {
+        Some(format!("super@{qualifier}"))
+    } else if raw != "this" && is_identifier(raw) {
         lookup_visible_name(call_node, raw, source)
     } else {
         None
     };
     declared.unwrap_or_else(|| raw.to_string())
+}
+
+/// The type the anonymous class around `call_node` is created from, which
+/// `super` denotes in it (`new Thread() { … }` → `Thread`); `None` when the
+/// innermost class around it has a name.
+fn anonymous_class_type(call_node: Node<'_>, source: &[u8]) -> Option<String> {
+    let creation = std::iter::successors(call_node.parent(), Node::parent)
+        .find(|node| is_class_body(node.kind()))?
+        .parent()
+        .filter(|owner| owner.kind() == "object_creation_expression")?;
+    let created = node_text(creation.child_by_field_name("type")?, source);
+    created.split('<').next().map(str::to_string)
 }
 
 fn is_identifier(text: &str) -> bool {

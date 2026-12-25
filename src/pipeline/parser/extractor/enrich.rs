@@ -35,6 +35,29 @@ fn is_csharp_kind(kind: &EntityKind) -> bool {
     )
 }
 
+/// Whether an entity of this kind is declared with the types it extends or
+/// implements. A TypeScript enum has the kind of a Java one, which alone
+/// implements interfaces (issue #220).
+fn has_supertypes(kind: &EntityKind, lang_name: &str) -> bool {
+    match kind {
+        EntityKind::Enum => lang_name == "java",
+        _ => matches!(
+            kind,
+            EntityKind::Class
+                | EntityKind::Interface
+                | EntityKind::KotlinClass
+                | EntityKind::KotlinInterface
+                | EntityKind::KotlinObject
+                | EntityKind::KotlinEnum
+                | EntityKind::CSharpClass
+                | EntityKind::CSharpInterface
+                | EntityKind::CSharpStruct
+                | EntityKind::CSharpRecord
+                | EntityKind::CSharpEnum
+        ),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "entity enrichment requires state, source, language, and callbacks from extraction context"
@@ -103,20 +126,8 @@ pub(crate) fn enrich_and_create_entity<'a>(
         }
 
         // For classes, also extract extends/implements from AST
-        if matches!(
-            kind,
-            EntityKind::Class
-                | EntityKind::Interface
-                | EntityKind::KotlinClass
-                | EntityKind::KotlinInterface
-                | EntityKind::KotlinObject
-                | EntityKind::KotlinEnum
-                | EntityKind::CSharpClass
-                | EntityKind::CSharpInterface
-                | EntityKind::CSharpStruct
-                | EntityKind::CSharpRecord
-                | EntityKind::CSharpEnum
-        ) && let Some(class_node) = entity_node
+        if has_supertypes(&kind, lang_name)
+            && let Some(class_node) = entity_node
         {
             extract_class_inheritance(lang_name, class_node, source_bytes, &mut reference_intents);
         }
@@ -155,7 +166,7 @@ pub(crate) fn enrich_and_create_entity<'a>(
         // Filter self-references (TypeReference/ValueReference to own name).
         // A type or value reference whose target is the enclosing entity itself
         // would produce a self-loop edge in Neo4j; useless visually and semantically.
-        retain_non_self_references(&mut entity.reference_intents, &entity.name);
+        retain_non_self_references(&mut entity.reference_intents, &entity.name, &entity.fqn);
         entity.inline_comments = inline_comments;
         entity.decorators = decorators;
         // C#: persist the FQN of the enclosing scope (namespace + containing
@@ -416,10 +427,19 @@ fn extract_class_inheritance(
 }
 
 /// Removes TypeReference/ValueReference intents that point at the entity
-/// itself (they would produce self-loop edges).
-fn retain_non_self_references(intents: &mut Vec<ReferenceIntent>, name: &str) {
+/// itself (they would produce self-loop edges), a type written with its outer
+/// types or its package included (`User.Builder` in `Builder`).
+fn retain_non_self_references(intents: &mut Vec<ReferenceIntent>, name: &str, fqn: &str) {
+    let ends_fqn = |path: &str| {
+        path.contains('.')
+            && fqn
+                .strip_suffix(path)
+                .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'))
+    };
     intents.retain(|intent| match intent {
-        ReferenceIntent::TypeReference { type_name, .. } => type_name != name,
+        ReferenceIntent::TypeReference { type_name, .. } => {
+            type_name != name && !ends_fqn(type_name)
+        }
         ReferenceIntent::ValueReference { value_name, .. } => value_name != name,
         _ => true,
     });

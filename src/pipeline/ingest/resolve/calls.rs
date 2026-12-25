@@ -203,12 +203,17 @@ pub(crate) fn disambiguate_by_receiver_chain(
 /// Detects receiver expressions that denote a `super` invocation.
 ///
 /// Covers:
-/// - Java/Kotlin: `super.method()` → receiver is `"super"`.
+/// - Java/Kotlin: `super.method()` → receiver is `"super"`, or a form naming
+///   the type it starts from: `"super<Left>"`, `"super@Outer"` (see
+///   [`resolve_super_call`]).
 /// - Python 3: `super().__init__()` → receiver is `"super()"`.
 /// - Python 2 / explicit form: `super(WebChatModel, self).__init__()` →
 ///   receiver is `"super(WebChatModel, self)"`.
 pub(crate) fn is_super_receiver(receiver: &str) -> bool {
-    receiver == "super" || receiver == "super()" || receiver.starts_with("super(")
+    receiver == "super"
+        || ["super(", "super<", "super@"]
+            .iter()
+            .any(|form| receiver.starts_with(form))
 }
 
 /// The member `method` of the type `class`, a dependency's never being
@@ -632,18 +637,50 @@ fn visible_from_jvm_caller(uuid: &Uuid, caller_file_path: &str, ctx: &Resolution
 /// `super.m()` / `base.M()` / `super().m()`: the nearest ancestor of the
 /// enclosing type declaring `m`, however many levels up (issue #106) — never
 /// the enclosing type's own override.
+///
+/// Java and Kotlin may start from another type, which their parsers write in
+/// the receiver (issues #221, #227): `super<Left>` is the supertype named, or
+/// the first of several (`super<Left,Right>`) having an `m`, and
+/// `super@Outer` the supertypes of the type `Outer` around the call. Java
+/// writes a supertype as it does an outer type (`Left.super.m()`): `Left` is
+/// one when no type around the call has that name.
 fn resolve_super_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let parents = parents_of(hierarchy_root(caller, ctx)?, ctx);
-    for parent in parents {
-        if let Some(uuid) = resolve_in_type_hierarchy(parent, intent, caller.file_path, ctx) {
-            return Some(uuid);
-        }
+    let receiver = intent.receiver.as_deref()?;
+    let named = receiver
+        .strip_prefix("super<")
+        .and_then(|types| types.strip_suffix('>'));
+    if let Some(supertypes) = named {
+        return supertypes
+            .split(',')
+            .filter(|supertype| !supertype.is_empty())
+            .find_map(|supertype| resolve_on_named_type(supertype, intent, caller, ctx));
     }
-    None
+    // The FQN of the type is exact: without parents of its own, it has none
+    // of a same-named type's (`super.toString()`).
+    let innermost = caller.enclosing_class_fqn.or(caller.enclosing_class);
+    let class = match receiver.strip_prefix("super@") {
+        Some(named) => {
+            let mut around =
+                std::iter::successors(innermost, |class| Some(class.rsplit_once('.')?.0));
+            let is_named = |class: &&str| {
+                class
+                    .strip_suffix(named)
+                    .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'))
+            };
+            let Some(outer) = around.find(is_named) else {
+                return resolve_on_named_type(named, intent, caller, ctx);
+            };
+            outer
+        }
+        None => innermost?,
+    };
+    parents_of(class, ctx)
+        .iter()
+        .find_map(|parent| resolve_on_named_type(parent, intent, caller, ctx))
 }
 
 /// The caller-side context a call intent is resolved from.
@@ -921,19 +958,30 @@ fn lookup_method_by_class_and_name(
 
 fn resolve_static_receiver_call(
     intent: &CallIntent,
-    caller_file_path: &str,
+    caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let receiver = intent.receiver.as_deref()?;
     if !receiver.chars().next().is_some_and(|c| c.is_uppercase()) {
         return None;
     }
-    match pinned_type(receiver, caller_file_path, ctx) {
+    resolve_on_named_type(receiver, intent, caller, ctx)
+}
+
+/// The method called on the type the caller's file names `type_name`, or on
+/// one of its supertypes.
+fn resolve_on_named_type(
+    type_name: &str,
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    match pinned_type(type_name, caller.file_path, ctx) {
         Some(TypePin::Indexed(type_fqn)) => {
-            resolve_in_type_hierarchy(&type_fqn, intent, caller_file_path, ctx)
+            resolve_in_type_hierarchy(&type_fqn, intent, caller.file_path, ctx)
         }
         Some(TypePin::External) => None,
-        None => resolve_in_type_hierarchy(receiver, intent, caller_file_path, ctx),
+        None => resolve_in_type_hierarchy(type_name, intent, caller.file_path, ctx),
     }
 }
 
@@ -992,7 +1040,7 @@ fn is_type_identifier(name: &str) -> bool {
 /// as an indexed type under it, so a same-named member type of another
 /// package's `Outer` is never taken (issue #126). A member of an external
 /// type is external. `None` when a segment is not a type name or the
-/// pinned outer type has no such indexed member type (it may inherit one).
+/// pinned outer type has no such indexed member type ([`member_type`]).
 fn pinned_member_type(
     outer: &str,
     members: &str,
@@ -1005,15 +1053,38 @@ fn pinned_member_type(
     match pinned_type(outer, caller_file_path, ctx)? {
         TypePin::External => Some(TypePin::External),
         TypePin::Indexed(outer_fqn) => {
-            let fqn = format!("{outer_fqn}.{members}");
-            let is_type = ctx.fqn_to_uuid.get(&fqn).is_some_and(|uuid| {
-                ctx.uuid_to_kind
-                    .and_then(|kinds| kinds.get(uuid))
-                    .is_none_or(EntityKind::is_type_like)
-            });
-            is_type.then_some(TypePin::Indexed(fqn))
+            member_type(&outer_fqn, members, caller_file_path, ctx).map(TypePin::Indexed)
         }
     }
+}
+
+/// The FQN of the type `members` names after the type `outer`, an FQN: one
+/// that `outer` declares, inherits (issue #229) or, in Kotlin, holds in its
+/// companion object, whose members have the FQN of its own
+/// (`Host.Companion.Key` is `qa.Host.Key`).
+fn member_type(
+    outer: &str,
+    members: &str,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> Option<String> {
+    let kind_of = |uuid: &Uuid| ctx.uuid_to_kind.and_then(|kinds| kinds.get(uuid));
+    let is_type = |uuid: &Uuid| kind_of(uuid).is_none_or(EntityKind::is_type_like);
+    let declared = format!("{outer}.{members}");
+    if ctx.fqn_to_uuid.get(&declared).is_some_and(is_type) {
+        return Some(declared);
+    }
+    let is_companion = |name: &str| {
+        let object = ctx.fqn_to_uuid.get(&format!("{outer}.{name}"));
+        name == "Companion" || object.and_then(kind_of) == Some(&EntityKind::KotlinCompanionObject)
+    };
+    let member = match members.split_once('.') {
+        Some((object, member)) if is_companion(object) => member,
+        Some(_) => return None,
+        None => members,
+    };
+    let found = lookup_in_type_hierarchy(outer, member, caller_file_path, ctx).filter(is_type)?;
+    ctx.uuid_to_fqn?.get(&found).cloned()
 }
 
 /// Breadth-first over `class` and its `extends` ancestors, so a method
@@ -1381,7 +1452,7 @@ pub(crate) fn resolve_single_call_intent(
         return resolve_rust_compound_receiver_call(intent, receiver, caller, ctx);
     }
     resolve_implicit_this_call(intent, caller, ctx)
-        .or_else(|| resolve_static_receiver_call(intent, caller_file_path, ctx))
+        .or_else(|| resolve_static_receiver_call(intent, caller, ctx))
         .or_else(|| resolve_snake_case_receiver_call(intent, caller, ctx))
         .or_else(|| resolve_receiver_call(intent, caller_file_path, ctx))
         .or_else(|| resolve_bare_call(intent, caller, ctx))

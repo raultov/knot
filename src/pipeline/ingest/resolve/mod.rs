@@ -11,6 +11,8 @@ mod rust_paths;
 pub mod trait_impls;
 
 #[cfg(test)]
+mod source_tests;
+#[cfg(test)]
 mod test_utils;
 
 use anyhow::Result;

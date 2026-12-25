@@ -8,35 +8,14 @@ use tree_sitter::Node;
 /// Detect whether a Kotlin `class_declaration` AST node is really a class, interface, or enum.
 ///
 /// In tree-sitter-kotlin-ng v1.1.0, `class`, `interface`, and `enum class` declarations all use
-/// the same `class_declaration` node type. We distinguish them by inspecting the source text
-/// for the keyword after visibility/modifier tokens.
-fn detect_kotlin_class_kind(node: Node<'_>, source: &[u8]) -> EntityKind {
-    let text = node_text(node, source);
-    let first_kw = text
-        .split_whitespace()
-        .find(|t| {
-            !matches!(
-                *t,
-                "public"
-                    | "private"
-                    | "protected"
-                    | "internal"
-                    | "abstract"
-                    | "open"
-                    | "sealed"
-                    | "data"
-                    | "annotation"
-                    | "final"
-                    | "override"
-                    | "inner"
-            )
-        })
-        .unwrap_or("");
-
-    match first_kw {
-        "enum" => EntityKind::KotlinEnum,
-        "interface" => EntityKind::KotlinInterface,
-        _ => EntityKind::KotlinClass,
+/// the same `class_declaration` node type.
+fn detect_kotlin_class_kind(node: Node<'_>) -> EntityKind {
+    if kotlin::is_interface_declaration(node) {
+        EntityKind::KotlinInterface
+    } else if kotlin::is_enum_declaration(node) {
+        EntityKind::KotlinEnum
+    } else {
+        EntityKind::KotlinClass
     }
 }
 
@@ -190,7 +169,7 @@ pub(crate) fn process_capture<'a>(
 
 /// Class and interface name captures shared by Java, TS/JS, and Kotlin
 /// grammars. Kotlin reuses `class_declaration` for classes, interfaces, and
-/// enums, so its kind is re-detected from the source keywords.
+/// enums, so its kind is re-detected from its keywords.
 fn handle_class_captures<'a>(
     cap_name: &str,
     text: &str,
@@ -217,7 +196,7 @@ fn handle_class_captures<'a>(
             state.name = Some(text.to_string());
             state.start_line = ctx.node.start_position().row + 1;
             let entity_node = find_parent_by_kind(ctx.node, "class_declaration");
-            state.kind = entity_node.map(|n| detect_kotlin_class_kind(n, ctx.source_bytes));
+            state.kind = entity_node.map(detect_kotlin_class_kind);
             state.entity_node = entity_node;
         }
         "interface.name" => {

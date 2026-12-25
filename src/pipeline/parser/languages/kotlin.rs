@@ -1,6 +1,9 @@
 use crate::models::{CallIntent, EntityKind, ImportScope, ParsedEntity, ReferenceIntent};
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{node_text, types_of_path};
 use tree_sitter::Node;
+
+/// The methods every class has from `Any`, which no interface implements.
+const ANY_METHODS: [&str; 3] = ["equals", "hashCode", "toString"];
 
 /// The file's `package` header (`com.example.app`), if any.
 pub(crate) fn extract_package_name(root: Node<'_>, source: &[u8]) -> Option<String> {
@@ -216,6 +219,7 @@ fn extract_identifiers_from_annotation(
                     });
                 }
             }
+            "user_type" if is_type_path(c) => extract_type_references(c, source, intents),
             _ => {
                 // Recurse into nested structures
                 extract_identifiers_from_annotation(c, source, intents, line);
@@ -253,6 +257,20 @@ pub(crate) fn extract_type_references(
 ) {
     let line = node.start_position().row + 1;
 
+    // `qa.model.User`, `Outer.Inner`: the types as written, then those of
+    // the type arguments.
+    if is_type_path(node) {
+        let types = types_of_path(&user_type_path(node, source)).into_iter();
+        intents.extend(types.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
+        for arguments in node
+            .children(&mut node.walk())
+            .filter(|c| c.kind() == "type_arguments")
+        {
+            extract_type_references(arguments, source, intents);
+        }
+        return;
+    }
+
     // Capture type_identifier nodes (type annotations)
     if matches!(node.kind(), "type_identifier" | "user_type" | "identifier") {
         let type_name = node_text(node, source);
@@ -268,6 +286,50 @@ pub(crate) fn extract_type_references(
         extract_type_references(c, source, intents);
         child = c.next_sibling();
     }
+}
+
+/// The identifiers a `user_type` is written with, its type arguments aside.
+fn user_type_segments<'a>(user_type: Node<'a>) -> Vec<Node<'a>> {
+    user_type
+        .children(&mut user_type.walk())
+        .filter(|c| {
+            matches!(
+                c.kind(),
+                "identifier" | "type_identifier" | "simple_identifier"
+            )
+        })
+        .collect()
+}
+
+/// Whether `node` is a type written with its package or its outer type.
+fn is_type_path(node: Node<'_>) -> bool {
+    node.kind() == "user_type" && user_type_segments(node).len() > 1
+}
+
+/// The type a `user_type` names, without type arguments: `Base`,
+/// `LoginContract.View`, `qa.base.Base`.
+fn user_type_path(user_type: Node<'_>, source: &[u8]) -> String {
+    let segments: Vec<String> = user_type_segments(user_type)
+        .into_iter()
+        .map(|segment| node_text(segment, source))
+        .collect();
+    segments.join(".")
+}
+
+/// Whether a `class_declaration` is an interface, `fun interface` included.
+/// Its keyword is a token of its own, whatever annotations and modifiers
+/// precede it (issue #226).
+pub(crate) fn is_interface_declaration(class_node: Node<'_>) -> bool {
+    child_of_kind(class_node, &["interface"]).is_some()
+}
+
+/// Whether a `class_declaration` is an `enum class`.
+pub(crate) fn is_enum_declaration(class_node: Node<'_>) -> bool {
+    child_of_kind(class_node, &["modifiers"]).is_some_and(|modifiers| {
+        modifiers
+            .children(&mut modifiers.walk())
+            .any(|modifier| child_of_kind(modifier, &["enum"]).is_some())
+    })
 }
 
 /// Extract extends/implements relationships from Kotlin class/interface declarations.
@@ -296,28 +358,8 @@ pub(crate) fn extract_class_inheritance_kotlin(
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    // Determine if this class_node is actually an interface declaration.
-    // (For interfaces, everything after : is EXTENDS, not IMPLEMENTS.)
-    let is_interface = {
-        let text = node_text(class_node, source);
-        text.split_whitespace()
-            .find(|t| {
-                !matches!(
-                    *t,
-                    "public"
-                        | "private"
-                        | "protected"
-                        | "internal"
-                        | "abstract"
-                        | "open"
-                        | "sealed"
-                        | "annotation"
-                        | "final"
-                        | "override"
-                )
-            })
-            .is_some_and(|kw| kw == "interface")
-    };
+    // For interfaces, everything after : is EXTENDS, not IMPLEMENTS.
+    let is_interface = is_interface_declaration(class_node);
 
     // Find the delegation_specifiers node
     let mut child = class_node.child(0);
@@ -393,65 +435,28 @@ fn extract_single_delegation(
     }
 }
 
-/// Walk down from a delegation_specifier to find the user_type → identifier text.
+/// Walk down from a delegation_specifier to its user_type, and give the type
+/// as it is written, without type arguments.
 fn extract_delegation_type_name(specifier: Node<'_>, source: &[u8]) -> Option<String> {
-    // Structure: (delegation_specifier (constructor_invocation (user_type (identifier))) ...)
-    //           or: (delegation_specifier (user_type (identifier)))
-    // We need to find the deepest identifier.
+    // Structure: (delegation_specifier (user_type ...))
+    //        or: (delegation_specifier (constructor_invocation (user_type ...)))
+    //        or: (delegation_specifier (explicit_delegation (user_type ...)))
+    let first = child_of_kind(
+        specifier,
+        &["user_type", "constructor_invocation", "explicit_delegation"],
+    )?;
+    let user_type = if first.kind() == "user_type" {
+        first
+    } else {
+        child_of_kind(first, &["user_type"])?
+    };
+    Some(user_type_path(user_type, source)).filter(|path| !path.is_empty())
+}
 
-    // First try: direct user_type child
-    let mut user_type = None;
-    let mut child = specifier.child(0);
-    while let Some(c) = child {
-        match c.kind() {
-            "user_type" => {
-                user_type = Some(c);
-                break;
-            }
-            "constructor_invocation" => {
-                // Navigate into constructor_invocation to find user_type
-                let mut ci_child = c.child(0);
-                while let Some(cc) = ci_child {
-                    if cc.kind() == "user_type" {
-                        user_type = Some(cc);
-                        break;
-                    }
-                    ci_child = cc.next_sibling();
-                }
-                break;
-            }
-            "explicit_delegation" => {
-                // Navigate into explicit_delegation to find user_type
-                let mut ed_child = c.child(0);
-                while let Some(ec) = ed_child {
-                    if ec.kind() == "user_type" {
-                        user_type = Some(ec);
-                        break;
-                    }
-                    ed_child = ec.next_sibling();
-                }
-                break;
-            }
-            _ => {}
-        }
-        child = c.next_sibling();
-    }
-
-    // From user_type, extract the identifier
-    if let Some(ut) = user_type {
-        let mut ident_child = ut.child(0);
-        while let Some(ic) = ident_child {
-            if matches!(
-                ic.kind(),
-                "identifier" | "type_identifier" | "simple_identifier"
-            ) {
-                return Some(node_text(ic, source));
-            }
-            ident_child = ic.next_sibling();
-        }
-    }
-
-    None
+/// The first child of `node` of one of `kinds`.
+fn child_of_kind<'a>(node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
+    node.children(&mut node.walk())
+        .find(|child| kinds.contains(&child.kind()))
 }
 
 /// Extract reference intents from a Kotlin method body (wrapper for backward compatibility).
@@ -482,6 +487,83 @@ pub(crate) fn extract_call_intents_kotlin(
     );
 }
 
+/// `x` for the non-null assertion `x!!`, any other expression as it is.
+fn non_null_operand(expression: Node<'_>) -> Node<'_> {
+    if expression.kind() == "unary_expression"
+        && child_of_kind(expression, &["!!"]).is_some()
+        && let Some(operand) = expression.child_by_field_name("argument")
+    {
+        return non_null_operand(operand);
+    }
+    expression
+}
+
+/// The declaration `super` belongs to: the innermost class, object or enum
+/// entry around it, or the class `label` names (`super@Page`).
+fn class_of_super<'a>(
+    super_expression: Node<'a>,
+    label: Option<&str>,
+    source: &[u8],
+) -> Option<Node<'a>> {
+    std::iter::successors(super_expression.parent(), Node::parent).find(|node| match label {
+        Some(label) => {
+            is_named_class(*node)
+                && child_of_kind(*node, &["identifier"])
+                    .is_some_and(|name| node_text(name, source) == label)
+        }
+        None => {
+            is_named_class(*node)
+                || matches!(
+                    node.kind(),
+                    "object_literal" | "companion_object" | "enum_entry"
+                )
+        }
+    })
+}
+
+fn is_named_class(node: Node<'_>) -> bool {
+    matches!(node.kind(), "class_declaration" | "object_declaration")
+}
+
+/// The receiver of a call to `method` on a `super_expression`, naming the
+/// type it starts from as the resolver reads it (`resolve_super_call`,
+/// issue #227): `super<Left>` as written; `super` or `super@Page` for a class
+/// with a superclass; otherwise the interfaces of the class, one of which has
+/// the method (`super<Left,Right>`). The resolver knows no type for an object
+/// expression, a companion object or an enum entry: their supertypes are
+/// always named.
+fn super_receiver(super_expression: Node<'_>, method: &str, source: &[u8]) -> String {
+    if let Some(supertype) = child_of_kind(super_expression, &["user_type"]) {
+        return format!("super<{}>", user_type_path(supertype, source));
+    }
+    let label = child_of_kind(super_expression, &["identifier"]).map(|l| node_text(l, source));
+    let class = class_of_super(super_expression, label.as_deref(), source);
+    let mut supertypes = Vec::new();
+    if let Some(specifiers) = class.and_then(|c| child_of_kind(c, &["delegation_specifiers"])) {
+        extract_delegation_specifiers(specifiers, source, &mut supertypes, false);
+    }
+    let superclass = supertypes.iter().find_map(|supertype| match supertype {
+        ReferenceIntent::Extends { parent, .. } => Some(parent),
+        _ => None,
+    });
+    if let Some(superclass) = superclass {
+        return match label {
+            _ if !class.is_some_and(is_named_class) => format!("super<{superclass}>"),
+            Some(label) => format!("super@{label}"),
+            None => "super".to_string(),
+        };
+    }
+    let interfaces: Vec<&str> = supertypes
+        .iter()
+        .filter_map(|supertype| match supertype {
+            ReferenceIntent::Implements { interface, .. } => Some(interface.as_str()),
+            _ => None,
+        })
+        .filter(|_| !ANY_METHODS.contains(&method))
+        .collect();
+    format!("super<{}>", interfaces.join(","))
+}
+
 /// Helper function to extract receiver and method from postfix_expression or navigation_expression.
 fn extract_receiver_and_method(
     node: Node<'_>,
@@ -500,6 +582,7 @@ fn extract_receiver_and_method(
                 *method = Some(node_text(last_child, source));
             }
 
+            let first_child = non_null_operand(first_child);
             if first_child.kind() == "navigation_expression" {
                 // Recurse to get the base receiver if needed,
                 // but for now let's just take the whole text of the first part as receiver
@@ -509,6 +592,9 @@ fn extract_receiver_and_method(
                 "simple_identifier" | "identifier" | "this"
             ) {
                 *receiver = Some(node_text(first_child, source));
+            } else if first_child.kind() == "super_expression" {
+                let method = method.as_deref().unwrap_or_default();
+                *receiver = Some(super_receiver(first_child, method, source));
             }
             return;
         }
