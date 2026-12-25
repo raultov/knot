@@ -786,7 +786,12 @@ To ensure indexer stability, run the E2E integration test suite:
 
 By default `run_all_e2e_fast.sh` starts Neo4j and Qdrant with
 `tests/docker-compose.e2e.yml`, builds the three binaries once and removes the
-containers at the end. Graph assertions query Neo4j over its HTTP API with
+containers at the end. It runs several suites at a time, each in a lane with
+databases and a share of the CPUs of its own, and prints one line per suite; the
+output of each is in `tests/.e2e_logs/`. The number of lanes is half that of the
+CPUs, at most 6 and no more than fit in the free memory (2.5 GB each);
+`KNOT_E2E_JOBS=2` sets another one, and `KNOT_E2E_JOBS=1` runs the suites one
+after another. Graph assertions query Neo4j over its HTTP API with
 `curl` and `jq`; no suite needs `cypher-shell` or `docker exec`.
 
 **Several runs on one machine.** Each checkout has its own databases: a Compose
@@ -810,8 +815,8 @@ tests the binaries in another directory (for example ones built with
 
 **Databases that are already up.** With `KNOT_E2E_EXTERNAL_DB=1` the
 orchestrator and every suite use databases they do not manage (CI service
-containers, a sandbox, another host forwarded to the e2e ports) and run no
-Docker command. Start from empty databases; they are left running.
+containers, a sandbox, another host forwarded to the e2e ports), run one after
+another and run no Docker command. Start from empty databases; they are left running.
 
 | Service | Address | Variable for another port | Credentials |
 |---------|---------|---------------------------|-------------|

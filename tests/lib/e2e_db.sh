@@ -13,6 +13,11 @@
 # and sets:
 #   E2E_NEO4J_URI  E2E_QDRANT_URL (gRPC)  E2E_QDRANT_REST_URL
 #   E2E_NEO4J_CONTAINER  E2E_QDRANT_CONTAINER
+# and defines:
+#   e2e_db_lane <n>   switch to another set of databases, for lane <n> of
+#                     run_all_e2e_fast.sh: the project gets the suffix -<n> and
+#                     free ports
+#   e2e_db_down_all   remove the databases of this checkout, every lane's too
 #
 # It exits when another run is using the databases of this checkout: starting
 # them again would remove them under it. (Not checked without `flock`, which
@@ -28,17 +33,36 @@ E2E_NEO4J_CONTAINER="$COMPOSE_PROJECT_NAME-neo4j"
 E2E_QDRANT_CONTAINER="$COMPOSE_PROJECT_NAME-qdrant"
 
 # The first of four free ports in a row, below those the kernel gives to
-# outgoing connections (32768 and up on Linux).
+# outgoing connections (32768 and up on Linux). Lane <n> looks at the ports
+# that are its own in each range of 128, so that no two pick the same ones.
 _e2e_free_ports() {
-    local first port
+    local lane="${1:-1}" first port
     while :; do
-        first=$((20000 + RANDOM % 3000 * 4))
+        first=$((20000 + RANDOM % 93 * 128 + lane % 32 * 4))
         for port in 0 1 2 3; do
             (exec 3<>"/dev/tcp/localhost/$((first + port))") 2>/dev/null && continue 2
         done
         echo "$first"
         return
     done
+}
+
+e2e_db_lane() {
+    local first
+    first=$(_e2e_free_ports "$1")
+    export COMPOSE_PROJECT_NAME="$COMPOSE_PROJECT_NAME-$1"
+    export KNOT_E2E_NEO4J_HTTP_PORT=$first KNOT_E2E_NEO4J_BOLT_PORT=$((first + 1))
+    export KNOT_E2E_QDRANT_REST_PORT=$((first + 2)) KNOT_E2E_QDRANT_GRPC_PORT=$((first + 3))
+}
+
+e2e_db_down_all() {
+    local project
+    for project in $(docker compose ls -aq --filter "name=^$COMPOSE_PROJECT_NAME(-[0-9]+)?\$"); do
+        # Without a grace period (-t 0): their data goes with them.
+        COMPOSE_PROJECT_NAME="$project" docker compose -f "$_E2E_TESTS_DIR/docker-compose.e2e.yml" \
+            down -v --remove-orphans -t 0 &
+    done
+    wait
 }
 
 if [ -n "${KNOT_E2E_EXTERNAL_DB:-}" ]; then

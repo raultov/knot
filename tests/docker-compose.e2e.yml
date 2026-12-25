@@ -16,19 +16,21 @@ services:
       NEO4J_server_memory_heap_initial__size: 256m
       NEO4J_server_memory_heap_max__size: 512m
       NEO4J_server_default__listen__address: 0.0.0.0
-    volumes:
-      # Use ephemeral storage in tests/.e2e_data (will be cleaned up)
-      - ./.e2e_data/neo4j/data:/data
-      - ./.e2e_data/neo4j/logs:/logs
+      # No space set aside for logs: these databases live a few minutes.
+      NEO4J_db_tx__log_preallocate: "false"
+    # Gone with the container, and nothing to wait for on disk.
+    tmpfs:
+      - /data
+      - /logs
     healthcheck:
-      # cypher-shell is a JVM tool: a cold invocation can take >3s on a loaded
-      # host, so a 3s timeout makes the check flap and the container never
-      # reports healthy within the e2e wait window.
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "e2e_test_password", "CALL db.ping()"]
+      # A query over HTTP. cypher-shell would start a JVM every time: slow on
+      # a loaded host, and a constant load with the databases of several lanes.
+      test: ["CMD-SHELL", "wget -qO- --header 'Content-Type: application/json' --post-data '{\"statements\":[{\"statement\":\"RETURN 1\"}]}' http://neo4j:e2e_test_password@127.0.0.1:7474/db/neo4j/tx/commit | grep -q '\"errors\":\\[\\]'"]
       interval: 5s
       timeout: 15s
       retries: 10
-      start_period: 20s
+      start_period: 60s
+      start_interval: 1s
 
   # Qdrant Vector Database for E2E Tests
   qdrant-e2e:
@@ -37,8 +39,8 @@ services:
     ports:
       - "${KNOT_E2E_QDRANT_REST_PORT:?set by tests/lib/e2e_db.sh}:6333"   # REST API
       - "${KNOT_E2E_QDRANT_GRPC_PORT:?set by tests/lib/e2e_db.sh}:6334"   # gRPC API
-    volumes:
-      - ./.e2e_data/qdrant:/qdrant/storage
+    tmpfs:
+      - /qdrant/storage
     environment:
       QDRANT__SERVICE__HTTP_PORT: 6333
       QDRANT__SERVICE__GRPC_PORT: 6334
@@ -49,3 +51,5 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 60s
+      start_interval: 1s

@@ -188,6 +188,7 @@ Scripts in `tests/`:
 - A script takes the addresses and the container names from it (`E2E_NEO4J_URI`, `E2E_QDRANT_URL`, `E2E_QDRANT_REST_URL`, `E2E_NEO4J_CONTAINER`, `KNOT_E2E_*_PORT`), never fixes a port or a name, and never stops a container that is not its own. `tests/lint_e2e_scripts.sh` checks it.
 - By hand, start and remove them with `./tests/e2e_db.sh up` and `down`. `docker compose -f tests/docker-compose.e2e.yml` fails without the project name and the ports it sets.
 - One run at a time per checkout: a second one stops with an error. Use another checkout (`git worktree add`) to run two.
+- `run_all_e2e_fast.sh` runs suites at the same time, in lanes with databases of their own (`KNOT_E2E_JOBS`). They share the checkout: a suite indexes and writes only directories that no other one uses (its own under `testing_files/`, `tests/.e2e_<suite>_*` or `mktemp -d`). A new suite goes in `SUITES` of that script, by its duration, the slowest first.
 
 ### Live-Index Rank-Recall Harness (opt-in)
 `tests/run_rank_recall_live.sh`:

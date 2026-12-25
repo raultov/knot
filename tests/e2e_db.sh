@@ -34,7 +34,7 @@ export KNOT_TEST_QDRANT_URL=$E2E_QDRANT_URL
 EOF
         ;;
     down)
-        compose down -v
+        e2e_db_down_all >&2 # those of an interrupted run_all_e2e_fast.sh too
         ;;
     *)
         echo "Usage: $0 up|down" >&2
