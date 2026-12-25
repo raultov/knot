@@ -169,6 +169,17 @@ fn kotlin_super_calls_start_above_the_class() {
     );
 }
 
+/// The scanner of the Kotlin grammar never ends on an annotation at the end of
+/// a file without a last line break, and the file was lost.
+#[test]
+fn a_kotlin_file_may_end_in_an_annotation() {
+    let class = "class Last {\n    fun go() { stop() }\n    fun stop() {}\n}\n";
+    for end in ["class Empty\n@Deprecated", "val last = 1\n@Deprecated"] {
+        let file = format!("{class}{end}");
+        assert_eq!(calls(&[("Last.kt", &file)]), ["go -> Last.stop"], "{end}");
+    }
+}
+
 /// Issue #227: the receiver of `repo!!.find()` is `repo`, as in
 /// `repo?.find()`, and never the class around the call.
 #[test]

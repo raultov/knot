@@ -15,7 +15,7 @@ use super::uses::{
 };
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent, RustFileFacts};
 use crate::pipeline::parser::context::RustFileKind;
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{node_text, parse_source};
 use crate::pipeline::rust_crate_discovery::CrateDiscovery;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -731,7 +731,7 @@ fn extract_rust_scopes(source: &str) -> RustScopes {
     {
         return Default::default();
     }
-    let Some(tree) = parser.parse(source, None) else {
+    let Ok(tree) = parse_source(&mut parser, source) else {
         return Default::default();
     };
 

@@ -653,7 +653,7 @@ async fn run_streaming_ingest(
     );
     let read_hashes: Arc<std::sync::Mutex<ReadHashes>> = Arc::default();
     let file_dependencies: Arc<std::sync::Mutex<FileDependencies>> = Arc::default();
-    spawn_parse_stage(
+    let parse_handle = spawn_parse_stage(
         files_to_parse,
         cfg,
         progress,
@@ -685,6 +685,7 @@ async fn run_streaming_ingest(
     embed_handle.await??;
     drop(embed_tx); // Ensure ingest task finishes when embed_rx is empty
     let total_entities = ingest_handle.await??;
+    finish_parse_stage(parse_handle).await?;
 
     // Stage 7: Relationship Resolution
     // The ingest task drops res_tx on exit, which closes the channel
@@ -720,6 +721,15 @@ struct ParseRecords {
     file_dependencies: Arc<std::sync::Mutex<FileDependencies>>,
 }
 
+/// Waits for the parse stage, whose entities are written. A panic closes its
+/// channel as its end does: without this, a run that indexed nothing would
+/// record every file as indexed.
+async fn finish_parse_stage(stage: JoinHandle<()>) -> Result<()> {
+    stage
+        .await
+        .context("The parse stage failed, the index is incomplete")
+}
+
 /// Spawns the OS-thread pool that parses `files_to_parse` and streams
 /// entities into `parse_tx`, recording into `records` the hash of each file
 /// as read and the files each depends on.
@@ -729,7 +739,7 @@ fn spawn_parse_stage(
     progress: &Arc<ProgressTracker>,
     parse_tx: mpsc::Sender<ParsedEntity>,
     records: ParseRecords,
-) {
+) -> JoinHandle<()> {
     let parse_cfg = parse_config_of(cfg);
     let files_to_parse_clone = files_to_parse.to_vec();
     let cpus = parse_threads(cfg);
@@ -790,7 +800,7 @@ fn spawn_parse_stage(
         // stage was flipped to `Ingesting` once the entities were counted:
         // flipping it here could overwrite `ResolvingReferences`.
         info!("Stage 2: Parallel parsing complete.");
-    });
+    })
 }
 
 /// The most entities a batch reserves room for before it fills.
@@ -1122,6 +1132,15 @@ mod tests {
     /// The databases hold what the state describes when the graph has the
     /// repository's node (issue #57) and the run writes to the collection it
     /// names (issue #199), one written before it named any aside.
+    #[tokio::test]
+    async fn a_run_fails_when_its_parse_stage_panicked() {
+        let stage = tokio::task::spawn_blocking(|| panic!("cannot aggregate"));
+        let error = finish_parse_stage(stage).await.unwrap_err();
+        assert!(format!("{error:#}").contains("the index is incomplete"));
+        let stage = tokio::task::spawn_blocking(|| ());
+        assert!(finish_parse_stage(stage).await.is_ok());
+    }
+
     #[test]
     fn the_repository_node_tells_replaced_databases() {
         let marker = |collection: &str| {

@@ -435,6 +435,9 @@ fn handle_token_tree(
     // Note: This simple pattern matching may have false positives in string literals,
     // but that's acceptable since macro token trees typically don't contain many string literals
     // with type-like patterns.
+    // The quotes and the line up to the last `::` read.
+    let (mut read, mut quote_count) = (0, 0);
+    let mut line = node.start_position().row + 1;
     for (idx, _) in text_str.match_indices("::") {
         if idx == 0 {
             continue;
@@ -443,18 +446,19 @@ fn handle_token_tree(
         // Skip if this :: appears to be inside a string literal
         // Simple heuristic: count quotes before this position
         let before_context = &text_str[..idx];
-        let quote_count = before_context.matches('"').count();
+        quote_count += before_context[read..].matches('"').count();
+        line += before_context[read..].matches('\n').count();
+        read = idx;
         if quote_count % 2 == 1 {
             // Odd number of quotes means we're inside a string
             continue;
         }
 
-        // Find the start of the type name before ::
-        let type_start = before_context
-            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-            .map(|p| p + 1)
-            .unwrap_or(0);
-        let type_name = &before_context[type_start..];
+        // The type name before ::
+        let type_name = before_context
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
 
         // Only capture if:
         // 1. Type name is not empty
@@ -464,14 +468,6 @@ fn handle_token_tree(
             && type_name.chars().next().unwrap().is_uppercase()
             && type_name.chars().all(|c| c.is_alphanumeric() || c == '_')
         {
-            // Calculate the actual line number by counting newlines up to this position
-            let byte_offset = node_start_byte + type_start;
-            let line = source[..byte_offset]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count()
-                + 1;
-
             // Deduplicate: check if we already have this exact (line, type_name) pair
             if !type_refs.iter().any(|(l, n)| *l == line && n == type_name) {
                 type_refs.push((line, type_name.to_string()));

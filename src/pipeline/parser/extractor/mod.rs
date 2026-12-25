@@ -142,9 +142,7 @@ pub(crate) fn extract_entities(
         .set_language(&language)
         .context("Failed to set Tree-sitter language")?;
 
-    let tree = parser
-        .parse(source, None)
-        .context("Tree-sitter failed to parse source")?;
+    let tree = parse_source(&mut parser, source)?;
     ensure_walkable(tree.root_node())?;
 
     let query = compiled_query(&language, query_src)?;

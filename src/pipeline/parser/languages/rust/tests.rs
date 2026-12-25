@@ -258,6 +258,26 @@ fn extract(source: &str, file: &str) -> Vec<ParsedEntity> {
     .unwrap()
 }
 
+/// The name before `::` in a macro follows any character, one of several
+/// bytes too: the text was cut inside it.
+#[test]
+fn a_type_in_a_macro_follows_any_character() {
+    let entities = extract(
+        "fn f() {\n    show! {\n        // «Config::load», \u{feff}Cache::new\n        \
+         \"Text::in\" → Kind::A\n    }\n}\n",
+        "src/lib.rs",
+    );
+    let types: Vec<(&str, usize)> = entities[0]
+        .reference_intents
+        .iter()
+        .filter_map(|intent| match intent {
+            ReferenceIntent::TypeReference { type_name, line } => Some((type_name.as_str(), *line)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(types, [("Config", 3), ("Cache", 3), ("Kind", 4)]);
+}
+
 /// Issue #201: what follows an item declared in a function body belongs to
 /// the function, not to that item; the item's own initializer or body stays
 /// its own.

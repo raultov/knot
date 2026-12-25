@@ -420,16 +420,19 @@ fn join_relative(dir: &str, name: &str) -> String {
 
 /// String constants of a Java/Kotlin source file.
 fn read_constants(path: &Path) -> Option<FileConstants> {
-    let source = std::fs::read_to_string(path).ok()?;
+    let mut source = std::fs::read_to_string(path).ok()?;
     let (language, lang_name): (tree_sitter::Language, &str) =
         match path.extension().and_then(|e| e.to_str()) {
             Some("java") => (tree_sitter_java::LANGUAGE.into(), "java"),
-            Some("kt") => (tree_sitter_kotlin_ng::LANGUAGE.into(), "kotlin"),
+            Some("kt") => {
+                source = crate::pipeline::parser::utils::kotlin_source(source);
+                (tree_sitter_kotlin_ng::LANGUAGE.into(), "kotlin")
+            }
             _ => return None,
         };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let tree = parser.parse(&source, None)?;
+    let tree = crate::pipeline::parser::utils::parse_source(&mut parser, &source).ok()?;
     // This runs on the caller's thread, not on a parse thread (issue #109).
     if crate::pipeline::parser::utils::exceeds_depth(
         tree.root_node(),

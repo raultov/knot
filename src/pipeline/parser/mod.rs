@@ -13,6 +13,7 @@
 use anyhow::{Context, Result};
 use std::{
     fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
 use tracing::{debug, warn};
@@ -151,71 +152,18 @@ pub fn parse_files_stream(
     max_concurrent: usize,
     callbacks: Option<ParseCallbacks>,
 ) {
-    use std::sync::{Arc, Condvar, Mutex};
-
-    // 0 would never start a parse (issue #145).
-    let max_concurrent = max_concurrent.max(1);
-
-    // Concurrency limiter: Condvar-based semaphore backed by a Mutex.
-    let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
-
-    // Collect entities into a shared buffer so we can run a global post-parse
-    // aggregation step (e.g. Varnish built-in sub aggregators) before sending
-    // them down the pipeline.
-    let buffer: Arc<Mutex<Vec<ParsedEntity>>> = Arc::new(Mutex::new(Vec::new()));
     let run_files = RunFiles::new(parse_cfg);
+    let on_file_parsed = callbacks.as_ref().and_then(|c| c.on_file_parsed.clone());
+    let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
 
-    std::thread::scope(|s| {
-        for path in files {
-            let path = path.clone();
-            let parse_cfg = parse_cfg.clone();
-            let run_files = &run_files;
-            let sem = Arc::clone(&sem);
-            let buffer = Arc::clone(&buffer);
-
-            // Acquire: block until active < max_concurrent
-            {
-                let (lock, cvar) = &*sem;
-                let mut active = lock.lock().unwrap();
-                while *active >= max_concurrent {
-                    active = cvar.wait(active).unwrap();
-                }
-                *active += 1;
-            }
-
-            let on_file_parsed = callbacks.as_ref().and_then(|c| c.on_file_parsed.clone());
-            let on_file_read = callbacks.as_ref().and_then(|c| c.on_file_read.clone());
-
-            // The extraction passes recurse over the syntax tree: the
-            // thread's stack is sized for the deepest tree they accept
-            // (`utils::MAX_AST_DEPTH`, issue #109).
-            std::thread::Builder::new()
-                .stack_size(utils::PARSE_STACK_BYTES)
-                .spawn_scoped(s, move || {
-                    match parse_single_file(&path, &parse_cfg, run_files, on_file_read.as_ref()) {
-                        Ok(entities) => buffer.lock().unwrap().extend(entities),
-                        Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
-                    }
-
-                    if let Some(cb) = &on_file_parsed {
-                        cb();
-                    }
-
-                    // Release: decrement active count and wake waiter
-                    let (lock, cvar) = &*sem;
-                    let mut active = lock.lock().unwrap();
-                    *active -= 1;
-                    cvar.notify_one();
-                })
-                .expect("failed to spawn a parse thread");
-        }
+    // Every entity is held so we can run a global post-parse aggregation step
+    // (e.g. Varnish built-in sub aggregators) before sending them down the
+    // pipeline.
+    let mut entities = parse_each(files, max_concurrent, on_file_parsed.as_ref(), |path| {
+        parse_single_file(path, parse_cfg, &run_files, on_file_read.as_ref())
     });
-    // All threads joined here (std::thread::scope guarantees this).
 
     // Post-parse: aggregate Varnish built-in subs globally.
-    let mut entities = Arc::try_unwrap(buffer)
-        .map(|m| m.into_inner().unwrap_or_default())
-        .unwrap_or_default();
     languages::varnish::aggregate_varnish_builtin_subs(&mut entities, &parse_cfg.repo_name);
     let mut dependencies =
         http_endpoints::resolve_cross_file_constants(&mut entities, &parse_cfg.repo_root);
@@ -256,6 +204,81 @@ pub fn parse_files_stream(
     }
 }
 
+/// Run `parse` on each of `files`, at most `max_concurrent` at a time, and
+/// return the entities they gave. `on_file_parsed` is told of every file.
+///
+/// A file `parse` fails on is skipped with a warning, and so is one it panics
+/// on: the panic would otherwise take the other files with it, and a run
+/// parsing one file at a time would wait forever for the place it held.
+fn parse_each(
+    files: &[PathBuf],
+    max_concurrent: usize,
+    on_file_parsed: Option<&FileParsedCallback>,
+    parse: impl Fn(&Path) -> Result<Vec<ParsedEntity>> + Sync,
+) -> Vec<ParsedEntity> {
+    use std::sync::{Condvar, Mutex};
+
+    // 0 would never start a parse (issue #145).
+    let max_concurrent = max_concurrent.max(1);
+
+    // Concurrency limiter: Condvar-based semaphore backed by a Mutex.
+    let sem = (Mutex::new(0usize), Condvar::new());
+    let buffer = Mutex::new(Vec::new());
+
+    std::thread::scope(|s| {
+        for path in files {
+            let (parse, sem, buffer) = (&parse, &sem, &buffer);
+
+            // Acquire: block until active < max_concurrent
+            {
+                let (lock, cvar) = sem;
+                let mut active = lock.lock().unwrap();
+                while *active >= max_concurrent {
+                    active = cvar.wait(active).unwrap();
+                }
+                *active += 1;
+            }
+
+            // The extraction passes recurse over the syntax tree: the
+            // thread's stack is sized for the deepest tree they accept
+            // (`utils::MAX_AST_DEPTH`, issue #109).
+            std::thread::Builder::new()
+                .stack_size(utils::PARSE_STACK_BYTES)
+                .spawn_scoped(s, move || {
+                    let parsed = catch_unwind(AssertUnwindSafe(|| parse(path)));
+                    match parsed.unwrap_or_else(|panic| Err(parser_panic(&*panic))) {
+                        Ok(entities) => buffer.lock().unwrap().extend(entities),
+                        Err(e) => warn!("Skipping {}: {}", path.display(), e.root_cause()),
+                    }
+
+                    if let Some(cb) = on_file_parsed {
+                        cb();
+                    }
+
+                    // Release: decrement active count and wake waiter
+                    let (lock, cvar) = sem;
+                    let mut active = lock.lock().unwrap();
+                    *active -= 1;
+                    cvar.notify_one();
+                })
+                .expect("failed to spawn a parse thread");
+        }
+    });
+    // All threads joined here (std::thread::scope guarantees this).
+
+    buffer.into_inner().unwrap_or_default()
+}
+
+/// The error of a file whose extraction panicked.
+fn parser_panic(panic: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    anyhow::anyhow!("the parser panicked, please report it: {message}")
+}
+
 /// Parse a collection of source files in parallel and return all extracted entities.
 ///
 /// Uses `parse_files_stream` internally. This is a convenience wrapper for
@@ -266,12 +289,11 @@ pub fn parse_files(files: &[PathBuf], parse_cfg: &ParseConfig) -> Vec<ParsedEnti
         .map(|n| n.get())
         .unwrap_or(4);
 
-    parse_files_stream(files, parse_cfg, tx, cpus, None);
-
-    let mut entities = Vec::with_capacity(1024);
-    while let Ok(entity) = rx.try_recv() {
-        entities.push(entity);
-    }
+    // The channel is drained while it fills: the parser waits once it is full.
+    let mut entities: Vec<ParsedEntity> = std::thread::scope(|s| {
+        s.spawn(move || parse_files_stream(files, parse_cfg, tx, cpus, None));
+        std::iter::from_fn(|| rx.blocking_recv()).collect()
+    });
 
     // Post-process Varnish built-in sub aggregators globally.
     languages::varnish::aggregate_varnish_builtin_subs(&mut entities, &parse_cfg.repo_name);
@@ -332,6 +354,10 @@ impl<'a> FileCtx<'a> {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default();
+        let source = match ext {
+            "kt" | "kts" => utils::kotlin_source(source),
+            _ => source,
+        };
         // Handle files identified by name (no extension), e.g. Jenkinsfile
         let filename = path
             .file_name()
@@ -609,9 +635,7 @@ fn dispatch_html_lang(ext: &str, ctx: &FileCtx<'_>) -> Result<Option<Vec<ParsedE
     parser
         .set_language(&tree_sitter_html::LANGUAGE.into())
         .context("Failed to load HTML grammar")?;
-    let tree = parser
-        .parse(&ctx.source, None)
-        .context("Failed to parse HTML")?;
+    let tree = utils::parse_source(&mut parser, &ctx.source)?;
     utils::ensure_walkable(tree.root_node())?;
     Ok(Some(languages::html::extract_entities_html(
         tree.root_node(),
@@ -1270,6 +1294,67 @@ int bar(const char *s);
         // With empty/invalid files, should return empty vector
         // But repo_name should be preserved in config
         assert_eq!(cfg.repo_name, "myproject");
+    }
+
+    /// One file at a time, the place of the first was never given back.
+    #[test]
+    fn a_file_the_parser_panics_on_is_skipped_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let files: Vec<PathBuf> = ["a", "bad", "worse", "z"].map(PathBuf::from).into();
+        for at_a_time in [1, 4] {
+            let reported = std::sync::Arc::new(AtomicUsize::new(0));
+            let counter = std::sync::Arc::clone(&reported);
+            let on_file_parsed: FileParsedCallback = std::sync::Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+            let entities = parse_each(&files, at_a_time, Some(&on_file_parsed), |path| {
+                let name = path.to_str().unwrap();
+                match name {
+                    "bad" => panic!("cannot read {name}"),
+                    "worse" => anyhow::bail!("not a source file"),
+                    _ => Ok(vec![ParsedEntity::new(
+                        name,
+                        crate::models::EntityKind::Class,
+                        name,
+                        None,
+                        None,
+                        "java",
+                        name,
+                        1,
+                        1,
+                        None,
+                        "test-repo",
+                    )]),
+                }
+            });
+            let mut names: Vec<&str> = entities.iter().map(|e| e.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["a", "z"], "{at_a_time} at a time");
+            assert_eq!(reported.load(Ordering::Relaxed), files.len());
+        }
+    }
+
+    #[test]
+    fn a_panic_is_reported_with_its_message() {
+        let of = |f: fn()| parser_panic(&*catch_unwind(f).unwrap_err()).to_string();
+        assert!(of(|| panic!("a literal")).ends_with("a literal"));
+        assert!(of(|| panic!("line {}", 3)).ends_with("line 3"));
+        assert!(of(|| std::panic::panic_any(7)).ends_with("no message"));
+    }
+
+    /// Nothing read the channel until every entity was sent into it.
+    #[test]
+    fn parse_files_returns_more_entities_than_its_channel_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Big.java");
+        let methods: String = (0..1100).map(|i| format!("void m{i}() {{}}\n")).collect();
+        fs::write(&path, format!("class Big {{\n{methods}}}\n")).unwrap();
+        let cfg = ParseConfig {
+            repo_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        assert_eq!(parse_files(&[path], &cfg).len(), 1101);
     }
 
     #[test]

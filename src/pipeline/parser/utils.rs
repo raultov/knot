@@ -1,9 +1,48 @@
 use crate::models::ReferenceIntent;
-use tree_sitter::Node;
+use anyhow::Context;
+use std::cell::Cell;
+use std::ops::ControlFlow;
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Tree};
 
 /// Extract the UTF-8 text of a Tree-sitter node.
 pub(crate) fn node_text(node: Node<'_>, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or_default().trim().to_owned()
+}
+
+/// The syntax tree of `source`, an error when it takes too long: the errors
+/// in some Kotlin files of 1 KB keep tree-sitter busy for minutes, with
+/// gigabytes of memory.
+///
+/// The limit is on the work done, not on the time, so that every machine
+/// indexes the same files. A unit of work is 100 steps of the parser or the
+/// read of a chunk, since from each step it may read up to the end of the
+/// file, for the one of a string. Of 32,000 source files and 40,000 damaged
+/// ones that end, none took a quarter of what is allowed.
+pub(crate) fn parse_source(parser: &mut Parser, source: &str) -> anyhow::Result<Tree> {
+    const CHUNK_BYTES: usize = 4096;
+    let work_left = Cell::new(1_000 + source.len() / 5);
+    let work = || work_left.set(work_left.get().saturating_sub(1));
+    // tree-sitter calls back every 100 steps.
+    let mut on_progress = |_: &ParseState| {
+        work();
+        if work_left.get() == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let bytes = source.as_bytes();
+    parser
+        .parse_with_options(
+            &mut |at, _| {
+                work();
+                let rest = bytes.get(at..).unwrap_or_default();
+                &rest[..rest.len().min(CHUNK_BYTES)]
+            },
+            None,
+            Some(ParseOptions::new().progress_callback(&mut on_progress)),
+        )
+        .context("parsing it takes too long, its syntax may be broken")
 }
 
 /// The deepest syntax tree a parse thread walks. The extraction passes are
@@ -273,13 +312,23 @@ pub(crate) fn extract_new_expression_name(node: Node<'_>, source: &[u8]) -> Opti
     None
 }
 
+/// The text of the Kotlin file `source`, its last line ended: the scanner of
+/// the grammar (tree-sitter-kotlin-ng 1.1.0) looks for the white space after
+/// an annotation beyond the end of a file that has none, and never returns.
+pub(crate) fn kotlin_source(mut source: String) -> String {
+    if !source.ends_with('\n') {
+        source.push('\n');
+    }
+    source
+}
+
 /// Truncate a string to `max_len` characters, appending "..." if truncated.
 pub(crate) fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+    if s.chars().nth(max_len).is_none() {
+        return s.to_string();
     }
+    let kept: String = s.chars().take(max_len.saturating_sub(3)).collect();
+    format!("{kept}...")
 }
 
 /// Find the parent node of a given kind by traversing up the AST.
@@ -384,6 +433,19 @@ mod tests {
         assert!(!text.is_empty());
     }
 
+    /// The cut fell inside a character, and the panic emptied the index.
+    #[test]
+    fn a_long_text_is_cut_between_two_characters() {
+        for (before, last) in [(5, "é"), (5, "漢"), (4, "😀"), (3, "é")] {
+            let text = format!("{}{last}{}", "a".repeat(before), "b".repeat(10));
+            let kept: String = text.chars().take(7).collect();
+            assert_eq!(truncate_string(&text, 10), format!("{kept}..."), "{text}");
+        }
+        for whole in ["", "ten char.", "éééééééééé"] {
+            assert_eq!(truncate_string(whole, 10), whole);
+        }
+    }
+
     #[test]
     fn test_node_text_with_whitespace_trimmed() {
         let code = "  public void test()  \n  { }  ";
@@ -395,6 +457,20 @@ mod tests {
         // Whitespace should be trimmed
         assert!(!text.starts_with(' '));
         assert!(!text.ends_with(' '));
+    }
+
+    /// Parsing the first text takes minutes and gigabytes.
+    #[test]
+    fn a_parse_that_never_recovers_is_given_up() {
+        let mut parser = Parser::new();
+        let kotlin = tree_sitter_kotlin_ng::LANGUAGE.into();
+        parser.set_language(&kotlin).unwrap();
+        let of = |start: &str| format!("{start}{}}}\n", "b.c(d)\n".repeat(100));
+        let error = parse_source(&mut parser, &of("{ go()\nx\n  # note\n")).unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error}");
+        parser.reset();
+        let valid = parse_source(&mut parser, &of("fun f() { go()\nx\n  // note\n"));
+        assert!(!valid.unwrap().root_node().has_error());
     }
 
     #[test]
