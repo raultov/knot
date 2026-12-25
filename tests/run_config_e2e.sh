@@ -398,6 +398,22 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO',
 rm -rf "$CFG_SCRATCH"
 echo -e "${GREEN}✓ after.path and next.key are their own properties${NC}"
 
+# Test 9: a YAML key that is a number or a boolean has the text it has in the
+# file, not that of its value, and two texts of one value are two keys, not an
+# error that hides the whole file (issue #233).
+echo ""
+echo "Test 9: YAML keys keep their written text (#233)..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_key_text_e2e_repo"
+printf 'registers:\n  0x1F: hexadecimal\nupper:\n  True: capitalized\nversions:\n  1.10: [{0x0A: nested}]\nplain:\n  200: 0x20\n' > "$CFG_SCRATCH/codes.yml"
+printf 'versions:\n  1.1: old\n  1.10: new\nname: app\n' > "$CFG_SCRATCH/twins.yml"
+scratch_index "$CFG_SCRATCH" "$CFG_SCRATCH_REPO" --clean --include-config-files
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO', kind: 'config_property'}) WITH replace(e.fqn, '$CFG_SCRATCH_REPO:', '') + ' = ' + e.signature AS x RETURN x ORDER BY x")" \
+    "codes.yml:plain.200 = 32,codes.yml:registers.0x1F = hexadecimal,codes.yml:upper.True = capitalized,codes.yml:versions.1.10[0].0x0A = nested,twins.yml:name = app,twins.yml:versions.1.1 = old,twins.yml:versions.1.10 = new" \
+    "config properties"
+rm -rf "$CFG_SCRATCH"
+echo -e "${GREEN}✓ registers.0x1F, upper.True and versions.1.10 are named as written${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Config Files E2E tests passed!${NC}"

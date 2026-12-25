@@ -1697,6 +1697,34 @@ rm -rf "$CONSUMER_DIR"
 echo -e "${GREEN}✓ Those of the consumer alone, with a note naming the scope${NC}"
 
 echo ""
+echo "Scratch: a method overrides the one of a library it implements (#224, #225)..."
+OVERRIDE_DIR="$(mktemp -d)"
+mkdir -p "$OVERRIDE_DIR/lib" "$OVERRIDE_DIR/app"
+stale_pom com.qaover qa-over-lib "" > "$OVERRIDE_DIR/lib/pom.xml"
+stale_pom com.qaover qa-over-app "$(stale_dependency com.qaover qa-over-lib)" > "$OVERRIDE_DIR/app/pom.xml"
+printf 'package qa.lib;\npublic interface Signer {\n    String sign(String body);\n}\n' > "$OVERRIDE_DIR/lib/Signer.java"
+printf 'package qa.lib;\npublic abstract class BaseSigner implements Signer {\n}\n' > "$OVERRIDE_DIR/lib/BaseSigner.java"
+# One implements the interface, the other through a class of the library.
+printf 'package qa.app;\nimport qa.lib.Signer;\npublic class AppSigner implements Signer {\n    @Override\n    public String sign(String body) { return body; }\n    String direct(AppSigner impl) { return impl.sign("x"); }\n}\n' > "$OVERRIDE_DIR/app/AppSigner.java"
+printf 'package qa.app;\nimport qa.lib.BaseSigner;\npublic class FarSigner extends BaseSigner {\n    @Override\n    public String sign(String body) { return body; }\n}\n' > "$OVERRIDE_DIR/app/FarSigner.java"
+library_overrides() {
+    scratch_edges over-app OVERRIDES
+}
+OVERRIDE_EXPECTED="qa.app.AppSigner.sign OVERRIDES qa.lib.Signer.sign,qa.app.FarSigner.sign OVERRIDES qa.lib.Signer.sign"
+scratch_index "$OVERRIDE_DIR/lib" over-lib --clean
+scratch_expect_every_run "$OVERRIDE_DIR/app" over-app library_overrides "$OVERRIDE_EXPECTED" AppSigner.java
+# Whatever run the library has, its consumer keeps them.
+printf '\n// touched\n' >> "$OVERRIDE_DIR/lib/Signer.java"
+for flag in "" --clean; do
+    scratch_index "$OVERRIDE_DIR/lib" over-lib $flag
+    scratch_expect "$(library_overrides)" "$OVERRIDE_EXPECTED" "OVERRIDES after re-indexing the library (${flag:-incremental})"
+done
+scratch_expect "$("$KNOT_CLI_BIN" callers Signer.sign -r over-lib -o json 2>/dev/null | jq -r '"\([.overridden_by[]?.name] | join(" "))|\([.dispatched_calls[]?.name] | join(" "))"')" \
+    "sign sign|direct" "implementations of Signer.sign, and the calls that reach it through them"
+rm -rf "$OVERRIDE_DIR"
+echo -e "${GREEN}✓ knot callers Signer.sign lists the consumer's implementations and their caller${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

@@ -26,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
+source "$SCRIPT_DIR/lib/neo4j_query.sh"
 source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/typescript"
@@ -773,6 +774,40 @@ scratch_expect "$("$KNOT_CLI_BIN" repos --filter "$TSX_REPO" -o json 2>/dev/null
 rm -rf "$TSX_SCRATCH"
 echo -e "${GREEN}✓ knot repos reports typescript${NC}"
 
+# The dots of a module's name are part of it (#232), and a package is no file
+# beside the import (#230).
+echo ""
+echo "Scratch: './user.service' is user.service.ts, not user.ts (#232)..."
+DOTTED_SCRATCH="$(mktemp -d)"
+DOTTED_REPO="typescript_scratch_dotted_module_e2e_repo"
+printf 'class User {\n}\n\nexport default User;\n' > "$DOTTED_SCRATCH/user.ts"
+printf 'class UserService {\n}\n\nexport default UserService;\n' > "$DOTTED_SCRATCH/user.service.ts"
+printf 'export default function fake() {\n}\n' > "$DOTTED_SCRATCH/react.ts"
+cat > "$DOTTED_SCRATCH/main.ts" <<'TS'
+import UserService from './user.service';
+import Account from './user';
+import render from 'react';
+
+export function draw() {
+  return render();
+}
+
+export function create() {
+  return new UserService();
+}
+
+export function open() {
+  return new Account();
+}
+TS
+dotted_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: '$DOTTED_REPO', file_path: 'main.ts'})-[:CALLS]->(t:Entity) WITH c.name + '->' + t.file_path + ':' + t.name AS x RETURN x ORDER BY x"
+}
+scratch_expect_every_run "$DOTTED_SCRATCH" "$DOTTED_REPO" dotted_calls \
+    "create->user.service.ts:UserService,open->user.ts:User" main.ts user.ts user.service.ts
+rm -rf "$DOTTED_SCRATCH"
+echo -e "${GREEN}✓ create calls UserService of user.service.ts, open User of user.ts, draw nothing of react.ts${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -801,6 +836,7 @@ echo "  ✓ Function locals and parameters passed as arguments do not bind cross
 echo "  ✓ Class members report only their own decorators"
 echo "  ✓ this.x reads and writes are references; real calls and getter reads are calls"
 echo "  ✓ Compact search answers: same-file samples, one-line summaries, brief detail"
+echo "  ✓ TS default imports of a module with dots in its name (user.service)"
 echo ""
 
 exit 0

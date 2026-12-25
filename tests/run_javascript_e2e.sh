@@ -334,6 +334,102 @@ scratch_expect "$(jsren_calls)" "$JSREN_SWITCHED" "helper callers after a full i
 rm -rf "$JSREN_DIR"
 echo -e "${GREEN}✓ ES and CommonJS renamed imports bind to the module's helper; a.js's h, local.js and the caller's own helper are told apart${NC}"
 
+# Test 9: class fields, generators and #private members are entities, the
+# callers of what they call and callees themselves, as in TypeScript.
+echo ""
+echo "Test 9: class fields, generators and #private methods are indexed (#222, #231)..."
+JSMEM_DIR=$(mktemp -d)
+cat > "$JSMEM_DIR/queue.js" <<'JS'
+function step() {
+  return 1;
+}
+
+function* walk() {
+  yield step();
+}
+
+class Queue {
+  count = 0;
+  static limit = 10;
+  onTick = () => step();
+
+  run() {
+    this.#sync();
+    return this.count;
+  }
+
+  #sync() {
+    step();
+  }
+}
+JS
+cp "$JSMEM_DIR/queue.js" "$JSMEM_DIR/twin.ts"
+jsmem_members() { # <file>
+    scratch_rows "MATCH (e:Entity {repo_name: 'qa-jsmem', file_path: '$1'}) WITH e.kind + ' ' + e.fqn AS x RETURN x ORDER BY x"
+}
+jsmem_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-jsmem'})-[:CALLS]->(t:Entity) WHERE c.file_path = t.file_path WITH c.file_path + ' ' + c.name + '->' + t.name AS x RETURN x ORDER BY x"
+}
+JSMEM_EXPECTED=""
+for file in queue.js twin.ts; do
+    JSMEM_EXPECTED+="$file #sync->step,$file onTick->step,$file run->#sync,$file walk->step,"
+done
+scratch_expect_every_run "$JSMEM_DIR" qa-jsmem jsmem_calls "${JSMEM_EXPECTED%,}" queue.js twin.ts
+JSMEM_MEMBERS="class Queue,constant Queue.count,constant Queue.limit,constant Queue.onTick,function step,function walk,method Queue.#sync,method Queue.run"
+scratch_expect "$(jsmem_members queue.js)" "$JSMEM_MEMBERS" "entities of queue.js"
+scratch_expect "$(jsmem_members twin.ts)" "$JSMEM_MEMBERS" "entities of twin.ts"
+rm -rf "$JSMEM_DIR"
+echo -e "${GREEN}✓ queue.js and twin.ts hold the same entities, and step is called by walk, onTick and #sync${NC}"
+
+# Test 10: a default import is what its module exports by default, whatever
+# the importing file calls it, and never a class member of that name (issue
+# #230).
+echo ""
+echo "Test 10: a default import under another name binds to the default export (#230)..."
+JSDEF_DIR=$(mktemp -d)
+printf 'export default class Engine {\n}\n' > "$JSDEF_DIR/engine.js"
+printf 'class Tools {\n  build = null;\n}\n\nfunction build() {\n  return 1;\n}\n\nexport { build as default };\n' > "$JSDEF_DIR/build.js"
+printf 'class Pump {\n}\n\nmodule.exports = Pump;\n' > "$JSDEF_DIR/pump.js"
+# Same-named declarations nobody imports.
+printf 'export class Power {\n}\n\nexport class Turbine {\n}\n' > "$JSDEF_DIR/other.js"
+cat > "$JSDEF_DIR/main.js" <<'JS'
+import Engine from './engine';
+import Power from './engine';
+import make from './build.js';
+import Inlet from './pump';
+
+export function sameName() {
+  return new Engine();
+}
+
+export function otherName() {
+  return new Power();
+}
+
+export function called() {
+  return make();
+}
+
+export function commonJs() {
+  return new Inlet();
+}
+JS
+jsdef_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-jsdef', file_path: 'main.js'})-[:CALLS]->(t:Entity) WITH c.name + '->' + t.file_path + ':' + t.fqn AS x RETURN x ORDER BY x"
+}
+scratch_expect_every_run "$JSDEF_DIR" qa-jsdef jsdef_calls \
+    "called->build.js:build,commonJs->pump.js:Pump,otherName->engine.js:Engine,sameName->engine.js:Engine" \
+    main.js engine.js other.js
+# Another class becomes the default export: main.js, unchanged, follows.
+printf 'export class Engine {\n}\n\nexport default class Turbine {\n}\n' > "$JSDEF_DIR/engine.js"
+JSDEF_SWITCHED="called->build.js:build,commonJs->pump.js:Pump,otherName->engine.js:Turbine,sameName->engine.js:Turbine"
+scratch_index "$JSDEF_DIR" qa-jsdef
+scratch_expect "$(jsdef_calls)" "$JSDEF_SWITCHED" "calls of main.js once Turbine is the default export"
+scratch_index "$JSDEF_DIR" qa-jsdef --clean
+scratch_expect "$(jsdef_calls)" "$JSDEF_SWITCHED" "calls of main.js after a full index of the edited tree"
+rm -rf "$JSDEF_DIR"
+echo -e "${GREEN}✓ Classes, functions and CommonJS exports are found under any name, and followed when they change${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -349,6 +445,8 @@ echo "  ✓ JS require destructuring (JsImportQux via require)"
 echo "  ✓ JS explore_file shows Imports / Referenced Types section"
 echo "  ✓ JS bare calls to imported functions bind into the imported module"
 echo "  ✓ JS calls through renamed imports bind to the imported function"
+echo "  ✓ JS class fields, generators and #private methods are entities and callers"
+echo "  ✓ JS default imports bind to the default export, whatever their name"
 echo ""
 
 exit 0

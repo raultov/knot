@@ -393,6 +393,19 @@ rm -rf "$DEP_SCRATCH"
 echo -e "${GREEN}✓ The Deployment references the app's ConfigMap and Secret on both runs${NC}"
 
 echo ""
+echo "Test 14: the keys of values.yaml that are numbers or booleans keep their text (#233)..."
+KEYS_DIR="$(mktemp -d)"
+KEYS_REPO="helm_scratch_keys_e2e_repo"
+printf 'apiVersion: v2\nname: keyed\nversion: 0.1.0\n' > "$KEYS_DIR/Chart.yaml"
+printf 'pages:\n  404: missing\n  500: broken\nflags:\n  0x1F: hexadecimal\n  True: capitalized\n' > "$KEYS_DIR/values.yaml"
+scratch_index "$KEYS_DIR" "$KEYS_REPO" --include-config-files --clean
+scratch_expect "$(values_fqns "$KEYS_REPO" values.yaml)" \
+    "helm_value|helm:values.keyed.flags.0x1F,helm_value|helm:values.keyed.flags.True,helm_value|helm:values.keyed.pages.404,helm_value|helm:values.keyed.pages.500" \
+    "values of the chart"
+rm -rf "$KEYS_DIR"
+echo -e "${GREEN}✓ pages.404, pages.500, flags.0x1F and flags.True are named as written${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All K8s/Helm E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

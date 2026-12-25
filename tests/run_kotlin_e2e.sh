@@ -681,6 +681,88 @@ scratch_expect "$(nest_edges)" "$NEST_EDGES_EXPECTED" "CALLS and CONTAINS after 
 rm -rf "$NEST_SCRATCH"
 echo -e "${GREEN}✓ qk.Outer.Worker.execute is enclosed by Worker and calls WorkerBase.run and WorkerBase.log${NC}"
 
+# Test 38: a supertype written through its outer type or with its package is
+# that type, and an annotated `fun interface` is an interface (issue #226).
+echo ""
+echo "Test 38: a class implementing LoginContract.View is linked to View (#226)..."
+CONTRACT_SCRATCH="$(mktemp -d)"
+CONTRACT_REPO="kotlin_scratch_contract_e2e_repo"
+cat > "$CONTRACT_SCRATCH/LoginContract.kt" <<'KOTLIN'
+package qa
+
+interface LoginContract {
+    interface View {
+        fun show()
+    }
+}
+
+@Deprecated("x")
+fun interface Click {
+    fun tap()
+}
+KOTLIN
+cat > "$CONTRACT_SCRATCH/Screen.kt" <<'KOTLIN'
+package qa
+
+class Screen : LoginContract.View, Click {
+    override fun show() { }
+
+    override fun tap() { }
+}
+KOTLIN
+printf 'package qa.full\n\nclass Full : qa.LoginContract.View {\n    override fun show() { }\n}\n' > "$CONTRACT_SCRATCH/Full.kt"
+contract_edges() {
+    scratch_edges "$CONTRACT_REPO" "EXTENDS|IMPLEMENTS|OVERRIDES"
+}
+scratch_expect_every_run "$CONTRACT_SCRATCH" "$CONTRACT_REPO" contract_edges \
+    "qa.Screen IMPLEMENTS qa.Click,qa.Screen IMPLEMENTS qa.LoginContract.View,qa.Screen.show OVERRIDES qa.LoginContract.View.show,qa.Screen.tap OVERRIDES qa.Click.tap,qa.full.Full IMPLEMENTS qa.LoginContract.View,qa.full.Full.show OVERRIDES qa.LoginContract.View.show" \
+    Screen.kt Full.kt LoginContract.kt
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CONTRACT_REPO', name: 'Click'}) RETURN e.kind")" "kotlin_interface" "kind of Click"
+rm -rf "$CONTRACT_SCRATCH"
+echo -e "${GREEN}✓ Screen and Full implement LoginContract.View and override its show${NC}"
+
+# Test 39: super.m() starts above the class, super<T>.m() at the supertype it
+# names, and repo!!.m() keeps its receiver, when the class around the call
+# declares an m of its own (issue #227).
+echo ""
+echo "Test 39: super.m() and repo!!.m() do not bind to the caller's own method (#227)..."
+RECEIVER_SCRATCH="$(mktemp -d)"
+RECEIVER_REPO="kotlin_scratch_receiver_e2e_repo"
+printf 'package qa\n\nopen class Base {\n    open fun save() { }\n}\n' > "$RECEIVER_SCRATCH/Base.kt"
+printf 'package qa\n\ninterface Left {\n    fun save() { }\n}\n' > "$RECEIVER_SCRATCH/Left.kt"
+printf 'package qa\n\nclass Repo {\n    fun find(): Int = 1\n}\n' > "$RECEIVER_SCRATCH/Repo.kt"
+cat > "$RECEIVER_SCRATCH/Page.kt" <<'KOTLIN'
+package qa
+
+class Page(private val repo: Repo?) : Base(), Left {
+    override fun save() {
+        super.save()
+    }
+
+    fun left() {
+        super<Left>.save()
+    }
+
+    fun find(): Int = 0
+
+    fun bang(): Int {
+        return repo!!.find()
+    }
+
+    fun safe(): Int {
+        return repo?.find() ?: 0
+    }
+}
+KOTLIN
+receiver_calls() {
+    scratch_edges "$RECEIVER_REPO" CALLS
+}
+scratch_expect_every_run "$RECEIVER_SCRATCH" "$RECEIVER_REPO" receiver_calls \
+    "qa.Page.bang CALLS qa.Repo.find,qa.Page.left CALLS qa.Left.save,qa.Page.safe CALLS qa.Repo.find,qa.Page.save CALLS qa.Base.save" \
+    Page.kt Base.kt
+rm -rf "$RECEIVER_SCRATCH"
+echo -e "${GREEN}✓ Page.save calls Base.save, Page.left Left.save, Page.bang and Page.safe Repo.find${NC}"
+
 # Step 5: Success
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -712,6 +794,8 @@ echo "  ✓ Calls from other packages follow imports and aliases"
 echo "  ✓ HTTP endpoint catalogue for Spring controllers"
 echo "  ✓ Endpoints built from top-level constants of another file (#79)"
 echo "  ✓ Java overrides of Kotlin methods with primitive and array parameters (#78)"
+echo "  ✓ Supertypes written through their outer type or with their package (#226)"
+echo "  ✓ super.m(), super<T>.m() and repo!!.m() keep their receiver (#227)"
 echo ""
 echo "Entity types supported:"
 echo "  - KotlinClass"

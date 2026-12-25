@@ -1281,6 +1281,125 @@ done
 rm -rf "$ANNOT_SCRATCH"
 echo -e "${GREEN}✓ knot callers CacheEvict and @CacheEvict list qa.Repo.clearUsers${NC}"
 
+# Test 81: an enum implements its interfaces as a class does (issue #220).
+echo ""
+echo "Test 81: a Java enum implements its interfaces (#220)..."
+ENUM_SCRATCH="$(mktemp -d)"
+ENUM_REPO="java_scratch_enum_e2e_repo"
+printf 'package qa;\n\npublic interface Priced {\n    int price();\n}\n' > "$ENUM_SCRATCH/Priced.java"
+cat > "$ENUM_SCRATCH/Plan.java" <<'JAVA'
+package qa;
+
+public enum Plan implements Priced {
+    FREE;
+
+    @Override
+    public int price() {
+        return 1;
+    }
+}
+JAVA
+enum_edges() {
+    scratch_edges "$ENUM_REPO" "IMPLEMENTS|OVERRIDES"
+}
+scratch_expect_every_run "$ENUM_SCRATCH" "$ENUM_REPO" enum_edges \
+    "qa.Plan IMPLEMENTS qa.Priced,qa.Plan.price OVERRIDES qa.Priced.price" Plan.java Priced.java
+rm -rf "$ENUM_SCRATCH"
+echo -e "${GREEN}✓ Plan implements Priced and Plan.price overrides Priced.price${NC}"
+
+# Test 82: a super call starts above the class, or at the interface or above
+# the enclosing class it names, never at the override around it. One whose
+# superclass is not indexed calls nothing, whatever type declares the method
+# (issue #221).
+echo ""
+echo "Test 82: super.m() calls the method above the class (#221)..."
+SUPER_SCRATCH="$(mktemp -d)"
+SUPER_REPO="java_scratch_super_e2e_repo"
+printf 'package qa;\n\npublic class Base {\n    public void save() { }\n}\n' > "$SUPER_SCRATCH/Base.java"
+printf 'package qa;\n\npublic class Task {\n    public void save() { }\n}\n' > "$SUPER_SCRATCH/Task.java"
+printf 'package qa;\n\npublic class Pipe {\n    public void close() { }\n}\n' > "$SUPER_SCRATCH/Pipe.java"
+for side in Left Right; do
+    printf 'package qa;\n\npublic interface %s {\n    default void log() { }\n}\n' "$side" > "$SUPER_SCRATCH/$side.java"
+done
+cat > "$SUPER_SCRATCH/Doc.java" <<'JAVA'
+package qa;
+
+public class Doc extends Base implements Left, Right {
+    @Override
+    public void save() {
+        super.save();
+    }
+
+    @Override
+    public void log() {
+        Right.super.log();
+    }
+
+    class Row extends Task {
+        void flush() {
+            super.save();
+            Doc.super.save();
+        }
+    }
+}
+JAVA
+cat > "$SUPER_SCRATCH/Own.java" <<'JAVA'
+package qa;
+
+import java.io.FilterInputStream;
+
+public class Own extends FilterInputStream {
+    @Override
+    public void close() {
+        super.close();
+    }
+}
+JAVA
+super_calls() {
+    scratch_edges "$SUPER_REPO" CALLS
+}
+scratch_expect_every_run "$SUPER_SCRATCH" "$SUPER_REPO" super_calls \
+    "qa.Doc.Row.flush CALLS qa.Base.save,qa.Doc.Row.flush CALLS qa.Task.save,qa.Doc.log CALLS qa.Right.log,qa.Doc.save CALLS qa.Base.save" \
+    Doc.java Base.java
+rm -rf "$SUPER_SCRATCH"
+echo -e "${GREEN}✓ super.save(), Right.super.log() and Doc.super.save() bind above Doc, Own's super.close() to nothing${NC}"
+
+# Test 83: an annotation or a type written with its package is that one, not
+# the one of the same name the file imports (issue #229).
+echo ""
+echo "Test 83: @qa.ann.Audit is not the imported qa.other.Audit (#229)..."
+QUAL_SCRATCH="$(mktemp -d)"
+QUAL_REPO="java_scratch_qualified_e2e_repo"
+mkdir -p "$QUAL_SCRATCH/ann" "$QUAL_SCRATCH/other" "$QUAL_SCRATCH/app"
+for package in ann other; do
+    printf 'package qa.%s;\n\npublic @interface Audit {\n}\n' "$package" > "$QUAL_SCRATCH/$package/Audit.java"
+    printf 'package qa.%s;\n\npublic class User {\n}\n' "$package" > "$QUAL_SCRATCH/$package/User.java"
+done
+cat > "$QUAL_SCRATCH/app/Jobs.java" <<'JAVA'
+package qa.app;
+
+import qa.other.Audit;
+import qa.other.User;
+
+public class Jobs {
+    @qa.ann.Audit
+    void qualified() { }
+
+    @Audit
+    void imported() { }
+
+    void typed(qa.ann.User user) { }
+}
+JAVA
+qualified_references() {
+    scratch_edges "$QUAL_REPO" REFERENCES "a.kind = 'method'"
+}
+scratch_expect_every_run "$QUAL_SCRATCH" "$QUAL_REPO" qualified_references \
+    "qa.app.Jobs.imported REFERENCES qa.other.Audit,qa.app.Jobs.qualified REFERENCES qa.ann.Audit,qa.app.Jobs.typed REFERENCES qa.ann.User" \
+    app/Jobs.java ann/Audit.java
+rm -rf "$QUAL_SCRATCH"
+echo -e "${GREEN}✓ qualified and typed reference the types of qa.ann, imported the one of qa.other${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1313,6 +1432,9 @@ echo "  ✓ Same-named types in different packages resolve through imports and p
 echo "  ✓ Inherited calls bind to the base class of the caller's own package (#118)"
 echo "  ✓ Members of nested classes take the innermost class (#115)"
 echo "  ✓ Receivers typed Outer.Inner bind through the imported Outer (#126)"
+echo "  ✓ Enums implement their interfaces (#220)"
+echo "  ✓ super.m() calls the method above the class (#221)"
+echo "  ✓ Annotations and types written with their package keep it (#229)"
 echo "  ✓ HTTP endpoint catalogue (JAX-RS, Spring MVC) routed to handlers"
 echo "  ✓ One overload addressable by its parameter list (Foo.bar(int, int))"
 echo "  ✓ Untyped (var) receivers bind by name only with package/import evidence"

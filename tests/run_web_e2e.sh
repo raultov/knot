@@ -454,6 +454,37 @@ scratch_expect "$(htmlimp_edges)" "$HTMLIMP_LAST" "import edges after a full ind
 rm -rf "$HTMLIMP_DIR"
 echo -e "${GREEN}✓ Relative and root-relative imports link to the first entity of the file; the edges follow the files as they change${NC}"
 
+echo ""
+echo "Test 8e: classList.add('a', 'b') and className = 'a b' use every class they name (#223)..."
+CSSUSE_DIR=$(mktemp -d)
+for class in solo alpha beta btn primary old new; do
+    printf '.%s { color: red; }\n' "$class"
+done > "$CSSUSE_DIR/style.css"
+cat > "$CSSUSE_DIR/app.js" <<'JS'
+function addOne(el) {
+  el.classList.add('solo');
+}
+
+function addTwo(el) {
+  el.classList.add('alpha', 'beta');
+}
+
+function assignTwo(el) {
+  el.className = 'btn primary';
+}
+
+function swap(el) {
+  el.classList.replace('old', 'new');
+}
+JS
+cssuse_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: 'qa-cssuse'})-[:USES_CSS_CLASS]->(b:Entity) WITH a.name + '->' + b.name AS x RETURN x ORDER BY x"
+}
+scratch_expect_every_run "$CSSUSE_DIR" qa-cssuse cssuse_edges \
+    "addOne->solo,addTwo->alpha,addTwo->beta,assignTwo->btn,assignTwo->primary,swap->new,swap->old" app.js
+rm -rf "$CSSUSE_DIR"
+echo -e "${GREEN}✓ Each class named is linked to its rule${NC}"
+
 # Step 5: Regression Test for Entity Identity (Bug 1 & Bug 2)
 echo ""
 echo "Step 5: Running entity-identity regression test (deterministic markup UUIDs & duplicate class handling)..."
@@ -499,6 +530,7 @@ echo "  ✓ SCSS class (responsive-grid)"
 echo "  ✓ Hybrid CSS class reference (HTML+CSS+JS btn-primary)"
 echo "  ✓ Hybrid HTML id reference (app-container in JS)"
 echo "  ✓ Hybrid HTML id reference (toggle-btn in JS)"
+echo "  ✓ Every CSS class of a classList call or a className assignment"
 echo ""
 
 exit 0

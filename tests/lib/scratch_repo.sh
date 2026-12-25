@@ -20,6 +20,10 @@
 #                                             <types> (`CALLS|EXTENDS`) leaving entities of
 #                                             <repo> that match [where] (on `a`), sorted
 #   scratch_expect <actual> <expected> <what> fail unless both are equal
+#   scratch_expect_every_run <dir> <repo> <probe> <expected> [file...]
+#                                             index <dir> in full, then with each <file> alone
+#                                             edited (a `//` comment is appended): the function
+#                                             <probe> prints <expected> after every run
 
 scratch_fail() {
     echo -e "\033[0;31m✗ $1\033[0m"
@@ -48,7 +52,10 @@ scratch_callers() {
 }
 
 scratch_rows() {
-    neo4j_query_rows "$1" | paste -sd, -
+    local rows
+    # Not an empty answer, which some tests expect.
+    rows=$(neo4j_query_rows "$1") || { echo "the query failed"; return; }
+    [ -z "$rows" ] || paste -sd, - <<<"$rows"
 }
 
 scratch_edges() {
@@ -57,4 +64,16 @@ scratch_edges() {
 
 scratch_expect() {
     [ "$1" = "$2" ] || scratch_fail "$3: expected [$2], got [$1]"
+}
+
+scratch_expect_every_run() {
+    local dir=$1 name=$2 probe=$3 expected=$4 file
+    shift 4
+    scratch_index "$dir" "$name" --clean
+    scratch_expect "$("$probe")" "$expected" "$probe after a full index"
+    for file in "$@"; do
+        printf '\n// touched\n' >> "$dir/$file"
+        scratch_index "$dir" "$name"
+        scratch_expect "$("$probe")" "$expected" "$probe after re-indexing $file alone"
+    done
 }

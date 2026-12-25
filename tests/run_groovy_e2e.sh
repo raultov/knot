@@ -1330,6 +1330,64 @@ assert_groovy_overload_callers L1 "nextflow.closure.Pipeline.stage" "4<run" \
 assert_groovy_overload_callers L2 "nextflow.closure.Job.withLock" "10<locked" \
     "A bare trailing-closure call with a parenthesized call in its body resolves"
 
+# ═══════════════════════════════════════════════════════════
+# GROUP M: Members declared after a one-line method or a brace in a string (issue #228)
+# ═══════════════════════════════════════════════════════════
+echo -e "\n${BLUE}── Group M: The scope of a class past any member ──${NC}"
+
+REPO_M="groovy_class_scope_e2e"
+COLL_M="knot_groovy_class_scope_e2e"
+
+rm -rf "$TMP_REPO_DIR"
+mkdir -p "$TMP_REPO_DIR"
+
+cat > "$TMP_REPO_DIR/One.groovy" << 'GROOVY'
+package qa
+
+class One {
+    String before = 'b'
+    String tag() { return 'x' }
+    String after = 'y'
+}
+
+String marker = 'm'
+GROOVY
+
+cat > "$TMP_REPO_DIR/Text.groovy" << 'GROOVY'
+package qa
+
+class Text {
+    String open = '{'
+    String block = """
+        class Fake { String inside = '}'
+    """
+    def pattern = ~/\{.*/
+    def quoted = words.collect { x -> /it's/ }
+    String last = 'z'
+}
+GROOVY
+
+run_indexer "$REPO_M" "$COLL_M" "--clean"
+
+# assert_groovy_rows <id> <cypher> <expected rows, joined by ","> <description>
+assert_groovy_rows() {
+    local id="$1" cypher="$2" expected="$3" description="$4" actual
+    actual=$(neo4j_query_rows "$cypher" | paste -sd, -)
+    if [ "$actual" = "$expected" ]; then
+        echo -e "${GREEN}✓ $id: $description${NC}"
+    else
+        echo -e "${RED}✗ $id: $description: expected [$expected], got [$actual]${NC}"
+        FAILED=1
+    fi
+}
+
+assert_groovy_rows M1 "MATCH (e:Entity {repo_name: '$REPO_M', kind: 'groovy_property'}) WITH e.fqn AS x RETURN x ORDER BY x" \
+    "qa.One.after,qa.One.before,qa.Text.block,qa.Text.last,qa.Text.open,qa.Text.pattern,qa.marker" \
+    "The properties after any member, and a script variable after the class"
+assert_groovy_rows M2 "MATCH (e:Entity {repo_name: '$REPO_M'}) WHERE e.name IN ['getAfter', 'setLast', 'Fake'] WITH e.kind + ' ' + e.fqn AS x RETURN x ORDER BY x" \
+    "groovy_method qa.One.getAfter,groovy_method qa.Text.setLast" \
+    "Their accessors are synthesised, and the text of a string declares nothing"
+
 # ── Final result ─────────────────────────────────────────
 echo -e "\n${BLUE}========================================${NC}"
 if [ "$FAILED" -eq 0 ]; then
