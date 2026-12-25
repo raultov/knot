@@ -414,6 +414,24 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO',
 rm -rf "$CFG_SCRATCH"
 echo -e "${GREEN}✓ registers.0x1F, upper.True and versions.1.10 are named as written${NC}"
 
+# A value is cut after 200 characters. The cut fell inside a character of
+# several bytes, and the run ended with exit code 0 and an empty index.
+echo ""
+echo "Test 10: a long value with an accent where it is cut..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_long_value_e2e_repo"
+CFG_LONG="$(printf 'a%.0s' $(seq 196))é$(printf 'b%.0s' $(seq 10))"
+printf 'package qa;\n\npublic class App {\n    void run() {}\n}\n' > "$CFG_SCRATCH/App.java"
+printf 'greeting=%s\n' "$CFG_LONG" > "$CFG_SCRATCH/messages.properties"
+printf 'greeting: "%s"\n' "$CFG_LONG" > "$CFG_SCRATCH/messages.yml"
+printf '{"greeting": "%s"}\n' "$CFG_LONG" > "$CFG_SCRATCH/messages.json"
+scratch_index "$CFG_SCRATCH" "$CFG_SCRATCH_REPO" --clean --include-config-files
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO'}) WITH e.file_path + ' ' + e.name + CASE WHEN e.signature ENDS WITH 'é...' THEN ' cut' ELSE '' END AS x RETURN x ORDER BY x")" \
+    "App.java App,App.java run,messages.json greeting cut,messages.properties greeting cut,messages.yml greeting cut" \
+    "entities of the repository"
+rm -rf "$CFG_SCRATCH"
+echo -e "${GREEN}✓ The long values are cut between two characters and every file is indexed${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Config Files E2E tests passed!${NC}"

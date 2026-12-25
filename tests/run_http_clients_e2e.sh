@@ -454,6 +454,26 @@ scratch_expect "$(xf_links)" "$XF_LINKS" "HTTP_CALLS links after restoring ApiPa
 rm -rf "$XF_DIR"
 echo -e "${GREEN}✓ Feign and RestTemplate paths take ApiPaths.ITEMS, and follow an edit of its file alone${NC}"
 
+# The configuration of a repository is read on every run. A document YAML
+# cannot read was read forever, whatever the repository, and the value Maven
+# replaces, `@project.version@`, makes one of an application.yml.
+echo ""
+echo "Test 406: an application.yml YAML cannot read ends the run, its other documents and Maven tokens read..."
+YE_DIR="$(mktemp -d)"
+YE_SRC="src/main/java/qa/ye"
+mkdir -p "$YE_DIR/srv/$YE_SRC" "$YE_DIR/srv/src/main/resources" "$YE_DIR/cli/$YE_SRC"
+printf 'info:\n  version: @project.version@\nserver:\n  servlet:\n    context-path: /qaye\n---\nbroken: [\n' > "$YE_DIR/srv/src/main/resources/application.yml"
+printf 'package qa.ye;\n\n@RestController\npublic class Items {\n    @GetMapping("/items/{id}")\n    public String item(@PathVariable long id) { return ""; }\n}\n' > "$YE_DIR/srv/$YE_SRC/Items.java"
+printf 'package qa.ye;\n\n@FeignClient(name = "items")\npublic interface ItemsClient {\n    @GetMapping("/qaye/items/{id}")\n    String read(@PathVariable long id);\n}\n' > "$YE_DIR/cli/$YE_SRC/ItemsClient.java"
+for ye_repo in srv cli; do
+    KNOT_REPO_PATH="$YE_DIR/$ye_repo" KNOT_REPO_NAME="qa-ye-$ye_repo" timeout 120 "$KNOT_INDEXER_BIN" --clean > "$YE_DIR/run.log" 2>&1 \
+        || scratch_fail "the run of qa-ye-$ye_repo failed or did not end within 120 s: $(tail -3 "$YE_DIR/run.log")"
+done
+scratch_expect "$(scratch_rows "MATCH (c:Entity {repo_name: 'qa-ye-cli'})-[:HTTP_CALLS]->(e:Entity {repo_name: 'qa-ye-srv'}) WITH split(c.fqn, '[')[0] + '->' + e.name AS link RETURN link ORDER BY link")" \
+    "qa.ye.ItemsClient.read->GET /items/{id}" "HTTP_CALLS links through the context path"
+rm -rf "$YE_DIR"
+echo -e "${GREEN}✓ The run ends and takes the context path next to @project.version@${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
@@ -470,6 +490,7 @@ echo "  ✓ Concurrent indexer runs converge to the same links"
 echo "  ✓ An unchanged run relinks after a server's configuration changes"
 echo "  ✓ --watch relinks when only a server's application.yml is saved"
 echo "  ✓ Paths built from constants of other files resolve and follow them"
+echo "  ✓ A configuration file with an error is read once, its other documents kept"
 echo ""
 
 exit 0

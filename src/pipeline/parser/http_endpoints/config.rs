@@ -13,6 +13,7 @@ use std::path::Path;
 
 use super::annotation::unmatched;
 use crate::pipeline::input::list_indexable_files;
+use crate::pipeline::parser::languages::yaml::parse_yaml_documents;
 
 /// Directories never holding the application's own configuration.
 const SKIPPED_DIRS: &[&str] = &["target", "build", "node_modules", "out", "bin"];
@@ -205,10 +206,8 @@ fn properties_pairs(content: &str) -> Vec<(String, String)> {
 /// Every scalar of every YAML document, under its dotted path.
 fn yaml_pairs(content: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    for document in serde_yaml::Deserializer::from_str(content) {
-        if let Ok(value) = serde::Deserialize::deserialize(document) {
-            flatten_yaml("", &value, &mut pairs);
-        }
+    for document in parse_yaml_documents(content) {
+        flatten_yaml("", &document, &mut pairs);
     }
     pairs
 }
@@ -325,6 +324,24 @@ mod tests {
         let c = config(&[("application.yml", "a: 1\n---\nb: 2\n")]);
         assert_eq!(c.get("a").as_deref(), Some("1"));
         assert_eq!(c.get("b").as_deref(), Some("2"));
+    }
+
+    /// An `application.yml` with an error was read again and again, and the
+    /// run never ended.
+    #[test]
+    fn an_invalid_document_is_read_once() {
+        let (sender, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let invalid = "a: 1\n---\nb: [\n---\nc: 3\nversion: @project.version@\n";
+            sender.send(config(&[("application.yml", invalid)]))
+        });
+        let c = read
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the file is still being read");
+        assert_eq!(c.get("a").as_deref(), Some("1"));
+        assert_eq!(c.get("b"), None);
+        assert_eq!(c.get("c").as_deref(), Some("3"));
+        assert_eq!(c.get("version").as_deref(), Some("@project.version@"));
     }
 
     #[test]

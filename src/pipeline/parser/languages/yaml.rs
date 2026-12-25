@@ -16,12 +16,8 @@ pub(crate) fn extract_entities_yaml(
     let mut entities = Vec::new();
 
     // Handle multi-document YAML (--- separated)
-    for doc_str in source.split("\n---") {
-        let trimmed = doc_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(value) = parse_with_key_texts(trimmed) {
+    for document in yaml_documents(source) {
+        if let Ok(value) = parse_with_key_texts(document.text) {
             walk_yaml("", &value, 0, file_path, repo_name, &mut entities);
         }
     }
@@ -29,10 +25,87 @@ pub(crate) fn extract_entities_yaml(
     entities
 }
 
+/// A document of a `---`-separated YAML stream and the lines it spans.
+pub(super) struct YamlDocument<'a> {
+    pub(super) text: &'a str,
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
+}
+
+/// The non-empty documents of `source`, a YAML stream whose documents are
+/// separated by `---` lines. Each is parsed alone, so an error in one hides
+/// no other: the iterator of `serde_yaml` never ends once it met one.
+pub(super) fn yaml_documents(source: &str) -> Vec<YamlDocument<'_>> {
+    const SEPARATOR: &str = "---";
+    let separators = source.match_indices(SEPARATOR).map(|(at, _)| at);
+    let separators = separators.filter(|&at| {
+        let after = source[at + SEPARATOR.len()..].chars().next();
+        (at == 0 || source[..at].ends_with('\n')) && after.is_none_or(char::is_whitespace)
+    });
+    let mut documents = Vec::new();
+    let mut start = 0;
+    for end in separators.chain(std::iter::once(source.len())) {
+        let raw = &source[start..end];
+        let text = raw.trim();
+        if !text.is_empty() {
+            let leading = raw.len() - raw.trim_start().len();
+            let start_line = 1 + source[..start + leading].matches('\n').count();
+            documents.push(YamlDocument {
+                text,
+                start_line,
+                end_line: start_line + text.matches('\n').count(),
+            });
+        }
+        start = (end + SEPARATOR.len()).min(source.len());
+    }
+    documents
+}
+
+/// Every document of `source` that is YAML.
+pub(crate) fn parse_yaml_documents(source: &str) -> impl Iterator<Item = Value> {
+    yaml_documents(source)
+        .into_iter()
+        .filter_map(|document| parse_with_key_texts(document.text).ok())
+}
+
 /// The YAML document `source`, each key that is an integer, a float, a
 /// boolean or null replaced by its text: `serde_yaml` reads `0x1F` as 31 and
 /// `True` as true (issue #233).
+///
+/// Maven replaces the `@project.version@` of a resource before Spring reads
+/// it, and no scalar may start with `@`: such a value is read as if it were
+/// quoted.
 pub(super) fn parse_with_key_texts(source: &str) -> serde_yaml::Result<Value> {
+    read_with_key_texts(source).or_else(|error| {
+        let quoted = quote_maven_tokens(source).ok_or(error)?;
+        read_with_key_texts(&quoted)
+    })
+}
+
+/// `source` with the values that start with `@` between quotes, `None`
+/// without any.
+fn quote_maven_tokens(source: &str) -> Option<String> {
+    let mut found = false;
+    let mut quoted = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let value = [": @", "- @"]
+            .iter()
+            .filter_map(|start| line.find(start))
+            .min()
+            .map(|at| line.split_at(at + 2));
+        let Some((before, value)) = value else {
+            quoted.push_str(line);
+            continue;
+        };
+        found = true;
+        let end = value.find(" #").unwrap_or(value.len());
+        let (value, after) = value.split_at(value[..end].trim_end().len());
+        quoted.push_str(&format!("{before}'{}'{after}", value.replace('\'', "''")));
+    }
+    found.then_some(quoted)
+}
+
+fn read_with_key_texts(source: &str) -> serde_yaml::Result<Value> {
     let Ok(value) = serde_yaml::from_str(source) else {
         // Two keys of one value, `1.1` and `1.10`, are an error. Those of a
         // JSON value are strings: it is read with their texts.
@@ -311,6 +384,48 @@ doc3_key: value3
         assert!(props.iter().any(|p| p.fqn.contains("doc1_key")));
         assert!(props.iter().any(|p| p.fqn.contains("doc2_key")));
         assert!(props.iter().any(|p| p.fqn.contains("doc3_key")));
+    }
+
+    #[test]
+    fn documents_are_separated_by_marker_lines_only() {
+        let texts = |source: &str| -> Vec<(String, usize, usize)> {
+            let documents = yaml_documents(source).into_iter();
+            documents
+                .map(|d| (d.text.to_string(), d.start_line, d.end_line))
+                .collect()
+        };
+        let one = |text: &str, start, end| (text.to_string(), start, end);
+        assert_eq!(
+            texts("---\na: 1\n--- # second\r\nb: 2\nc: 3\n---"),
+            [one("a: 1", 2, 2), one("# second\r\nb: 2\nc: 3", 3, 5)]
+        );
+        for whole in ["-----\na: 1", "a: b---\nc: --- d", "---a: 1\n----: 2"] {
+            let lines = whole.lines().count();
+            assert_eq!(texts(whole), [one(whole, 1, lines)], "{whole}");
+        }
+        assert!(texts("---\n---\n\n---").is_empty());
+    }
+
+    /// A document with an error hides neither those before nor after it, and
+    /// a Maven token is no error.
+    #[test]
+    fn an_invalid_document_is_skipped_alone() {
+        let source = "a: 1\n---\nb: [\n---\nversion: @project.version@\nlist:\n  - @a@/b c  # note\n  - it's\nurl: @it's@\n---\nc: 3\n";
+        let keys: Vec<String> = extract_entities_yaml(source, "a.yaml", "repo")
+            .into_iter()
+            .map(|e| format!("{}={}", e.name, e.signature.unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "a=1",
+                "version=@project.version@",
+                "list[0]=@a@/b c",
+                "list[1]=it's",
+                "url=@it's@",
+                "c=3"
+            ]
+        );
     }
 
     /// Issues #167, #233: whatever a key is read as, its text is what the

@@ -1,43 +1,5 @@
+use super::yaml::{YamlDocument, yaml_documents};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
-
-/// A document of a `---`-separated YAML stream and the lines it spans.
-struct YamlDocument<'a> {
-    text: &'a str,
-    start_line: usize,
-    end_line: usize,
-}
-
-/// The non-empty documents of `source`, a YAML stream whose documents are
-/// separated by `---` lines.
-fn yaml_documents(source: &str) -> Vec<YamlDocument<'_>> {
-    const SEPARATOR: &str = "\n---";
-    let mut documents = Vec::new();
-    // A stream may open with a separator line too.
-    let mut start = if source.starts_with(SEPARATOR.trim_start()) {
-        SEPARATOR.trim_start().len()
-    } else {
-        0
-    };
-    let ends = source
-        .match_indices(SEPARATOR)
-        .map(|(index, _)| index)
-        .chain(std::iter::once(source.len()));
-    for end in ends {
-        let raw = &source[start..end];
-        let text = raw.trim();
-        if !text.is_empty() {
-            let leading = raw.len() - raw.trim_start().len();
-            let start_line = 1 + source[..start + leading].matches('\n').count();
-            documents.push(YamlDocument {
-                text,
-                start_line,
-                end_line: start_line + text.matches('\n').count(),
-            });
-        }
-        start = (end + SEPARATOR.len()).min(source.len());
-    }
-    documents
-}
 
 /// The Kubernetes resources among the documents of `source`: those with an
 /// `apiVersion` and a `kind`.
