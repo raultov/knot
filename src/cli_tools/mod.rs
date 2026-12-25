@@ -31,7 +31,7 @@ pub use list_files::{format_files_output, format_list_files_markdown, run_list_f
 pub use repos::{format_repos_output, run_list_repos};
 pub use search_hybrid_context::{
     DEFAULT_MAX_RESULTS, MAX_RESULTS_CEILING, ResolvedLimit, SearchContext, SearchFilters,
-    resolve_max_results, run_search_hybrid_context,
+    SearchOptions, resolve_max_results, run_search_hybrid_context, run_search_hybrid_context_with,
 };
 pub use subgraph::{DEFAULT_MAX_NODES, SubgraphQueryParams, run_get_subgraph};
 

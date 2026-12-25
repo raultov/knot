@@ -30,7 +30,7 @@ pub mod recall;
 
 use crate::cli_tools::list_files::files_matching;
 use crate::db::{
-    graph::{GraphDb, QueryExt as _, RepoQueryExt as _},
+    graph::{GraphDb, QueryExt as _, RepoQueryExt as _, ensure_scope_is_named},
     vector::{KindScopeSearch, VectorDb, VectorSearchExt as _},
 };
 use crate::models::RepoScope;
@@ -55,11 +55,27 @@ pub struct SearchContext<'a> {
 
 /// User-supplied optional filters, bundled so the shared search entry
 /// point stays within clippy's arity threshold.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SearchFilters<'a> {
     /// Comma-separated kind filter (exact wire-format kinds or aliases).
     pub kinds: Option<&'a str>,
     /// Repo-relative directory prefix or glob (`list_files` matcher).
     pub path: Option<&'a str>,
+}
+
+/// What [`run_search_hybrid_context_with`] returns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchOptions<'a> {
+    /// [`DEFAULT_MAX_RESULTS`] when `None`, at most [`MAX_RESULTS_CEILING`].
+    pub max_results: Option<usize>,
+    /// Absent `kinds`/`path` fields mean no filtering.
+    pub filters: SearchFilters<'a>,
+    /// The repositories whose references may be shown and counted with a
+    /// result (its callers, subclasses, usages) besides those of the scope,
+    /// as [`crate::cli_tools::ReferenceOptions::allowed_repos`] does for
+    /// `find_callers`; `None` allows every one. The scope must name its
+    /// repositories.
+    pub allowed_repos: Option<&'a [String]>,
 }
 
 /// Main search function called by both CLI and MCP.
@@ -73,17 +89,33 @@ pub async fn run_search_hybrid_context(
     filters: SearchFilters<'_>,
     ctx: &SearchContext<'_>,
 ) -> anyhow::Result<serde_json::Value> {
+    let options = SearchOptions {
+        max_results: Some(max_results),
+        filters,
+        ..Default::default()
+    };
+    run_search_hybrid_context_with(query, repo, options, ctx).await
+}
+
+/// [`run_search_hybrid_context`] with every option.
+pub async fn run_search_hybrid_context_with(
+    query: &str,
+    repo: &RepoScope,
+    options: SearchOptions<'_>,
+    ctx: &SearchContext<'_>,
+) -> anyhow::Result<serde_json::Value> {
+    let filters = options.filters;
     // Enforce the advertised bound before anything else so no caller (CLI or
     // MCP) can pull more than `MAX_RESULTS_CEILING` rows out of the pipeline.
-    let max_results = resolve_max_results(max_results).value;
+    let max_results = resolve_max_results(options.max_results.unwrap_or(DEFAULT_MAX_RESULTS)).value;
+    let repo_names = repo.filter_names();
+    ensure_scope_is_named(&repo_names, options.allowed_repos)?;
     let vector = ctx
         .embedder
         .lock()
         .unwrap()
         .embed_query(query)
         .map_err(|e| anyhow::anyhow!("Embedding failed: {}", e))?;
-
-    let repo_names = repo.filter_names();
 
     let mismatch_note = search_model_mismatch_note(&repo_names, ctx).await;
     if let Some(note) = &mismatch_note {
@@ -186,9 +218,10 @@ pub async fn run_search_hybrid_context(
         fetched.as_array().cloned().unwrap_or_default(),
     ));
 
-    let enriched_context = enrich::enrich_with_relationships(&context, ctx.graph_db, repo)
-        .await
-        .unwrap_or(context);
+    let enriched_context =
+        enrich::enrich_with_relationships(&context, ctx.graph_db, repo, options.allowed_repos)
+            .await
+            .unwrap_or(context);
 
     Ok(enriched_context)
 }

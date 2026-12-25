@@ -772,6 +772,36 @@ fn retain_rows_of(results: &mut serde_json::Value, column: &str, repo_names: &[S
     }
 }
 
+/// Fails for a list of allowed repositories beside a scope without names:
+/// the queries of such a scope read the whole graph.
+pub(crate) fn ensure_scope_is_named(
+    repo_names: &[String],
+    allowed_repos: Option<&[String]>,
+) -> Result<()> {
+    anyhow::ensure!(
+        allowed_repos.is_none() || !repo_names.is_empty(),
+        "allowed_repos needs a scope that names its repositories"
+    );
+    Ok(())
+}
+
+/// Leave in the buckets of `results` the references that
+/// [`ReferenceOptions::allowed_repos`] allows beside the scope `repo_names`:
+/// made from one of them, and bound to one of them, since a dispatched call
+/// names another method than the target.
+pub(crate) fn retain_allowed_rows(
+    results: &mut serde_json::Value,
+    repo_names: &[String],
+    allowed_repos: Option<&[String]>,
+) {
+    let Some(allowed) = allowed_repos else {
+        return;
+    };
+    let allowed = [repo_names, allowed].concat();
+    retain_rows_of(results, "repo_name", &allowed);
+    retain_rows_of(results, "target_repo_name", &allowed);
+}
+
 /// Cap a resolved target list, preserving the true pre-truncation total.
 ///
 /// Mirrors `finalize_nodes` in `query_subgraph.rs`: the length must be
@@ -1484,11 +1514,7 @@ impl QueryExt for GraphDb {
         repo_names: &[String],
         options: ReferenceOptions<'_>,
     ) -> Result<serde_json::Value> {
-        // Without names, every query below reads the whole graph.
-        anyhow::ensure!(
-            options.allowed_repos.is_none() || !repo_names.is_empty(),
-            "allowed_repos needs a scope that names its repositories"
-        );
+        ensure_scope_is_named(repo_names, options.allowed_repos)?;
         let kind_filter = crate::cli_tools::kinds::KindFilter::parse(options.kinds);
 
         // Clamp the requested cap so a caller cannot push a huge scan silently.
@@ -1536,12 +1562,7 @@ impl QueryExt for GraphDb {
         if in_dependencies {
             retain_rows_of(&mut results, "repo_name", repo_names);
         }
-        if let Some(allowed) = options.allowed_repos {
-            let allowed = [repo_names, allowed].concat();
-            retain_rows_of(&mut results, "repo_name", &allowed);
-            // A dispatched call names the method it is bound to.
-            retain_rows_of(&mut results, "target_repo_name", &allowed);
-        }
+        retain_allowed_rows(&mut results, repo_names, options.allowed_repos);
 
         // Add the resolution info — `total_targets` is the real pre-truncation
         // entity count so downstream formatters can quantify truncation; the
@@ -2084,7 +2105,9 @@ fn partition_reference_rows(rows: &[serde_json::Value], results: &mut serde_json
 #[cfg(test)]
 mod tests {
     use super::{GraphDb, QueryExt, ReferenceOptions};
-    use crate::db::graph::test_utils::connect_test_db;
+    use crate::db::graph::test_utils::{
+        ALLOWED_REPOS_PREFIX, connect_test_db, wipe_allowed_repos_graph, write_allowed_repos_graph,
+    };
 
     #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
     #[tokio::test]
@@ -2144,88 +2167,11 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    /// The repositories of [`test_find_references_from_allowed_repositories_only`].
-    const ALLOWED: &str = "allowed-repos-test-";
-
-    async fn run_on_allowed_repos_graph(graph_db: &GraphDb, cypher: &str) {
-        graph_db
-            .graph
-            .run(neo4rs::query(cypher).param("prefix", ALLOWED))
-            .await
-            .expect("the test graph is written");
-    }
-
-    async fn wipe_allowed_repos_graph(graph_db: &GraphDb) {
-        let wipe = "MATCH (n) WHERE (n:Entity AND n.repo_name STARTS WITH $prefix)
-                       OR (n:Repository AND n.name STARTS WITH $prefix) DETACH DELETE n";
-        run_on_allowed_repos_graph(graph_db, wipe).await;
-    }
-
-    /// `app` and `gone` call `Token.verify` of `lib`, on which both depend.
-    /// `app` depends on `other` too, and calls its `Token.verify` and the
-    /// override `gone` has of that of `lib`.
-    async fn write_allowed_repos_graph(graph_db: &GraphDb) {
-        wipe_allowed_repos_graph(graph_db).await;
-        let nodes = "UNWIND [['app', 'App.login'], ['gone', 'Gone.audit'], ['gone', 'Gone.verify'],
-                             ['lib', 'Token.verify'], ['other', 'Token.verify']] AS row
-             MERGE (:Repository {name: $prefix + row[0]})
-             CREATE (:Entity {uuid: $prefix + row[0] + '.' + row[1], fqn: row[0] + '.' + row[1],
-                 name: split(row[1], '.')[1], kind: 'method', file_path: 'T.java',
-                 start_line: 1, repo_name: $prefix + row[0]})";
-        run_on_allowed_repos_graph(graph_db, nodes).await;
-        for (label, key, from, edge, to) in [
-            ("Repository", "name", "app", "DEPENDS_ON", "lib"),
-            ("Repository", "name", "app", "DEPENDS_ON", "other"),
-            ("Repository", "name", "gone", "DEPENDS_ON", "lib"),
-            (
-                "Entity",
-                "uuid",
-                "app.App.login",
-                "CALLS",
-                "lib.Token.verify",
-            ),
-            (
-                "Entity",
-                "uuid",
-                "app.App.login",
-                "CALLS",
-                "other.Token.verify",
-            ),
-            (
-                "Entity",
-                "uuid",
-                "app.App.login",
-                "CALLS",
-                "gone.Gone.verify",
-            ),
-            (
-                "Entity",
-                "uuid",
-                "gone.Gone.audit",
-                "CALLS",
-                "lib.Token.verify",
-            ),
-            (
-                "Entity",
-                "uuid",
-                "gone.Gone.verify",
-                "OVERRIDES",
-                "lib.Token.verify",
-            ),
-        ] {
-            let link = format!(
-                "MATCH (a:{label} {{{key}: $prefix + '{from}'}}), (b:{label} {{{key}: $prefix + '{to}'}})
-                 CREATE (a)-[:{edge}]->(b)"
-            );
-            run_on_allowed_repos_graph(graph_db, &link).await;
-        }
-    }
-
     /// The callers of `Token.verify` in `scope`, one target at most, as
     /// `<total_targets> <truncated> <repositories of the targets>
     /// <bucket:repository of the caller, …>`.
     async fn token_callers(graph_db: &GraphDb, scope: &str, allowed: Option<&[&str]>) -> String {
-        let repo = |name: &str| format!("{ALLOWED}{name}");
+        let repo = |name: &str| format!("{ALLOWED_REPOS_PREFIX}{name}");
         let allowed: Option<Vec<String>> =
             allowed.map(|names| names.iter().map(|name| repo(name)).collect());
         let options = ReferenceOptions {
@@ -2242,7 +2188,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .map(|row| row["repo_name"].as_str().unwrap_or_default())
-                .map(|name| format!("{prefix}{}", name.trim_start_matches(ALLOWED)))
+                .map(|name| format!("{prefix}{}", name.trim_start_matches(ALLOWED_REPOS_PREFIX)))
                 .collect()
         };
         let mut callers: Vec<String> = answer
@@ -2614,6 +2560,30 @@ mod tests {
                 "calls": [{"name": "login", "repo_name": "my-app"}],
                 "extends": [],
             })
+        );
+    }
+
+    #[test]
+    fn retain_allowed_rows_reads_both_ends_of_a_reference() {
+        let row =
+            |from: &str, to: &str| serde_json::json!({"repo_name": from, "target_repo_name": to});
+        let all = serde_json::json!({
+            "calls": [row("lib", "lib"), row("app", "lib"), row("gone", "lib")],
+            "dispatched_calls": [row("app", "gone")],
+        });
+        let kept = |allowed: Option<&[String]>| {
+            let mut results = all.clone();
+            super::retain_allowed_rows(&mut results, &["lib".to_string()], allowed);
+            results
+        };
+        assert_eq!(kept(None), all);
+        assert_eq!(
+            kept(Some(&["app".to_string()])),
+            serde_json::json!({"calls": [row("lib", "lib"), row("app", "lib")], "dispatched_calls": []})
+        );
+        assert_eq!(
+            kept(Some(&[])),
+            serde_json::json!({"calls": [row("lib", "lib")], "dispatched_calls": []})
         );
     }
 

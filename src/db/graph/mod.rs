@@ -43,7 +43,7 @@ pub use http_links::{
     HttpClientCallRow, HttpEndpointRow, HttpLinkExt, HttpLinkInputs, RelinkSummary, RepoHttpFacts,
 };
 pub use incoming::{IncomingEdge, IncomingEdgeExt, RestoredEdges};
-pub(crate) use query::DEPENDENCY_DEPTH;
+pub(crate) use query::{DEPENDENCY_DEPTH, ensure_scope_is_named, retain_allowed_rows};
 pub use query::{QueryExt, ReferenceOptions};
 pub use query_repo::{BuildDependencyRow, ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
@@ -69,6 +69,84 @@ pub(crate) mod test_utils {
         GraphDb::connect(&uri, &user, &password)
             .await
             .expect("Failed to connect to the test Neo4j")
+    }
+
+    /// What the names of the repositories of [`write_allowed_repos_graph`]
+    /// start with.
+    pub const ALLOWED_REPOS_PREFIX: &str = "allowed-repos-test-";
+
+    async fn run_on_allowed_repos_graph(graph_db: &GraphDb, cypher: &str) {
+        graph_db
+            .graph
+            .run(neo4rs::query(cypher).param("prefix", ALLOWED_REPOS_PREFIX))
+            .await
+            .expect("the test graph is written");
+    }
+
+    pub async fn wipe_allowed_repos_graph(graph_db: &GraphDb) {
+        let wipe = "MATCH (n) WHERE (n:Entity AND n.repo_name STARTS WITH $prefix)
+                       OR (n:Repository AND n.name STARTS WITH $prefix) DETACH DELETE n";
+        run_on_allowed_repos_graph(graph_db, wipe).await;
+    }
+
+    /// `app` and `gone` call `Token.verify` of `lib`, on which both depend.
+    /// `app` depends on `other` too, and calls its `Token.verify` and the
+    /// override `gone` has of that of `lib`.
+    pub async fn write_allowed_repos_graph(graph_db: &GraphDb) {
+        wipe_allowed_repos_graph(graph_db).await;
+        let nodes = "UNWIND [['app', 'App.login'], ['gone', 'Gone.audit'], ['gone', 'Gone.verify'],
+                             ['lib', 'Token.verify'], ['other', 'Token.verify']] AS row
+             MERGE (:Repository {name: $prefix + row[0]})
+             CREATE (:Entity {uuid: $prefix + row[0] + '.' + row[1], fqn: row[0] + '.' + row[1],
+                 name: split(row[1], '.')[1], kind: 'method', file_path: 'T.java',
+                 start_line: 1, repo_name: $prefix + row[0]})";
+        run_on_allowed_repos_graph(graph_db, nodes).await;
+        for (label, key, from, edge, to) in [
+            ("Repository", "name", "app", "DEPENDS_ON", "lib"),
+            ("Repository", "name", "app", "DEPENDS_ON", "other"),
+            ("Repository", "name", "gone", "DEPENDS_ON", "lib"),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "lib.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "other.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "gone.Gone.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "gone.Gone.audit",
+                "CALLS",
+                "lib.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "gone.Gone.verify",
+                "OVERRIDES",
+                "lib.Token.verify",
+            ),
+        ] {
+            let link = format!(
+                "MATCH (a:{label} {{{key}: $prefix + '{from}'}}), (b:{label} {{{key}: $prefix + '{to}'}})
+                 CREATE (a)-[:{edge}]->(b)"
+            );
+            run_on_allowed_repos_graph(graph_db, &link).await;
+        }
     }
 
     /// The environment variable `name`, which must be set: a default address

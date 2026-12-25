@@ -8,7 +8,7 @@
 use serde_json::json;
 use std::sync::Arc;
 
-use crate::db::graph::{GraphDb, QueryExt};
+use crate::db::graph::{GraphDb, QueryExt, retain_allowed_rows};
 use crate::models::RepoScope;
 
 /// Enrich search results with related entities (subclasses, implementers, usages).
@@ -22,10 +22,13 @@ use crate::models::RepoScope;
 /// elsewhere never contribute callers. One lookup per row: a batched lookup
 /// would let an interface and its implementation, both in the result list,
 /// hide each other's dispatched calls.
+///
+/// `allowed_repos` is that of [`super::SearchOptions`].
 pub(super) async fn enrich_with_relationships(
     context: &serde_json::Value,
     graph_db: &Arc<GraphDb>,
     repo: &RepoScope,
+    allowed_repos: Option<&[String]>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut enriched = context.clone();
     let repo_names = repo.filter_names();
@@ -33,10 +36,11 @@ pub(super) async fn enrich_with_relationships(
     if let Some(entities) = enriched.as_array_mut() {
         for entity in entities.iter_mut() {
             if let Some(uuid) = entity.get("uuid").and_then(|v| v.as_str())
-                && let Ok(references) = graph_db
+                && let Ok(mut references) = graph_db
                     .find_references_for_targets(&[uuid.to_string()], &repo_names)
                     .await
             {
+                retain_allowed_rows(&mut references, &repo_names, allowed_repos);
                 enrich_single_entity(entity, &references);
             }
         }
@@ -148,7 +152,33 @@ pub(crate) fn enrich_single_entity(entity: &mut serde_json::Value, references: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::graph::test_utils::{
+        ALLOWED_REPOS_PREFIX, connect_test_db, wipe_allowed_repos_graph, write_allowed_repos_graph,
+    };
     use serde_json::json;
+
+    /// The callers shown with a result are those of the allowed repositories.
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn test_enrich_from_allowed_repositories_only() {
+        let graph_db = Arc::new(connect_test_db().await);
+        write_allowed_repos_graph(&graph_db).await;
+        let repo = |name: &str| format!("{ALLOWED_REPOS_PREFIX}{name}");
+        let found = json!([{"uuid": repo("lib.Token.verify")}]);
+        let mut counts = Vec::new();
+        for allowed in [None, Some(vec![repo("app")]), Some(vec![])] {
+            let scope = RepoScope::One(repo("lib"));
+            let enriched =
+                enrich_with_relationships(&found, &graph_db, &scope, allowed.as_deref()).await;
+            let entity = enriched.expect("the results are enriched")[0].clone();
+            counts.push((
+                entity["caller_count"].as_u64(),
+                entity["dispatched_caller_count"].as_u64(),
+            ));
+        }
+        wipe_allowed_repos_graph(&graph_db).await;
+        assert_eq!(counts, [(Some(2), Some(1)), (Some(1), None), (None, None)]);
+    }
 
     #[test]
     fn extract_subclass_names_empty() {
