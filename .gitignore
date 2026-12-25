@@ -31,8 +31,7 @@ plan.md
 PLAN_*.md
 
 # Additional E2E test artifacts
-/tests/.e2e_cross_repo_client/
-/tests/.e2e_cross_repo_lib/
+/tests/.e2e_cross_repo_*/
 
 # Ignore knot index state in test fixture directories
 tests/testing_files/**/.knot/
