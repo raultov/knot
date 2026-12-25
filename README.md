@@ -328,8 +328,16 @@ docker run --rm \
 ### Option C: Install via Cargo
 
 ```bash
-cargo install --git https://github.com/raultov/knot
+cargo install --locked --git https://github.com/raultov/knot knot
 ```
+
+The last `knot` is the package: the repository holds a second one, a development tool, and Cargo
+does not choose between them.
+
+`--locked` builds with the `Cargo.lock` of the commit being installed, so the embedding stack
+(fastembed, the ONNX Runtime bindings and tokenizers) is the one knot was tested with. It does
+not choose the commit: `--tag vX.Y.Z` or `--rev <commit>` does. A crate that uses knot as a
+library resolves its own lock file.
 
 ### Option D: Build from Source
 
