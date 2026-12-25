@@ -20,7 +20,8 @@ pub struct ImportScope {
     pub module_sources: Vec<(String, String)>,
     /// Local name → the name its module exports it as, for the bindings an
     /// import renames (`import { helper as h }`,
-    /// `const { helper: h } = require(…)`).
+    /// `const { helper: h } = require(…)`) and for a default import, exported
+    /// as `default`.
     pub imported_names: Vec<(String, String)>,
     /// Java single static imports: member name → member FQN
     /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which

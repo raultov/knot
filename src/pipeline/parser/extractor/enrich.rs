@@ -470,7 +470,8 @@ fn set_markdown_embed_text(
     entity.embed_text = format!("{header}\n{location}\n\n{body}");
 }
 
-/// Extract alias module path for JS require() aliases.
+/// Extract alias module path for JS require() aliases. A class field holding
+/// a module (`client = require('./client')`) binds no name of the file.
 fn apply_js_require_alias(
     entity: &mut ParsedEntity,
     lang_name: &str,
@@ -479,7 +480,7 @@ fn apply_js_require_alias(
 ) {
     if lang_name == "javascript"
         && entity.kind == EntityKind::Constant
-        && let Some(node) = entity_node
+        && let Some(node) = entity_node.filter(|node| node.kind() != "field_definition")
     {
         entity.alias_module_path = javascript::extract_require_module_path(node, source_bytes);
     }

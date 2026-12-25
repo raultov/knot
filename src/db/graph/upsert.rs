@@ -70,6 +70,7 @@ impl EntityMappings {
 
     fn add(&mut self, row: MappingRow, is_local: bool) {
         let family = LanguageFamily::of_file(&row.file_path);
+        let kind = EntityKind::from_wire(&row.kind);
         if !is_local {
             self.dependency_uuids.insert(row.uuid);
         } else {
@@ -91,13 +92,14 @@ impl EntityMappings {
                     default_export: row.default_export,
                     alias_module_path: row.alias_module_path,
                     original_export_name: row.original_export_name,
+                    is_member: row.in_class || kind == Some(EntityKind::Method),
                 },
             );
         }
         if let Some(family) = family {
             self.families.insert(row.uuid, family);
         }
-        if let Some(kind) = EntityKind::from_wire(&row.kind) {
+        if let Some(kind) = kind {
             self.rust_types
                 .extend(RustType::declared(&row.name, &row.fqn, &kind));
             self.target_kinds.insert(row.uuid, kind);
@@ -134,6 +136,7 @@ struct MappingRow {
     default_export: Option<String>,
     alias_module_path: Option<String>,
     original_export_name: Option<String>,
+    in_class: bool,
 }
 
 impl MappingRow {
@@ -162,6 +165,8 @@ pub struct StoredEntity {
     pub default_export: Option<String>,
     pub alias_module_path: Option<String>,
     pub original_export_name: Option<String>,
+    /// Whether it is a member of a class or of an object.
+    pub is_member: bool,
 }
 
 /// A type or trait a Rust file declares.
@@ -206,7 +211,8 @@ const MAPPINGS_QUERY: &str = "MATCH (e:Entity)
             e.ffi_names AS ffi_names, e.trait_methods AS trait_methods,
             e.default_export AS default_export,
             e.alias_module_path AS alias_module_path,
-            e.original_export_name AS original_export_name";
+            e.original_export_name AS original_export_name,
+            COALESCE(e.enclosing_class, '') <> '' AS in_class";
 
 /// Every `EXTENDS` edge leaving an entity of `$repo_names`.
 const EXTENDS_QUERY: &str = "MATCH (c:Entity)-[:EXTENDS]->(p:Entity)
@@ -486,6 +492,7 @@ impl UpsertExt for GraphDb {
                 default_export: written("default_export"),
                 alias_module_path: written("alias_module_path"),
                 original_export_name: written("original_export_name"),
+                in_class: row.get("in_class").unwrap_or_default(),
             });
         }
         let mut mappings = EntityMappings::from_rows(rows, local_repo);
@@ -867,6 +874,7 @@ mod tests {
             default_export: None,
             alias_module_path: None,
             original_export_name: None,
+            in_class: false,
         }
     }
 

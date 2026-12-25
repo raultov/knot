@@ -411,10 +411,18 @@ fn handle_function_captures<'a>(
             state.name = Some(text.to_string());
             state.kind = Some(EntityKind::Function);
             state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "function_declaration")
-                .or_else(|| find_parent_by_kind(ctx.node, "lexical_declaration"))
-                .or_else(|| find_parent_by_kind(ctx.node, "variable_declaration"))
-                .or_else(|| find_parent_by_kind(ctx.node, "export_statement"));
+            // The nearest declaration: a function declared in the body of
+            // another one must not take its node.
+            state.entity_node = find_parent_by_kind_any(
+                ctx.node,
+                &[
+                    "function_declaration",
+                    "generator_function_declaration",
+                    "lexical_declaration",
+                    "variable_declaration",
+                    "export_statement",
+                ],
+            );
             // For functions, extract reference intents from the function body
             if let Some(func_node) = state.entity_node {
                 extract_call_reference_intents(
@@ -429,11 +437,23 @@ fn handle_function_captures<'a>(
             state.name = Some(text.to_string());
             state.kind = Some(EntityKind::Constant);
             state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "lexical_declaration")
-                .or_else(|| find_parent_by_kind(ctx.node, "variable_declarator"))
-                .or_else(|| find_parent_by_kind(ctx.node, "field_declaration"))
-                .or_else(|| find_parent_by_kind(ctx.node, "public_field_definition"))
-                .or_else(|| find_parent_by_kind(ctx.node, "field_definition"));
+            // The nearest declaration, too: a field of `const Store = class
+            // { … }` is not the constant. A `const` or `let` is the whole
+            // statement, which its comments precede.
+            state.entity_node = find_parent_by_kind_any(
+                ctx.node,
+                &[
+                    "variable_declarator",
+                    "field_declaration",
+                    "public_field_definition",
+                    "field_definition",
+                ],
+            )
+            .map(|node| {
+                node.parent()
+                    .filter(|parent| parent.kind() == "lexical_declaration")
+                    .unwrap_or(node)
+            });
 
             // Extract reference intents from constant initializers
             // This captures function calls inside const assignments like:

@@ -254,6 +254,7 @@ pub(crate) fn extract_child_entity_nodes<'a>(node: Node<'a>, lang_name: &str) ->
             "method_signature",
             "abstract_method_signature",
             "function_declaration",
+            "generator_function_declaration",
             "class_declaration",
             "abstract_class_declaration",
             "interface_declaration",

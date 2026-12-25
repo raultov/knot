@@ -2,8 +2,10 @@ use std::collections::{HashMap, HashSet};
 use tracing::warn;
 use uuid::Uuid;
 
+use super::module_paths::relative_module_files;
 use crate::db::graph::StoredEntity;
-use crate::models::ResolutionEntity;
+use crate::models::{EntityKind, ResolutionEntity};
+use crate::pipeline::parser::languages::typescript::DEFAULT_EXPORT;
 
 /// What an alias is followed by: an entity of the batch, or one the graph
 /// holds for a file outside it, so that a file re-indexed alone has its
@@ -16,6 +18,9 @@ struct Exported<'a> {
     default_export: Option<&'a str>,
     alias_module_path: Option<&'a str>,
     original_export_name: Option<&'a str>,
+    /// Whether it is a member of a class or of an object, which a module does
+    /// not export.
+    is_member: bool,
 }
 
 impl<'a> Exported<'a> {
@@ -27,6 +32,7 @@ impl<'a> Exported<'a> {
             default_export: entity.default_export.as_deref(),
             alias_module_path: entity.alias_module_path.as_deref(),
             original_export_name: entity.original_export_name.as_deref(),
+            is_member: entity.enclosing_class.is_some() || entity.kind == EntityKind::Method,
         }
     }
 
@@ -38,20 +44,21 @@ impl<'a> Exported<'a> {
             default_export: entity.default_export.as_deref(),
             alias_module_path: entity.alias_module_path.as_deref(),
             original_export_name: entity.original_export_name.as_deref(),
+            is_member: entity.is_member,
         }
     }
 }
 
-/// The entities of each file, in declaration order.
+/// What each file may export, in declaration order.
 type FileEntities<'a> = HashMap<&'a str, Vec<Exported<'a>>>;
 
 fn index_file_entities<'a>(entities: &[Exported<'a>]) -> FileEntities<'a> {
     let mut file_entities = FileEntities::new();
     for entity in entities {
-        file_entities
-            .entry(entity.file_path)
-            .or_default()
-            .push(*entity);
+        let exportable = file_entities.entry(entity.file_path).or_default();
+        if !entity.is_member {
+            exportable.push(*entity);
+        }
     }
     file_entities
 }
@@ -86,12 +93,19 @@ fn resolve_entity_aliases<'a>(
             && let Some(target_entities) = file_entities.get(target_file.as_str())
         {
             let named = |name: &str| target_entities.iter().find(|e| e.name == name);
-            let target = named(entity.name)
-                .or_else(|| entity.original_export_name.and_then(named))
-                .or_else(|| {
-                    let default_uuid = file_defaults.get(target_file.as_str())?;
-                    target_entities.iter().find(|e| e.uuid == *default_uuid)
-                });
+            let by_name =
+                || named(entity.name).or_else(|| entity.original_export_name.and_then(named));
+            let by_default = || {
+                let default_uuid = file_defaults.get(target_file.as_str())?;
+                target_entities.iter().find(|e| e.uuid == *default_uuid)
+            };
+            // A default import names what the module exports by default,
+            // whatever else it declares under the local name.
+            let target = if entity.original_export_name == Some(DEFAULT_EXPORT) {
+                by_default().or_else(by_name)
+            } else {
+                by_name().or_else(by_default)
+            };
             if let Some(t) = target {
                 if entity.uuid == t.uuid {
                     warn!(
@@ -177,14 +191,22 @@ fn collapse_alias_cycles(alias_map: &mut HashMap<Uuid, Uuid>) {
     }
 }
 
-/// The JavaScript and TypeScript import aliases of the repository, each with
-/// what it stands for. `stored` are its entities outside the batch, and
-/// `order` the place of each in declaration order.
-pub(super) fn build_alias_map(
+/// What the JavaScript and TypeScript modules of a repository import and
+/// export under another name than the one declared.
+pub(super) struct ModuleExports {
+    /// The import aliases, each with what it stands for.
+    pub(super) aliases: HashMap<Uuid, Uuid>,
+    /// Each file, with the declaration it exports by default if known.
+    pub(super) defaults: HashMap<String, Option<Uuid>>,
+}
+
+/// The [`ModuleExports`] of the repository. `stored` are its entities outside
+/// the batch, and `order` the place of each in declaration order.
+pub(super) fn module_exports(
     entities: &[ResolutionEntity],
     stored: &HashMap<Uuid, StoredEntity>,
     order: &HashMap<Uuid, usize>,
-) -> HashMap<Uuid, Uuid> {
+) -> ModuleExports {
     let batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
     let mut exported: Vec<Exported<'_>> = stored
         .iter()
@@ -195,60 +217,32 @@ pub(super) fn build_alias_map(
     exported.sort_by_key(|e| order.get(&e.uuid).copied().unwrap_or(usize::MAX));
     let file_entities = index_file_entities(&exported);
     let file_defaults = build_file_defaults(&exported, &file_entities);
-    let mut alias_map = resolve_entity_aliases(&exported, &file_entities, &file_defaults);
-    collapse_alias_cycles(&mut alias_map);
-    alias_map
+    let mut aliases = resolve_entity_aliases(&exported, &file_entities, &file_defaults);
+    collapse_alias_cycles(&mut aliases);
+    let defaults = file_entities
+        .iter()
+        .map(|(&file, entities)| {
+            // TypeScript's anonymous function is indexed as `default`.
+            let anonymous = || entities.iter().find(|e| e.name == DEFAULT_EXPORT);
+            let default = file_defaults.get(file).copied();
+            (
+                file.to_string(),
+                default.or_else(|| anonymous().map(|e| e.uuid)),
+            )
+        })
+        .collect();
+    ModuleExports { aliases, defaults }
 }
 
+/// The indexed file `module_spec` names from `from_file`, none for a package.
 fn resolve_module_path(
     from_file: &str,
     module_spec: &str,
     file_entities: &FileEntities<'_>,
 ) -> Option<String> {
-    use std::path::{Component, Path, PathBuf};
-
-    let from = Path::new(from_file);
-    let parent = from.parent()?;
-
-    let mut resolved = PathBuf::new();
-    for component in parent.join(module_spec).components() {
-        match component {
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(c) => {
-                resolved.push(c);
-            }
-            Component::CurDir => {}
-            _ => {
-                resolved.push(component);
-            }
-        }
-    }
-
-    let extensions = ["js", "ts", "tsx", "jsx"];
-    let index_extensions = ["js", "ts"];
-
-    let exact = resolved.to_string_lossy().to_string();
-    if file_entities.contains_key(exact.as_str()) {
-        return Some(exact);
-    }
-    for ext in &extensions {
-        let with_ext = resolved.with_extension(ext).to_string_lossy().to_string();
-        if file_entities.contains_key(with_ext.as_str()) {
-            return Some(with_ext);
-        }
-    }
-    for ext in &index_extensions {
-        let index_file = resolved
-            .join(format!("index.{ext}"))
-            .to_string_lossy()
-            .to_string();
-        if file_entities.contains_key(index_file.as_str()) {
-            return Some(index_file);
-        }
-    }
-    None
+    relative_module_files(from_file, module_spec)
+        .into_iter()
+        .find(|file| file_entities.contains_key(file.as_str()))
 }
 
 #[cfg(test)]
@@ -300,7 +294,7 @@ mod tests {
 
     fn build_alias_map_for_test(entities: &[ResolutionEntity]) -> HashMap<Uuid, Uuid> {
         let order = entities.iter().enumerate().map(|(i, e)| (e.uuid, i));
-        build_alias_map(entities, &HashMap::new(), &order.collect())
+        module_exports(entities, &HashMap::new(), &order.collect()).aliases
     }
 
     #[test]
@@ -528,7 +522,7 @@ mod tests {
             ),
         ]);
         let entities = [motor, shop];
-        let map = build_alias_map(&entities, &outside, &HashMap::new());
+        let map = module_exports(&entities, &outside, &HashMap::new()).aliases;
         assert_eq!(map.get(&entities[0].uuid), Some(&engine));
         assert_eq!(map.get(&entities[1].uuid), Some(&engine));
     }

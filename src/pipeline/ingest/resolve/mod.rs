@@ -386,6 +386,7 @@ struct LookupMaps {
     uuid_to_name: HashMap<Uuid, String>,
     extends_map: HashMap<String, Vec<String>>,
     alias_map: HashMap<Uuid, Uuid>,
+    default_exports: HashMap<String, Option<Uuid>>,
     class_member_index: HashMap<String, Vec<(String, Uuid)>>,
     fqn_segments: context::FqnSegments,
     fqn_overloads: HashMap<String, Vec<Uuid>>,
@@ -527,7 +528,10 @@ impl LookupMaps {
         let rust = rust_calls::RustIndex::new(rust_types, &rust_files, entities);
         let included_sources = context::compiled_sources(&included_sources);
 
-        let alias_map = aliases::build_alias_map(entities, &local_entities, &order);
+        let aliases::ModuleExports {
+            aliases: alias_map,
+            defaults: default_exports,
+        } = aliases::module_exports(entities, &local_entities, &order);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
         let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
 
@@ -542,6 +546,7 @@ impl LookupMaps {
             uuid_to_name,
             extends_map,
             alias_map,
+            default_exports,
             class_member_index,
             fqn_segments,
             fqn_overloads,
@@ -594,6 +599,7 @@ impl LookupMaps {
             rust_crates: &self.rust_crates,
             import_scopes: &self.import_scopes,
             alias_map: &self.alias_map,
+            default_exports: &self.default_exports,
             file_representatives: &self.file_representatives,
             internal_functions: &self.internal_functions,
             included_sources: &self.included_sources,

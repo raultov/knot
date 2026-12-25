@@ -415,3 +415,194 @@ fn a_reference_keeps_the_package_it_is_written_with() {
         assert!(!references.contains(&edge.to_string()), "{references:?}");
     }
 }
+
+/// Issue #230: a default import is what the module exports by default,
+/// whatever the local name, in JavaScript and TypeScript, and wherever the
+/// export is written.
+#[test]
+fn a_default_import_under_another_name_is_followed() {
+    let caller =
+        "import Power from './engine';\n\nexport function start() {\n  return new Power();\n}\n";
+    for exported in [
+        "export default class Engine {}\n",
+        "export default function Engine() {}\n",
+        "export default async function* Engine() {}\n",
+        "class Engine {}\n\nexport default Engine;\n",
+        "class Engine {}\n\nexport { Engine as default };\n",
+        // Another export named like the import is not the default one.
+        "export class Power {}\n\nexport default class Engine {}\n",
+    ] {
+        for extension in ["js", "ts"] {
+            let engine = format!("src/engine.{extension}");
+            let main = format!("src/main.{extension}");
+            let files = [(engine.as_str(), exported), (main.as_str(), caller)];
+            assert_eq!(
+                calls(&files),
+                ["start -> Engine"],
+                "{extension}: {exported}"
+            );
+        }
+    }
+    let commonjs = "class Engine {}\n\nmodule.exports = Engine;\n";
+    let files = [("src/engine.js", commonjs), ("src/main.js", caller)];
+    assert_eq!(calls(&files), ["start -> Engine"]);
+
+    // Knot names an anonymous default function `default` in TypeScript.
+    let files = [
+        ("src/run.ts", "export default () => 1;\n"),
+        (
+            "src/main.ts",
+            "import launch from './run';\n\nexport function start() {\n  return launch();\n}\n",
+        ),
+    ];
+    assert_eq!(calls(&files), ["start -> default"]);
+}
+
+/// Issue #230: nothing is guessed for the default import of a package, nor of
+/// a module whose default export is unknown; the name lookup stays.
+#[test]
+fn a_default_import_of_an_unknown_export_binds_by_its_name_only() {
+    let main = |specifier: &str| {
+        format!(
+            "import Power from '{specifier}';\nimport Engine from '{specifier}';\n\nexport function start() {{\n  return [new Power(), new Engine()];\n}}\n"
+        )
+    };
+    let wrapped = "class Engine {}\n\nexport default wrap(Engine);\n";
+    for extension in ["js", "ts"] {
+        let caller = format!("src/main.{extension}");
+        let engine = format!("src/engine.{extension}");
+        // An unrelated anonymous default export, and a directory named like
+        // the module, which its file hides.
+        let run = format!("src/run.{extension}");
+        let index = format!("src/engine/index.{extension}");
+        let started = |specifier: &str| {
+            let caller_source = main(specifier);
+            let edges = calls(&[
+                (engine.as_str(), wrapped),
+                (run.as_str(), "export default () => 1;\n"),
+                (index.as_str(), "export default class Motor {}\n"),
+                (caller.as_str(), caller_source.as_str()),
+            ]);
+            let of_start = edges.into_iter().filter(|e| e.starts_with("start"));
+            of_start.collect::<Vec<_>>()
+        };
+        assert_eq!(started("engine"), ["start -> Engine"], "{extension}");
+        assert_eq!(started("./engine"), ["start -> Engine"], "{extension}");
+        assert!(started("./missing").is_empty(), "{extension}");
+    }
+}
+
+/// Issue #230: what a module exports is a declaration of its own, neither a
+/// member of a class nor a method of an object.
+#[test]
+fn a_member_is_not_what_its_module_exports() {
+    let main = "import go from './api';\n\nexport function start() {\n  go();\n}\n";
+    let members = "class Api {\n  client = null;\n\n  default() {}\n}\n\n\
+        const tools = {\n  client() {},\n  default() {},\n};\n\n";
+    for (exported, expected) in [
+        (
+            "function client() {}\n\nexport default client;\n",
+            &["start -> client"][..],
+        ),
+        // Declared by another module, or by none.
+        (
+            "import { client } from './other';\n\nexport default client;\n",
+            &[],
+        ),
+        ("export default wrap(tools);\n", &[]),
+    ] {
+        for extension in ["js", "ts"] {
+            let api = format!("src/api.{extension}");
+            let caller = format!("src/main.{extension}");
+            let source = format!("{members}{exported}");
+            let edges = calls(&[(api.as_str(), &source), (caller.as_str(), main)]);
+            assert_eq!(edges, expected, "{extension}: {exported}");
+        }
+    }
+    let commonjs = format!("{members}function client() {{}}\n\nmodule.exports = client;\n");
+    let edges = calls(&[("src/api.js", &commonjs), ("src/main.js", main)]);
+    assert_eq!(edges, ["start -> client"]);
+}
+
+/// Issue #230: a package is no file of the directory of the module importing
+/// it, whatever the name of one.
+#[test]
+fn a_package_is_not_a_file_beside_the_import() {
+    for exported in [
+        "export default function fake() {}\n",
+        "export default class Fake {}\n",
+        "export default () => 1;\n",
+        "function fake() {}\n\nexport default fake;\n",
+    ] {
+        let main = "import go from 'react';\n\nexport function start() {\n  go();\n}\n";
+        let files = [("src/react.ts", exported), ("src/main.ts", main)];
+        assert!(calls(&files).is_empty(), "{exported}: {:?}", calls(&files));
+    }
+}
+
+/// Issue #232: the dots of a module's name are part of it.
+#[test]
+fn a_dotted_module_is_not_its_undotted_sibling() {
+    let files = [
+        (
+            "src/user.service.ts",
+            "class UserService {}\n\nexport default UserService;\n",
+        ),
+        ("src/user.ts", "class User {}\n\nexport default User;\n"),
+        (
+            "src/main.ts",
+            "import UserService from './user.service';\nimport Account from './user.js';\n\nexport function create() {\n  return new UserService();\n}\n\nexport function open() {\n  return new Account();\n}\n",
+        ),
+    ];
+    assert_eq!(calls(&files), ["create -> UserService", "open -> User"]);
+}
+
+/// Issues #222, #231: class fields, generators and `#private` members are
+/// entities of their own in JavaScript and TypeScript, the callers of what
+/// they call, and callees themselves.
+#[test]
+fn fields_generators_and_private_members_are_callers() {
+    let source = "export function step() {}\n\nexport function* walk() {\n  yield step();\n}\n\n\
+        export class Queue {\n  count = 0;\n  onTick = () => step();\n  #hidden = 1;\n\n  \
+        #sync() {\n    step();\n  }\n\n  *each() {\n    yield step();\n  }\n\n  \
+        run() {\n    this.#sync();\n    this.onTick();\n    return this.#hidden + this.count;\n  }\n}\n\n\
+        export function outer() {\n  function* inner() {\n    step();\n  }\n  return inner();\n}\n";
+    for file in ["src/queue.js", "src/queue.ts"] {
+        assert_eq!(
+            calls(&[(file, source)]),
+            [
+                "#sync -> step",
+                "each -> step",
+                "inner -> step",
+                "onTick -> step",
+                "outer -> inner",
+                "outer -> step",
+                "run -> Queue.#sync",
+                "run -> Queue.onTick",
+                "walk -> step",
+            ],
+            "{file}"
+        );
+        assert_eq!(
+            edges_of_repo(&[(file, source)], &RelationshipType::References),
+            ["run -> Queue.#hidden", "run -> Queue.count"],
+            "{file}"
+        );
+    }
+}
+
+/// Issue #222: a class field holding a module binds no name of the file.
+#[test]
+fn a_field_holding_a_module_is_no_import() {
+    let files = [
+        (
+            "src/client.js",
+            "function client() {}\n\nmodule.exports = client;\n",
+        ),
+        (
+            "src/app.js",
+            "class App {\n  client = require('./client');\n}\n\nfunction other() {\n  client();\n}\n",
+        ),
+    ];
+    assert!(!calls(&files).contains(&"other -> client".to_string()));
+}

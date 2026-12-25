@@ -126,8 +126,11 @@ pub(crate) fn run_post_passes<'a>(
 
     // Sixth pass: extract alias metadata (require/import → module path)
     if lang_name == "javascript" {
-        // Set default_export on <module> entity from module.exports = X
-        if let Some(target) = javascript::scan_module_exports_target(tree_root, source_bytes) {
+        // Set default_export on <module> entity from module.exports = X or
+        // export default X
+        if let Some(target) = javascript::scan_module_exports_target(tree_root, source_bytes)
+            .or_else(|| typescript::scan_default_export_target(tree_root, source_bytes))
+        {
             set_module_default_export(entities, target, lang_name, file_path, repo_name);
         }
     }

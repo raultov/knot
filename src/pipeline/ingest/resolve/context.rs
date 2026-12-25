@@ -79,6 +79,10 @@ pub struct ResolutionContext<'a> {
     /// JavaScript/TypeScript import alias → resolved target. Alias entities
     /// remain eligible receiverless-call targets in their declaring file.
     pub alias_map: &'a HashMap<Uuid, Uuid>,
+    /// Repo-relative path of each file → what that JavaScript/TypeScript
+    /// module exports by default, if known, for a default import under
+    /// another name (issue #230).
+    pub default_exports: &'a HashMap<String, Option<Uuid>>,
     /// Repo-relative path → the first entity of that file, for the files
     /// the batch's HTML files import scripts and stylesheets from.
     pub file_representatives: &'a HashMap<String, Uuid>,

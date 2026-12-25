@@ -5,7 +5,7 @@
 ;   @class.name      — name node of a class declaration
 ;   @method.name     — name node of a method definition
 ;   @function.name   — name node of a function declaration
-;   @constant.name   — name node of a top-level const or static readonly property
+;   @constant.name   — name node of a top-level const or class field
 ;   @signature       — parameter list node
 ;   @doc             — comment node immediately preceding the declaration
 ;   @class.extends   — parent class in extends clause
@@ -26,8 +26,9 @@
     (identifier) @class.extends))
 
 ; --- Method definitions (inside class bodies) ---
+; Matches: run() {}; *walk() {}; #sync() {}
 (method_definition
-  name: (property_identifier) @method.name
+  name: [(property_identifier) (private_property_identifier)] @method.name
   parameters: (formal_parameters) @signature)
 
 ; --- Top-level function declarations ---
@@ -35,8 +36,13 @@
   name: (identifier) @function.name
   parameters: (formal_parameters) @signature)
 
+; Matches: function* walk() {}; async function* walk() {}
+(generator_function_declaration
+  name: (identifier) @function.name
+  parameters: (formal_parameters) @signature)
+
 ; --- Arrow functions and function expressions assigned to variables (const/let) ---
-; Matches: const foo = () => {}; let bar = function() {};
+; Matches: const foo = () => {}; let bar = function() {}; const baz = function* () {};
 ; Uses lexical_declaration for const/let declarations
 (lexical_declaration
   (variable_declarator
@@ -47,8 +53,12 @@
 (lexical_declaration
   (variable_declarator
     name: (identifier) @function.name
-    value: (function_expression
-      parameters: (formal_parameters) @signature)))
+    value: [
+      (function_expression
+        parameters: (formal_parameters) @signature)
+      (generator_function
+        parameters: (formal_parameters) @signature)
+    ]))
 
 ; --- Arrow functions and function expressions assigned to variables (var) ---
 ; Matches: var foo = () => {}; var bar = function() {};
@@ -62,8 +72,12 @@
 (variable_declaration
   (variable_declarator
     name: (identifier) @function.name
-    value: (function_expression
-      parameters: (formal_parameters) @signature)))
+    value: [
+      (function_expression
+        parameters: (formal_parameters) @signature)
+      (generator_function
+        parameters: (formal_parameters) @signature)
+    ]))
 
 ; --- Top-level constant declarations (non-function values, const/let) ---
 ; Matches: const FOO = 42; let CONFIG = {}; const NAME = "value";
@@ -141,9 +155,10 @@
     name: (identifier) @function.name
     parameters: (formal_parameters) @signature))
 
-; --- Static class properties and methods ---
-; (field_definition
-;   property: (property_identifier) @constant.name)
+; --- Class fields ---
+; Matches: count = 0; static limit = 10; onTick = () => 1; #hidden = 1
+(field_definition
+  property: [(property_identifier) (private_property_identifier)] @constant.name)
 
 ; --- Method and function invocations (call expressions) ---
 ; Matches: this.method(), object.method(), Class.method(), localCall()

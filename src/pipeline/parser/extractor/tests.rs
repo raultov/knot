@@ -2900,8 +2900,8 @@ fn test_extract_entities_javascript_module_sources() {
 
 /// A renaming import records the name its module exports the binding as:
 /// ES `as`, a CommonJS destructuring pair, with a default value or a quoted
-/// key (issue #149). A plain, default, namespace, whole-module or nested
-/// binding renames nothing.
+/// key (issue #149), and `default` for a default import (issue #230). A
+/// plain, namespace, whole-module or nested binding renames nothing.
 #[test]
 fn test_extract_entities_javascript_renamed_imports() {
     let entities = extract_entities(
@@ -2921,6 +2921,7 @@ fn test_extract_entities_javascript_renamed_imports() {
     assert_eq!(
         scope.imported_names,
         [
+            ("def", "default"),
             ("h", "helper"),
             ("hh", "helper"),
             ("q", "quoted"),
@@ -2928,7 +2929,7 @@ fn test_extract_entities_javascript_renamed_imports() {
         ]
         .map(|(local, original)| (local.to_string(), original.to_string()))
     );
-    for local in ["plain", "same", "def", "ns", "inner", "whole"] {
+    for local in ["plain", "same", "ns", "inner", "whole"] {
         assert_eq!(scope.imported_name_of(local), None, "{local}");
     }
     assert_eq!(scope.module_sources_of("hh").collect::<Vec<_>>(), ["./a"]);

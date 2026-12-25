@@ -165,10 +165,8 @@ fn process_dom_css_node(node: Node<'_>, source: &[u8], intents: &mut Vec<Referen
             match final_property_text(function, source).as_deref() {
                 // `document.getElementById('app-container')` — element lookup.
                 Some("getElementById") => {
-                    if let Some(text) = string_argument(node, source)
-                        && let Some(intent) = handle_dom_css_capture("dom.element_id", &text, line)
-                    {
-                        intents.push(intent);
+                    if let Some(text) = string_arguments(node, source).first() {
+                        intents.extend(handle_dom_css_capture("dom.element_id", text, line));
                     }
                 }
                 // `element.classList.add('cls')` — the final property (`add`)
@@ -181,25 +179,24 @@ fn process_dom_css_node(node: Node<'_>, source: &[u8], intents: &mut Vec<Referen
                             final_property_text(callee, source).as_deref() == Some("classList")
                         }) =>
                 {
-                    if let Some(text) = string_argument(node, source)
-                        && let Some(intent) = handle_dom_css_capture("css.class_name", &text, line)
-                    {
-                        intents.push(intent);
+                    // `add('a', 'b')` and `replace('old', 'new')` name several.
+                    for text in string_arguments(node, source) {
+                        intents.extend(handle_dom_css_capture("css.class_name", &text, line));
                     }
                 }
                 _ => {}
             }
         }
         "assignment_expression" => {
-            // `element.className = 'cls'`
+            // `element.className = 'btn primary'`
             if let Some(left) = node.child_by_field_name("left")
                 && final_property_text(left, source).as_deref() == Some("className")
                 && let Some(right) = node.child_by_field_name("right")
                 && right.kind() == "string"
             {
-                let value = node_text(right, source);
-                if let Some(intent) = handle_dom_css_capture("css.class_assignment", &value, line) {
-                    intents.push(intent);
+                let value = strip_quotes(&node_text(right, source));
+                for class in value.split_whitespace() {
+                    intents.extend(handle_dom_css_capture("css.class_assignment", class, line));
                 }
             }
         }
@@ -218,15 +215,15 @@ fn final_property_text(node: Node<'_>, source: &[u8]) -> Option<String> {
     }
 }
 
-/// Text of the first string argument of a call, quote-stripped.
-fn string_argument(call: Node<'_>, source: &[u8]) -> Option<String> {
-    let arguments = call.child_by_field_name("arguments")?;
-    for arg in children(arguments) {
-        if arg.kind() == "string" {
-            return Some(strip_quotes(&node_text(arg, source)));
-        }
-    }
-    None
+/// Text of each string argument of a call, quote-stripped.
+fn string_arguments(call: Node<'_>, source: &[u8]) -> Vec<String> {
+    call.child_by_field_name("arguments")
+        .map(children)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|arg| arg.kind() == "string")
+        .map(|arg| strip_quotes(&node_text(arg, source)))
+        .collect()
 }
 
 /// Children of `node`, materialised so re-walking does not borrow the cursor.
@@ -295,5 +292,41 @@ mod tests {
                 .any(|i| matches!(i, ReferenceIntent::DomElementReference { element_id, .. } if element_id == "app-container"))
         });
         assert!(attached, "top-level DOM use must reach an entity");
+    }
+
+    /// Issue #223: a `classList` call names a class in each of its strings,
+    /// and an assigned `className` one in each of its words.
+    #[test]
+    fn every_css_class_named_is_a_usage() {
+        let classes = |statement: &str| -> Vec<String> {
+            let source = format!("function paint(el) {{\n  {statement}\n}}\n");
+            let mut entities = parse_entities(&source);
+            entities.retain(|entity| entity.name == "paint");
+            assert_eq!(entities.len(), 1, "{statement}");
+            let intents = std::mem::take(&mut entities[0].reference_intents);
+            intents
+                .into_iter()
+                .filter_map(|intent| match intent {
+                    ReferenceIntent::CssClassUsage { class_name, .. } => Some(class_name),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(classes("el.classList.add('solo');"), ["solo"]);
+        assert_eq!(classes("el.classList.add('a', \"b\", c);"), ["a", "b"]);
+        assert_eq!(
+            classes("el.classList.replace('old', 'new');"),
+            ["old", "new"]
+        );
+        assert_eq!(
+            classes("el.classList.toggle('open', state === 'on');"),
+            ["open"]
+        );
+        assert_eq!(classes("el.className = 'single';"), ["single"]);
+        assert_eq!(
+            classes("el.className = ' btn  primary ';"),
+            ["btn", "primary"]
+        );
+        assert!(classes("el.className = '';").is_empty());
     }
 }

@@ -2,9 +2,10 @@
 //! receiverless call to an imported binding binds into the module it is
 //! imported from (issue #140).
 
-/// Extensions a specifier may leave out. A TypeScript file is also imported
-/// as `./a.js`, so the extension written is replaced as well as added.
-const MODULE_EXTENSIONS: [&str; 8] = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"];
+/// Extensions a specifier may leave out, in the order they are tried. A
+/// TypeScript file is also imported as `./a.js`, so the extension written is
+/// replaced as well as added.
+const MODULE_EXTENSIONS: [&str; 8] = ["js", "ts", "tsx", "jsx", "mjs", "cjs", "mts", "cts"];
 
 /// Where a candidate declaration lies relative to the modules a binding is
 /// imported from, best first.
@@ -41,6 +42,36 @@ pub(crate) fn is_relative_specifier(specifier: &str) -> bool {
 /// names from `importer`, a repo-relative file path. `None` for a bare
 /// specifier (a package, a path alias) or one leaving the repository.
 pub(crate) fn relative_module_path(importer: &str, specifier: &str) -> Option<String> {
+    let path = relative_path(importer, specifier)?;
+    Some(without_module_extension(&path).to_string())
+}
+
+/// The files the module a relative specifier names from `importer` may be,
+/// best first (see [`module_files`]).
+pub(crate) fn relative_module_files(importer: &str, specifier: &str) -> Vec<String> {
+    relative_path(importer, specifier)
+        .map(|path| module_files(&path))
+        .unwrap_or_default()
+}
+
+/// The files the module at `path` may be, best first: the path as it is
+/// written, then with each extension, then the index of its directory. An
+/// extension is added to the whole name, whose dots are part of it:
+/// `user.service` is `user.service.ts`, never `user.ts` (issue #232).
+fn module_files(path: &str) -> Vec<String> {
+    let with_extensions =
+        |stem: &str| MODULE_EXTENSIONS.map(|extension| format!("{stem}.{extension}"));
+    if path.is_empty() {
+        return with_extensions("index").to_vec();
+    }
+    let mut files = vec![path.to_string()];
+    files.extend(with_extensions(without_module_extension(path)));
+    files.extend(with_extensions(&format!("{path}/index")));
+    files
+}
+
+/// The repo-relative path a relative specifier is written with.
+fn relative_path(importer: &str, specifier: &str) -> Option<String> {
     if !is_relative_specifier(specifier) {
         return None;
     }
@@ -55,7 +86,7 @@ pub(crate) fn relative_module_path(importer: &str, specifier: &str) -> Option<St
             name => segments.push(name),
         }
     }
-    Some(without_module_extension(&segments.join("/")).to_string())
+    Some(segments.join("/"))
 }
 
 /// How `file` (repo-relative) relates to `module`, a path
@@ -112,6 +143,33 @@ mod tests {
             relative_module_path("src/a.js", "./a.min").as_deref(),
             Some("src/a.min")
         );
+    }
+
+    /// Issue #232: an extension is added to the whole name, never put in the
+    /// place of what follows its last dot.
+    #[test]
+    fn a_module_is_looked_up_under_its_whole_name() {
+        let files = |specifier: &str| relative_module_files("src/main.ts", specifier);
+        let dotted = files("./user.service");
+        assert_eq!(
+            dotted[..3],
+            [
+                "src/user.service",
+                "src/user.service.js",
+                "src/user.service.ts"
+            ]
+        );
+        assert!(dotted.contains(&"src/user.service/index.ts".to_string()));
+        assert!(
+            dotted
+                .iter()
+                .all(|file| file.starts_with("src/user.service"))
+        );
+        // A TypeScript file imported under the name it is compiled to.
+        assert_eq!(files("./user.js")[..2], ["src/user.js", "src/user.js"]);
+        assert_eq!(files("./user.js")[2], "src/user.ts");
+        assert_eq!(files("..")[..2], ["index.js", "index.ts"]);
+        assert!(files("lodash").is_empty());
     }
 
     #[test]

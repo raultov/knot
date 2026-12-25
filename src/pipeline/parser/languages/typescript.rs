@@ -1,6 +1,7 @@
 use crate::models::{CallIntent, ReferenceIntent};
 use crate::pipeline::parser::utils::{
-    extract_identifiers_from_decorator, extract_type_references, is_capitalized, node_text,
+    extract_identifiers_from_decorator, extract_type_references, find_node_value_recursive,
+    find_parent_by_kind, is_capitalized, node_text,
 };
 use tree_sitter::Node;
 
@@ -228,6 +229,7 @@ fn is_identifier_excluded_from_value_ref(parent: Node<'_>, node: Node<'_>) -> bo
         "class_declaration"
             | "interface_declaration"
             | "function_declaration"
+            | "generator_function_declaration"
             | "method_definition"
             | "import_specifier"
             | "export_specifier"
@@ -424,8 +426,12 @@ pub(crate) fn extract_call_intents_typescript(
 
 // ── Alias extraction (import / export default) ──────────────────
 
+/// The name a module exports its default export under.
+pub(crate) const DEFAULT_EXPORT: &str = "default";
+
 /// Scan the AST for import statements and return (local_name, module_path, original_export_name, is_renamed).
-/// original_export_name is Some for named imports, None for default/namespace.
+/// original_export_name is the imported name for named imports, [`DEFAULT_EXPORT`] for default
+/// ones, which `import { default as X }` spells out, and None for namespaces.
 /// is_renamed is true when `import { X as Y }` creates a new local name.
 pub(crate) fn scan_import_module_aliases(
     root: Node<'_>,
@@ -488,7 +494,8 @@ pub(crate) fn scan_import_module_aliases(
                                 }
                                 "identifier" => {
                                     let name = node_text(ci, source);
-                                    aliases.push((name, module_path.clone(), None, true));
+                                    let original_name = Some(DEFAULT_EXPORT.to_string());
+                                    aliases.push((name, module_path.clone(), original_name, true));
                                 }
                                 _ => {}
                             }
@@ -510,23 +517,35 @@ pub(crate) fn scan_import_module_aliases(
     aliases
 }
 
-/// Scan the AST for `export default X` and return the target name.
+/// Scan the AST of a JavaScript or TypeScript module for the name it declares
+/// its default export under: `export default X`, a declaration exported by
+/// default (`export default class X {}`) or `export { X as default }`. None
+/// for an expression, an anonymous declaration or another module's export.
 pub(crate) fn scan_default_export_target(root: Node<'_>, source: &[u8]) -> Option<String> {
-    crate::pipeline::parser::utils::find_node_value_recursive(root, |node| {
-        if node.kind() == "export_statement"
-            && node
-                .children(&mut node.walk())
-                .any(|c| c.kind() == "default")
-        {
-            let mut child = node.child(0);
-            while let Some(c) = child {
-                if c.kind() == "identifier" {
-                    return Some(node_text(c, source));
-                }
-                child = c.next_sibling();
+    find_node_value_recursive(root, |node| {
+        let exported = match node.kind() {
+            "export_statement"
+                if node
+                    .children(&mut node.walk())
+                    .any(|child| child.kind() == "default") =>
+            {
+                node.child_by_field_name("declaration")
+                    .and_then(|declaration| declaration.child_by_field_name("name"))
+                    .or_else(|| node.child_by_field_name("value"))
             }
-        }
-        None
+            "export_specifier" => {
+                let alias = node.child_by_field_name("alias")?;
+                let export = find_parent_by_kind(node, "export_statement")?;
+                let is_local = export.child_by_field_name("source").is_none();
+                (is_local && node_text(alias, source) == DEFAULT_EXPORT)
+                    .then(|| node.child_by_field_name("name"))
+                    .flatten()
+            }
+            _ => None,
+        };
+        exported
+            .filter(|name| matches!(name.kind(), "identifier" | "type_identifier"))
+            .map(|name| node_text(name, source))
     })
 }
 

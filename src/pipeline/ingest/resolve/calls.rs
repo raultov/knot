@@ -5,6 +5,7 @@ use super::context::{ResolutionContext, simple_type_name};
 use super::{module_paths, rust_paths};
 use crate::models::{CallIntent, EntityKind, ImportScope};
 use crate::pipeline::parser::languages::rust::MODULE_PATH_END;
+use crate::pipeline::parser::languages::typescript::DEFAULT_EXPORT;
 
 /// Re-pick the overload of an already resolved method when its arity does
 /// not match the call's argument count.
@@ -1344,10 +1345,26 @@ fn within_imported_modules(
         .collect()
 }
 
+/// What the module a file imports `local_name` from exports by default
+/// (`import Power from './engine'`, issue #230). None for a package, and for
+/// a module whose default export is unknown (`export default wrap(Engine)`).
+fn default_import_target(
+    local_name: &str,
+    file_path: &str,
+    scope: &ImportScope,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    scope
+        .module_sources_of(local_name)
+        .flat_map(|specifier| module_paths::relative_module_files(file_path, specifier))
+        .find_map(|file| ctx.default_exports.get(&file).copied())
+        .flatten()
+}
+
 /// A bare call to a name a JavaScript/TypeScript import renames
 /// (`import { helper as h }`, `const { helper: h } = require(…)`) calls what
-/// the module declares under the original name (issue #149). The caller's
-/// own declarations of that name are another binding.
+/// the module declares under the original name (issue #149), or exports by
+/// default. The caller's own declarations of that name are another binding.
 fn resolve_renamed_import_call(
     intent: &CallIntent,
     caller_file_path: &str,
@@ -1355,6 +1372,9 @@ fn resolve_renamed_import_call(
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let exported = scope.imported_name_of(&intent.method)?;
+    if exported == DEFAULT_EXPORT {
+        return default_import_target(&intent.method, caller_file_path, scope, ctx);
+    }
     let candidates: Vec<Uuid> = ctx
         .name_to_uuids
         .get(exported)?

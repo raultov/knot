@@ -6,7 +6,7 @@
 ;   @interface.name  — name node of an interface declaration
 ;   @method.name     — name node of a method definition
 ;   @function.name   — name node of a function declaration
-;   @constant.name   — name node of a top-level const or static readonly property
+;   @constant.name   — name node of a top-level const or class field
 ;   @enum.name       — name node of an enum declaration
 ;   @signature       — parameter list node (type params included)
 ;   @doc             — comment node immediately preceding the declaration
@@ -48,8 +48,9 @@
   name: (type_identifier) @interface.name)
 
 ; --- Method definitions (inside class bodies) ---
+; Matches: run() {}; *walk() {}; #sync() {}
 (method_definition
-  name: (property_identifier) @method.name
+  name: [(property_identifier) (private_property_identifier)] @method.name
   parameters: (formal_parameters) @signature)
 
 (method_signature
@@ -62,6 +63,11 @@
 
 ; --- Top-level function declarations ---
 (function_declaration
+  name: (identifier) @function.name
+  parameters: (formal_parameters) @signature)
+
+; Matches: function* walk() {}; async function* walk() {}
+(generator_function_declaration
   name: (identifier) @function.name
   parameters: (formal_parameters) @signature)
 
@@ -89,9 +95,9 @@
 (enum_declaration
   name: (identifier) @enum.name)
 
-; --- Static readonly class properties (static readonly CONST_VAL = ...) ---
+; --- Class fields (static readonly CONST_VAL = ...; #hidden = 1) ---
 (public_field_definition
-  name: (property_identifier) @constant.name)
+  name: [(property_identifier) (private_property_identifier)] @constant.name)
 
 ; --- Method and function invocations (call expressions) ---
 ; Matches: this.method(), object.method(), Class.method(), localCall()
