@@ -81,7 +81,7 @@ Every edge type the pipeline produces is consulted:
 | File includes | `INCLUDES` | VCL file inclusion |
 | VMOD imports | `IMPORTS_VMOD` | VCL → VMOD |
 | Declared unused | `DECLARED_UNUSED` | VCL intentional exemption |
-| Overridden by | `OVERRIDES` (reversed) | subtype method implementations |
+| Overridden by | `OVERRIDES` (reversed) | subtype method implementations, those of the repositories depending on a library included |
 | Overrides | `OVERRIDES` | supertype methods implemented |
 | Dispatched calls | `CALLS` + `OVERRIDES*` | callers bound to an override or supertype of the target (dynamic dispatch) |
 
