@@ -14,7 +14,7 @@
 //!   `name` field, so names are synthesized (`this[]`, `operator +`).
 
 use crate::models::EntityKind;
-use crate::pipeline::parser::utils::{find_parent_by_kind, node_text};
+use crate::pipeline::parser::utils::{find_parent_by_kind, node_text, signature_text};
 use tree_sitter::Node;
 
 /// A resolved C# capture: entity name, kind, 1-based start line, and the AST
@@ -161,16 +161,12 @@ pub(crate) fn handle_csharp_capture<'a>(
     Some(capture_from(name, kind, entity_node))
 }
 
-/// The signature of the method whose parameter list is `params` (text
-/// `params_text`): the parameter list, prefixed with the interface and the
-/// name an explicit interface implementation is written with
+/// The signature of the method whose parameter list is `params`: the
+/// parameter list, prefixed with the interface and the name an explicit
+/// interface implementation is written with
 /// (`void IStore.Save(int x)` → `IStore.Save(int x)`), so OVERRIDES linking
 /// can keep it to that interface (issue #158).
-pub(crate) fn signature_with_explicit_interface(
-    params: Node<'_>,
-    params_text: &str,
-    source: &[u8],
-) -> String {
+pub(crate) fn signature_with_explicit_interface(params: Node<'_>, source: &[u8]) -> String {
     let explicit = params
         .parent()
         .filter(|decl| decl.kind() == "method_declaration")
@@ -187,10 +183,8 @@ pub(crate) fn signature_with_explicit_interface(
                 node_text(name, source)
             ))
         });
-    match explicit {
-        Some(prefix) => format!("{prefix}{params_text}"),
-        None => params_text.to_string(),
-    }
+    let params = signature_text(params, source);
+    explicit.map_or(params.clone(), |prefix| format!("{prefix}{params}"))
 }
 
 /// Wrap a resolved capture: the 1-based start line comes from the full

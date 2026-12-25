@@ -104,7 +104,9 @@ pub(crate) fn process_capture<'a>(
             state.start_line = node.start_position().row + 1;
             state.entity_node = find_parent_by_kind(node, "enum_declaration");
         }
-        "signature" | "python.signature" => state.signature = Some(text),
+        "signature" | "python.signature" => {
+            state.signature = Some(signature_text(node, source_bytes));
+        }
         "type.reference" => {
             // Type annotations in signatures, variables, etc.
             state
@@ -148,7 +150,7 @@ pub(crate) fn process_capture<'a>(
         }
         // C#: Handle C# entity captures (grammar-gap handling in the module)
         name_or_intent if name_or_intent.starts_with("csharp.") => {
-            handle_csharp_capture(name_or_intent, &text, &ctx, state);
+            handle_csharp_capture(name_or_intent, &ctx, state);
         }
         // C/C++ Entities
         name_or_intent
@@ -667,7 +669,6 @@ fn handle_groovy_capture<'a>(
 /// like kinds pull call + type-reference intents from their bodies.
 fn handle_csharp_capture<'a>(
     name_or_intent: &str,
-    text: &str,
     ctx: &CaptureCtx<'a>,
     state: &mut CaptureState<'a>,
 ) {
@@ -676,7 +677,6 @@ fn handle_csharp_capture<'a>(
     if name_or_intent == "csharp.signature" {
         state.signature = Some(csharp::signature_with_explicit_interface(
             ctx.node,
-            text,
             ctx.source_bytes,
         ));
     } else if let Some(capture) =

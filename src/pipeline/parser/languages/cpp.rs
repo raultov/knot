@@ -1,5 +1,5 @@
 use crate::models::{CallIntent, ReferenceIntent};
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{node_text, signature_text};
 use tree_sitter::Node;
 
 fn node_name(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -349,7 +349,7 @@ pub(crate) fn extract_cpp_signature(entity_node: Node<'_>, source: &[u8]) -> Opt
         }
         None
     }
-    find_func_declarator(entity_node, 0).map(|n| node_text(n, source))
+    find_func_declarator(entity_node, 0).map(|n| signature_text(n, source))
 }
 
 #[cfg(test)]

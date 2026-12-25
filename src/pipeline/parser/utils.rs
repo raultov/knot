@@ -9,6 +9,34 @@ pub(crate) fn node_text(node: Node<'_>, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or_default().trim().to_owned()
 }
 
+/// The text of a parameter list, its comments aside. An apostrophe or a comma
+/// in one (`/* the user's id */ int id`) is no quote nor parameter.
+pub(crate) fn signature_text(params: Node<'_>, source: &[u8]) -> String {
+    let mut comments = Vec::new();
+    collect_comments(params, &mut comments);
+    let mut text = Vec::new();
+    let mut from = params.start_byte();
+    for comment in comments {
+        text.extend_from_slice(&source[from..comment.start_byte()]);
+        from = comment.end_byte();
+    }
+    text.extend_from_slice(&source[from..params.end_byte()]);
+    String::from_utf8_lossy(&text).trim().to_owned()
+}
+
+/// The comments under `node`, in source order.
+fn collect_comments<'a>(node: Node<'a>, comments: &mut Vec<Node<'a>>) {
+    if node.kind().ends_with("comment") {
+        comments.push(node);
+        return;
+    }
+    let mut child = node.child(0);
+    while let Some(c) = child {
+        collect_comments(c, comments);
+        child = c.next_sibling();
+    }
+}
+
 /// The syntax tree of `source`, an error when it takes too long: the errors
 /// in some Kotlin files of 1 KB keep tree-sitter busy for minutes, with
 /// gigabytes of memory.

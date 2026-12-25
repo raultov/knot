@@ -169,6 +169,58 @@ fn kotlin_super_calls_start_above_the_class() {
     );
 }
 
+/// A comment in a parameter list is no part of it: its apostrophe opened a
+/// string and its commas counted as parameters, so the call of `Sub` went to
+/// the method it overrides, and `Sub` overrode each overload.
+#[test]
+fn a_comment_among_the_parameters_is_no_parameter() {
+    let files = [
+        (
+            "qa/Log.java",
+            "package qa;\n\npublic class Log {\n    \
+             void write(String text) {}\n}\n\nclass Loud extends Log {\n    \
+             void write(String text, int level) {}\n}\n",
+        ),
+        (
+            "qa/Sub.java",
+            "package qa;\n\npublic class Sub extends Loud {\n    @Override\n    void write(\n        \
+             String text /* the user's text, as typed */, // what's written, raw\n        \
+             int level) {}\n\n    void run() {\n        write(\"a\", 1);\n    }\n}\n",
+        ),
+        (
+            "qa/Page.kt",
+            "package qa\n\nopen class View {\n    open fun show(id: Int) {}\n}\n\nopen class Pane : View() {\n    \
+             open fun show(id: Int, on: Boolean) {}\n}\n\nclass Page : Pane() {\n    \
+             override fun show(id: Int, /* it's shown, or not */ on: Boolean) {}\n\n    \
+             fun open() {\n        show(1, true)\n    }\n}\n",
+        ),
+        (
+            "Store.cs",
+            "namespace Qa;\n\npublic class Shelf\n{\n    public virtual void Save(int id) {}\n}\n\n\
+             public class Box : Shelf\n{\n    public virtual void Save(int id, bool on) {}\n}\n\n\
+             public class Store : Box\n{\n    \
+             public override void Save(int id, /* it's kept, always */ bool on) {}\n\n    \
+             void Close()\n    {\n        Save(1, true);\n    }\n}\n",
+        ),
+    ];
+    assert_eq!(
+        calls(&files),
+        [
+            "Close -> Qa.Store.Save",
+            "open -> qa.Page.show",
+            "run -> qa.Sub.write"
+        ]
+    );
+    assert_eq!(
+        edges_of_repo(&files, &RelationshipType::Overrides),
+        [
+            "Save -> Qa.Box.Save",
+            "show -> qa.Pane.show",
+            "write -> qa.Loud.write"
+        ]
+    );
+}
+
 /// The scanner of the Kotlin grammar never ends on an annotation at the end of
 /// a file without a last line break, and the file was lost.
 #[test]
