@@ -5,6 +5,14 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.35.1
+
+- **Added(callers,search)**: An embedder can name the repositories an answer may show, besides those of the scope (`ReferenceOptions::allowed_repos`, `SearchOptions::allowed_repos`). knot-server keeps a registry, and its answers used repositories that had left it and were still in the graph (knot-server#94): `callers` since 1.35.0 as the declaring dependency, and in every version as the callers of a declaration in scope; search in the callers, subclasses and usages it counts with each result. Such a repository is no longer looked in, crossed to reach another one, listed nor counted, and `total_targets` and `truncated` leave it out. The CLI and the MCP server answer from every repository, as before.
+- **Test**: Two ignored database tests (`test_find_references_from_allowed_repositories_only`, `test_enrich_from_allowed_repositories_only`) cover a dependency and a consumer left out, and a call bound to an override in one. knot-server's `run_cross_repo_search_e2e.sh` (D2–D4) covers its routes.
+- **Upgrade**: Nothing to index again. Library callers: `run_find_callers`, `run_search_hybrid_context` and `QueryExt::find_references` are unchanged; `run_find_callers_with`, `run_search_hybrid_context_with` and `QueryExt::find_references_with` are new and take the options.
+
+---
+
 ## v1.35.0
 
 - **Fixed(rust)**: The written type of a variable was ignored (#206). `v.len()` with `v: &Vec<u8>` or `&str` was bound to the only `len` of the repository, and `p.len()` with `p: &Pcm` to nothing once a second type declared `len`, unless the variable was called `pcm`. The type a parameter or `let` writes, or the one a constructor or struct literal shows, now decides the target, inside macro bodies too. The methods of a trait are found on the types implementing it, where the trait is in scope, and on `dyn Trait`, `impl Trait` and bounded type parameters. A function or method without `pub` is called only from its module and those below it, a call of a closure variable names no function, `x.load()` no associated function without `self`, and `std::thread::spawn` no `spawn` of the repository. A method called inside a macro body follows the same rules as outside one: on a call chain (`assert!(state.lock().await.is_ready())`) it is no longer bound by its name alone, which linked every `x.iter().len()` to the only `len` of the repository.
