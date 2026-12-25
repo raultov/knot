@@ -1,3 +1,4 @@
+use super::yaml::{key_to_string, parse_with_key_texts};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::utils::truncate_string;
 use std::path::{Path, PathBuf};
@@ -137,9 +138,8 @@ pub(crate) fn extract_values_yaml(
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
 
-    let value: serde_yaml::Value = match serde_yaml::from_str(source) {
-        Ok(v) => v,
-        Err(_) => return entities,
+    let Ok(value) = parse_with_key_texts(source) else {
+        return entities;
     };
 
     walk_helm_values(
@@ -175,9 +175,9 @@ fn walk_helm_values(
     match value {
         serde_yaml::Value::Mapping(map) => {
             for (key, val) in map {
-                let key_str = key.as_str().unwrap_or("?");
+                let key_str = key_to_string(key);
                 let new_prefix = if prefix.is_empty() {
-                    key_str.to_string()
+                    key_str
                 } else {
                     format!("{}.{}", prefix, key_str)
                 };
@@ -539,6 +539,24 @@ service:
         assert!(vals.iter().any(|v| v.name == "replicaCount"));
         assert!(vals.iter().any(|v| v.name == "repository"));
         assert!(vals.iter().any(|v| v.name == "tag"));
+    }
+
+    /// Issue #233: keys that are no strings were all named `?`, so those of
+    /// a mapping could not be told apart.
+    #[test]
+    fn test_values_yaml_keys_keep_their_text() {
+        let source = "pages:\n  404: missing\n  500: broken\nflags:\n  0x1F: a\n  True: b\n";
+        let entities = extract_values_yaml(source, "values.yaml", "test-repo", "my-chart");
+        let fqns: Vec<&str> = entities.iter().map(|e| e.fqn.as_str()).collect();
+        assert_eq!(
+            fqns,
+            [
+                "helm:values.my-chart.pages.404",
+                "helm:values.my-chart.pages.500",
+                "helm:values.my-chart.flags.0x1F",
+                "helm:values.my-chart.flags.True",
+            ]
+        );
     }
 
     #[test]
