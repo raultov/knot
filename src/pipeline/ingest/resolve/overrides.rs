@@ -26,7 +26,9 @@
 //! - **Batch plus graph context** — links the methods of the batch to the
 //!   supertype declarations of the batch and, when indexing, to those of the
 //!   supertypes outside it read from the graph (issue #61), so re-indexing a
-//!   class alone keeps its edges to an unchanged interface. Edges from an
+//!   class alone keeps its edges to an unchanged interface, and a class
+//!   implementing the interface of a library, indexed as a dependency, has
+//!   its edges too (issue #224). Edges from an
 //!   unchanged subtype into a re-indexed supertype are restored, not
 //!   recomputed: a method added to the supertype gains no edge from it
 //!   until the subtype is re-indexed.
@@ -37,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::db::graph::EntityMappings;
+use crate::db::graph::{EntityMappings, OutsideDeclaration};
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 
 pub(super) use params::DeclaredArity;
@@ -226,31 +228,41 @@ fn is_constructor(method_name: &str, enclosing_type_name: &str) -> bool {
 
 const CSHARP_EXTENSIONS: &[&str] = &[".cs"];
 
-/// What tells a type from the others: its FQN and its file, or its FQN alone
-/// in C#, where the parts of a `partial` type are one type (issue #195).
-type TypeKey<'a> = (&'a str, &'a str);
+/// An entity of the batch or of its context, and its repository.
+#[derive(Clone, Copy)]
+struct Declared<'a> {
+    repo_name: &'a str,
+    entity: &'a ResolutionEntity,
+}
 
-fn type_key<'a>(fqn: &'a str, file_path: &'a str) -> TypeKey<'a> {
-    if has_extension(file_path, CSHARP_EXTENSIONS) {
-        (fqn, "")
-    } else {
-        (fqn, file_path)
+/// What tells a type from the others: its repository, its FQN and its file,
+/// or the first two alone in C#, where the parts of a `partial` type are one
+/// type (issue #195).
+type TypeKey<'a> = (&'a str, &'a str, &'a str);
+
+impl<'a> Declared<'a> {
+    /// The key of the type `fqn`, declared where this entity is.
+    fn type_key(&self, fqn: &'a str) -> TypeKey<'a> {
+        if has_extension(&self.entity.file_path, CSHARP_EXTENSIONS) {
+            (self.repo_name, fqn, "")
+        } else {
+            (self.repo_name, fqn, &self.entity.file_path)
+        }
     }
 }
 
 /// The entity standing for each type, any of the parts of a partial one, and
 /// the index of every entity.
 fn build_type_index<'a>(
-    entities: &[&'a ResolutionEntity],
+    entities: &[Declared<'a>],
 ) -> (HashMap<TypeKey<'a>, Uuid>, HashMap<Uuid, usize>) {
     let mut types = HashMap::new();
     let mut uuid_to_index = HashMap::new();
-    for (idx, e) in entities.iter().enumerate() {
+    for (idx, declared) in entities.iter().enumerate() {
+        let e = declared.entity;
         uuid_to_index.insert(e.uuid, idx);
         if is_override_capable_file(&e.file_path) && is_override_capable_type(&e.kind) {
-            types
-                .entry(type_key(&e.fqn, &e.file_path))
-                .or_insert(e.uuid);
+            types.entry(declared.type_key(&e.fqn)).or_insert(e.uuid);
         }
     }
     (types, uuid_to_index)
@@ -262,7 +274,7 @@ type HierarchyMaps<'a> = (
 );
 
 fn collect_hierarchy<'a>(
-    entities: &[&'a ResolutionEntity],
+    entities: &[Declared<'a>],
     types: &HashMap<TypeKey<'_>, Uuid>,
     uuid_to_index: &HashMap<Uuid, usize>,
 ) -> HierarchyMaps<'a> {
@@ -273,12 +285,13 @@ fn collect_hierarchy<'a>(
         uuid_to_index
             .get(&uuid)
             .map(|&idx| entities[idx])
-            .and_then(|part| types.get(&type_key(&part.fqn, &part.file_path)))
+            .and_then(|part| types.get(&part.type_key(&part.entity.fqn)))
             .copied()
             .unwrap_or(uuid)
     };
 
-    for (idx, &e) in entities.iter().enumerate() {
+    for (idx, declared) in entities.iter().enumerate() {
+        let e = declared.entity;
         if !is_override_capable_file(&e.file_path) {
             continue;
         }
@@ -302,11 +315,11 @@ fn collect_hierarchy<'a>(
             let Some(type_fqn) = enclosing_type_fqn(&e.fqn, &e.name) else {
                 continue;
             };
-            let Some(&type_uuid) = types.get(&type_key(type_fqn, &e.file_path)) else {
+            let Some(&type_uuid) = types.get(&declared.type_key(type_fqn)) else {
                 continue;
             };
             if let Some(&type_idx) = uuid_to_index.get(&type_uuid)
-                && is_constructor(&e.name, &entities[type_idx].name)
+                && is_constructor(&e.name, &entities[type_idx].entity.name)
             {
                 continue;
             }
@@ -435,35 +448,49 @@ fn apply_override_edges(entities: &mut [ResolutionEntity], edges: Vec<(usize, Uu
 /// upsert. Pure in-memory, batch-local, additive: it only pushes new
 /// `RelationshipType::Overrides` tuples onto method entities' `relationships`.
 pub(crate) fn link_method_overrides(entities: &mut [ResolutionEntity]) {
-    link_method_overrides_with_context(entities, &[]);
+    link_method_overrides_with_context(entities, "", &[]);
 }
 
 /// [`link_method_overrides`], with `context` standing in for the supertypes
-/// the batch does not hold: an incremental run re-indexes a class without
-/// its unchanged interface (issue #61). `context` holds those types, each
+/// the batch of `repo_name` does not hold: an incremental run re-indexes a
+/// class without its unchanged interface (issue #61), and that of a library
+/// is in another repository (issue #224). `context` holds those types, each
 /// carrying its own supertypes as `Extends` relationships, and their
 /// methods, as read from the graph. Its entities are only declarations to
 /// link to: they gain no edge, and those also in the batch are ignored.
 pub(crate) fn link_method_overrides_with_context(
     entities: &mut [ResolutionEntity],
-    context: &[ResolutionEntity],
+    repo_name: &str,
+    context: &[OutsideDeclaration],
 ) {
-    let edges = override_edges(entities, context);
+    let edges = override_edges(entities, repo_name, context);
     apply_override_edges(entities, edges);
 }
 
 /// The `(batch index, declaration)` override edges of the batch methods.
-fn override_edges(batch: &[ResolutionEntity], context: &[ResolutionEntity]) -> Vec<(usize, Uuid)> {
+fn override_edges(
+    batch: &[ResolutionEntity],
+    repo_name: &str,
+    context: &[OutsideDeclaration],
+) -> Vec<(usize, Uuid)> {
     let batch_uuids: HashSet<Uuid> = batch.iter().map(|e| e.uuid).collect();
-    let all: Vec<&ResolutionEntity> = batch
+    let outside = context
         .iter()
-        .chain(context.iter().filter(|e| !batch_uuids.contains(&e.uuid)))
+        .filter(|outside| !batch_uuids.contains(&outside.entity.uuid))
+        .map(|outside| Declared {
+            repo_name: &outside.repo_name,
+            entity: &outside.entity,
+        });
+    let all: Vec<Declared<'_>> = batch
+        .iter()
+        .map(|entity| Declared { repo_name, entity })
+        .chain(outside)
         .collect();
     let (types, uuid_to_index) = build_type_index(&all);
     let (supertypes, methods_by_type) = collect_hierarchy(&all, &types, &uuid_to_index);
     let type_names: HashMap<Uuid, &str> = types
         .values()
-        .filter_map(|uuid| Some((*uuid, all[*uuid_to_index.get(uuid)?].name.as_str())))
+        .filter_map(|uuid| Some((*uuid, all[*uuid_to_index.get(uuid)?].entity.name.as_str())))
         .collect();
 
     let mut edges: Vec<(usize, Uuid)> = Vec::new();
@@ -1605,6 +1632,17 @@ mod tests {
         t
     }
 
+    /// What the graph holds for the repository `repo_name`.
+    fn outside<const N: usize>(
+        repo_name: &str,
+        entities: [&ResolutionEntity; N],
+    ) -> [OutsideDeclaration; N] {
+        entities.map(|entity| OutsideDeclaration {
+            repo_name: repo_name.to_string(),
+            entity: entity.clone(),
+        })
+    }
+
     #[test]
     fn scenario_m2_context_supplies_the_unchanged_interface() {
         let shape = context_type("Shape", "qa.Shape", "src/qa/Shape.java", &[]);
@@ -1632,7 +1670,7 @@ mod tests {
             "()",
         );
 
-        let mut batch = vec![square, square_area];
+        let batch = vec![square, square_area];
         assert_eq!(
             outside_supertypes(&batch, Vec::new()),
             OutsideSupertypes {
@@ -1641,13 +1679,59 @@ mod tests {
             }
         );
 
-        let shape_area_uuid = shape_area.uuid;
-        let context = vec![shape, shape_area];
-        link_method_overrides_with_context(&mut batch, &context);
+        // Of the same repository, or of a library it depends on (issue #224).
+        for declaring_repo in ["app", "lib"] {
+            let mut linked = batch.clone();
+            let context = outside(declaring_repo, [&shape, &shape_area]);
+            link_method_overrides_with_context(&mut linked, "app", &context);
 
-        assert!(has_override(&batch[1], shape_area_uuid));
-        assert_eq!(override_count(&batch[1]), 1);
-        assert_eq!(override_count(&context[1]), 0);
+            assert!(has_override(&linked[1], shape_area.uuid));
+            assert_eq!(override_count(&linked[1]), 1);
+        }
+    }
+
+    /// Issue #224: a type of a dependency is another one than that of the
+    /// repository with its FQN and path (a copy of the library's sources):
+    /// each keeps its own methods and supertypes.
+    #[test]
+    fn a_type_of_a_dependency_is_not_its_local_homonym() {
+        for (extension, class, method) in [
+            ("java", EntityKind::Class, EntityKind::Method),
+            ("cs", EntityKind::CSharpClass, EntityKind::CSharpMethod),
+        ] {
+            let file = |name: &str| format!("src/{name}.{extension}");
+            let declare = |name: &str, parent: Option<Uuid>| {
+                let mut declaring = capable_type(name, name, &file(name), class.clone());
+                let extends = parent.map(|parent| (parent, RelationshipType::Extends));
+                declaring.relationships.extend(extends);
+                let fqn = format!("{name}.run");
+                (
+                    declaring,
+                    capable_method("run", &fqn, &file(name), method.clone()),
+                )
+            };
+            let (local_base, local_run) = declare("Base", None);
+            let (lib_base, lib_run) = declare("Base", None);
+            let (lib_middle, _) = declare("Middle", Some(lib_base.uuid));
+            let (of_lib, of_lib_run) = declare("OfLib", Some(lib_middle.uuid));
+            let (of_local, of_local_run) = declare("OfLocal", Some(local_base.uuid));
+
+            let mut batch = vec![
+                local_base,
+                local_run.clone(),
+                of_lib,
+                of_lib_run,
+                of_local,
+                of_local_run,
+            ];
+            let context = outside("lib", [&lib_middle, &lib_base, &lib_run]);
+            link_method_overrides_with_context(&mut batch, "app", &context);
+
+            assert!(has_override(&batch[3], lib_run.uuid), "{extension}");
+            assert_eq!(override_count(&batch[3]), 1, "{extension}");
+            assert!(has_override(&batch[5], local_run.uuid), "{extension}");
+            assert_eq!(override_count(&batch[5]), 1, "{extension}");
+        }
     }
 
     #[test]
@@ -1660,12 +1744,12 @@ mod tests {
         c.relationships.push((b.uuid, RelationshipType::Extends));
         let c_run = capable_method("run", "C.run", "C.java", EntityKind::Method);
 
-        let a_run_uuid = a_run.uuid;
         let mut batch = vec![c, c_run];
         assert_eq!(outside_supertypes(&batch, Vec::new()).roots, vec![b.uuid]);
-        link_method_overrides_with_context(&mut batch, &[a, a_run, b]);
+        let context = outside("app", [&a, &a_run, &b]);
+        link_method_overrides_with_context(&mut batch, "app", &context);
 
-        assert!(has_override(&batch[1], a_run_uuid));
+        assert!(has_override(&batch[1], a_run.uuid));
         assert_eq!(override_count(&batch[1]), 1);
     }
 
@@ -1684,11 +1768,11 @@ mod tests {
         c.relationships.push((i.uuid, RelationshipType::Implements));
         let c_f = capable_method("f", "C.f", "C.java", EntityKind::Method);
 
-        let (b_f_uuid, j_f_uuid) = (b_f.uuid, j_f.uuid);
+        let j_f_uuid = j_f.uuid;
         let mut batch = vec![j, j_f, i, c, c_f];
-        link_method_overrides_with_context(&mut batch, &[b, b_f]);
+        link_method_overrides_with_context(&mut batch, "app", &outside("app", [&b, &b_f]));
 
-        assert!(has_override(&batch[4], b_f_uuid));
+        assert!(has_override(&batch[4], b_f.uuid));
         assert!(!has_override(&batch[4], j_f_uuid));
         assert_eq!(override_count(&batch[4]), 1);
     }
@@ -1702,14 +1786,14 @@ mod tests {
             .push((iface.uuid, RelationshipType::Implements));
         let cls_m = capable_method("m", "C.m", "C.java", EntityKind::Method);
 
-        let context = vec![iface.clone(), iface_m.clone()];
+        let context = outside("app", [&iface, &iface_m]);
         let iface_m_uuid = iface_m.uuid;
         let mut batch = vec![iface, iface_m, cls, cls_m];
         assert_eq!(
             outside_supertypes(&batch, Vec::new()),
             OutsideSupertypes::default()
         );
-        link_method_overrides_with_context(&mut batch, &context);
+        link_method_overrides_with_context(&mut batch, "app", &context);
 
         assert!(has_override(&batch[3], iface_m_uuid));
         assert_eq!(override_count(&batch[3]), 1);
@@ -1779,7 +1863,8 @@ mod tests {
         let parts = parts_outside(&batch, &mappings);
         assert_eq!(parts, vec![cart_a.uuid]);
         assert_eq!(outside_supertypes(&batch, parts).roots, vec![cart_a.uuid]);
-        link_method_overrides_with_context(&mut batch, &[cart_a, store, store_get.clone()]);
+        let context = outside("app", [&cart_a, &store, &store_get]);
+        link_method_overrides_with_context(&mut batch, "app", &context);
         assert!(has_override(&batch[1], store_get.uuid));
     }
 

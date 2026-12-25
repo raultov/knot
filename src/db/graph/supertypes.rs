@@ -2,9 +2,10 @@
 //! method-level `OVERRIDES` edges reach them (issue #61).
 //!
 //! An incremental run re-indexes a modified class without its unchanged
-//! interface, and the overrides pass only links a method to declarations it
-//! can see. This module gives it the types the batch extends or implements,
-//! their ancestors, and the same-named methods they declare.
+//! interface, and the interface of a library is in another repository (issue
+//! #224), while the overrides pass only links a method to declarations it can
+//! see. This module gives it the types the batch extends or implements, their
+//! ancestors, and the same-named methods they declare.
 
 use std::collections::BTreeSet;
 
@@ -15,52 +16,64 @@ use uuid::Uuid;
 use super::{GraphDb, utils};
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 
-/// `roots` and their ancestors in the repository, up to 32 levels up, each
-/// with the UUIDs of its direct supertypes.
+/// `roots` and their ancestors in the repositories `$repo_names`, up to 32
+/// levels up, each with the UUIDs of its direct supertypes.
 const ANCESTORS_QUERY: &str = "UNWIND $roots AS root
      MATCH (r:Entity {uuid: root})
-     WHERE r.repo_name = $repo_name
+     WHERE r.repo_name IN $repo_names
      MATCH (r)-[:EXTENDS|IMPLEMENTS*0..32]->(a:Entity)
-     WHERE a.repo_name = $repo_name
+     WHERE a.repo_name IN $repo_names
      WITH DISTINCT a
-     RETURN a.uuid AS uuid, a.name AS name, a.fqn AS fqn, a.kind AS kind,
+     RETURN a.repo_name AS repo_name,
+            a.uuid AS uuid, a.name AS name, a.fqn AS fqn, a.kind AS kind,
             a.file_path AS file_path, a.start_line AS start_line, a.signature AS signature,
             [(a)-[:EXTENDS|IMPLEMENTS]->(p:Entity) | p.uuid] AS parents";
 
 /// The members named in `$names` of the types `$type_fqns`, looked up in
-/// every file declaring such a type (a C# partial class spans several).
-const METHODS_QUERY: &str = "UNWIND $type_fqns AS type_fqn
-     MATCH (t:Entity {repo_name: $repo_name, fqn: type_fqn})
-     WITH DISTINCT type_fqn, t.file_path AS file
+/// every file of their repository declaring such a type (a C# partial class
+/// spans several).
+const METHODS_QUERY: &str = "UNWIND $repo_names AS repo_name
+     UNWIND $type_fqns AS type_fqn
+     MATCH (t:Entity {repo_name: repo_name, fqn: type_fqn})
+     WITH DISTINCT repo_name, type_fqn, t.file_path AS file
      MATCH (m:Entity {file_path: file})
-     WHERE m.repo_name = $repo_name AND m.name IN $names
+     WHERE m.repo_name = repo_name AND m.name IN $names
        AND m.fqn = type_fqn + '.' + m.name
-     RETURN DISTINCT m.uuid AS uuid, m.name AS name, m.fqn AS fqn, m.kind AS kind,
+     RETURN DISTINCT repo_name,
+            m.uuid AS uuid, m.name AS name, m.fqn AS fqn, m.kind AS kind,
             m.file_path AS file_path, m.start_line AS start_line, m.signature AS signature";
+
+/// A type outside the batch, or a method of one, and the repository
+/// declaring it.
+#[derive(Debug, Clone)]
+pub struct OutsideDeclaration {
+    pub repo_name: String,
+    pub entity: ResolutionEntity,
+}
 
 #[expect(
     async_fn_in_trait,
     reason = "async trait method is required for the db interfaces"
 )]
 pub trait SupertypeContextExt {
-    /// The types `roots` of `repo_name`, their ancestors, and the members
-    /// named in `method_names` they declare, as resolution entities. Types
-    /// carry their direct supertypes as `Extends` relationships.
+    /// The types `roots`, their ancestors, and the members named in
+    /// `method_names` they declare, those of the repositories `repo_names`
+    /// alone. Types carry their direct supertypes as `Extends` relationships.
     async fn supertype_context(
         &self,
-        repo_name: &str,
+        repo_names: &[String],
         roots: &[Uuid],
         method_names: &[String],
-    ) -> Result<Vec<ResolutionEntity>>;
+    ) -> Result<Vec<OutsideDeclaration>>;
 }
 
 impl SupertypeContextExt for GraphDb {
     async fn supertype_context(
         &self,
-        repo_name: &str,
+        repo_names: &[String],
         roots: &[Uuid],
         method_names: &[String],
-    ) -> Result<Vec<ResolutionEntity>> {
+    ) -> Result<Vec<OutsideDeclaration>> {
         if roots.is_empty() || method_names.is_empty() {
             return Ok(Vec::new());
         }
@@ -69,15 +82,16 @@ impl SupertypeContextExt for GraphDb {
             .graph
             .execute(
                 query(ANCESTORS_QUERY)
-                    .param("repo_name", repo_name)
+                    .param("repo_names", repo_names.to_vec())
                     .param("roots", roots),
             )
             .await
             .context("Failed to read the supertypes outside the batch")?;
         let mut context = Vec::new();
         while let Some(row) = rows.next().await? {
-            if let Some(mut supertype) = entity_from_row(&row) {
-                supertype.relationships = parent_edges(row.get("parents").unwrap_or_default());
+            if let Some(mut supertype) = declaration_from_row(&row) {
+                let parents = row.get("parents").unwrap_or_default();
+                supertype.entity.relationships = parent_edges(parents);
                 context.push(supertype);
             }
         }
@@ -85,22 +99,29 @@ impl SupertypeContextExt for GraphDb {
             return Ok(context);
         }
 
-        let type_fqns: BTreeSet<String> = context.iter().map(|t| t.fqn.clone()).collect();
+        let type_fqns: BTreeSet<String> = context.iter().map(|t| t.entity.fqn.clone()).collect();
         let mut rows = self
             .graph
             .execute(
                 query(METHODS_QUERY)
-                    .param("repo_name", repo_name)
+                    .param("repo_names", repo_names.to_vec())
                     .param("type_fqns", type_fqns.into_iter().collect::<Vec<_>>())
                     .param("names", method_names.to_vec()),
             )
             .await
             .context("Failed to read the methods of the supertypes outside the batch")?;
         while let Some(row) = rows.next().await? {
-            context.extend(entity_from_row(&row));
+            context.extend(declaration_from_row(&row));
         }
         Ok(context)
     }
+}
+
+fn declaration_from_row(row: &Row) -> Option<OutsideDeclaration> {
+    Some(OutsideDeclaration {
+        repo_name: row.get("repo_name").ok()?,
+        entity: entity_from_row(row)?,
+    })
 }
 
 /// A stored entity as a resolution entity; `None` when a column is missing
@@ -153,14 +174,18 @@ mod tests {
     }
 
     #[test]
-    fn ancestors_query_stays_in_the_repository() {
-        assert!(ANCESTORS_QUERY.contains("WHERE r.repo_name = $repo_name"));
-        assert!(ANCESTORS_QUERY.contains("WHERE a.repo_name = $repo_name"));
+    fn ancestors_query_stays_in_the_repositories_in_scope() {
+        assert!(ANCESTORS_QUERY.contains("WHERE r.repo_name IN $repo_names"));
+        assert!(ANCESTORS_QUERY.contains("WHERE a.repo_name IN $repo_names"));
         assert!(ANCESTORS_QUERY.contains("[:EXTENDS|IMPLEMENTS*0..32]"));
     }
 
     #[test]
-    fn methods_query_selects_members_by_name_and_fqn() {
+    fn methods_query_selects_members_by_name_and_fqn_in_the_repository_of_the_type() {
+        assert!(METHODS_QUERY.contains("UNWIND $repo_names AS repo_name"));
+        // Both properties of the composite index `entity_repo_fqn`.
+        assert!(METHODS_QUERY.contains("(t:Entity {repo_name: repo_name, fqn: type_fqn})"));
+        assert!(METHODS_QUERY.contains("m.repo_name = repo_name"));
         assert!(METHODS_QUERY.contains("m.name IN $names"));
         assert!(METHODS_QUERY.contains("m.fqn = type_fqn + '.' + m.name"));
     }

@@ -47,7 +47,7 @@ pub(crate) use query::{DEPENDENCY_DEPTH, ensure_scope_is_named, retain_allowed_r
 pub use query::{QueryExt, ReferenceOptions};
 pub use query_repo::{BuildDependencyRow, ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
-pub use supertypes::SupertypeContextExt;
+pub use supertypes::{OutsideDeclaration, SupertypeContextExt};
 pub use trait_impls::{RustTypeRow, TraitImplExt, TraitImplInputs};
 pub use upsert::{
     EntityMappings, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, RustType, StoredEntity, UpsertExt,

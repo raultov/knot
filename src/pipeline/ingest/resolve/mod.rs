@@ -126,12 +126,13 @@ pub(crate) async fn resolve_relationships(
         // Method-level OVERRIDES, with the supertypes the batch extends or
         // implements but does not hold read from the graph: an incremental
         // run re-indexes a class without its unchanged interface (issue #61),
-        // or a part of a C# class without the others (issue #195).
+        // or a part of a C# class without the others (issue #195), and the
+        // interface of a library is in another repository (issue #224).
         let outside = overrides::outside_supertypes(entities, parts);
         let context = graph_db
-            .supertype_context(&cfg.repo_name, &outside.roots, &outside.method_names)
+            .supertype_context(&repos_to_load, &outside.roots, &outside.method_names)
             .await?;
-        overrides::link_method_overrides_with_context(entities, &context);
+        overrides::link_method_overrides_with_context(entities, &cfg.repo_name, &context);
 
         Ok(metrics)
     } else {
