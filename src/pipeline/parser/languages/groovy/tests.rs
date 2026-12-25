@@ -1,5 +1,5 @@
 use super::extract_entities_groovy;
-use super::utils::{extract_preceding_docstring, strip_comments_line};
+use super::utils::{CodeLine, OpenSpan, code_of_line, extract_preceding_docstring};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::test_utils::{
     assert_extends, assert_implements, collect_extends, collect_implements,
@@ -1112,43 +1112,157 @@ fn unterminated_block_comment_swallows_rest_of_file() {
 }
 
 #[test]
-fn strip_comments_line_unit() {
-    // Table-driven tests for the comment-stripping helper.
-    let cases: &[(&str, bool, &str, bool)] = &[
-        // (input, in_block_before, expected_output, in_block_after)
-        ("code", false, "code", false),
-        ("code // comment", false, "code", false),
-        ("/* block */ code", false, "code", false),
-        ("/* start", false, "", true),
-        ("* mid", true, "", true),
-        ("*/ after", true, "after", false),
-        ("/** doc */", false, "", false),
-        ("  ", false, "", false),
+fn code_of_line_unit() {
+    use OpenSpan::{BlockComment, Nothing, TextBlock};
+    // (line, open before it, its code, braces opened and closed, open after it)
+    let cases = [
+        ("code", Nothing, "code", (0, 0), Nothing),
+        ("code // comment {", Nothing, "code", (0, 0), Nothing),
+        ("/* block { */ code", Nothing, "code", (0, 0), Nothing),
+        ("/* start {", Nothing, "", (0, 0), BlockComment),
+        ("* mid }", BlockComment, "", (0, 0), BlockComment),
+        ("*/ after {", BlockComment, "after {", (1, 0), Nothing),
+        ("*/ a /* b */ c", BlockComment, "a  c", (0, 0), Nothing),
+        ("/** doc */", Nothing, "", (0, 0), Nothing),
+        ("  ", Nothing, "", (0, 0), Nothing),
         (
-            "x = \"// not a comment\"",
-            false,
-            "x = \"// not a comment\"",
-            false,
+            "def f() { { } }",
+            Nothing,
+            "def f() { { } }",
+            (2, 2),
+            Nothing,
+        ),
+        // Strings: neither comments nor braces.
+        ("x = \"// {\" }", Nothing, "x = \"// {\" }", (0, 1), Nothing),
+        (
+            r#"x = "a\"{" // }"#,
+            Nothing,
+            r#"x = "a\"{""#,
+            (0, 0),
+            Nothing,
         ),
         (
-            "x = \"a\\\"b\" // escaped quote",
-            false,
-            "x = \"a\\\"b\"",
-            false,
+            "x = '{' + \"{\"",
+            Nothing,
+            "x = '{' + \"{\"",
+            (0, 0),
+            Nothing,
         ),
+        ("x = 'don\"t {'", Nothing, "x = 'don\"t {'", (0, 0), Nothing),
+        // A lone quote is not one: the braces after it count.
+        ("x = 'open {", Nothing, "x = 'open {", (1, 0), Nothing),
+        // Text blocks, which span lines.
+        ("x = '''{''' }", Nothing, "x = '''{''' }", (0, 1), Nothing),
+        ("x = '''{", Nothing, "x = '''{", (0, 0), TextBlock("'''")),
+        (
+            "y = \"\"\"/* {",
+            Nothing,
+            "y = \"\"\"/* {",
+            (0, 0),
+            TextBlock("\"\"\""),
+        ),
+        (
+            "'{' // \"\"\" {",
+            TextBlock("'''"),
+            "",
+            (0, 0),
+            TextBlock("'''"),
+        ),
+        (
+            "}'''.trim() }",
+            TextBlock("'''"),
+            ".trim() }",
+            (0, 1),
+            Nothing,
+        ),
+        // Patterns, told from a division by what precedes them.
+        (
+            r"x =~ /\{ \/* '/ }",
+            Nothing,
+            r"x =~ /\{ \/* '/ }",
+            (0, 1),
+            Nothing,
+        ),
+        ("f(/[{]/, a) {", Nothing, "f(/[{]/, a) {", (1, 0), Nothing),
+        ("return /{/", Nothing, "return /{/", (0, 0), Nothing),
+        (
+            "a / b { c / d }",
+            Nothing,
+            "a / b { c / d }",
+            (1, 1),
+            Nothing,
+        ),
+        ("ab[0] / 2 // {", Nothing, "ab[0] / 2", (0, 0), Nothing),
+        ("{ i++ / 2 } // x", Nothing, "{ i++ / 2 }", (1, 1), Nothing),
+        (
+            "{ x -> /it's {/ }",
+            Nothing,
+            "{ x -> /it's {/ }",
+            (1, 1),
+            Nothing,
+        ),
+        ("a << /{'/ }", Nothing, "a << /{'/ }", (0, 1), Nothing),
     ];
-    for (i, (input, in_before, expected, in_after)) in cases.iter().enumerate() {
-        let mut in_block = *in_before;
-        let result = strip_comments_line(input, &mut in_block);
+    for (line, before, text, (opened, closed), after) in cases {
+        let mut open = before;
+        let text = text.to_string();
         assert_eq!(
-            result.trim(),
-            *expected,
-            "case {i}: strip_comments_line({input:?}, {in_before})"
+            code_of_line(line, &mut open),
+            CodeLine {
+                text,
+                opened,
+                closed
+            },
+            "{line:?}"
         );
-        assert_eq!(
-            in_block, *in_after,
-            "case {i}: in_block after strip_comments_line"
+        assert_eq!(open, after, "{line:?}");
+    }
+}
+
+/// The FQNs of the properties of `source`, a script of the package `qa`.
+fn property_fqns(source: &str) -> Vec<String> {
+    let source = format!("package qa\n\n{source}\n");
+    let entities = extract_entities_groovy(&source, "One.groovy", "test-repo");
+    let properties = entities
+        .into_iter()
+        .filter(|entity| entity.kind == EntityKind::GroovyProperty);
+    let mut fqns: Vec<String> = properties.map(|property| property.fqn).collect();
+    fqns.sort();
+    fqns
+}
+
+/// Issue #228: whatever a member holds, those after it stay members of the
+/// type, and what follows the type does not become one.
+#[test]
+fn members_after_any_member_are_properties() {
+    for member in [
+        "String tag() { return 'x' }",
+        "def tag() { 'x' }",
+        "String tag() {\n        if (a) {\n            b()\n        } else if (c) {\n            d()\n        }\n    }",
+        "String tag() {\n        try {\n            b()\n        } catch (Exception e) {\n            d()\n        }\n    }",
+        "static void tag() { [1].each { println it } }",
+        "String open = '{'",
+        "String close = \"}\"",
+        "String text = '''{\n        \"a\": {\n    }'''",
+        "def pattern = ~/\\{.*/",
+        "def tag() { list.collect { x -> /it's/ } }",
+        "def tag() { list << /it's {/ }",
+        "def tag() { i++ / 2 } // it's",
+        "def tag() { a[i--] / 2 } // it's",
+        "def tag() { run /it's/ }",
+        "class Inner { String tag() { 'x' } }",
+    ] {
+        let source = format!(
+            "class One {{\n    String before = 'b'\n    {member}\n    String after = 'y'\n}}\n\nString marker = 'm'"
         );
+        let fqns = property_fqns(&source);
+        for expected in ["qa.One.after", "qa.One.before", "qa.marker"] {
+            assert!(fqns.contains(&expected.to_string()), "{member}: {fqns:?}");
+        }
+        // The member itself, when it is a property, and nothing else.
+        let declared = ["open", "close", "text", "pattern"].map(|name| format!("qa.One.{name}"));
+        let others = fqns.iter().filter(|fqn| !declared.contains(fqn)).count();
+        assert_eq!(others, 3, "{member}: {fqns:?}");
     }
 }
 

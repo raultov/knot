@@ -18,7 +18,7 @@
 //! | [`properties`]  | Property, field and script-variable detection |
 //! | [`accessors`]   | Synthetic getter/setter emission for properties |
 //! | [`refs`]        | Method-call reference-intent scanning |
-//! | [`utils`]       | Comment stripping, FQN construction, GroovyDoc extraction, validators |
+//! | [`utils`]       | Line reading (comments, strings, braces), FQN construction, GroovyDoc extraction, validators |
 
 mod accessors;
 mod capture;
@@ -45,7 +45,7 @@ use methods::{
 };
 use properties::{GroovyPropertyDecl, try_extract_property};
 use refs::{body_on_declaration_line, extract_method_calls, scan_line_for_calls};
-use utils::{build_fqn, extract_package, extract_preceding_docstring, strip_comments_line};
+use utils::{OpenSpan, build_fqn, code_of_line, extract_package, extract_preceding_docstring};
 
 /// Extracts entities from a Groovy source file with the ad-hoc lexical parser.
 pub(crate) fn extract_entities_groovy(
@@ -77,7 +77,7 @@ pub(crate) fn extract_entities_groovy(
         known_lines,
         scope_stack: Vec::new(),
         brace_count: 0,
-        in_block_comment: false,
+        open: OpenSpan::default(),
         prop_decls: std::collections::HashMap::new(),
         entities,
     };
@@ -155,7 +155,8 @@ struct GroovyScan<'a> {
     /// Scope stack: (name, brace_count_when_entered)
     scope_stack: Vec<(String, usize)>,
     brace_count: usize,
-    in_block_comment: bool,
+    /// The comment or string the lines read so far leave open.
+    open: OpenSpan,
     /// Side-car: property metadata needed for accessor synthesis (Phase 3).
     prop_decls: std::collections::HashMap<(String, String), GroovyPropertyDecl>,
     entities: Vec<ParsedEntity>,
@@ -166,55 +167,46 @@ impl<'a> GroovyScan<'a> {
     fn process_line(&mut self, line_idx: usize, line: &'a str) {
         let line_num = line_idx + 1;
 
-        let effective = strip_comments_line(line, &mut self.in_block_comment);
-
-        // Track braces on the effective (code-bearing) line only.
-        let opened = effective.matches('{').count();
-        let closed = effective.matches('}').count();
+        let code = code_of_line(line, &mut self.open);
         let prev_brace_count = self.brace_count;
-        self.brace_count += opened;
+        self.brace_count += code.opened;
+        let brace_count_after = self.brace_count.saturating_sub(code.closed);
 
-        let mut early_pop = false;
-        if closed > opened {
-            let temp_brace = self.brace_count.saturating_sub(closed);
-            while let Some((_, entry_brace)) = self.scope_stack.last() {
-                if temp_brace < *entry_brace {
-                    self.scope_stack.pop();
-                    early_pop = true;
-                } else {
-                    break;
-                }
-            }
+        if code.closed > code.opened {
+            self.leave_scopes(brace_count_after);
+        }
+        if !code.text.is_empty() {
+            self.extract_declarations(&code.text, line_num, prev_brace_count);
         }
 
-        if effective.is_empty() {
-            return;
-        }
+        // Whatever the line declares: a method written whole on it closes its
+        // body there (issue #228).
+        self.brace_count = brace_count_after;
+        self.leave_scopes(brace_count_after);
+    }
 
+    /// Leaves the types whose body is closed at `brace_count`.
+    fn leave_scopes(&mut self, brace_count: usize) {
+        while self
+            .scope_stack
+            .pop_if(|(_, entry_brace)| brace_count < *entry_brace)
+            .is_some()
+        {}
+    }
+
+    /// Extracts what tree-sitter missed on a line of code.
+    fn extract_declarations(&mut self, code: &str, line_num: usize, prev_brace_count: usize) {
         // Try to extract class/interface/enum/trait if tree-sitter missed it
-        self.try_type_declaration(effective.as_ref(), line_num);
+        self.try_type_declaration(code, line_num);
 
         // Re-read enclosing after potential scope push
         let enclosing = self.scope_stack.last().map(|(n, _)| n.clone());
 
         // Ad-hoc method/field/closure extraction only if tree-sitter didn't
         // already find an entity at this line. A consumed line skips property
-        // extraction and the trailing brace/scope update (original `continue`).
-        if self.try_methods(effective.as_ref(), line_num, &enclosing) {
-            return;
-        }
-
-        self.try_property(effective.as_ref(), line_num, &enclosing, prev_brace_count);
-
-        self.brace_count = self.brace_count.saturating_sub(closed);
-        if !early_pop {
-            while let Some((_, entry_brace)) = self.scope_stack.last() {
-                if self.brace_count < *entry_brace {
-                    self.scope_stack.pop();
-                } else {
-                    break;
-                }
-            }
+        // extraction.
+        if !self.try_methods(code, line_num, &enclosing) {
+            self.try_property(code, line_num, &enclosing, prev_brace_count);
         }
     }
 
@@ -259,8 +251,7 @@ impl<'a> GroovyScan<'a> {
 
     /// Tries the three method-extraction heuristics (def, typed single-line,
     /// typed multi-line). Returns `true` when the line was consumed — the
-    /// caller then skips property extraction and the trailing brace/scope
-    /// update, mirroring the original `continue` paths.
+    /// caller then skips property extraction.
     fn try_methods(
         &mut self,
         effective: &str,

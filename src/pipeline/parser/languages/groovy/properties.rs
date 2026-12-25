@@ -24,7 +24,7 @@ pub(super) fn try_extract_property(line: &str) -> Option<GroovyPropertyDecl> {
         return None;
     }
 
-    // Reject pure comments (shouldn't happen after strip_comments_line, but defensive)
+    // Reject pure comments (shouldn't happen after code_of_line, but defensive)
     if cleaned.starts_with("//") || cleaned.starts_with("/*") || cleaned.starts_with('*') {
         return None;
     }

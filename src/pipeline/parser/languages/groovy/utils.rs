@@ -1,99 +1,120 @@
-use std::borrow::Cow;
-use std::iter::Peekable;
-use std::str::CharIndices;
-
 use crate::pipeline::parser::comments::strip_comment_markers;
 
-fn finish(s: &str) -> Cow<'static, str> {
-    let effective = s.trim();
-    if effective.is_empty() {
-        Cow::Owned(String::new())
-    } else {
-        Cow::Owned(effective.to_string())
-    }
+/// What a line leaves open for the next ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum OpenSpan {
+    #[default]
+    Nothing,
+    BlockComment,
+    /// A string closed by these three quotes.
+    TextBlock(&'static str),
 }
 
-fn resume_block<'a>(trimmed: &'a str, in_block: &mut bool) -> Cow<'a, str> {
-    if let Some(end_idx) = trimmed.find("*/") {
-        *in_block = false;
-        let rest = &trimmed[end_idx + 2..];
-        finish(rest)
-    } else {
-        Cow::Owned(String::new())
-    }
+/// The code of a source line, its comments left out, and the braces of that
+/// code: those of a string or of a pattern are text (issue #228).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct CodeLine {
+    pub(super) text: String,
+    pub(super) opened: usize,
+    pub(super) closed: usize,
 }
 
-fn skip_block_comment(chars: &mut Peekable<CharIndices<'_>>) -> bool {
-    while let Some((_, c2)) = chars.next() {
-        if c2 == '*'
-            && let Some(&(_, '/')) = chars.peek()
-        {
-            chars.next(); // consume '/'
-            return true;
+/// Where the string of which `text` follows the opening mark ends, past its
+/// `closing` mark. None when it goes on to the next line.
+fn end_of_string(text: &str, closing: &str) -> Option<usize> {
+    let mut escaped = false;
+    text.char_indices().find_map(|(i, c)| {
+        if std::mem::take(&mut escaped) {
+            return None;
+        }
+        escaped = c == '\\';
+        text[i..].starts_with(closing).then(|| i + closing.len())
+    })
+}
+
+/// Whether a `/` after `code` starts a pattern (`x =~ /\{.*/`) rather than
+/// dividing: Groovy reads a division after a value only.
+fn starts_pattern(code: &str) -> bool {
+    let code = code.trim_end();
+    let word = code
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    let follows_value = if word.is_empty() {
+        code.ends_with([')', ']', '}', '"', '\'', '/', '$'])
+            || code.ends_with("++")
+            || code.ends_with("--")
+    } else {
+        !matches!(word, "return" | "case" | "in" | "assert" | "else")
+    };
+    !follows_value
+}
+
+/// The length of the string literal `rest` starts with, after `code`. A text
+/// block reaches the end of the line when nothing closes it there, and `open`
+/// tells that it goes on; a lone quote is one of a text taken for code.
+fn string_length(code: &str, rest: &str, open: &mut OpenSpan) -> Option<usize> {
+    for quotes in ["\"\"\"", "'''"] {
+        if let Some(text) = rest.strip_prefix(quotes) {
+            let end = end_of_string(text, quotes);
+            if end.is_none() {
+                *open = OpenSpan::TextBlock(quotes);
+            }
+            return Some(end.map_or(rest.len(), |end| quotes.len() + end));
         }
     }
-    false
+    for quote in ["\"", "'"] {
+        if let Some(text) = rest.strip_prefix(quote) {
+            return end_of_string(text, quote).map(|end| quote.len() + end);
+        }
+    }
+    let pattern = rest.strip_prefix('/').filter(|_| starts_pattern(code))?;
+    end_of_string(pattern, "/").map(|end| 1 + end)
 }
 
-fn copy_string_literal(quote: char, chars: &mut Peekable<CharIndices<'_>>, result: &mut String) {
-    result.push(quote);
-    while let Some((_, c2)) = chars.next() {
-        result.push(c2);
-        if c2 == '\\' {
-            if let Some((_, esc)) = chars.next() {
-                result.push(esc);
-            }
-        } else if c2 == quote {
+/// Reads one source line, `open` being what the lines before it left open:
+/// neither the rest of a comment nor that of a string is code, which keeps
+/// the words of a Javadoc or of a text from being taken for declarations and
+/// their braces for scopes.
+pub(super) fn code_of_line(line: &str, open: &mut OpenSpan) -> CodeLine {
+    let mut code = CodeLine::default();
+    let mut rest = line.trim();
+    loop {
+        let closed = match *open {
+            OpenSpan::Nothing => Some(0),
+            OpenSpan::BlockComment => rest.find("*/").map(|end| end + 2),
+            OpenSpan::TextBlock(quotes) => end_of_string(rest, quotes),
+        };
+        let Some(end) = closed else {
+            break;
+        };
+        *open = OpenSpan::Nothing;
+        rest = &rest[end..];
+
+        if rest.starts_with("//") {
             break;
         }
-    }
-}
-
-/// Strips comment spans from a single source line, tracking multi-line
-/// `/* … */` state across calls. Returns the code-bearing remainder.
-///
-/// The caller should count braces and inspect for declarations on the
-/// returned effective line, *not* on the raw line — this is what prevents
-/// Javadoc continuation lines from producing phantom entities and corrupting
-/// scope tracking.
-pub(super) fn strip_comments_line<'a>(line: &'a str, in_block: &mut bool) -> Cow<'a, str> {
-    let trimmed = line.trim();
-    if !*in_block && !trimmed.contains('/') && !trimmed.contains('*') {
-        return Cow::Borrowed(trimmed);
-    }
-
-    if *in_block {
-        return resume_block(trimmed, in_block);
-    }
-
-    let mut result = String::with_capacity(trimmed.len());
-    let mut chars = trimmed.char_indices().peekable();
-
-    while let Some((_i, c)) = chars.next() {
-        if c == '/'
-            && let Some(&(_, next)) = chars.peek()
-        {
-            if next == '/' {
-                return finish(&result);
-            }
-            if next == '*' {
-                chars.next(); // consume '*'
-                let found_close = skip_block_comment(&mut chars);
-                if !found_close {
-                    *in_block = true;
-                    return finish(&result);
-                }
-                continue;
-            }
-        }
-        if c == '"' || c == '\'' {
-            copy_string_literal(c, &mut chars, &mut result);
+        if let Some(comment) = rest.strip_prefix("/*") {
+            *open = OpenSpan::BlockComment;
+            rest = comment;
             continue;
         }
-        result.push(c);
+        let Some(next) = rest.chars().next() else {
+            break;
+        };
+        let taken = string_length(&code.text, rest, open).unwrap_or_else(|| {
+            code.opened += usize::from(next == '{');
+            code.closed += usize::from(next == '}');
+            next.len_utf8()
+        });
+        code.text.push_str(&rest[..taken]);
+        rest = &rest[taken..];
     }
-
-    finish(&result)
+    code.text.truncate(code.text.trim_end().len());
+    if code.text.starts_with(char::is_whitespace) {
+        code.text = code.text.trim_start().to_string();
+    }
+    code
 }
 /// Extract package name from source (e.g., `package com.example.service`)
 // Reserved for future package resolution
