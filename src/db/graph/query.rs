@@ -753,8 +753,10 @@ impl ResolvedTargets {
     }
 }
 
-/// Leave in the buckets of `results` the references made from `repo_names`.
-fn retain_rows_of(results: &mut serde_json::Value, repo_names: &[String]) {
+/// Leave in the buckets of `results` the rows whose `column` is one of
+/// `repo_names`: `repo_name`, the repository a reference is made from, or
+/// `target_repo_name`.
+fn retain_rows_of(results: &mut serde_json::Value, column: &str, repo_names: &[String]) {
     let Some(buckets) = results.as_object_mut() else {
         return;
     };
@@ -763,7 +765,7 @@ fn retain_rows_of(results: &mut serde_json::Value, repo_names: &[String]) {
         .filter_map(serde_json::Value::as_array_mut)
     {
         rows.retain(|row| {
-            row.get("repo_name")
+            row.get(column)
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|repo| repo_names.iter().any(|name| name == repo))
         });
@@ -847,20 +849,83 @@ fn fold_hidden(
     newly_hidden
 }
 
+/// What [`QueryExt::find_references_with`] resolves a name to, and answers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReferenceOptions<'a> {
+    /// Raises the cap on the targets (default: [`DEFAULT_MAX_TARGETS`], hard
+    /// ceiling: [`MAX_TARGETS_CEILING`]). `None` keeps the default: an
+    /// explicit `Some(n)` is how callers opt in to the full impact set when
+    /// the response reports a truncated target list.
+    pub max_targets: Option<usize>,
+    /// The entity kinds a target may have
+    /// ([`crate::cli_tools::kinds::KindFilter`]): `None` keeps the default
+    /// code-only scope (documentation/config/build metadata can never be
+    /// presented as resolved targets), `all` disables filtering, and any
+    /// other spec is an explicit alias/exact-kind list.
+    pub kinds: Option<&'a str>,
+    /// The repositories that may appear in the answer besides those of the
+    /// scope; `None` allows every one the graph holds. It is for an embedder
+    /// that must not answer from all of them, such as knot-server with those
+    /// out of its registry. A reference made from another repository, or bound
+    /// to one of its methods, is left out, and a name the scope does not
+    /// declare is looked up only in the allowed dependencies, reached through
+    /// no other. It applies before the targets are counted and cut, which a
+    /// filter over the answer could not undo. The scope must name its
+    /// repositories: that of every one is an error.
+    pub allowed_repos: Option<&'a [String]>,
+}
+
 /// How many `DEPENDS_ON` levels the calls of a repository are resolved
 /// through.
 pub(crate) const DEPENDENCY_DEPTH: u32 = 3;
 
+/// The repositories reached from `root` in at most `max_depth` of the
+/// `DEPENDS_ON` `edges` (repository, dependency). With `allowed`, only those
+/// it names, and only through those it names.
+fn reachable_dependencies(
+    root: &str,
+    edges: &[(String, String)],
+    max_depth: u32,
+    allowed: Option<&[String]>,
+) -> std::collections::BTreeSet<String> {
+    let mut reached = std::collections::BTreeSet::new();
+    let mut level = vec![root];
+    for _ in 0..max_depth {
+        let mut next = Vec::new();
+        for (parent, child) in edges {
+            if level.contains(&parent.as_str())
+                && child != root
+                && allowed.is_none_or(|names| names.contains(child))
+                && reached.insert(child.clone())
+            {
+                next.push(child.as_str());
+            }
+        }
+        level = next;
+    }
+    reached
+}
+
 impl GraphDb {
-    /// The repositories those of `repo_names` depend on, themselves aside;
-    /// none for the scope of every repository.
-    async fn dependencies_of_scope(&self, repo_names: &[String]) -> Result<Vec<String>> {
+    /// The repositories those of `repo_names` depend on, themselves aside,
+    /// within `allowed` when given ([`reachable_dependencies`]); none for the
+    /// scope of every repository.
+    async fn dependencies_of_scope(
+        &self,
+        repo_names: &[String],
+        allowed: Option<&[String]>,
+    ) -> Result<Vec<String>> {
         let mut dependencies = std::collections::BTreeSet::new();
         for repo_name in repo_names {
-            dependencies.extend(
-                self.find_repo_dependencies(repo_name, DEPENDENCY_DEPTH)
-                    .await?,
-            );
+            let edges = self
+                .depends_on_edges(repo_name, DEPENDENCY_DEPTH, false)
+                .await?;
+            dependencies.extend(reachable_dependencies(
+                repo_name,
+                &edges,
+                DEPENDENCY_DEPTH,
+                allowed,
+            ));
         }
         Ok(dependencies
             .into_iter()
@@ -1210,6 +1275,13 @@ pub trait QueryExt {
         max_targets: usize,
         kinds: Option<&str>,
     ) -> Result<serde_json::Value>;
+    /// [`QueryExt::find_references`] with every option.
+    async fn find_references_with(
+        &self,
+        entity_name: &str,
+        repo_names: &[String],
+        options: ReferenceOptions<'_>,
+    ) -> Result<serde_json::Value>;
     /// Reference buckets of already-resolved targets, keyed exactly like
     /// [`QueryExt::find_references`] minus its `resolution` block. Used when
     /// the caller already holds the entity UUIDs (search enrichment), so no
@@ -1397,10 +1469,33 @@ impl QueryExt for GraphDb {
         max_targets: usize,
         kinds: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let kind_filter = crate::cli_tools::kinds::KindFilter::parse(kinds);
+        let options = ReferenceOptions {
+            max_targets: Some(max_targets),
+            kinds,
+            ..Default::default()
+        };
+        self.find_references_with(entity_name, repo_names, options)
+            .await
+    }
+
+    async fn find_references_with(
+        &self,
+        entity_name: &str,
+        repo_names: &[String],
+        options: ReferenceOptions<'_>,
+    ) -> Result<serde_json::Value> {
+        // Without names, every query below reads the whole graph.
+        anyhow::ensure!(
+            options.allowed_repos.is_none() || !repo_names.is_empty(),
+            "allowed_repos needs a scope that names its repositories"
+        );
+        let kind_filter = crate::cli_tools::kinds::KindFilter::parse(options.kinds);
 
         // Clamp the requested cap so a caller cannot push a huge scan silently.
-        let max_targets = max_targets.clamp(1, MAX_TARGETS_CEILING);
+        let max_targets = options
+            .max_targets
+            .unwrap_or(DEFAULT_MAX_TARGETS)
+            .clamp(1, MAX_TARGETS_CEILING);
 
         // Stage 1: Resolve targets
         let name = strip_decorator_sigil(entity_name);
@@ -1412,7 +1507,9 @@ impl QueryExt for GraphDb {
         // #207).
         let mut dependencies = Vec::new();
         if !resolved.is_named() {
-            let candidates = self.dependencies_of_scope(repo_names).await?;
+            let candidates = self
+                .dependencies_of_scope(repo_names, options.allowed_repos)
+                .await?;
             if !candidates.is_empty() {
                 let found = self
                     .resolve_query_targets(name, &candidates, max_targets, &kind_filter)
@@ -1437,7 +1534,13 @@ impl QueryExt for GraphDb {
             .find_references_for_targets(&target_uuids, target_repos)
             .await?;
         if in_dependencies {
-            retain_rows_of(&mut results, repo_names);
+            retain_rows_of(&mut results, "repo_name", repo_names);
+        }
+        if let Some(allowed) = options.allowed_repos {
+            let allowed = [repo_names, allowed].concat();
+            retain_rows_of(&mut results, "repo_name", &allowed);
+            // A dispatched call names the method it is bound to.
+            retain_rows_of(&mut results, "target_repo_name", &allowed);
         }
 
         // Add the resolution info — `total_targets` is the real pre-truncation
@@ -1980,7 +2083,7 @@ fn partition_reference_rows(rows: &[serde_json::Value], results: &mut serde_json
 
 #[cfg(test)]
 mod tests {
-    use super::QueryExt;
+    use super::{GraphDb, QueryExt, ReferenceOptions};
     use crate::db::graph::test_utils::connect_test_db;
 
     #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
@@ -2039,6 +2142,165 @@ mod tests {
             )
             .await;
         assert!(result.is_ok());
+    }
+
+    /// The repositories of [`test_find_references_from_allowed_repositories_only`].
+    const ALLOWED: &str = "allowed-repos-test-";
+
+    async fn run_on_allowed_repos_graph(graph_db: &GraphDb, cypher: &str) {
+        graph_db
+            .graph
+            .run(neo4rs::query(cypher).param("prefix", ALLOWED))
+            .await
+            .expect("the test graph is written");
+    }
+
+    async fn wipe_allowed_repos_graph(graph_db: &GraphDb) {
+        let wipe = "MATCH (n) WHERE (n:Entity AND n.repo_name STARTS WITH $prefix)
+                       OR (n:Repository AND n.name STARTS WITH $prefix) DETACH DELETE n";
+        run_on_allowed_repos_graph(graph_db, wipe).await;
+    }
+
+    /// `app` and `gone` call `Token.verify` of `lib`, on which both depend.
+    /// `app` depends on `other` too, and calls its `Token.verify` and the
+    /// override `gone` has of that of `lib`.
+    async fn write_allowed_repos_graph(graph_db: &GraphDb) {
+        wipe_allowed_repos_graph(graph_db).await;
+        let nodes = "UNWIND [['app', 'App.login'], ['gone', 'Gone.audit'], ['gone', 'Gone.verify'],
+                             ['lib', 'Token.verify'], ['other', 'Token.verify']] AS row
+             MERGE (:Repository {name: $prefix + row[0]})
+             CREATE (:Entity {uuid: $prefix + row[0] + '.' + row[1], fqn: row[0] + '.' + row[1],
+                 name: split(row[1], '.')[1], kind: 'method', file_path: 'T.java',
+                 start_line: 1, repo_name: $prefix + row[0]})";
+        run_on_allowed_repos_graph(graph_db, nodes).await;
+        for (label, key, from, edge, to) in [
+            ("Repository", "name", "app", "DEPENDS_ON", "lib"),
+            ("Repository", "name", "app", "DEPENDS_ON", "other"),
+            ("Repository", "name", "gone", "DEPENDS_ON", "lib"),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "lib.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "other.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "app.App.login",
+                "CALLS",
+                "gone.Gone.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "gone.Gone.audit",
+                "CALLS",
+                "lib.Token.verify",
+            ),
+            (
+                "Entity",
+                "uuid",
+                "gone.Gone.verify",
+                "OVERRIDES",
+                "lib.Token.verify",
+            ),
+        ] {
+            let link = format!(
+                "MATCH (a:{label} {{{key}: $prefix + '{from}'}}), (b:{label} {{{key}: $prefix + '{to}'}})
+                 CREATE (a)-[:{edge}]->(b)"
+            );
+            run_on_allowed_repos_graph(graph_db, &link).await;
+        }
+    }
+
+    /// The callers of `Token.verify` in `scope`, one target at most, as
+    /// `<total_targets> <truncated> <repositories of the targets>
+    /// <bucket:repository of the caller, …>`.
+    async fn token_callers(graph_db: &GraphDb, scope: &str, allowed: Option<&[&str]>) -> String {
+        let repo = |name: &str| format!("{ALLOWED}{name}");
+        let allowed: Option<Vec<String>> =
+            allowed.map(|names| names.iter().map(|name| repo(name)).collect());
+        let options = ReferenceOptions {
+            max_targets: Some(1),
+            allowed_repos: allowed.as_deref(),
+            ..Default::default()
+        };
+        let answer = graph_db
+            .find_references_with("Token.verify", &[repo(scope)], options)
+            .await
+            .expect("the lookup answers");
+        let repos = |prefix: &str, rows: &serde_json::Value| -> Vec<String> {
+            rows.as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["repo_name"].as_str().unwrap_or_default())
+                .map(|name| format!("{prefix}{}", name.trim_start_matches(ALLOWED)))
+                .collect()
+        };
+        let mut callers: Vec<String> = answer
+            .as_object()
+            .expect("an object of buckets")
+            .iter()
+            .flat_map(|(bucket, rows)| repos(&format!("{bucket}:"), rows))
+            .collect();
+        callers.sort();
+        let resolution = &answer["resolution"];
+        format!(
+            "{} {} {} {}",
+            resolution["total_targets"],
+            resolution["truncated"],
+            repos("", &resolution["targets"]).join(","),
+            callers.join(",")
+        )
+    }
+
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn test_find_references_from_allowed_repositories_only() {
+        let graph_db = connect_test_db().await;
+        write_allowed_repos_graph(&graph_db).await;
+        let mut answers = Vec::new();
+        for (scope, allowed) in [
+            // What only the dependencies of the scope declare.
+            ("app", None),
+            ("app", Some(["app", "lib"].as_slice())),
+            ("app", Some(["app"].as_slice())),
+            // The references to what the scope declares.
+            ("lib", None),
+            ("lib", Some(["lib", "app"].as_slice())),
+            ("lib", Some([].as_slice())),
+        ] {
+            answers.push(token_callers(&graph_db, scope, allowed).await);
+        }
+        let options = ReferenceOptions {
+            allowed_repos: Some(&[]),
+            ..Default::default()
+        };
+        let every_repository = graph_db
+            .find_references_with("Token.verify", &[], options)
+            .await;
+        wipe_allowed_repos_graph(&graph_db).await;
+
+        assert_eq!(
+            answers,
+            [
+                "2 true lib calls:app,dispatched_calls:app",
+                "1 false lib calls:app",
+                "0 false  ",
+                "1 false lib calls:app,calls:gone,dispatched_calls:app,overridden_by:gone",
+                "1 false lib calls:app",
+                "1 false lib ",
+            ]
+        );
+        assert!(every_repository.is_err());
     }
 
     #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
@@ -2345,7 +2607,7 @@ mod tests {
             ],
             "extends": [],
         });
-        super::retain_rows_of(&mut results, &["my-app".to_string()]);
+        super::retain_rows_of(&mut results, "repo_name", &["my-app".to_string()]);
         assert_eq!(
             results,
             serde_json::json!({
@@ -2353,6 +2615,35 @@ mod tests {
                 "extends": [],
             })
         );
+    }
+
+    /// `app` depends on `mid` and `lib`, `mid` on `deep`, `deep` on `lib` and
+    /// `far`, `far` on `beyond`, and `lib` back on `app`.
+    #[test]
+    fn reachable_dependencies_crosses_allowed_repositories_only() {
+        let edges = [
+            ("app", "mid"),
+            ("app", "lib"),
+            ("mid", "deep"),
+            ("deep", "lib"),
+            ("deep", "far"),
+            ("far", "beyond"),
+            ("lib", "app"),
+        ]
+        .map(|(parent, child)| (parent.to_string(), child.to_string()));
+        let reach = |allowed: Option<&[&str]>| {
+            let allowed: Option<Vec<String>> =
+                allowed.map(|names| names.iter().map(|name| name.to_string()).collect());
+            super::reachable_dependencies("app", &edges, 3, allowed.as_deref())
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(reach(None), "deep,far,lib,mid", "three levels, not itself");
+        assert_eq!(reach(Some(&["app", "lib"])), "lib");
+        assert_eq!(reach(Some(&["mid", "deep"])), "deep,mid");
+        assert_eq!(reach(Some(&["deep", "far"])), "", "only through mid");
+        assert_eq!(reach(Some(&[])), "");
     }
 
     #[test]

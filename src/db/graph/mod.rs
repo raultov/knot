@@ -44,7 +44,7 @@ pub use http_links::{
 };
 pub use incoming::{IncomingEdge, IncomingEdgeExt, RestoredEdges};
 pub(crate) use query::DEPENDENCY_DEPTH;
-pub use query::QueryExt;
+pub use query::{QueryExt, ReferenceOptions};
 pub use query_repo::{BuildDependencyRow, ProjectIdentityRow, RepoIdentity, RepoQueryExt};
 pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::SupertypeContextExt;

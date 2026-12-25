@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use crate::db::graph::{DEFAULT_MAX_TARGETS, GraphDb, QueryExt};
+pub use crate::db::graph::ReferenceOptions;
+use crate::db::graph::{GraphDb, QueryExt};
 
 use crate::models::RepoScope;
 
@@ -32,16 +33,7 @@ pub struct CallersFormat {
 
 /// Main find_callers function called by both CLI and MCP
 ///
-/// `max_targets` raises the resolution cap (default: [`DEFAULT_MAX_TARGETS`],
-/// hard ceiling: 500). `None` keeps the default — an explicit `Some(n)` is how
-/// callers opt in to the full impact set when the response reports a
-/// truncated target list.
-///
-/// `kinds` scopes the entity kinds the query may resolve against
-/// ([`crate::cli_tools::kinds::KindFilter`]): `None` keeps the default
-/// code-only scope (documentation/config/build metadata can never be
-/// presented as resolved targets), `all` disables filtering, and any other
-/// spec is an explicit alias/exact-kind list.
+/// `max_targets` and `kinds` are those of [`ReferenceOptions`].
 pub async fn run_find_callers(
     entity_name: &str,
     repo: &RepoScope,
@@ -49,12 +41,24 @@ pub async fn run_find_callers(
     max_targets: Option<usize>,
     kinds: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
-    let repo_names = repo.filter_names();
-    let max_targets = max_targets.unwrap_or(DEFAULT_MAX_TARGETS);
-    let references = graph_db
-        .find_references(entity_name, &repo_names, max_targets, kinds)
-        .await?;
-    Ok(references)
+    let options = ReferenceOptions {
+        max_targets,
+        kinds,
+        ..Default::default()
+    };
+    run_find_callers_with(entity_name, repo, graph_db, options).await
+}
+
+/// [`run_find_callers`] with every option.
+pub async fn run_find_callers_with(
+    entity_name: &str,
+    repo: &RepoScope,
+    graph_db: &Arc<GraphDb>,
+    options: ReferenceOptions<'_>,
+) -> anyhow::Result<serde_json::Value> {
+    graph_db
+        .find_references_with(entity_name, &repo.filter_names(), options)
+        .await
 }
 
 /// The answer's buckets, in order: every relationship type the pipeline
