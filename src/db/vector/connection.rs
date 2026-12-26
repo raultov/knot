@@ -99,13 +99,24 @@ impl VectorConnectExt for VectorDb {
                 self.collection, self.embed_dim
             );
 
-            self.client
+            let created = self
+                .client
                 .create_collection(
                     CreateCollectionBuilder::new(&self.collection)
                         .vectors_config(VectorParamsBuilder::new(self.embed_dim, Distance::Cosine)),
                 )
-                .await
-                .context("Failed to create Qdrant collection")?;
+                .await;
+            if let Err(error) = created {
+                // Another process may have created it since (issue #241).
+                let exists = self.client.collection_exists(&self.collection).await;
+                if !exists.unwrap_or(false) {
+                    return Err(error).context("Failed to create Qdrant collection");
+                }
+                info!(
+                    "Qdrant collection '{}' was created by another process",
+                    self.collection
+                );
+            }
         } else {
             info!("Qdrant collection '{}' already exists", self.collection);
         }
@@ -169,5 +180,26 @@ mod tests {
         // Second call should also succeed (idempotent)
         let result2 = vector_db.ensure_collection().await;
         assert!(result2.is_ok());
+    }
+
+    /// Issue #241: indexers starting together on a missing collection all use
+    /// the one the first of them creates.
+    #[ignore = "requires the E2E Qdrant (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn a_collection_created_in_the_meantime_is_used() {
+        let vector_db = connect_test_qdrant("test_collection_raced").await;
+        for _ in 0..5 {
+            let deleted = vector_db.client.delete_collection("test_collection_raced");
+            deleted.await.expect("the collection");
+            let created = tokio::join!(
+                vector_db.ensure_collection(),
+                vector_db.ensure_collection(),
+                vector_db.ensure_collection(),
+                vector_db.ensure_collection(),
+            );
+            for created in [created.0, created.1, created.2, created.3] {
+                created.expect("a collection each can use");
+            }
+        }
     }
 }

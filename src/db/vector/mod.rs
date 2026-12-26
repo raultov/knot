@@ -86,6 +86,7 @@ pub(crate) mod test_utils {
             object_types: Default::default(),
             default_export: None,
             given_names: vec![],
+            value_types: vec![],
             is_test_context: false,
             import_scope: None,
         }
