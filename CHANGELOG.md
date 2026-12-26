@@ -5,6 +5,22 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.38.0
+
+- **Added(objc)**: Objective-C and Objective-C++ (#244): `.m`, `.mm` and the headers holding Objective-C. Classes, protocols, categories, methods and properties are entities (`objc_class`, `objc_protocol`, `objc_category`, `objc_method`, `objc_property`), and messages, property accesses, `@selector`s, superclasses and protocols are edges, across Objective-C, C and C++. A method is named by its selector, `Motor::startWithSpeed:`, with the `::` of the other C languages; `knot callers` takes `Motor.startWithSpeed:` too. On the sources of AFNetworking, SDWebImage, fmdb and ComponentKit, 790 files, less than 0.03 % of the bytes are not read. A header holding Objective-C used to be read as C or C++. MATLAB files, which have the extension `.m` too, declare nothing.
+- **Fixed(csharp)**: A type found through a `using` was bound to a type of the same name in TypeScript, Python or C++ (#245). A type is now looked for among those of the languages the file can use, in every language.
+- **Fixed(js,ts)**: A method an object or a constructor function lacks was bound to that of another object of its file (#246). It is that of what the object is made of (`{ ...base }`) or of the prototype it inherits (`Object.create`, `util.inherits`), or no edge.
+- **Fixed(js,ts)**: `p.store.open()`, on an object in a class field, had no caller when it is written in the file of the class (#247).
+- **Fixed(cli)**: A `|` in a repository name or in a file path ended the cell of the Markdown tables of `knot repos`, `knot files` and `knot endpoints` (#248).
+- **Fixed(mcp)**: A `repo_name` holding no name (`""`, `[""]`, `[" "]`, `[","]`) answered from every repository (#249), and a filter that is no string (`path: ["api"]`) was ignored (#250). Both are errors.
+- **Fixed(mcp)**: `list_repo_dependencies` said it returns JSON, and `list_files` and `list_endpoints` listed columns they do not have (#251).
+- **Docs**: The README said that the functions of an object, those of a prototype and JSX components get no edge; they do since 1.37.0 (#252).
+- **Test**: New suite `run_objc_e2e.sh`; `run_value_calls_e2e.sh` Tests 15–16, `run_incremental_e2e.sh` Test 38 and `run_repo_scope_e2e.sh` Group J.
+- **Upgrade**: Index with `--clean` every repository holding JavaScript, TypeScript or C#, and those whose headers hold Objective-C. An incremental run adds the `.m` and `.mm` files, and gives the fixes to the files it re-indexes only.
+- **Library**: New `EntityKind`s: `ObjcClass`, `ObjcProtocol`, `ObjcCategory`, `ObjcMethod`, `ObjcProperty`. `RepoScope::from_json` refuses a value holding no name.
+
+---
+
 ## v1.37.0
 
 - **Fixed(calls)**: The type of a field or of a return value written in another file was not followed, nor the items of a container (#235). `r.getUsage().total()` calls the `total` of the type `getUsage` returns, whatever other types declare one, and `o.log.info()`, `all[0].info()`, `all.forEach((it) => it.info())` and `for (var u : r.getAll()) u.total()` the method of the member or of the item. Inherited members, properties and their getters, constants and functions imported from another file, and C# `partial` classes are followed too, in every language but Rust. A value of a type of a library is no longer taken for one of the repository. Edges of 1.36.0 and now:
