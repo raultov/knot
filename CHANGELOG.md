@@ -5,6 +5,33 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.37.0
+
+- **Fixed(calls)**: The type of a field or of a return value written in another file was not followed, nor the items of a container (#235). `r.getUsage().total()` calls the `total` of the type `getUsage` returns, whatever other types declare one, and `o.log.info()`, `all[0].info()`, `all.forEach((it) => it.info())` and `for (var u : r.getAll()) u.total()` the method of the member or of the item. Inherited members, properties and their getters, constants and functions imported from another file, and C# `partial` classes are followed too, in every language but Rust. A value of a type of a library is no longer taken for one of the repository. Edges of 1.36.0 and now:
+
+  | Repository | `CALLS` edges, 1.36.0 | now |
+  |---|---|---|
+  | spring-ai (Java) | 53,215 | 57,134 |
+  | okhttp (Kotlin) | 22,373 | 24,961 |
+  | esphome (C++, Python) | 65,509 | 68,956 |
+  | nextflow (Groovy) | 27,779 | 28,548 |
+  | LlamaFactory (Python) | 2,223 | 2,381 |
+
+  Not followed: a member of a type of another repository, a library indexed as a dependency included.
+- **Fixed(callers)**: A function handed over as a value (`register(handle)`) had no edge in C, C++, C#, Kotlin, Python and Rust (#237). It has a `REFERENCES` one, also when it is given to a field, an event (`bus.Done += OnDone`), a list or the caller.
+- **Fixed(js,ts)**: The arrow functions of an object, those given to a prototype and `declare function` were no entities, and what they call was called by the constant holding them (#236). A function given as a JSX attribute (`onClick={onSave}`) has its edge. A method of an object that is a class field is `Page.store.open`; it was `Page.open`.
+- **Fixed(cpp)**: A `typedef` or a `using` name of a header was not followed in the files including it (#240). A function of K&R C without a type had no entity, and the assembler of a header took the functions after it: in the headers of Linux 7.0, 137 functions and 130 macros more are found.
+- **Fixed(rust)**: A method called on a value of another crate was bound to the only type of the repository declaring one of that name (#238). The type of what a function, a field or a container of the file gives is now read.
+- **Fixed(kotlin)**: The members of an object expression were named after the class around it, and their calls were also given to the function around (#239). They are `qb.Page.start.<anonymous@5>.run`, and alone in calling what they call.
+- **Fixed(index)**: An incremental run kept the callers of a method moved between two factories of one JavaScript or TypeScript file (#242).
+- **Fixed(storage)**: Of two runs started at once on a Qdrant collection that does not exist, one failed (#241). It uses the collection the other created.
+- **Fixed(config)**: A YAML or JSON key holding a dot was named after what follows it: `1.10` was `10` (#243). Its name is the whole key.
+- **Test**: One E2E case or more per issue: `run_value_calls_e2e.sh` Tests 8–14, `run_incremental_e2e.sh` Tests 36–37, `run_config_e2e.sh` Test 11 and `run_index_lifecycle_e2e.sh` Test 34.
+- **Upgrade**: Index with `--clean` every repository holding source code, and those indexed with `--include-config-files`. An incremental run gives the fixes to the files it re-indexes only, and the types an unchanged file writes are not known until it is indexed again. FQNs change: the members of a Kotlin object expression and of an object in a JavaScript or TypeScript class field.
+- **Library**: New fields: `ParsedEntity::value_types`, `ResolutionEntity::value_types`, `StoredEntity::value_types`. New item: `ReferenceIntent::PassedFunction`. `DeclarationExt` has a new method, `told_types_in_files`.
+
+---
+
 ## v1.36.0
 
 - **Fixed(java,kotlin)**: `super.m()` written in an override of `m` was bound to that override, so the method above lost its caller (#221, #227). It now starts above the class, or at the type it names (`Left.super.m()`, `super<Left>.m()`, `super@Outer.m()`), and is bound to nothing when no indexed supertype declares `m`, where it used to reach any type that does.
