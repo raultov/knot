@@ -601,13 +601,13 @@ bare_call_edges() {
     echo "$(caller_edges debounced "$BC_REPO")|$(caller_edges arrow "$BC_REPO")"
 }
 index_repo "$BC_DIR" "$BC_REPO" --clean
-[ "$(bare_call_edges)" = "|calls:run" ] \
-    || fail "full index: expected [|calls:run], got [$(bare_call_edges)]"
+[ "$(bare_call_edges)" = "calls:run|calls:run" ] \
+    || fail "full index: expected [calls:run|calls:run], got [$(bare_call_edges)]"
 printf '\n// touched\n' >> "$BC_DIR/src/app.ts"
 index_repo "$BC_DIR" "$BC_REPO"
-[ "$(bare_call_edges)" = "|calls:run" ] \
-    || fail "after editing app.ts alone: expected [|calls:run], got [$(bare_call_edges)]"
-echo -e "${GREEN}✓ run() calls the arrow function, never the constants, after app.ts alone was re-indexed${NC}"
+[ "$(bare_call_edges)" = "calls:run|calls:run" ] \
+    || fail "after editing app.ts alone: expected [calls:run|calls:run], got [$(bare_call_edges)]"
+echo -e "${GREEN}✓ run() calls the arrow function and the constant it imports after app.ts alone was re-indexed${NC}"
 
 echo ""
 echo "Test 18: a .csproj follows its Directory.Packages.props: edited, added nearer, deleted (#98)..."
