@@ -1198,6 +1198,26 @@ if KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" "$KNOT_CLI_BIN" search alpha > "$IN
 fi
 echo -e "${GREEN}✓ repos, files, deps, callers and explore run without a model nor Qdrant${NC}"
 
+echo ""
+echo "Test 34: several first runs share a Qdrant collection that does not exist yet (#241)..."
+SHARED_COLLECTION="${QDRANT_COLLECTION}_shared"
+curl -s -o /dev/null -X DELETE "$E2E_QDRANT_REST_URL/collections/$SHARED_COLLECTION"
+SHARED_PIDS=()
+SHARED_LOGS="$(new_dir)"
+for i in 1 2 3 4; do
+    REPO="$(new_dir)"
+    printf 'def shared_%s():\n    return 1\n' "$i" > "$REPO/a.py"
+    KNOT_QDRANT_COLLECTION="$SHARED_COLLECTION" KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="lifecycle_shared_${i}_e2e" \
+        "$KNOT_INDEXER_BIN" --clean > "$SHARED_LOGS/$i" 2>&1 &
+    SHARED_PIDS+=($!)
+done
+for i in 1 2 3 4; do
+    wait "${SHARED_PIDS[$((i - 1))]}" || fail "run $i failed" "$(cat "$SHARED_LOGS/$i")"
+    [ "$(qdrant_count "lifecycle_shared_${i}_e2e" "$SHARED_COLLECTION")" = "1" ] || fail "run $i left no vector"
+done
+curl -s -o /dev/null -X DELETE "$E2E_QDRANT_REST_URL/collections/$SHARED_COLLECTION"
+echo -e "${GREEN}✓ The run that creates it second uses it${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1236,6 +1256,7 @@ echo "  ✓ A new or deleted Qdrant collection is filled by the next run (#199)"
 echo "  ✓ What a failed run deleted is indexed again by the next one (#210)"
 echo "  ✓ The last file deleted leaves the index when the databases are others (#214)"
 echo "  ✓ knot loads the embedding model for search alone (#215)"
+echo "  ✓ Several first runs share a new Qdrant collection (#241)"
 echo ""
 
 exit 0

@@ -46,10 +46,13 @@ export KNOT_NEO4J_URI="$E2E_NEO4J_URI" KNOT_NEO4J_USER="neo4j" KNOT_NEO4J_PASSWO
 export KNOT_QDRANT_URL="$E2E_QDRANT_URL" KNOT_QDRANT_COLLECTION="knot_value_calls_e2e"
 
 # The edges between the entities of $REPO, one a line, each as
-# `<file>#<fqn> <TYPE> <file>#<fqn>` without the type of a call.
+# `<file>#<fqn> <TYPE> <file>#<fqn>` without the type of a call. A function is
+# used by what hands it over (`register(handle)`).
 edges() {
-    neo4j_query_rows "MATCH (a:Entity {repo_name: '$REPO'})-[r:CALLS|EXTENDS]->(b:Entity)
-        WITH a.file_path + '#' + a.fqn + CASE type(r) WHEN 'CALLS' THEN ' -> ' ELSE ' extends ' END
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$REPO'})-[r:CALLS|EXTENDS|REFERENCES]->(b:Entity)
+        WHERE type(r) <> 'REFERENCES' OR toLower(b.kind) =~ '.*(function|method)'
+        WITH a.file_path + '#' + a.fqn
+             + CASE type(r) WHEN 'CALLS' THEN ' -> ' WHEN 'EXTENDS' THEN ' extends ' ELSE ' uses ' END
              + b.file_path + '#' + b.fqn AS edge
         RETURN DISTINCT edge ORDER BY edge"
 }
@@ -102,7 +105,6 @@ export function viaPackage() { connect(); }
 export function outside(items: string[]) { start(); items.push("a"); }
 TS
 expect_edges ts "factories, wrappers, objects and packages are followed" app/main.ts app/clock.ts app/api.ts packages/db/src/pool.ts <<'EDGES'
-app/api.ts#api -> app/api.ts#close
 app/api.ts#open -> app/api.ts#close
 app/clock.ts#makeClock -> app/clock.ts#tick
 app/clock.ts#start -> app/clock.ts#tick
@@ -332,6 +334,300 @@ printf 'class Helper {\n    public static void Go() {} // \000 \377\n}\n' > Help
 scratch_index "$WORK_DIR/enc" "$REPO" --clean
 scratch_expect "$(edges)" "Wide.cs#Wide.Run -> Helper.cs#Helper.Go" "a UTF-16 file and one with a NUL byte"
 echo -e "${GREEN}✓ UTF-16 sources and sources with invalid bytes are indexed${NC}"
+
+echo ""
+echo "Test 8: the types the files of a Java, Kotlin or Groovy repository write (#235)..."
+REPO=qa-values-jvm-types
+mkdir -p "$WORK_DIR/jvmtypes"
+cd "$WORK_DIR/jvmtypes"
+cat > Usage.java <<'SRC'
+package qa;
+public class Usage { public int total() { return 0; } }
+SRC
+cat > Other.java <<'SRC'
+package qa;
+public class Other { public int total() { return 0; } }
+SRC
+cat > Base.java <<'SRC'
+package qa;
+import java.util.List;
+class Base { protected List<Usage> all; public Usage older() { return null; } }
+SRC
+cat > Reply.java <<'SRC'
+package qa;
+public class Reply extends Base { public Usage getUsage() { return null; } public String getName() { return null; } }
+SRC
+cat > Use.java <<'SRC'
+package qa;
+class Use {
+    int go(Reply r) { return r.getUsage().total(); }
+    int inherited(Reply r) { var u = r.older(); return u.total(); }
+    void each(Reply r) { r.all.forEach(it -> it.total()); }
+    int none(Reply r) { return r.getName().total(); }
+}
+SRC
+cat > Use.kt <<'SRC'
+package qa.k
+import qa.*
+fun property(r: Reply) { r.usage.total() }
+SRC
+cat > Use.groovy <<'SRC'
+package qa.g
+import qa.*
+class Use { def go(Reply r) { r.usage.total() } }
+SRC
+expect_edges jvmtypes "a value has the type its class writes" Use.java Reply.java Base.java Use.kt Use.groovy <<'EDGES'
+Reply.java#qa.Reply extends Base.java#qa.Base
+Use.groovy#qa.g.Use.go -> Usage.java#qa.Usage.total
+Use.java#qa.Use.each -> Usage.java#qa.Usage.total
+Use.java#qa.Use.go -> Reply.java#qa.Reply.getUsage
+Use.java#qa.Use.go -> Usage.java#qa.Usage.total
+Use.java#qa.Use.inherited -> Base.java#qa.Base.older
+Use.java#qa.Use.inherited -> Usage.java#qa.Usage.total
+Use.java#qa.Use.none -> Reply.java#qa.Reply.getName
+Use.kt#qa.k.property -> Usage.java#qa.Usage.total
+EDGES
+
+echo ""
+echo "Test 9: the types the modules of a TypeScript and a Python repository write (#235)..."
+REPO=qa-values-module-types
+mkdir -p "$WORK_DIR/modtypes"
+cd "$WORK_DIR/modtypes"
+cat > types.ts <<'SRC'
+export class Logger { info() {} }
+export interface Options { log: Logger; all: Logger[] }
+export const shared = new Logger();
+export const make = () => new Logger();
+SRC
+cat > use.ts <<'SRC'
+import { Logger, Options, shared, make } from "./types";
+export class Other { info() {} }
+export function viaField(o: Options) { o.log.info(); }
+export function viaElement(all: Logger[]) { all[0].info(); all.forEach((it) => it.info()); }
+export function viaLoop(o: Options) { for (const it of o.all) it.info(); }
+export function viaConstant() { shared.info(); }
+export function viaFunction() { const log = make(); log.info(); }
+SRC
+cat > models.py <<'SRC'
+class Usage:
+    def total(self): pass
+
+class Reply:
+    items: list[Usage]
+    def __init__(self):
+        self.usage = Usage()
+    def load(self) -> "Usage": pass
+SRC
+cat > use.py <<'SRC'
+from models import Reply
+
+class Other:
+    def total(self): pass
+
+def field(r: Reply):
+    r.usage.total()
+
+def method(r: Reply):
+    r.load().total()
+
+def loop(r: Reply):
+    for item in r.items:
+        item.total()
+SRC
+expect_edges modtypes "fields, results, items and constants have their type" use.ts types.ts use.py models.py <<'EDGES'
+models.py#Reply.__init__ -> models.py#Usage
+types.ts#make -> types.ts#Logger
+types.ts#shared -> types.ts#Logger
+use.py#field -> models.py#Usage.total
+use.py#loop -> models.py#Usage.total
+use.py#method -> models.py#Reply.load
+use.py#method -> models.py#Usage.total
+use.ts#viaConstant -> types.ts#Logger.info
+use.ts#viaElement -> types.ts#Logger.info
+use.ts#viaField -> types.ts#Logger.info
+use.ts#viaFunction -> types.ts#Logger.info
+use.ts#viaFunction -> types.ts#make
+use.ts#viaLoop -> types.ts#Logger.info
+EDGES
+
+echo ""
+echo "Test 10: the types of C# and C++ files, and the names headers give them (#235, #240)..."
+REPO=qa-values-c-types
+mkdir -p "$WORK_DIR/cstypes"
+cd "$WORK_DIR/cstypes"
+cat > Reply.cs <<'SRC'
+namespace Qa;
+public class Usage { public int Total() => 0; }
+public partial class Reply { public Usage Usage { get; set; } }
+SRC
+cat > Use.cs <<'SRC'
+namespace App;
+using Qa;
+class Other { public int Total() => 0; }
+class Use { int Go(Reply r) => r.Usage.Total(); }
+SRC
+cat > motor.h <<'SRC'
+struct Motor { void start(); };
+struct Car { Motor motor; Motor *spare(); };
+typedef struct Motor motor_t;
+using Engine = Motor;
+SRC
+cat > run.cpp <<'SRC'
+#include "motor.h"
+struct Other { void start(); };
+void Motor::start() {}
+void Other::start() {}
+void run(Engine *e, motor_t *m) { e->start(); m->start(); }
+void drive(Car &car) { car.motor.start(); car.spare()->start(); }
+SRC
+cat > old.c <<'SRC'
+int before(void) { return 1; }
+main(argc, argv)
+char **argv;
+{
+    before();
+}
+SRC
+expect_edges cstypes "members and other names of types are followed" Use.cs Reply.cs run.cpp motor.h old.c <<'EDGES'
+Use.cs#App.Use.Go -> Reply.cs#Qa.Usage.Total
+old.c#main -> old.c#before
+run.cpp#drive -> motor.h#Car::spare
+run.cpp#drive -> run.cpp#Motor::start
+run.cpp#run -> run.cpp#Motor::start
+EDGES
+
+echo ""
+echo "Test 11: a function handed over is used by who gives it (#237)..."
+REPO=qa-values-passed
+mkdir -p "$WORK_DIR/passed"
+cd "$WORK_DIR/passed"
+cat > a.c <<'SRC'
+void reg(void (*f)(void)) {}
+void handle_c(void) {}
+void init_c(void) { reg(handle_c); }
+SRC
+cat > a.py <<'SRC'
+def reg_py(f):
+    pass
+
+def handle_py():
+    pass
+
+def init_py():
+    reg_py(handle_py)
+
+def local_py(handle_py):
+    reg_py(handle_py)
+SRC
+cat > A.kt <<'SRC'
+package qa
+fun regKt(f: () -> Unit) {}
+fun handleKt() {}
+fun initKt() { regKt(::handleKt) }
+SRC
+cat > Page.cs <<'SRC'
+class Bus { public event System.Action Done; public void Register(string n, System.Action a) {} }
+class Page {
+    void Init(Bus bus) { bus.Done += OnDone; bus.Register("a", Handle); }
+    void OnDone() {}
+    void Handle() {}
+}
+SRC
+expect_edges passed "C, Python, Kotlin and C# give the edge" a.c a.py A.kt Page.cs <<'EDGES'
+A.kt#qa.initKt -> A.kt#qa.regKt
+A.kt#qa.initKt uses A.kt#qa.handleKt
+Page.cs#Page.Init -> Page.cs#Bus.Register
+Page.cs#Page.Init uses Page.cs#Page.Handle
+Page.cs#Page.Init uses Page.cs#Page.OnDone
+a.c#init_c -> a.c#reg
+a.c#init_c uses a.c#handle_c
+a.py#init_py -> a.py#reg_py
+a.py#init_py uses a.py#handle_py
+a.py#local_py -> a.py#reg_py
+EDGES
+
+echo ""
+echo "Test 12: the functions of JavaScript objects and prototypes (#236)..."
+REPO=qa-values-objects
+mkdir -p "$WORK_DIR/objects"
+cd "$WORK_DIR/objects"
+cat > nav.js <<'SRC'
+export const nav = { back: () => { go(); }, next: function () { go(); } };
+function go() {}
+export function Pump() {}
+Pump.prototype.start = function () { go(); };
+SRC
+cat > run.js <<'SRC'
+import { nav, Pump } from "./nav";
+export function run() { nav.back(); new Pump().start(); }
+SRC
+cat > view.tsx <<'SRC'
+declare function boot(): void;
+function onSave() {}
+export function View() { boot(); return <button onClick={onSave}>x</button>; }
+export class Page { store = { open() {} }; }
+SRC
+expect_edges objects "each is an entity with its callers" run.js nav.js view.tsx <<'EDGES'
+nav.js#Pump.start -> nav.js#go
+nav.js#back -> nav.js#go
+nav.js#next -> nav.js#go
+run.js#<module> uses nav.js#Pump
+run.js#run -> nav.js#Pump
+run.js#run -> nav.js#Pump.start
+run.js#run -> nav.js#back
+view.tsx#View -> view.tsx#boot
+view.tsx#View -> view.tsx#onSave
+EDGES
+
+echo ""
+echo "Test 13: the members of a Kotlin object expression (#239)..."
+REPO=qa-values-kt-object
+mkdir -p "$WORK_DIR/ktobject"
+cd "$WORK_DIR/ktobject"
+cat > Page.kt <<'SRC'
+package qb
+interface Task { fun run() }
+class Page {
+    fun start() {
+        val job = object : Task { override fun run() { stop() } }
+        job.run()
+    }
+    fun stop() {}
+}
+SRC
+expect_edges ktobject "they are of the object, and alone in calling what they call" Page.kt <<'EDGES'
+Page.kt#qb.Page.start -> Page.kt#qb.Task.run
+Page.kt#qb.Page.start.<anonymous@5>.run -> Page.kt#qb.Page.stop
+EDGES
+
+echo ""
+echo "Test 14: a Rust value of a type of another crate (#238)..."
+REPO=qa-values-rs-types
+mkdir -p "$WORK_DIR/rsvalues/src"
+cd "$WORK_DIR/rsvalues"
+cat > Cargo.toml <<'SRC'
+[package]
+name = "qa-rs-types"
+version = "0.1.0"
+edition = "2024"
+SRC
+cat > src/lib.rs <<'SRC'
+pub struct Token;
+impl Token { pub fn kind(&self) {} }
+pub struct Tree { pub tokens: Vec<Token> }
+pub fn walk() { for node in tree() { node.kind(); } }
+fn tree() -> Vec<tree_sitter::Node<'static>> { Vec::new() }
+pub fn own(tree: &Tree) { for token in &tree.tokens { token.kind(); } }
+fn reg(f: fn()) {}
+fn handle() {}
+pub fn init() { reg(handle); }
+SRC
+expect_edges rsvalues "it calls none of the repository, an item of a Vec does" src/lib.rs <<'EDGES'
+src/lib.rs#qa_rs_types::init -> src/lib.rs#qa_rs_types::reg
+src/lib.rs#qa_rs_types::init uses src/lib.rs#qa_rs_types::handle
+src/lib.rs#qa_rs_types::own -> src/lib.rs#qa_rs_types::Token::kind
+src/lib.rs#qa_rs_types::walk -> src/lib.rs#qa_rs_types::tree
+EDGES
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

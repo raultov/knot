@@ -432,6 +432,20 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO'}
 rm -rf "$CFG_SCRATCH"
 echo -e "${GREEN}✓ The long values are cut between two characters and every file is indexed${NC}"
 
+# The name was what follows the last dot of the FQN (issue #243).
+echo ""
+echo "Test 11: a key holding a dot is named as a whole (#243)..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_dotted_key_e2e_repo"
+printf 'versions:\n  1.10: x\nlabels:\n  app.kubernetes.io/name: web\n' > "$CFG_SCRATCH/app.yml"
+printf '{"scopes": {"@qa/db.v2": "y"}}\n' > "$CFG_SCRATCH/app.json"
+scratch_index "$CFG_SCRATCH" "$CFG_SCRATCH_REPO" --clean --include-config-files
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO', kind: 'config_property'}) RETURN e.name AS x ORDER BY x")" \
+    "1.10,@qa/db.v2,app.kubernetes.io/name" \
+    "names of the keys"
+rm -rf "$CFG_SCRATCH"
+echo -e "${GREEN}✓ 1.10 and app.kubernetes.io/name are names${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Config Files E2E tests passed!${NC}"

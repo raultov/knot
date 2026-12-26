@@ -1278,6 +1278,73 @@ done
 echo -e "${GREEN}✓ Each call keeps the function its block declares, or the one of the file${NC}"
 
 echo ""
+echo "Test 36: a method given to another factory changes who calls it (#242)..."
+FACTORY_DIR="$WORK_DIR/factories"
+FACTORY_REPO="incremental_factories_e2e_repo"
+mkdir -p "$FACTORY_DIR"
+printf 'export function makeA() { return { open() {} }; }\nexport function makeB() { return { close() {} }; }\n' > "$FACTORY_DIR/make.ts"
+printf "import { makeA, makeB } from './make';\nexport function useA() { makeA().open(); }\nexport function useB() { makeB().open(); }\n" > "$FACTORY_DIR/use.ts"
+callers_of_open() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$FACTORY_REPO'})-[:CALLS]->(b:Entity {name: 'open'})
+        RETURN a.name AS name ORDER BY name" | paste -sd, -
+}
+index_repo "$FACTORY_DIR" "$FACTORY_REPO" --clean
+[ "$(callers_of_open)" = "useA" ] || fail "full index: expected [useA], got [$(callers_of_open)]"
+printf 'export function makeA() { return { close() {} }; }\nexport function makeB() { return { open() {} }; }\n' > "$FACTORY_DIR/make.ts"
+index_repo "$FACTORY_DIR" "$FACTORY_REPO"
+[ "$(callers_of_open)" = "useB" ] || fail "open given to makeB: expected [useB], got [$(callers_of_open)]"
+expect_full_index_edges "$FACTORY_DIR" "$FACTORY_REPO" "a method given to another factory"
+echo -e "${GREEN}✓ useB calls open once makeB gives it${NC}"
+
+echo ""
+echo "Test 37: calls follow the types other files write (#235, #240)..."
+TYPES_DIR="$WORK_DIR/types"
+TYPES_REPO="incremental_value_types_e2e_repo"
+mkdir -p "$TYPES_DIR"
+printf 'package qa;\npublic class Usage { public int total() { return 0; } }\n' > "$TYPES_DIR/Usage.java"
+printf 'package qa;\npublic class Other { public int total() { return 0; } }\n' > "$TYPES_DIR/Other.java"
+java_reply() { printf 'package qa;\npublic class Reply { private %s usage; public %s getUsage() { return usage; } public int size() { return %s; } }\n' "$1" "$1" "${2:-0}" > "$TYPES_DIR/Reply.java"; }
+java_reply Usage
+printf 'package qa;\nclass Use { int go(Reply r) { return r.getUsage().total(); } }\n' > "$TYPES_DIR/Use.java"
+printf 'export class A { info() {} }\n' > "$TYPES_DIR/a.ts"
+printf 'export class B { info() {} }\n' > "$TYPES_DIR/b.ts"
+ts_types() { printf 'import { %s as Logger } from "./%s";\nexport interface Options { log: Logger }\nexport const make = () => new Logger();\n' "$1" "$2" > "$TYPES_DIR/types.ts"; }
+ts_types A a
+printf 'import { make } from "./types";\nexport const again = make();\n' > "$TYPES_DIR/again.ts"
+printf 'import { Options } from "./types";\nimport { again } from "./again";\nexport function viaField(o: Options) { o.log.info(); }\nexport function viaOther() { again.info(); }\n' > "$TYPES_DIR/use.ts"
+printf 'class Motor { public: void start(); };\nclass Pump { public: void start(); };\n' > "$TYPES_DIR/types.h"
+printf '#include "types.h"\ntypedef Motor engine_t;\n' > "$TYPES_DIR/engine.h"
+printf '#include "engine.h"\nvoid spin(engine_t *e) { e->start(); }\n' > "$TYPES_DIR/spin.cpp"
+type_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$TYPES_REPO'})-[:CALLS]->(b:Entity)
+        WHERE b.name IN ['total', 'info', 'start']
+        WITH a.name + ' ' + b.fqn + '@' + b.file_path AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+type_step() { # <calls> <what>
+    index_repo "$TYPES_DIR" "$TYPES_REPO"
+    [ "$(type_calls)" = "$1" ] || fail "$2: expected [$1], got [$(type_calls)]"
+}
+JAVA_GO="go qa.Usage.total@Usage.java"
+CPP_SPIN="spin Motor::start@types.h"
+TS_VIA="viaField A.info@a.ts,viaOther A.info@a.ts"
+index_repo "$TYPES_DIR" "$TYPES_REPO" --clean
+[ "$(type_calls)" = "$JAVA_GO,$CPP_SPIN,$TS_VIA" ] || fail "full index: got [$(type_calls)]"
+# The files calling the methods stay as they are.
+java_reply Other
+JAVA_GO="go qa.Other.total@Other.java"
+type_step "$JAVA_GO,$CPP_SPIN,$TS_VIA" "a getter of another type"
+ts_types B b
+TS_VIA="viaField B.info@b.ts,viaOther B.info@b.ts"
+type_step "$JAVA_GO,$CPP_SPIN,$TS_VIA" "a type imported from another module"
+printf '#include "types.h"\ntypedef Pump engine_t;\n' > "$TYPES_DIR/engine.h"
+CPP_SPIN="spin Pump::start@types.h"
+type_step "$JAVA_GO,$CPP_SPIN,$TS_VIA" "a typedef of another type"
+expect_full_index_edges "$TYPES_DIR" "$TYPES_REPO" "values of other types"
+java_reply Other 1
+type_step "$JAVA_GO,$CPP_SPIN,$TS_VIA" "a body edited alone"
+echo -e "${GREEN}✓ An unchanged caller is bound again when the type of what it reads changes${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1315,6 +1382,8 @@ echo "  ✓ JavaScript and TypeScript imports under another name keep their targ
 echo "  ✓ Calls follow the traits, visibility and extern blocks of other Rust files (#205, #206)"
 echo "  ✓ Calls follow what a Python, JavaScript or TypeScript module takes from another one"
 echo "  ✓ A function declared in another one is called from there alone, in any run"
+echo "  ✓ A method given to another factory of its file changes its callers (#242)"
+echo "  ✓ Calls follow the types and the typedefs other files write (#235, #240)"
 echo ""
 
 exit 0
