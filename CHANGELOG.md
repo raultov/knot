@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.36.0
 
 - **Fixed(java,kotlin)**: `super.m()` written in an override of `m` was bound to that override, so the method above lost its caller (#221, #227). It now starts above the class, or at the type it names (`Left.super.m()`, `super<Left>.m()`, `super@Outer.m()`), and is bound to nothing when no indexed supertype declares `m`, where it used to reach any type that does.
 - **Fixed(kotlin)**: `repo!!.find()` lost its receiver and was bound to the caller's own `find` (#227). It binds as `repo?.find()` does.
