@@ -1,6 +1,7 @@
 use super::yaml::{key_to_string, parse_with_key_texts};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::files::read_source;
+use crate::pipeline::parser::key_path::KeyPath;
 use crate::pipeline::parser::utils::truncate_string;
 use std::path::{Path, PathBuf};
 
@@ -144,7 +145,7 @@ pub(crate) fn extract_values_yaml(
     };
 
     walk_helm_values(
-        "",
+        &KeyPath::default(),
         &value,
         0,
         file_path,
@@ -161,7 +162,7 @@ pub(crate) fn extract_values_yaml(
     reason = "function is verbose but correct — extraction deferred"
 )]
 fn walk_helm_values(
-    prefix: &str,
+    path: &KeyPath,
     value: &serde_yaml::Value,
     depth: usize,
     file_path: &str,
@@ -176,14 +177,8 @@ fn walk_helm_values(
     match value {
         serde_yaml::Value::Mapping(map) => {
             for (key, val) in map {
-                let key_str = key_to_string(key);
-                let new_prefix = if prefix.is_empty() {
-                    key_str
-                } else {
-                    format!("{}.{}", prefix, key_str)
-                };
                 walk_helm_values(
-                    &new_prefix,
+                    &path.member(&key_to_string(key)),
                     val,
                     depth + 1,
                     file_path,
@@ -195,9 +190,8 @@ fn walk_helm_values(
         }
         serde_yaml::Value::Sequence(seq) => {
             for (i, item) in seq.iter().enumerate() {
-                let new_prefix = format!("{}[{}]", prefix, i);
                 walk_helm_values(
-                    &new_prefix,
+                    &path.item(i),
                     item,
                     depth + 1,
                     file_path,
@@ -209,7 +203,7 @@ fn walk_helm_values(
         }
         _ => {
             let val_str = helm_value_to_string(value);
-            let name = prefix.rsplit('.').next().unwrap_or(prefix);
+            let (prefix, name) = (path.as_str(), path.name());
             let fqn = format!("helm:values.{}.{}", chart_name, prefix);
             let signature = truncate_string(&val_str, 200);
 

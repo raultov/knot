@@ -28,6 +28,7 @@ mod declared_types;
 pub(crate) mod extractor;
 mod hidden;
 pub(crate) mod http_endpoints;
+mod key_path;
 pub(crate) use http_endpoints::declared_package as declared_jvm_package;
 pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;

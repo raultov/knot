@@ -3,6 +3,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 use serde_yaml::{Mapping, Value};
 
 use crate::models::{EntityKind, ParsedEntity};
+use crate::pipeline::parser::key_path::KeyPath;
 use crate::pipeline::parser::utils::truncate_string;
 
 /// Maximum nesting depth for YAML tree walking to prevent pathological files.
@@ -18,7 +19,14 @@ pub(crate) fn extract_entities_yaml(
     // Handle multi-document YAML (--- separated)
     for document in yaml_documents(source) {
         if let Ok(value) = parse_with_key_texts(document.text) {
-            walk_yaml("", &value, 0, file_path, repo_name, &mut entities);
+            walk_yaml(
+                &KeyPath::default(),
+                &value,
+                0,
+                file_path,
+                repo_name,
+                &mut entities,
+            );
         }
     }
 
@@ -190,7 +198,7 @@ impl<'de> Visitor<'de> for KeyTexts<'_> {
     reason = "function is verbose but correct — extraction deferred"
 )]
 fn walk_yaml(
-    prefix: &str,
+    path: &KeyPath,
     value: &serde_yaml::Value,
     depth: usize,
     file_path: &str,
@@ -204,24 +212,25 @@ fn walk_yaml(
     match value {
         serde_yaml::Value::Mapping(map) => {
             for (key, val) in map {
-                let key_str = key_to_string(key);
-                let new_prefix = if prefix.is_empty() {
-                    key_str.to_string()
-                } else {
-                    format!("{}.{}", prefix, key_str)
-                };
-                walk_yaml(&new_prefix, val, depth + 1, file_path, repo_name, entities);
+                let member = path.member(&key_to_string(key));
+                walk_yaml(&member, val, depth + 1, file_path, repo_name, entities);
             }
         }
         serde_yaml::Value::Sequence(seq) => {
             for (i, item) in seq.iter().enumerate() {
-                let new_prefix = format!("{}[{}]", prefix, i);
-                walk_yaml(&new_prefix, item, depth + 1, file_path, repo_name, entities);
+                walk_yaml(
+                    &path.item(i),
+                    item,
+                    depth + 1,
+                    file_path,
+                    repo_name,
+                    entities,
+                );
             }
         }
         _ => {
             let val_str = value_to_string(value);
-            let name = prefix.rsplit('.').next().unwrap_or(prefix);
+            let (prefix, name) = (path.as_str(), path.name());
             let fqn = format!("{}:{}:{}", repo_name, file_path, prefix);
             let signature = truncate_string(&val_str, 200);
             let docstring = format!("Config property: {} = {}", prefix, val_str);
@@ -292,6 +301,27 @@ key3: true
         assert!(names.contains(&"key1"));
         assert!(names.contains(&"key2"));
         assert!(names.contains(&"key3"));
+    }
+
+    /// Issue #243: a key holding a dot is the name of its value, whole.
+    #[test]
+    fn a_key_with_a_dot_is_a_name() {
+        let source = "versions: { 1.10: x }\nlabels:\n  app.kubernetes.io/name: [web]\n";
+        let entities = extract_entities_yaml(source, "config.yml", "qa");
+        let named: Vec<(&str, &str)> = entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.fqn.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("1.10", "qa:config.yml:versions.1.10"),
+                (
+                    "app.kubernetes.io/name[0]",
+                    "qa:config.yml:labels.app.kubernetes.io/name[0]"
+                ),
+            ]
+        );
     }
 
     #[test]

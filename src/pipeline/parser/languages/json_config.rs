@@ -1,5 +1,6 @@
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::ingest::PACKAGE_ENTRY;
+use crate::pipeline::parser::key_path::KeyPath;
 use crate::pipeline::parser::utils::truncate_string;
 
 /// Maximum nesting depth for JSON tree walking.
@@ -35,7 +36,14 @@ pub(crate) fn extract_entities_json_config(
     if is_package_json {
         extract_package_json(&value, file_path, repo_name, &mut entities);
     } else {
-        walk_json("", &value, 0, file_path, repo_name, &mut entities);
+        walk_json(
+            &KeyPath::default(),
+            &value,
+            0,
+            file_path,
+            repo_name,
+            &mut entities,
+        );
     }
 
     entities
@@ -151,7 +159,14 @@ fn extract_package_json(
         if skip_keys.contains(key.as_str()) {
             continue;
         }
-        walk_json(key, val, 0, file_path, repo_name, entities);
+        walk_json(
+            &KeyPath::default().member(key),
+            val,
+            0,
+            file_path,
+            repo_name,
+            entities,
+        );
     }
 }
 
@@ -194,7 +209,7 @@ fn package_entries(manifest: &serde_json::Map<String, serde_json::Value>) -> Vec
     reason = "function is verbose but correct — extraction deferred"
 )]
 fn walk_json(
-    prefix: &str,
+    path: &KeyPath,
     value: &serde_json::Value,
     depth: usize,
     file_path: &str,
@@ -208,23 +223,25 @@ fn walk_json(
     match value {
         serde_json::Value::Object(map) => {
             for (key, val) in map {
-                let new_prefix = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{}.{}", prefix, key)
-                };
-                walk_json(&new_prefix, val, depth + 1, file_path, repo_name, entities);
+                let member = path.member(key);
+                walk_json(&member, val, depth + 1, file_path, repo_name, entities);
             }
         }
         serde_json::Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                let new_prefix = format!("{}[{}]", prefix, i);
-                walk_json(&new_prefix, item, depth + 1, file_path, repo_name, entities);
+                walk_json(
+                    &path.item(i),
+                    item,
+                    depth + 1,
+                    file_path,
+                    repo_name,
+                    entities,
+                );
             }
         }
         _ => {
             let val_str = json_value_to_string(value);
-            let name = prefix.rsplit('.').next().unwrap_or(prefix);
+            let (prefix, name) = (path.as_str(), path.name());
             let fqn = format!("{}:{}:{}", repo_name, file_path, prefix);
             let signature = truncate_string(&val_str, 200);
             let docstring = format!("Config property: {} = {}", prefix, val_str);
