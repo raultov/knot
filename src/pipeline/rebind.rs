@@ -73,6 +73,10 @@ const UNREFERRED_KINDS: &[&str] = &[
 /// The kind of a VCL file, and of the `include` lines naming one.
 const VCL_FILE_KIND: &str = "vcl_version";
 
+/// The kinds of a part of a class of Objective-C, and of its properties.
+const OBJC_CATEGORY_KIND: &str = "objc_category";
+const OBJC_PROPERTY_KIND: &str = "objc_property";
+
 /// The edges no reference resolved by name produces: those of a file's own
 /// entities, of the files a page imports, and of the HTTP links' own pass.
 const UNNAMED_EDGES: &[&str] = &[
@@ -478,8 +482,19 @@ impl ChangedDeclarations {
             family,
             Some(LanguageFamily::JavaScript | LanguageFamily::Python | LanguageFamily::Rust)
         );
+        if kind == OBJC_CATEGORY_KIND {
+            // `Motor(Extra)` is a part of the class `Motor`.
+            return self.rebase(&declaration.fqn);
+        }
         if TYPE_KINDS.contains(&kind) || may_be_renamed {
             self.rebase(&declaration.name);
+        }
+        if kind == OBJC_PROPERTY_KIND {
+            let mut letters = declaration.name.chars();
+            let first = letters.next().map(|first| first.to_uppercase());
+            let setter: String = first.into_iter().flatten().chain(letters).collect();
+            let accessors = [format!("set{setter}"), format!("_{}", declaration.name)];
+            self.mentioned.names.extend(accessors);
         }
         self.mentioned.names.insert(declaration.name.clone());
     }
@@ -1025,6 +1040,30 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(mentions(&changed, "app.py", text), expected, "{text}");
+        }
+    }
+
+    /// Issue #244: a message holds every word of its selector, and a property is
+    /// read and given a value by other names.
+    #[test]
+    fn a_file_mentions_what_objective_c_declares() {
+        let mut method = declaration("M.h", "M::go", "objc_method", "- (void)go:(int)a");
+        method.name = "go:toPlace:".to_string();
+        let property = declaration("M.h", "speed", "objc_property", "@property int speed");
+        let mut category = declaration("M+E.h", "Pump(Extra)", "objc_category", "");
+        category.fqn = "Pump".to_string();
+        for (changed_one, text, expected) in [
+            (&method, "[m go:1 toPlace:2];", true),
+            (&method, "[m go:1];", false),
+            (&property, "[m setSpeed:2];", true),
+            (&property, "_speed = 1;", true),
+            (&property, "m.speed", true),
+            (&property, "m.speedy", false),
+            (&category, "Pump *p;", true),
+            (&category, "Extra", false),
+        ] {
+            let changed = changed(&[], std::slice::from_ref(changed_one));
+            assert_eq!(mentions(&changed, "a.m", text), expected, "{text}");
         }
     }
 

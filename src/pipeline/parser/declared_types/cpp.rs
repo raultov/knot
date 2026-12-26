@@ -7,14 +7,15 @@ use tree_sitter::Node;
 use super::items::item_among;
 use super::table::Told;
 use super::{
-    CONTAINER, Collector, Dialect, FILE, Outside, POINTS_TO, Place, Shape, block_around,
+    CONTAINER, Collector, Dialect, FILE, Outside, POINTS_TO, Place, Shape, THIS, block_around,
     child_of_kind,
 };
 use crate::models::BUILTIN_RECEIVER;
+use crate::pipeline::parser::languages::cpp::objc;
 use crate::pipeline::parser::languages::cpp::{
-    is_in_body, names_of, namespace_path, untyped_parameters,
+    declared_function, declared_property, is_in_body, names_of, namespace_path, untyped_parameters,
 };
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{is_capitalized, node_text};
 
 pub(super) const DIALECT: Dialect = Dialect {
     blocks: &[
@@ -64,6 +65,61 @@ const CASTS: [&str; 6] = [
     "make_shared",
 ];
 
+/// The messages giving an object of the class, or the object, they are sent to.
+const GIVING_RECEIVER: [&str; 8] = [
+    "alloc",
+    "allocWithZone:",
+    "autorelease",
+    "copy",
+    "mutableCopy",
+    "new",
+    "retain",
+    "self",
+];
+
+/// Tells the `collector` which types of the file with the tree `root` are parts
+/// of one class of Objective-C, whose members all of them have.
+pub(super) fn add_parts(root: Node<'_>, collector: &mut Collector<'_>) {
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor) {
+        if let Some(container) = objc::container(node, collector.source) {
+            let classes = &mut collector.types.named_classes;
+            classes.add_part(container.class, node.byte_range());
+        } else if node.kind().starts_with("preproc_") || node.kind() == "declaration" {
+            add_parts(node, collector);
+        }
+    }
+}
+
+/// What the message `node` gives a value of, or is read from.
+fn message_shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
+    let (receiver, selector) = objc::message(node, source)?;
+    let receiver = objc::cast_receiver(node, source).unwrap_or(receiver);
+    let is_initializer = selector
+        .strip_prefix("init")
+        .is_some_and(|rest| !rest.starts_with(|letter: char| letter.is_ascii_lowercase()));
+    let gives_receiver = is_initializer || GIVING_RECEIVER.contains(&selector.as_str());
+    Some(if gives_receiver {
+        Shape::Same(receiver)
+    } else {
+        Shape::Message(receiver, selector)
+    })
+}
+
+/// What `node` is as the receiver of a message: `super`, or the class `Motor`.
+fn receiver_shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
+    let message = node.parent()?;
+    let is_receiver = message.child_by_field_name("function") == Some(node);
+    if !is_receiver || !objc::is_message(message, source) {
+        return None;
+    }
+    let name = node_text(node, source);
+    match name.as_str() {
+        "super" => Some(Shape::Super),
+        _ => is_capitalized(&name).then_some(Shape::Of(node)),
+    }
+}
+
 fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
     let Some(bases) = child_of_kind(declaration, &["base_class_clause"]) else {
         return Vec::new();
@@ -80,7 +136,11 @@ fn type_name(type_node: Node<'_>, source: &[u8]) -> Option<String> {
     let field = |name| type_node.child_by_field_name(name);
     match type_node.kind() {
         "primitive_type" | "sized_type_specifier" => Some(BUILTIN_RECEIVER.to_string()),
-        "type_identifier" | "identifier" => Some(node_text(type_node, source)),
+        "type_identifier" | "identifier" => {
+            let name = node_text(type_node, source);
+            // Any object of Objective-C.
+            (name != "id").then_some(name)
+        }
         "type_descriptor" => type_name(field("type")?, source),
         "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
             type_name(field("name")?, source)
@@ -137,6 +197,14 @@ fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
         "pointer_expression" => field("argument").map(Shape::Same),
         "new_expression" => field("type").map(Shape::Of),
         "qualified_identifier" => Some(type_name(node, source).map_or(Shape::Other, Shape::Name)),
+        "identifier" => receiver_shape(node, source),
+        // `@(1)`, `@[a, b]`
+        "parenthesized_expression" => {
+            let start = node.start_byte();
+            let is_literal = start > 0 && source[start - 1] == b'@';
+            is_literal.then_some(Shape::Literal)
+        }
+        "call_expression" if objc::is_message(node, source) => message_shape(node, source),
         "call_expression" => {
             // `static_cast<Repo *>(p)`, `std::make_unique<Repo>(…)`
             let mut callee = field("function")?;
@@ -182,7 +250,15 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         }
         "field_declaration" => {
             if let Some(class) = &place.class {
+                let is_property = declared_property(node, out.source).is_some();
                 for (name, told) in declarators(node, out) {
+                    if is_property {
+                        // `_motor`, and `[self motor]`
+                        let property = out.text(name);
+                        let types = &mut out.types;
+                        types.add_member(format!("_{property}"), told.clone(), class);
+                        types.add_method(property, told.clone(), class);
+                    }
                     out.member(name, told, class);
                 }
             }
@@ -346,6 +422,26 @@ fn returned_by(declaration: Node<'_>, place: &Place, out: &mut Collector<'_>) {
     let function = function_declarator(declaration);
     let name = function.and_then(|function| function.child_by_field_name("declarator"));
     let written = declaration.child_by_field_name("type");
+    if let Some(class) = &place.class
+        && let Some(function) = function
+        && objc::container_around(declaration, out.source).is_some()
+    {
+        let Some(method) = declared_function(function, out.source) else {
+            return;
+        };
+        let is_own = written.is_some_and(|written| out.text(written) == "instancetype");
+        let returned = match written {
+            _ if is_own => Told::Written(THIS.to_string()),
+            Some(written) => out.written(written),
+            None => Told::Nothing,
+        };
+        if method.scope.is_some() {
+            out.types.add_method(method.name, returned, class);
+        } else {
+            out.types.add_function(method.name, returned, &FILE);
+        }
+        return;
+    }
     if let Some(name) = name.filter(|name| name.kind() == "qualified_identifier")
         && declaration.kind() == "function_definition"
     {

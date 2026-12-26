@@ -570,6 +570,9 @@ fn resolve_super_call(
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let receiver = intent.receiver.as_deref()?;
+    if caller.language == Language::Cpp {
+        return cpp::member_of_supertypes(intent, caller, ctx);
+    }
     if let Some(class) = own_class(caller, ctx) {
         return inherited_member(class, &intent.method, caller.file_path, ctx)
             .map(|uuid| disambiguate_overload(uuid, intent, ctx));

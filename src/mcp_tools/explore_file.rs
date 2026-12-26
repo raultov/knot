@@ -31,7 +31,7 @@ use crate::mcp_tools::repo_scope_from_args;
                    \n\nBehaviour & Return: Read-only operation. Returns a Markdown-formatted outline of the file's entities, grouped by type (Classes, Methods, Interfaces, Constants, etc.), including line numbers for direct editor navigation. Attribute-usage markup references (html_class, html_id) are summarized in a separate section by default to avoid inflating code lists; set include_markup to true to list them in full. No side effects. \
                    \n\nPath handling: file_path should be a repo-relative path (e.g. 'src/services/user.ts'). Absolute paths under your local checkout are also accepted; the tool strips the known local root automatically. The returned file_path is normalized to the same repo-relative form regardless of how it was queried. If the query is ambiguous across multiple repositories, the answer includes an 'ambiguous_path_candidates' list — retry with a longer path or pass repo_name. \
                    \n\nParameter guidance: 'file_path' must be a relative or absolute path to a valid source file. Include 'repo_name' if the file path might be ambiguous across multiple indexed repositories. Set 'include_markup' to true to expand attribute-usage markup tokens. \
-                   \n\nSupports Java, Kotlin, C#, Rust, TypeScript/JavaScript, Python, C/C++ and Groovy codebases.",
+                   \n\nSupports Java, Kotlin, C#, Rust, TypeScript/JavaScript, Python, C/C++, Objective-C and Groovy codebases.",
     read_only_hint = true,
     destructive_hint = false,
     idempotent_hint = true,

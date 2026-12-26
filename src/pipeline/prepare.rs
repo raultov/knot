@@ -182,7 +182,7 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
         };
         let name = match entity.language.as_str() {
             // The last segment of every path it may have.
-            "rust" | "c" | "cpp" => name.rsplit("::").next().unwrap_or(name),
+            "rust" | "c" | "cpp" | "objc" | "objcpp" => name.rsplit("::").next().unwrap_or(name),
             _ => without_package(name),
         };
         if name == entity.name || name.trim().is_empty() {

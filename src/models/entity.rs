@@ -121,6 +121,11 @@ pub enum EntityKind {
     CppClass,        // class definitions
     CppMethod,       // methods inside classes
     CppNamespace,    // namespace definitions
+    ObjcClass,       // @interface of a class
+    ObjcProtocol,    // @protocol definitions
+    ObjcCategory,    // @interface of a category or of a class extension
+    ObjcMethod,      // methods, declared or defined
+    ObjcProperty,    // @property declarations
     MacroDefinition, // #define macros
     // C# entities
     CSharpClass,         // class declarations
@@ -262,6 +267,11 @@ const KIND_LABELS: &[(EntityKind, &str)] = &[
     (EntityKind::CppClass, "cpp_class"),
     (EntityKind::CppMethod, "cpp_method"),
     (EntityKind::CppNamespace, "cpp_namespace"),
+    (EntityKind::ObjcClass, "objc_class"),
+    (EntityKind::ObjcProtocol, "objc_protocol"),
+    (EntityKind::ObjcCategory, "objc_category"),
+    (EntityKind::ObjcMethod, "objc_method"),
+    (EntityKind::ObjcProperty, "objc_property"),
     (EntityKind::MacroDefinition, "macro_definition"),
     (EntityKind::CSharpClass, "csharp_class"),
     (EntityKind::CSharpInterface, "csharp_interface"),
@@ -355,6 +365,7 @@ impl EntityKind {
                 | Self::CSharpProperty
                 | Self::CSharpField
                 | Self::CSharpConstant
+                | Self::ObjcProperty
                 | Self::PythonConstant
                 | Self::RustConstant
                 | Self::RustStatic
@@ -379,6 +390,7 @@ impl EntityKind {
                 | Self::RustMethod
                 | Self::CFunction
                 | Self::CppMethod
+                | Self::ObjcMethod
         )
     }
 
@@ -413,6 +425,9 @@ impl EntityKind {
                 | Self::CppClass
                 | Self::CppNamespace
                 | Self::CStruct
+                | Self::ObjcClass
+                | Self::ObjcProtocol
+                | Self::ObjcCategory
                 | Self::PythonClass
                 | Self::RustStruct
                 | Self::RustEnum
@@ -542,7 +557,9 @@ pub struct ParsedEntity {
     /// as (`module.exports = require('./store')`), the functions returning
     /// what another one of the file does (`open()=make`), and the members its
     /// objects have under another name than that of the function they are, or
-    /// from another module (`api.stop()=halt`, `useApi().find()=./db#find`).
+    /// from another module (`api.stop()=halt`, `useApi().find()=./db#find`),
+    /// and what these, and the prototypes of its functions, are made of
+    /// (`api.*=base`).
     /// On the identity of a `package.json`, the modules others import from the package, each after
     /// its path in it (`entry=lib/logger.js`, `entry/v2/*=src/v2/*.ts`).
     /// Persisted.

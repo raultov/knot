@@ -336,6 +336,10 @@ impl DeclarationMaps {
                 // Variable-arity methods (varargs, defaults) get no entry: an
                 // unknown arity never rules a candidate out.
                 let signature = e.signature?;
+                // `- (void)go:(int)speed`: the selector tells its arguments.
+                if signature.starts_with(['-', '+', '@']) {
+                    return None;
+                }
                 let count = match overrides::declared_call_arity(signature, e.name, e.file_path) {
                     overrides::DeclaredArity::Fixed(count) => Some(count),
                     overrides::DeclaredArity::Variable => None,
@@ -1217,7 +1221,12 @@ fn resolve_member_access(
     let resolved = receivers::resolve_member_access(access, &caller, ctx);
     let callable = resolved
         .and_then(|uuid| ctx.uuid_to_kind.and_then(|kinds| kinds.get(&uuid)))
-        .is_some_and(|kind| matches!(kind, EntityKind::Method | EntityKind::Function));
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                EntityKind::Method | EntityKind::Function | EntityKind::ObjcMethod
+            )
+        });
     let rel_type = if callable {
         RelationshipType::Calls
     } else {

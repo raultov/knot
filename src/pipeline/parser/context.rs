@@ -148,6 +148,11 @@ fn fqn_shape(kind: &EntityKind) -> FqnShape {
         | EntityKind::Method
         | EntityKind::KotlinMethod
         | EntityKind::CppMethod
+        | EntityKind::ObjcClass
+        | EntityKind::ObjcProtocol
+        | EntityKind::ObjcCategory
+        | EntityKind::ObjcMethod
+        | EntityKind::ObjcProperty
         // C# entities — intermediate form only. The extractor's C# branch
         // replaces the FQN with the namespace-qualified form
         // `<namespace>.<Outer>.<Nested>.<member>` via the ancestor walk

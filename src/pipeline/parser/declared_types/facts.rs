@@ -245,7 +245,9 @@ fn class_on<'e>(
     entities
         .iter_mut()
         .filter(|entity| {
-            entity.name == name
+            // A category has the FQN of its class.
+            let is_part = entity.kind == EntityKind::ObjcCategory && entity.fqn == name;
+            (entity.name == name || is_part)
                 && entity.kind.is_type_like()
                 && entity.start_line <= first
                 && entity.end_line >= last

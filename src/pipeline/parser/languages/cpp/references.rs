@@ -12,9 +12,10 @@ use tree_sitter::Node;
 use super::arguments::arguments;
 use super::declarations::{declared_function, is_in_body, is_name, names_of};
 use super::macros::{TYPE_KEYWORDS, is_macro_name, is_name as could_be_name};
+use super::objc;
 use super::tokens::{Code, Token};
 use crate::models::{
-    BUILTIN_RECEIVER, CREATION_RECEIVER, GLOBAL_RECEIVER, ImportScope, MACRO_RECEIVER,
+    BUILTIN_RECEIVER, CREATION_RECEIVER, EntityKind, GLOBAL_RECEIVER, ImportScope, MACRO_RECEIVER,
     ReferenceIntent, UNKNOWN_RECEIVER,
 };
 use crate::pipeline::parser::declared_types::{DeclaredTypes, POINTS_TO, StandsFor};
@@ -47,6 +48,8 @@ struct References<'a> {
     types: &'a DeclaredTypes,
     /// Whether declaring a variable creates an object: not in C.
     creates: bool,
+    /// Whether reading a member may call a method: in Objective-C.
+    reads_members: bool,
     /// Whether the functions and the types in the code, which record their
     /// own references, are left out.
     skips_declarations: bool,
@@ -62,13 +65,7 @@ pub(crate) fn extract_reference_intents_cpp(
     types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    let mut references = References {
-        source,
-        types,
-        creates: lang_name == "cpp",
-        skips_declarations: false,
-        found: Vec::new(),
-    };
+    let mut references = References::of(source, lang_name, types);
     references.visit(function);
     intents.extend(references.found.into_iter().map(|(intent, _)| intent));
 }
@@ -81,13 +78,7 @@ pub(crate) fn collect_all_references_cpp(
     types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
-    let mut references = References {
-        source,
-        types,
-        creates: lang_name == "cpp",
-        skips_declarations: false,
-        found: Vec::new(),
-    };
+    let mut references = References::of(source, lang_name, types);
     references.visit(root);
     intents.append(&mut references.found);
 }
@@ -104,9 +95,16 @@ pub(crate) fn extract_class_references_cpp(
         source,
         types,
         creates: false,
+        reads_members: false,
         skips_declarations: true,
         found: Vec::new(),
     };
+    if objc::container(class, source).is_some_and(|it| it.name != it.class) {
+        let of_class = class.child_by_field_name("name");
+        if let Some(name) = of_class {
+            references.type_named(name, node_text(name, source));
+        }
+    }
     let mut cursor = class.walk();
     for part in class.named_children(&mut cursor) {
         match part.kind() {
@@ -119,7 +117,18 @@ pub(crate) fn extract_class_references_cpp(
     intents.extend(types.filter(|intent| matches!(intent, ReferenceIntent::TypeReference { .. })));
 }
 
-impl References<'_> {
+impl<'a> References<'a> {
+    fn of(source: &'a [u8], lang_name: &str, types: &'a DeclaredTypes) -> Self {
+        Self {
+            source,
+            types,
+            creates: matches!(lang_name, "cpp" | "objcpp"),
+            reads_members: objc::is_objc(lang_name),
+            skips_declarations: false,
+            found: Vec::new(),
+        }
+    }
+
     fn text(&self, node: Node<'_>) -> String {
         node_text(node, self.source)
     }
@@ -152,8 +161,12 @@ impl References<'_> {
     }
 
     fn visit(&mut self, node: Node<'_>) {
+        if let Some((receiver, selector)) = objc::message(node, self.source) {
+            return self.sent(node, receiver, selector);
+        }
         match node.kind() {
             "call_expression" => return self.called(node),
+            "field_expression" if self.reads_members => self.member_read(node),
             "new_expression" => {
                 let arguments = node.child_by_field_name("arguments");
                 self.created(node, node.child_by_field_name("type"), arguments);
@@ -170,6 +183,10 @@ impl References<'_> {
                 return self.path(node);
             }
             "identifier" => {
+                if let Some(selector) = objc::selector_named(node, self.source) {
+                    let own = Some("this".to_string());
+                    return self.push(node, |line| passed(selector, own, line));
+                }
                 self.function_passed(node);
                 return self.macro_used(node);
             }
@@ -191,6 +208,48 @@ impl References<'_> {
             }
             has_child = cursor.goto_next_sibling();
         }
+    }
+
+    /// `[receiver selector]`.
+    fn sent(&mut self, message: Node<'_>, receiver: Node<'_>, selector: String) {
+        let class = Some(receiver).filter(|receiver| receiver.kind() == "identifier");
+        let class = class.map(|class| self.text(class));
+        match class.filter(|class| is_capitalized(class)) {
+            Some(class) => self.type_named(receiver, class),
+            None => self.visit(receiver),
+        }
+        let arguments = message.child_by_field_name("arguments");
+        if let Some(arguments) = arguments {
+            self.visit(arguments);
+        }
+        let receiver = objc::cast_receiver(message, self.source).unwrap_or(receiver);
+        let on = self.types.receiver(receiver, self.source);
+        let on = on.strip_prefix(POINTS_TO).unwrap_or(&on).to_string();
+        self.call(message, selector, Some(on), arguments.map(count_of));
+    }
+
+    /// `motor.speed`, which calls the method `speed` in Objective-C. What a
+    /// value of an unknown type holds may be the field of a structure.
+    fn member_read(&mut self, access: Node<'_>) {
+        let field = |name| access.child_by_field_name(name);
+        let (Some(object), Some(member)) = (field("argument"), field("field")) else {
+            return;
+        };
+        let is_member = field("operator").is_some_and(|operator| operator.kind() == ".");
+        let receiver = self.types.receiver(object, self.source);
+        if !is_member
+            || [UNKNOWN_RECEIVER, BUILTIN_RECEIVER]
+                .iter()
+                .any(|none| receiver.starts_with(none))
+        {
+            return;
+        }
+        let member = self.text(member);
+        self.push(access, |line| ReferenceIntent::MemberAccess {
+            member,
+            receiver,
+            line,
+        });
     }
 
     /// The types the template arguments in the path `name` are.
@@ -465,15 +524,38 @@ impl References<'_> {
 
     /// The types a class extends: `public Base<T>, virtual eng::Other`.
     fn bases(&mut self, clause: Node<'_>, intents: &mut Vec<ReferenceIntent>) {
+        // `@interface Motor : Base <Startable>`: all but what follows the `:`.
+        let container = clause
+            .parent()
+            .and_then(|class| Some((class, objc::container(class, self.source)?)));
+        let is_implemented = |base: Node<'_>| {
+            container.as_ref().is_some_and(|(class, container)| {
+                let header = &self.source[class.start_byte()..base.start_byte()];
+                let last = header
+                    .iter()
+                    .rposition(|byte| matches!(byte, b':' | b'<' | b','));
+                let is_base = last.is_some_and(|last| header[last] == b':');
+                container.kind != EntityKind::ObjcProtocol && !is_base
+            })
+        };
         let mut cursor = clause.walk();
         for base in clause
             .named_children(&mut cursor)
             .filter(|base| is_type_path(*base))
         {
             self.template_arguments(base);
-            intents.push(ReferenceIntent::Extends {
-                parent: names_of(base, self.source).0.join("::"),
-                line: base.start_position().row + 1,
+            let named = names_of(base, self.source).0.join("::");
+            let line = base.start_position().row + 1;
+            intents.push(if is_implemented(base) {
+                ReferenceIntent::Implements {
+                    interface: named,
+                    line,
+                }
+            } else {
+                ReferenceIntent::Extends {
+                    parent: named,
+                    line,
+                }
             });
         }
     }

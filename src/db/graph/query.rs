@@ -94,6 +94,14 @@ pub fn target_resolution_tiers(name: &str) -> Vec<(MatchTier, &'static str)> {
         ));
     }
 
+    // `Motor.startWithSpeed:`, as Objective-C is written about.
+    if name.contains('.') && name.ends_with(':') {
+        tiers.push((
+            MatchTier::ExactFqn,
+            "target.fqn = replace($name, '.', '::')",
+        ));
+    }
+
     tiers.push((MatchTier::ExactName, "target.name = $name"));
 
     if name.contains('(') {
@@ -150,7 +158,8 @@ pub fn root_kind_rank(kind: Option<&str>) -> u8 {
         // Python
         | "python_class"
         // C / C++
-        | "c_struct" | "cpp_class"
+        | "c_struct" | "cpp_class" | "objc_class" | "objc_protocol"
+        | "objc_category"
         // Groovy
         | "groovy_class" | "groovy_interface" | "groovy_trait" | "groovy_enum"
         // C#
@@ -163,7 +172,7 @@ pub fn root_kind_rank(kind: Option<&str>) -> u8 {
         | "rust_function" | "rust_method" | "rust_macro_def"
         | "rust_impl"
         | "python_function" | "python_method"
-        | "c_function" | "cpp_method"
+        | "c_function" | "cpp_method" | "objc_method"
         | "csharp_method" | "csharp_constructor" | "csharp_local_function"
         | "csharp_operator" | "csharp_indexer"
         | "groovy_method" | "groovy_function"
@@ -177,6 +186,7 @@ pub fn root_kind_rank(kind: Option<&str>) -> u8 {
         | "kotlin_property"
         | "rust_constant" | "rust_static"
         | "python_constant"
+        | "objc_property"
         | "csharp_property" | "csharp_field" | "csharp_constant" | "csharp_event"
         | "groovy_property"
         | "config_property"

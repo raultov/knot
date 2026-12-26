@@ -24,6 +24,7 @@ use super::receivers::owner_of;
 use crate::models::{
     CREATION_RECEIVER, CallIntent, EntityKind, GLOBAL_RECEIVER, ImportScope, MACRO_RECEIVER,
 };
+use crate::pipeline::parser::languages::cpp::objc::property_set_by;
 
 /// What the name of a type pointing to another ends with: `RepoPtr`.
 const POINTER_SUFFIXES: [&str; 7] = [
@@ -37,7 +38,7 @@ const POINTER_SUFFIXES: [&str; 7] = [
 ];
 
 /// Extensions of the files whose types and macros no other file sees.
-const SOURCE_EXTENSIONS: [&str; 4] = [".c", ".cc", ".cpp", ".cxx"];
+const SOURCE_EXTENSIONS: [&str; 6] = [".c", ".cc", ".cpp", ".cxx", ".m", ".mm"];
 
 /// The names a file sees from where `caller` is.
 struct Names<'a, 'c> {
@@ -52,6 +53,9 @@ enum Declares {
     Type,
     Namespace,
     Function,
+    /// A method or a property of Objective-C, which is only called by a
+    /// message.
+    Member,
     Macro,
 }
 
@@ -146,6 +150,18 @@ pub(super) fn member_of_type(
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     Names::of(caller, ctx).member(fqn, intent, true)
+}
+
+/// The method `intent` calls on `super`, in Objective-C.
+pub(super) fn member_of_supertypes(
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let names = Names::of(caller, ctx);
+    let class = names.scopes().into_iter().next()?;
+    let mut supertypes = type_hierarchy(&class, ctx).skip(1);
+    supertypes.find_map(|class| names.message_to(class, &intent.method))
 }
 
 /// The method of the type a value is named after. No import tells that it is
@@ -345,6 +361,7 @@ impl<'a, 'c> Names<'a, 'c> {
             EntityKind::CppMethod | EntityKind::CFunction | EntityKind::RustFunction => {
                 Some(Declares::Function)
             }
+            EntityKind::ObjcMethod | EntityKind::ObjcProperty => Some(Declares::Member),
             kind => kind.is_type_like().then_some(Declares::Type),
         }
     }
@@ -387,7 +404,11 @@ impl<'a, 'c> Names<'a, 'c> {
             .copied()
             .filter(|uuid| self.sees(uuid))
             .collect();
-        self.nearest(if visible.is_empty() { &types } else { &visible })
+        let seen = if visible.is_empty() { types } else { visible };
+        // A class stands for its categories, unless it is of a library.
+        let is_part = |uuid: &Uuid| self.ctx.kind_of(uuid) == Some(&EntityKind::ObjcCategory);
+        let whole: Vec<Uuid> = seen.iter().copied().filter(|it| !is_part(it)).collect();
+        self.nearest(if whole.is_empty() { &seen } else { &whole })
     }
 
     /// Whether the caller's file sees the type or the macro `uuid`: a source
@@ -470,17 +491,34 @@ impl<'a, 'c> Names<'a, 'c> {
             classes.map(|class| format!("{class}::{}", intent.method))
         };
         let fitting = declared().find_map(|fqn| self.function_at(&fqn, intent));
-        fitting.or_else(|| {
+        let sent = || {
+            let mut classes = type_hierarchy(class, self.ctx);
+            classes.find_map(|class| self.message_to(class, &intent.method))
+        };
+        fitting.or_else(sent).or_else(|| {
             let mut any = declared().filter(|_| may_differ);
             any.find_map(|fqn| self.nearest(&self.declared(&fqn, Declares::Function)))
         })
+    }
+
+    /// The method of the selector `selector` the class `class` of Objective-C
+    /// declares, or the property it reads or gives a value.
+    fn message_to(&self, class: &str, selector: &str) -> Option<Uuid> {
+        let member = |name: &str| {
+            let declared = self.declared(&within(class, name), Declares::Member);
+            self.nearest(&declared)
+        };
+        member(selector).or_else(|| member(&property_set_by(selector)?))
     }
 
     /// The constructor of the type `fqn` taking the arguments of `intent`, or
     /// that type.
     fn created(&self, fqn: &str, intent: &CallIntent) -> Option<Uuid> {
         let class = self.nearest_type(fqn)?;
-        if self.ctx.kind_of(&class) == Some(&EntityKind::Enum) {
+        if matches!(
+            self.ctx.kind_of(&class),
+            Some(EntityKind::Enum | EntityKind::ObjcProtocol)
+        ) {
             return None;
         }
         let name = fqn.rsplit("::").next()?;
@@ -514,7 +552,8 @@ impl<'a, 'c> Names<'a, 'c> {
             .or_else(|| {
                 // One taking other arguments, as far as its signature tells.
                 let class = self.scopes().into_iter().next()?;
-                self.member(&class, intent, true)
+                let member = self.member(&class, intent, true);
+                member.filter(|uuid| self.declares(uuid) == Some(Declares::Function))
             })
     }
 

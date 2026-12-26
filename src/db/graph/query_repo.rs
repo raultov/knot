@@ -539,6 +539,8 @@ const CODE_LANGUAGES: &[&str] = &[
     "java",
     "javascript",
     "kotlin",
+    "objc",
+    "objcpp",
     "python",
     "rust",
     "typescript",

@@ -576,6 +576,26 @@ const KIND_BUCKETS: &[KindBucket] = &[
         kinds: &["cpp_namespace"],
     },
     KindBucket {
+        header: "Classes (Objective-C)",
+        kinds: &["objc_class"],
+    },
+    KindBucket {
+        header: "Protocols (Objective-C)",
+        kinds: &["objc_protocol"],
+    },
+    KindBucket {
+        header: "Categories (Objective-C)",
+        kinds: &["objc_category"],
+    },
+    KindBucket {
+        header: "Methods (Objective-C)",
+        kinds: &["objc_method"],
+    },
+    KindBucket {
+        header: "Properties (Objective-C)",
+        kinds: &["objc_property"],
+    },
+    KindBucket {
         header: "Macros (C/C++)",
         kinds: &["macro_definition"],
     },

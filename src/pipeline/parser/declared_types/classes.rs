@@ -29,6 +29,10 @@ pub(super) struct Classes {
     /// By name, then by the class around them: `None` for a name a class
     /// declares several times.
     by_name: HashMap<String, HashMap<Option<Index>, Option<Index>>>,
+    /// The bytes of the parts of the classes written in several, by name: the
+    /// `@interface`, the `@implementation` and the categories of one of
+    /// Objective-C.
+    parts: HashMap<String, Vec<Range<usize>>>,
 }
 
 impl Classes {
@@ -44,6 +48,19 @@ impl Classes {
             body,
             around: None,
         });
+    }
+
+    /// Tells that these `bytes` are a part of the class `name`.
+    pub(super) fn add_part(&mut self, name: String, bytes: Range<usize>) {
+        self.parts.entry(name).or_default().push(bytes);
+    }
+
+    /// The parts of the class of the bytes `body` that are elsewhere.
+    pub(super) fn other_parts(&self, body: &Range<usize>) -> Vec<Range<usize>> {
+        let mut classes = self.parts.values();
+        let parts = classes.find(|parts| parts.contains(body));
+        let others = parts.into_iter().flatten().filter(|part| *part != body);
+        others.cloned().collect()
     }
 
     /// Makes the classes added searchable.
@@ -65,11 +82,13 @@ impl Classes {
             let class = &mut self.classes[index];
             class.around = around;
             if let Some(name) = class.name.clone() {
+                // The first part of a class stands for all of them.
+                let has_parts = self.parts.contains_key(&name);
                 self.by_name
                     .entry(name)
                     .or_default()
                     .entry(around)
-                    .and_modify(|class| *class = None)
+                    .and_modify(|class| *class = class.filter(|_| has_parts))
                     .or_insert(Some(index));
             }
         }

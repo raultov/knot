@@ -513,6 +513,93 @@ const C: &[&str] = &[
     "write",
 ];
 
+/// The methods most objects of Objective-C have, and those of the collections
+/// and of the strings of its library.
+const FOUNDATION: &[&str] = &[
+    "UTF8String",
+    "addObject:",
+    "addObjectsFromArray:",
+    "allKeys",
+    "allObjects",
+    "allValues",
+    "alloc",
+    "anyObject",
+    "appendFormat:",
+    "appendString:",
+    "array",
+    "autorelease",
+    "awakeFromNib",
+    "boolValue",
+    "class",
+    "componentsJoinedByString:",
+    "componentsSeparatedByString:",
+    "conformsToProtocol:",
+    "containsObject:",
+    "copy",
+    "copyWithZone:",
+    "count",
+    "dealloc",
+    "delegate",
+    "description",
+    "dictionary",
+    "doubleValue",
+    "encodeWithCoder:",
+    "enumerateObjectsUsingBlock:",
+    "firstObject",
+    "floatValue",
+    "hasPrefix:",
+    "hasSuffix:",
+    "hash",
+    "indexOfObject:",
+    "init",
+    "initWithCoder:",
+    "initWithFrame:",
+    "insertObject:atIndex:",
+    "intValue",
+    "integerValue",
+    "isEqual:",
+    "isEqualToString:",
+    "isKindOfClass:",
+    "isMemberOfClass:",
+    "lastObject",
+    "layoutSubviews",
+    "length",
+    "lowercaseString",
+    "mutableCopy",
+    "name",
+    "new",
+    "objectAtIndex:",
+    "objectForKey:",
+    "performSelector:",
+    "performSelector:withObject:",
+    "release",
+    "removeAllObjects",
+    "removeObject:",
+    "removeObjectAtIndex:",
+    "removeObjectForKey:",
+    "respondsToSelector:",
+    "resume",
+    "retain",
+    "self",
+    "setDelegate:",
+    "setName:",
+    "setObject:forKey:",
+    "setValue:forKey:",
+    "string",
+    "stringValue",
+    "superclass",
+    "uppercaseString",
+    "valueForKey:",
+    "view",
+    "viewDidLoad",
+    "viewWillAppear:",
+];
+
+/// Whether `method` is one of those of the library of Objective-C.
+pub(super) fn is_of_foundation(method: &str) -> bool {
+    FOUNDATION.binary_search(&method).is_ok()
+}
+
 /// Whether `method` is one of those of the standard library of `family`.
 pub(super) fn is_standard(method: &str, family: Option<LanguageFamily>) -> bool {
     let methods = match family {
@@ -532,7 +619,7 @@ mod tests {
 
     #[test]
     fn the_methods_are_sorted() {
-        for methods in [JAVASCRIPT, PYTHON, JVM, CSHARP, C] {
+        for methods in [JAVASCRIPT, PYTHON, JVM, CSHARP, C, FOUNDATION] {
             let unsorted = methods.windows(2).find(|pair| pair[0] >= pair[1]);
             assert_eq!(unsorted, None);
         }

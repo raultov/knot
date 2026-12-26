@@ -3,10 +3,11 @@
 
 use tree_sitter::Node;
 
+use super::objc;
 use crate::pipeline::parser::utils::{node_text, signature_text};
 
 /// Extensions of the files compiled on their own, unlike a header.
-const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx"];
+const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "m", "mm"];
 
 /// The nodes a class, a struct or a union is written as.
 const CLASSES: [&str; 3] = ["class_specifier", "struct_specifier", "union_specifier"];
@@ -149,6 +150,15 @@ pub(crate) fn declared_function<'t>(captured: Node<'t>, source: &[u8]) -> Option
     if !has_body && (is_friend || is_in_body(node)) {
         return None;
     }
+    if let Some((selector, signature)) = objc::method(node, name, source) {
+        return Some(Declared {
+            name: selector,
+            scope: objc::container_around(node, source).map(|around| around.class),
+            node,
+            row: name.start_position().row,
+            signature: Some(signature),
+        });
+    }
     let mut declared = Declared::named(name, node, scopes_around(node, is_friend, source), source);
     declared.signature = Some(signature_text(declarator, source));
     Some(declared)
@@ -229,7 +239,10 @@ fn scopes_around(node: Node<'_>, is_friend: bool, source: &[u8]) -> Vec<String> 
     let mut scopes = Vec::new();
     let mut around = node.parent();
     while let Some(parent) = around {
-        let is_class = CLASSES.contains(&parent.kind());
+        // What C declares among the members of a class of Objective-C is of the
+        // file.
+        let is_class =
+            CLASSES.contains(&parent.kind()) && objc::container(parent, source).is_none();
         if (is_class && !is_friend || parent.kind() == "namespace_definition")
             && let Some(name) = scope_name(parent)
         {
@@ -289,6 +302,34 @@ pub(crate) fn declared_type<'t>(name: Node<'t>, source: &[u8]) -> Option<Declare
     Some(Declared::named(name, node, scopes, source))
 }
 
+/// The properties `node`, a field for the grammar, declares in Objective-C.
+pub(crate) fn declared_property<'t>(node: Node<'t>, source: &[u8]) -> Option<Declared<'t>> {
+    if !objc::is_property(node, source) {
+        return None;
+    }
+    let mut name = node.child_by_field_name("declarator")?;
+    // `*pump`, `(^handler)(int)`
+    while name.kind() != "field_identifier" {
+        let inner = name.child_by_field_name("declarator");
+        name = inner.or_else(|| {
+            name.named_child(name.named_child_count().checked_sub(1)?.try_into().ok()?)
+        })?;
+    }
+    let around = objc::container_around(node, source)?;
+    let from = source[..node.start_byte()]
+        .iter()
+        .rposition(|byte| *byte == b'@');
+    let written = &source[from.unwrap_or(node.start_byte())..node.end_byte()];
+    let signature = String::from_utf8_lossy(written);
+    Some(Declared {
+        name: node_text(name, source),
+        scope: Some(around.class),
+        node,
+        row: name.start_position().row,
+        signature: Some(signature.trim_end_matches(';').to_string()),
+    })
+}
+
 /// The type `typedef struct { … } name;` defines, its specifier with it. The
 /// one of `typedef struct point { … } point;` has that name already.
 pub(crate) fn typedef_type<'t>(name: Node<'t>, source: &[u8]) -> Option<(Declared<'t>, Node<'t>)> {
@@ -333,7 +374,9 @@ pub(crate) fn has_internal_linkage(node: Node<'_>, source: &[u8], file_path: &st
     while let Some(enclosing) = scope {
         match enclosing.kind() {
             // A `static` member belongs to its class, not to the file.
-            kind if CLASSES.contains(&kind) => return false,
+            kind if CLASSES.contains(&kind) => {
+                return internal && objc::container(enclosing, source).is_some();
+            }
             "namespace_definition" => {
                 internal |= enclosing.child_by_field_name("name").is_none();
             }

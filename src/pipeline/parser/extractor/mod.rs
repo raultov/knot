@@ -139,7 +139,7 @@ pub(crate) fn extract_entities(
         .context("Failed to set Tree-sitter language")?;
     let parsed = match lang_name {
         "kotlin" => kotlin::parse(&mut parser, source)?,
-        "c" | "cpp" => cpp::parse(&mut parser, source, lang_name)?,
+        "c" | "cpp" | "objc" | "objcpp" => cpp::parse(&mut parser, source, lang_name)?,
         _ => ParsedFile::from(parse_source(&mut parser, source)?),
     };
     let root = parsed.tree.root_node();
@@ -278,7 +278,7 @@ fn import_scope(
             Some(python::extract_import_scope(root, source))
         }
         "csharp" => Some(csharp::extract_import_scope(root, source)),
-        "c" | "cpp" => Some(cpp::extract_import_scope_cpp(root, source)),
+        "c" | "cpp" | "objc" | "objcpp" => Some(cpp::extract_import_scope_cpp(root, source)),
         _ => None,
     }
 }

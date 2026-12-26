@@ -1,6 +1,6 @@
 use crate::models::ParsedEntity;
 use crate::pipeline::parser::http_endpoints;
-use crate::pipeline::parser::languages::{javascript, kotlin, typescript};
+use crate::pipeline::parser::languages::{cpp, javascript, kotlin, typescript};
 use crate::pipeline::parser::orphans::{Covered, collect_orphaned_references, module_of};
 use crate::pipeline::parser::settle::settle_references;
 use tree_sitter::Node;
@@ -35,6 +35,7 @@ pub(crate) fn run_post_passes(
         || lang_name == "csharp"
         || lang_name == "c"
         || lang_name == "cpp"
+        || cpp::objc::is_objc(lang_name)
     {
         collect_orphaned_references(tree_root, file, entities, covered);
     }

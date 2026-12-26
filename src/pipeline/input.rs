@@ -15,7 +15,7 @@ use crate::pipeline::state::STATE_DIR;
 const CORE_EXTENSIONS: &[&str] = &[
     "java", "ts", "tsx", "cts", "js", "mjs", "cjs", "jsx", "kt", "kts", "py", "pyi", "pyw", "html",
     "htm", "css", "scss", "sass", "rs", "groovy", "gradle", "c", "h", "cpp", "hpp", "cc", "cxx",
-    "hh", "hxx", "cs", "md", "markdown", "vcl", "vtc", "vcc", "csproj",
+    "hh", "hxx", "m", "mm", "cs", "md", "markdown", "vcl", "vtc", "vcc", "csproj",
 ];
 
 /// Configuration / Kubernetes / Helm file extensions — indexed only when
@@ -55,6 +55,8 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "cxx",
     "hh",
     "hxx",
+    "m",
+    "mm",
     "cs",
     "md",
     "markdown",

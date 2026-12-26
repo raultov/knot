@@ -211,6 +211,7 @@ fn dispatch_capture<'a>(
         name_or_intent
             if name_or_intent.starts_with("cpp_")
                 || name_or_intent.starts_with("c_")
+                || name_or_intent.starts_with("objc_")
                 || name_or_intent.starts_with("preproc.") =>
         {
             handle_cpp_captures(name_or_intent, &text, ctx, state);
@@ -820,8 +821,13 @@ fn handle_cpp_captures<'a>(
 ) {
     match name_or_intent {
         "cpp_type.name" | "cpp_class.name" | "c_struct.name" => {
-            if let Some(declared) = cpp::declared_type(ctx.node, ctx.source_bytes) {
-                let kind = cpp_type_kind(declared.node);
+            if let Some(mut declared) = cpp::declared_type(ctx.node, ctx.source_bytes) {
+                let container = cpp::objc::container(declared.node, ctx.source_bytes);
+                let kind = container.map(|container| {
+                    declared.name = container.name;
+                    container.kind
+                });
+                let kind = kind.unwrap_or_else(|| cpp_type_kind(declared.node));
                 record_cpp(declared, kind, state);
             }
         }
@@ -841,16 +847,34 @@ fn handle_cpp_captures<'a>(
                 record_cpp(declared, EntityKind::CppNamespace, state);
             }
         }
-        "cpp_method.name" | "cpp_method.qualified" | "c_function.name" => {
+        "objc_property" => {
+            if let Some(property) = cpp::declared_property(ctx.node, ctx.source_bytes) {
+                record_cpp(property, EntityKind::ObjcProperty, state);
+                cpp::extract_reference_intents_cpp(
+                    ctx.node,
+                    ctx.source_bytes,
+                    ctx.lang_name,
+                    ctx.types,
+                    &mut state.reference_intents,
+                );
+            }
+        }
+        "cpp_method.name" | "cpp_method.qualified" | "c_function.name" | "objc_function.name" => {
             let function = cpp::declared_function(ctx.node, ctx.source_bytes);
             // A prototype of C is none.
-            let is_c = name_or_intent == "c_function.name";
+            let is_c = name_or_intent == "c_function.name" || ctx.lang_name == "objc";
+            let is_method = |function: &cpp::Declared<'_>| {
+                let signature = function.signature.as_deref();
+                signature.is_some_and(|signature| signature.starts_with(['-', '+']))
+            };
             let is_recorded = |function: &cpp::Declared<'_>| {
-                !is_c || function.node.kind() == "function_definition"
+                !is_c || function.node.kind() == "function_definition" || is_method(function)
             };
             if let Some(function) = function.filter(is_recorded) {
                 let node = function.node;
-                let kind = if is_c {
+                let kind = if is_method(&function) {
+                    EntityKind::ObjcMethod
+                } else if is_c {
                     EntityKind::CFunction
                 } else {
                     EntityKind::CppMethod

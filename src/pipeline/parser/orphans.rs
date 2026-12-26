@@ -214,7 +214,7 @@ pub(crate) fn collect_all_reference_intents_with_byte_pos(
         javascript::collect_all_reference_intents_javascript(node, source, types, intents);
     } else if lang_name == "python" {
         python::collect_all_reference_intents_python(node, source, types, intents);
-    } else if lang_name == "c" || lang_name == "cpp" {
+    } else if matches!(lang_name, "c" | "cpp" | "objc" | "objcpp") {
         cpp::collect_all_references_cpp(node, source, lang_name, types, intents);
     } else if lang_name == "kotlin" {
         // collect_all_reference_intents_kotlin emits each intent with its correct byte_pos,

@@ -50,7 +50,7 @@ use crate::mcp_tools::repo_scope_from_args;
                     'Counts below are partial — they cover only the M of N targets shown', so bucket counts are never mistaken for the complete impact set. \
                     Raise 'max_targets' (up to 500) to retrieve more targets when the notice reports truncation. \
                     \n\nParameter guidance: 'entity_name' supports exact names or signature fragments (e.g., 'handleRequest' or 'handle(Request'). Include 'repo_name' to filter results to the specific codebase being analyzed. \
-                   \n\nSupports Java, Kotlin, C#, Rust, TypeScript/JavaScript, Python, C/C++ and Groovy codebases.",
+                   \n\nSupports Java, Kotlin, C#, Rust, TypeScript/JavaScript, Python, C/C++, Objective-C and Groovy codebases.",
     read_only_hint = true,
     destructive_hint = false,
     idempotent_hint = true,

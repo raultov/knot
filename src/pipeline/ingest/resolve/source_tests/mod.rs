@@ -7,6 +7,7 @@ mod jvm;
 mod locals;
 mod modules;
 mod names;
+mod objc;
 mod objects;
 mod passed;
 mod receivers;

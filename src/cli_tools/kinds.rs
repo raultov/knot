@@ -32,6 +32,7 @@ pub const CALLABLE_KINDS: &[&str] = &[
     // C / C++
     "c_function",
     "cpp_method",
+    "objc_method",
     "macro_definition",
     // C#
     "csharp_method",
@@ -74,6 +75,9 @@ pub const TYPE_KINDS: &[&str] = &[
     // C / C++
     "c_struct",
     "cpp_class",
+    "objc_class",
+    "objc_protocol",
+    "objc_category",
     // Groovy
     "groovy_class",
     "groovy_interface",

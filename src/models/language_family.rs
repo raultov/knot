@@ -48,7 +48,7 @@ impl LanguageFamily {
                 Self::JavaScript
             }
             "java" | "kt" | "kts" | "groovy" | "gradle" => Self::Jvm,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Self::C,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "m" | "mm" => Self::C,
             "rs" => Self::Rust,
             "py" | "pyi" | "pyw" => Self::Python,
             "cs" => Self::CSharp,
@@ -81,6 +81,7 @@ mod tests {
             ("A.java", "b.kt", true),
             ("build.gradle", "ci/Jenkinsfile", true),
             ("a.c", "a.hpp", true),
+            ("a.m", "a.h", true),
             ("a.vtc", "vmod.vcc", true),
             ("a.py", "lib.rs", false),
             ("a.ts", "docs/a.md", false),

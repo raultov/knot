@@ -31,7 +31,7 @@ use super::hierarchy::{
 };
 use super::modules::{Denoted, Followed, Module, Part, Used};
 use super::named_types::{NamedType, enclosing_types, imported_member, named_type};
-use super::standard_methods::is_standard;
+use super::standard_methods::{is_of_foundation, is_standard};
 use super::told::{ValueType, class_of, type_of_value};
 use crate::models::{
     BUILTIN_RECEIVER, CallIntent, EntityKind, ImportScope, LanguageFamily, UNKNOWN_RECEIVER,
@@ -109,6 +109,8 @@ pub(super) fn is_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
                 | EntityKind::CSharpMethod
                 | EntityKind::PythonMethod
                 | EntityKind::CppMethod
+                | EntityKind::ObjcMethod
+                | EntityKind::ObjcProperty
         ),
         None => true,
     }
@@ -138,6 +140,10 @@ pub(super) fn is_instance_of(
 /// The scope an entity is declared in: its FQN without its name.
 pub(super) fn owner_of<'a>(uuid: &Uuid, ctx: &'a ResolutionContext<'_>) -> Option<&'a str> {
     let fqn = ctx.fqn_of(uuid)?;
+    // `Motor::startWithSpeed:`
+    if fqn.ends_with(':') {
+        return fqn.split_once("::").map(|(owner, _)| owner);
+    }
     let name = fqn.rsplit(['.', ':']).next()?;
     let owner = fqn[..fqn.len() - name.len()].trim_end_matches(['.', ':']);
     (!owner.is_empty()).then_some(owner)
@@ -347,6 +353,15 @@ impl<'a, 'c> Call<'a, 'c> {
         named.iter().filter(is_declared).copied().collect()
     }
 
+    /// Whether the standard library of the language has a method of the name
+    /// called.
+    fn is_standard(&self) -> bool {
+        let file = self.caller.file_path;
+        let method = &self.intent.method;
+        is_standard(method, LanguageFamily::of_file(file))
+            || (file.ends_with(".m") || file.ends_with(".mm")) && is_of_foundation(method)
+    }
+
     fn overload(&self, uuid: Uuid) -> Uuid {
         disambiguate_overload(uuid, self.intent, self.ctx)
     }
@@ -457,10 +472,9 @@ impl<'a, 'c> Call<'a, 'c> {
             .filter(|(_, extended)| Some(*extended) == receiver_type)
             .map(|(uuid, _)| *uuid)
             .collect();
-        let family = LanguageFamily::of_file(self.caller.file_path);
         self.only(&of_type).or_else(|| {
             let all: Vec<Uuid> = extensions.iter().map(|(uuid, _)| *uuid).collect();
-            let is_told_by_name = !is_standard(&self.intent.method, family);
+            let is_told_by_name = !self.is_standard();
             self.only(&all).filter(|_| is_told_by_name)
         })
     }
@@ -918,10 +932,7 @@ impl<'a, 'c> Call<'a, 'c> {
     /// types have a method of that name, and nothing of what a call gives.
     fn beside(&self, methods: &[Uuid]) -> Option<Uuid> {
         let (caller, ctx) = (self.caller, self.ctx);
-        if is_standard(
-            &self.intent.method,
-            LanguageFamily::of_file(caller.file_path),
-        ) {
+        if self.is_standard() {
             return None;
         }
         let found = self.only_of_file(methods)?;
@@ -967,9 +978,8 @@ impl<'a, 'c> Call<'a, 'c> {
         }
         // Declared once: a dependency's method a type of the repository hides
         // tells that the one left is of another type.
-        let family = LanguageFamily::of_file(self.caller.file_path);
         let is_shadowed = methods.iter().any(|uuid| self.is_shadowed(uuid));
-        if is_shadowed || is_standard(&self.intent.method, family) {
+        if is_shadowed || self.is_standard() {
             return None;
         }
         // The types of most members are in a header.

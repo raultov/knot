@@ -59,6 +59,9 @@ fn has_supertypes(kind: &EntityKind, lang_name: &str) -> bool {
                 | EntityKind::CSharpEnum
                 | EntityKind::CppClass
                 | EntityKind::CStruct
+                | EntityKind::ObjcClass
+                | EntityKind::ObjcProtocol
+                | EntityKind::ObjcCategory
         ),
     }
 }
@@ -383,7 +386,13 @@ impl FqnEnrichment<'_> {
     /// C and C++: the FQN holds the namespaces and the classes `scope` around
     /// the entity. A macro is of none.
     fn apply_cpp_scope(&mut self, scope: Option<String>) {
-        if !matches!(self.lang_name, "c" | "cpp") {
+        if !matches!(self.lang_name, "c" | "cpp" | "objc" | "objcpp") {
+            return;
+        }
+        if self.kind == &EntityKind::ObjcCategory {
+            // Its members are those of the class.
+            let class = self.name.split('(').next().unwrap_or(self.name);
+            self.fqn = class.to_string();
             return;
         }
         self.fqn = match &scope {
@@ -488,7 +497,7 @@ fn extract_class_inheritance(
         csharp::extract_attribute_references(class_node, source_bytes, reference_intents);
         // Extract type references (e.g., property types, generic args)
         csharp::extract_type_references_csharp(class_node, source_bytes, types, reference_intents);
-    } else if matches!(lang_name, "c" | "cpp") {
+    } else if matches!(lang_name, "c" | "cpp" | "objc" | "objcpp") {
         cpp::extract_class_references_cpp(class_node, source_bytes, types, reference_intents);
     }
 }

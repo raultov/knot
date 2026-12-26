@@ -39,6 +39,7 @@ use tree_sitter::Node;
 use crate::models::{
     BUILTIN_RECEIVER, IMPLICIT_OBJECT_RECEIVER, OBJECT_RECEIVER, ObjectTypes, UNKNOWN_RECEIVER,
 };
+use crate::pipeline::parser::languages::cpp::objc::{container, is_objc};
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
 use classes::Classes;
 use items::{Gives, ITEMS, given_by, split_items};
@@ -106,6 +107,8 @@ enum Shape<'t> {
     Member(Node<'t>, Node<'t>),
     /// `name()`, or `object.name()`.
     Call(Option<Node<'t>>, Node<'t>),
+    /// `[object selector]`, a message of Objective-C with its selector.
+    Message(Node<'t>, String),
     /// A string, a number.
     Literal,
     /// An array, a map.
@@ -382,6 +385,7 @@ impl Collector<'_> {
             };
             let name = declaration.and_then(|class| class.child_by_field_name("name"));
             let name = name.map(|name| self.text(name));
+            let name = name.or_else(|| Some(container(node, self.source)?.class));
             let supertypes = declaration.map(|class| (dialect.supertypes)(class, self.source));
             let supertypes = supertypes.unwrap_or_default();
             self.types.add_class(name, supertypes, range.clone());
@@ -458,7 +462,10 @@ impl Collector<'_> {
                         None => self.read_from(value).map_or(Told::Unknown, Told::Made),
                     }
                 }
-                Shape::Member(..) | Shape::Item(_) => {
+                Shape::Message(object, selector) if self.types.is_this(object, self.source) => {
+                    copied(Table::Methods, selector)
+                }
+                Shape::Member(..) | Shape::Item(_) | Shape::Message(..) => {
                     self.read_from(value).map_or(Told::Unknown, Told::Made)
                 }
                 _ => Told::Unknown,
@@ -581,7 +588,7 @@ impl DeclaredTypes {
             "kotlin" => &kotlin::DIALECT,
             "javascript" | "typescript" => &javascript::DIALECT,
             "python" => &python::DIALECT,
-            "c" | "cpp" => &cpp::DIALECT,
+            "c" | "cpp" | "objc" | "objcpp" => &cpp::DIALECT,
             _ => return Self::default(),
         };
         let mut collector = Collector {
@@ -590,6 +597,9 @@ impl DeclaredTypes {
             around: Vec::new(),
             declared: None,
         };
+        if is_objc(lang_name) {
+            cpp::add_parts(root, &mut collector);
+        }
         let place = Place {
             block: FILE,
             function: FILE,
@@ -609,6 +619,10 @@ impl DeclaredTypes {
     }
 
     pub(crate) fn add_member(&mut self, name: String, told: Told, class: &Range<usize>) {
+        for part in self.named_classes.other_parts(class) {
+            self.names.add(name.clone(), told.clone(), part.clone());
+            self.members.add(name.clone(), told.clone(), part);
+        }
         if self.dialect.implicit_this {
             self.names.add(name.clone(), told.clone(), class.clone());
         }
@@ -620,6 +634,9 @@ impl DeclaredTypes {
     }
 
     pub(crate) fn add_method(&mut self, name: String, returned: Told, class: &Range<usize>) {
+        for part in self.named_classes.other_parts(class) {
+            self.methods.add(name.clone(), returned.clone(), part);
+        }
         if self.dialect.implicit_this {
             let functions = &mut self.functions;
             functions.add(name.clone(), returned.clone(), class.clone());
@@ -1223,6 +1240,8 @@ impl DeclaredTypes {
             match shape_of(self.dialect, current, source) {
                 Shape::Same(inner) => current = inner,
                 Shape::Name(name) => break Root::Named(name),
+                // Written `self` in Objective-C.
+                Shape::This if current.kind() == THIS => break Root::This(THIS.to_string()),
                 Shape::This => break Root::This(node_text(current, source)),
                 Shape::Super => break Root::Super,
                 Shape::Of(type_node) => {
@@ -1241,6 +1260,10 @@ impl DeclaredTypes {
                         break Root::Of(Some(created));
                     }
                     path.push(node_text(name, source) + "()");
+                    current = object;
+                }
+                Shape::Message(object, selector) => {
+                    path.push(selector + "()");
                     current = object;
                 }
                 Shape::Literal => break Root::Literal,
@@ -1629,6 +1652,10 @@ impl DeclaredTypes {
         if let Some(held) = name.strip_prefix(POINTS_TO) {
             let held = self.type_receiver(held, at)?;
             return Some(format!("{POINTS_TO}{held}"));
+        }
+        // `- (instancetype)init`
+        if name == THIS {
+            return Some(name.to_string());
         }
         let mut name = name;
         // An alias may stand for another; two may stand for each other.

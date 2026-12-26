@@ -60,6 +60,7 @@ const DEFAULT_RUST_QUERY: &str = include_str!("../../../queries/rust.scm");
 const DEFAULT_PYTHON_QUERY: &str = include_str!("../../../queries/python.scm");
 const DEFAULT_C_QUERY: &str = include_str!("../../../queries/c.scm");
 const DEFAULT_CPP_QUERY: &str = include_str!("../../../queries/cpp.scm");
+const DEFAULT_OBJC_QUERY: &str = include_str!("../../../queries/objc.scm");
 const DEFAULT_CSHARP_QUERY: &str = include_str!("../../../queries/csharp.scm");
 const DEFAULT_MD_QUERY: &str = include_str!("../../../queries/markdown.scm");
 
@@ -464,8 +465,11 @@ fn dispatch_query_lang(ext: &str, ctx: &FileCtx<'_>) -> Result<Option<Vec<Parsed
     if ext == "rs" {
         return dispatch_rust(ctx).map(Some);
     }
-    if ext == "h" {
-        return dispatch_c_header(ctx).map(Some);
+    match ext {
+        "h" => return dispatch_c_header(ctx).map(Some),
+        "m" => return dispatch_objc(ctx, "objc").map(Some),
+        "mm" => return dispatch_objc(ctx, "objcpp").map(Some),
+        _ => {}
     }
 
     let (query_file, default_query, language, lang_name) = match ext {
@@ -578,8 +582,26 @@ fn dispatch_rust(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
     Ok(rust_entities)
 }
 
-/// C headers: sniff the content to decide between the C++ and C grammars.
+/// Objective-C, read by the C++ grammar. A `.m` file may also be one of MATLAB,
+/// which declares nothing.
+fn dispatch_objc(ctx: &FileCtx<'_>, lang_name: &str) -> Result<Vec<ParsedEntity>> {
+    if ctx.ext == "m" && !languages::cpp::objc::is_objective_c(&ctx.source) {
+        return Ok(Vec::new());
+    }
+    ctx.extract_with_query(
+        "objc.scm",
+        DEFAULT_OBJC_QUERY,
+        tree_sitter_cpp::LANGUAGE.into(),
+        lang_name,
+    )
+}
+
+/// C headers: sniff the content to decide between Objective-C, C++ and C.
 fn dispatch_c_header(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
+    if languages::cpp::objc::is_objc_header(&ctx.source) {
+        let has_cpp = languages::cpp::objc::has_cpp(&ctx.source);
+        return dispatch_objc(ctx, if has_cpp { "objcpp" } else { "objc" });
+    }
     if languages::cpp::is_cpp_header(&ctx.source) {
         return ctx.extract_with_query(
             "cpp.scm",

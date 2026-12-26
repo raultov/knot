@@ -46,9 +46,13 @@ fn last_line(node: Node<'_>) -> usize {
 
 /// Whether `comment` ends the line of what is written before it, and says
 /// nothing of the `declaration` on a line below.
-fn is_trailing(comment: Node<'_>, declaration: Node<'_>) -> bool {
+fn is_trailing(comment: Node<'_>, declaration: Node<'_>, source: &[u8]) -> bool {
     let line = comment.start_position().row;
-    let before = comment.prev_sibling().filter(|before| !is_comment(*before));
+    // The `{` of a class of Objective-C may be written over what the comment
+    // starts with.
+    let is_written = |before: &Node<'_>| source[before.start_byte()] != b'/';
+    let before = comment.prev_sibling();
+    let before = before.filter(|before| !is_comment(*before) && is_written(before));
     line < declaration.start_position().row
         && before.is_some_and(|before| last_line(before) == line)
 }
@@ -88,7 +92,7 @@ fn preceding_comments<'a>(declaration: Node<'a>, source: &[u8]) -> Vec<Node<'a>>
                 {
                     break 'before;
                 }
-                if !is_trailing(node, declaration) {
+                if !is_trailing(node, declaration, source) {
                     comments.push(node);
                 }
             } else if text.trim().is_empty() {
@@ -127,6 +131,12 @@ fn comment_text(comment: Node<'_>, source: &[u8], lang_name: &str) -> String {
             .trim_start_matches('#')
             .trim()
             .to_string(),
+        // The `{` of a class may be written over what it starts with.
+        "objc" | "objcpp" => {
+            let (start, end) = (comment.start_byte(), comment.end_byte());
+            let start = start - usize::from(start > 0 && source[start - 1] == b'/');
+            strip_comment_markers(&String::from_utf8_lossy(&source[start..end]))
+        }
         _ => strip_comment_markers(&node_text(comment, source)),
     }
 }
