@@ -168,6 +168,16 @@ pub(crate) fn format_file_line(file_path: &str, repo_name: Option<&str>) -> Stri
     }
 }
 
+/// `text` as the cell of a Markdown table holds it, in a code span too: a `|`
+/// would end the cell (issue #248).
+pub(crate) fn table_cell(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('|') {
+        text.replace('|', "\\|").into()
+    } else {
+        text.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

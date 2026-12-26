@@ -157,7 +157,7 @@ fn format_repos_markdown(repos: &[serde_json::Value]) -> String {
 
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} |\n",
-            name,
+            super::table_cell(name),
             if build_system.is_empty() {
                 "-".to_string()
             } else {
@@ -198,6 +198,17 @@ fn format_thousands(n: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #248: a `|` in a name ends no cell.
+    #[test]
+    fn a_name_with_a_pipe_stays_in_its_cell() {
+        let repos = serde_json::json!([{ "name": "a|b", "file_count": 1, "entity_count": 2 }]);
+        let markdown = format_repos_output(&repos, OutputFormat::Markdown);
+        assert!(
+            markdown.contains("\n| a\\|b | - | - | 1 | 2 |\n"),
+            "{markdown}"
+        );
+    }
     use serde_json::json;
 
     fn sample_repos() -> serde_json::Value {

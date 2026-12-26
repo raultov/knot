@@ -204,8 +204,11 @@ pub fn format_list_files_markdown(files: &serde_json::Value) -> String {
         None => String::from("| Repository | File | Entities |\n|---|---|---:|\n"),
     };
     for row in rows {
-        let repo = row.get("repo_name").and_then(|v| v.as_str()).unwrap_or("?");
-        let file = row.get("file_path").and_then(|v| v.as_str()).unwrap_or("?");
+        let cell = |name: &str| {
+            let text = row.get(name).and_then(|v| v.as_str());
+            super::table_cell(text.unwrap_or("?"))
+        };
+        let (repo, file) = (cell("repo_name"), cell("file_path"));
         let count = row
             .get("entity_count")
             .and_then(|v| v.as_i64())
@@ -516,6 +519,16 @@ mod tests {
     }
 
     /// Issue #175: files of several repositories keep the column.
+    /// Issue #248: a `|` in a path or in a repository name ends no cell.
+    #[test]
+    fn markdown_table_escapes_pipes() {
+        let row = |repo: &str| json!({"repo_name": repo, "file_path": "a|b.py", "entity_count": 1});
+        let one = format_list_files_markdown(&json!([row("x|y")]));
+        assert!(one.contains("\n| a\\|b.py | 1 |\n"), "{one}");
+        let two = format_list_files_markdown(&json!([row("x|y"), row("z")]));
+        assert!(two.contains("\n| x\\|y | a\\|b.py | 1 |\n"), "{two}");
+    }
+
     #[test]
     fn markdown_table_names_each_repository_of_a_multi_repo_scope() {
         let files = json!({

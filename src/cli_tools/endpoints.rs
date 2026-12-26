@@ -163,15 +163,16 @@ pub fn format_list_endpoints_markdown(result: &serde_json::Value) -> String {
     };
     for row in rows {
         let line = row.get("start_line").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cell = |name: &str| super::table_cell(&text(row, name)).into_owned();
         out.push_str(&format!(
             "| {} | `{}` | `{}` | {}:{line} |",
-            text(row, "method"),
-            text(row, "path"),
-            without_package(&text(row, "handler_fqn")),
-            text(row, "file_path"),
+            cell("method"),
+            cell("path"),
+            without_package(&cell("handler_fqn")),
+            cell("file_path"),
         ));
         if single_repo.is_none() {
-            out.push_str(&format!(" {} |", text(row, "repo_name")));
+            out.push_str(&format!(" {} |", cell("repo_name")));
         }
         out.push('\n');
     }
