@@ -23,7 +23,7 @@ use crate::pipeline::parser::utils::parse_source;
 
 pub(crate) use declarations::{
     Declared, declared_function, declared_type, has_internal_linkage, included_source, is_in_body,
-    names_of, namespace_alias, namespace_path, typedef_type,
+    names_of, namespace_alias, namespace_path, typedef_type, untyped_parameters,
 };
 pub(crate) use references::{
     collect_all_references_cpp, extract_class_references_cpp, extract_import_scope_cpp,

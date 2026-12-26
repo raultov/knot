@@ -18,6 +18,7 @@ mod receivers;
 mod rust_calls;
 mod rust_paths;
 mod standard_methods;
+mod told;
 pub mod trait_impls;
 
 #[cfg(test)]
@@ -399,6 +400,7 @@ struct LookupMaps {
     foreign_callers: HashMap<Uuid, Vec<LanguageFamily>>,
     rust: rust_calls::RustIndex,
     namespace_aliases: HashMap<String, String>,
+    value_types: told::ValueTypes,
 }
 
 /// Add to `mappings`, read from the graph, what the entities of the batch,
@@ -535,10 +537,15 @@ impl LookupMaps {
             ..
         } = mappings;
 
-        let import_scopes: HashMap<String, Arc<ImportScope>> = entities
+        let mut value_types = told::ValueTypes::of(entities, &local_entities);
+        let mut import_scopes: HashMap<String, Arc<ImportScope>> = entities
             .iter()
             .filter_map(|e| Some((e.file_path.clone(), Arc::clone(e.import_scope.as_ref()?))))
             .collect();
+        // Those of the other files hold the names of the types they write.
+        for (file, scope) in std::mem::take(&mut value_types.scopes) {
+            import_scopes.entry(file).or_insert_with(|| Arc::new(scope));
+        }
         // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
         // them; this map keeps them all (issue #35).
         let mut fqn_overloads = declared;
@@ -594,6 +601,7 @@ impl LookupMaps {
             foreign_callers,
             rust,
             namespace_aliases,
+            value_types,
         };
         maps.add_supertypes(entities);
         maps
@@ -744,6 +752,7 @@ impl LookupMaps {
             foreign_callers: &self.foreign_callers,
             rust: &self.rust,
             namespace_aliases: &self.namespace_aliases,
+            value_types: &self.value_types,
         }
     }
 }
@@ -920,6 +929,17 @@ fn caller_scope<'a>(
     }
 }
 
+/// The function handed over by a value `call` would call (issue #237).
+fn resolve_passed(
+    call: &ReferenceIntent,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+    metrics: &RunMetrics,
+) -> Option<Uuid> {
+    let (target, _) = resolve_intent(call, entity, ctx, metrics);
+    target.filter(|uuid| may_be_passed(uuid, call, entity, ctx))
+}
+
 /// Maps a single reference intent to its resolved target UUID (if any) and
 /// the relationship type the intent produces.
 fn resolve_intent(
@@ -928,6 +948,10 @@ fn resolve_intent(
     ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> (Option<Uuid>, RelationshipType) {
+    if let ReferenceIntent::PassedFunction { call } = intent {
+        let target = resolve_passed(call, entity, ctx, metrics);
+        return (target, RelationshipType::References);
+    }
     if entity.file_path.ends_with(".rs")
         && let Some((target, rel_type)) = rust_calls::resolve_rust_intent(intent, entity, ctx)
     {
@@ -1028,6 +1052,28 @@ fn resolve_intent(
         ReferenceIntent::RoutesTo { handler, .. } => (Some(*handler), RelationshipType::RoutesTo),
         _ => resolve_page_or_vcl_intent(intent, entity, ctx, metrics),
     }
+}
+
+/// Whether `target`, what a call of a name written as a value in `entity` would
+/// be to, is a function it hands over. The members of a C++ class are only
+/// under their paths (`&Motor::start`).
+fn may_be_passed(
+    target: &Uuid,
+    call: &ReferenceIntent,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+) -> bool {
+    let kind = ctx.kind_of(target);
+    let is_bare = matches!(call, ReferenceIntent::Call { receiver: None, .. });
+    let is_member = || kind == Some(&EntityKind::CppMethod) && receivers::is_method(target, ctx);
+    // The name of a class stands for its constructor when it is called.
+    let is_constructor = ctx.fqn_of(target).is_some_and(|fqn| {
+        let mut names = fqn.rsplit(['.', ':']).filter(|name| !name.is_empty());
+        let name = names.next();
+        name == Some("__init__") || name == names.next()
+    });
+    let is_function = !is_constructor && kind.is_some_and(EntityKind::is_function_like);
+    is_function && *target != entity.uuid && !(is_bare && is_member())
 }
 
 /// [`resolve_intent`] of what a page, or the code handling one, refers to, and

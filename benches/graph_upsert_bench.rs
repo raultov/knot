@@ -52,6 +52,7 @@ fn make_test_parsed_entity(id: u32) -> ParsedEntity {
         original_export_name: None,
         default_export: None,
         given_names: Vec::new(),
+        value_types: Vec::new(),
         language: "rust".to_string(),
         repo_name: "benchmark_repo".to_string(),
         file_path: format!("src/test_{}.rs", id % 10),

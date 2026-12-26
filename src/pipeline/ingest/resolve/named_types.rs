@@ -367,7 +367,11 @@ fn imported_value(
 /// The function or the constant that `name`, which is no type, stands for in
 /// a JVM file: the one of that path, or the one the file imports or its
 /// package declares by that name.
-fn named_value(name: &str, caller: &CallerScope<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+pub(super) fn named_value(
+    name: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
     if name.contains('.') {
         return imported_value(name, caller, ctx);
     }

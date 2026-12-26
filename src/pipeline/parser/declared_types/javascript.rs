@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use tree_sitter::Node;
 
-use super::table::{Table, Told};
+use super::items::item_among;
+use super::table::{Expression, Table, Told};
 use super::{
     CONTAINER, Collector, Dialect, FILE, Object, Place, Shape, block_around, child_of_kind,
     inner_expression,
@@ -45,10 +46,11 @@ pub(super) const DIALECT: Dialect = Dialect {
         "method_definition",
         "class_static_block",
     ],
-    classes: &["class_body"],
+    classes: &["class_body", "interface_body", "object_type"],
     supertypes,
     declare,
     type_name,
+    item,
     shape,
     created: None,
     implicit_this: false,
@@ -59,8 +61,14 @@ pub(super) const DIALECT: Dialect = Dialect {
     makers: true,
 };
 
-/// What a class extends. An interface it implements gives it nothing.
+/// What a class or an interface extends. An interface a class implements gives
+/// it nothing.
 fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
+    if let Some(extended) = child_of_kind(declaration, &["extends_type_clause"]) {
+        let mut cursor = extended.walk();
+        let extended = extended.named_children(&mut cursor);
+        return extended.filter_map(|it| type_name(it, source)).collect();
+    }
     let extended = child_of_kind(declaration, &["class_heritage"]).and_then(|heritage| {
         // JavaScript has no clause of its own for it.
         let clause = child_of_kind(heritage, &["extends_clause"]);
@@ -154,6 +162,32 @@ fn flatten_union(union: Node<'_>, source: &[u8], out: &mut Vec<Option<String>>) 
     }
 }
 
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let first = || type_node.named_child(0);
+    match type_node.kind() {
+        "type_annotation" | "parenthesized_type" | "readonly_type" => item(first()?, source),
+        "array_type" => first(),
+        "generic_type" => {
+            let name = node_text(type_node.child_by_field_name("name")?, source);
+            let arguments = type_node.child_by_field_name("type_arguments")?;
+            if TRANSPARENT.contains(&name.as_str()) {
+                return item(arguments.named_child(0)?, source);
+            }
+            item_among(&name, arguments)
+        }
+        // `Repo[] | null`
+        "union_type" => {
+            let mut cursor = type_node.walk();
+            let mut members = type_node.named_children(&mut cursor).filter(|member| {
+                !matches!(node_text(*member, source).as_str(), "null" | "undefined")
+            });
+            let only = members.next().filter(|_| members.next().is_none());
+            item(only?, source)
+        }
+        _ => None,
+    }
+}
+
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
     match node.kind() {
         "non_null_expression" | "satisfies_expression" => inner_expression(node).map(Shape::Same),
@@ -211,7 +245,8 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         "formal_parameters" => plain_parameters(node, place, out),
         "arrow_function" => {
             if let Some(name) = field("parameter") {
-                out.variable(name, Told::Unknown, &place.block);
+                let told = out.given_to(node);
+                out.variable(name, told, &place.block);
             }
         }
         "catch_clause" => {
@@ -219,16 +254,19 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                 out.pattern(parameter, &PATTERN_NAMES, &place.block);
             }
         }
-        "for_in_statement" => {
-            if let Some(left) = field("left") {
-                out.pattern(left, &PATTERN_NAMES, &place.block);
-            }
-        }
+        "for_in_statement" => loop_variable(node, place, out),
         "public_field_definition" | "field_definition" => {
             let name = field("name").or_else(|| field("property"));
             if let (Some(name), Some(class)) = (name, &place.class) {
                 let told = out.told(field("type"), field("value"));
                 out.member(name, told, class);
+            }
+        }
+        "property_signature" => property_signature(node, place, out),
+        "method_signature" | "abstract_method_signature" => {
+            if let (Some(name), Some(returned)) = (field("name"), field("return_type")) {
+                let returned = out.written(returned);
+                out.function(name, returned, place, true);
             }
         }
         "method_definition" => method(node, place, out),
@@ -289,6 +327,36 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
     }
 }
 
+/// `for (const repo of repos)`.
+fn loop_variable(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
+    let field = |name| node.child_by_field_name(name);
+    let is_of = field("operator").is_some_and(|operator| operator.kind() == "of");
+    match field("left") {
+        Some(name) if name.kind() == "identifier" && is_of => {
+            let told = out.item_of(field("right"));
+            out.variable(name, told, &place.block);
+        }
+        Some(left) => out.pattern(left, &PATTERN_NAMES, &place.block),
+        None => {}
+    }
+}
+
+/// `log: Logger` in an interface, and `open: () => Repo`, which is a method.
+fn property_signature(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
+    let field = |name| node.child_by_field_name(name);
+    let (Some(name), Some(class)) = (field("name"), &place.class) else {
+        return;
+    };
+    let told = out.told(field("type"), None);
+    out.member(name, told, class);
+    let function = field("type").and_then(|written| written.named_child(0));
+    let function = function.filter(|function| function.kind() == "function_type");
+    if let Some(returned) = function.and_then(|it| it.child_by_field_name("return_type")) {
+        let returned = out.written(returned);
+        out.function(name, returned, place, true);
+    }
+}
+
 /// `const a: T = …`, `const { a, b } = …`.
 fn variable(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
     let field = |name| node.child_by_field_name(name);
@@ -323,7 +391,7 @@ fn variable(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         }
     } else {
         let is_module = field("value").is_some_and(|value| is_item(value, out.source));
-        let maker = field("value").and_then(|value| out.maker(value));
+        let maker = field("value").and_then(|value| out.read_from(value));
         match maker.filter(|_| !is_module) {
             Some(maker) => parts_of_pattern(name, &maker, scope, out),
             None => out.pattern(name, &PATTERN_NAMES, scope),
@@ -358,7 +426,12 @@ fn object(node: Node<'_>, source: &[u8]) -> Object {
 
 /// The names `{ a, b: c, d = 1 }` gives the parts of what the call `maker`
 /// gives.
-fn parts_of_pattern(pattern: Node<'_>, maker: &str, scope: &Range<usize>, out: &mut Collector<'_>) {
+fn parts_of_pattern(
+    pattern: Node<'_>,
+    maker: &Expression,
+    scope: &Range<usize>,
+    out: &mut Collector<'_>,
+) {
     let mut cursor = pattern.walk();
     for part in pattern.named_children(&mut cursor) {
         let (key, name) = match part.kind() {
@@ -374,8 +447,9 @@ fn parts_of_pattern(pattern: Node<'_>, maker: &str, scope: &Range<usize>, out: &
         };
         match (key, name) {
             (Some(key), Some(name)) if PATTERN_NAMES.contains(&name.kind()) => {
-                let told = Told::Made(format!("{maker}.{}", out.text(key)));
-                out.variable(name, told, scope);
+                let mut part = maker.clone();
+                part.path.insert(0, out.text(key));
+                out.variable(name, Told::Made(part), scope);
             }
             _ => out.pattern(part, &PATTERN_NAMES, scope),
         }
@@ -392,7 +466,10 @@ fn typed_parameter(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         out.pattern(name, &PATTERN_NAMES, &place.block);
         return;
     }
-    let told = out.told(field("type"), field("value"));
+    let told = match (field("type"), field("value")) {
+        (None, None) => given_to_function(node, out),
+        (written, value) => out.told(written, value),
+    };
     // `constructor(private repo: Repo)` declares a field too.
     let is_field = child_of_kind(node, &["accessibility_modifier", "readonly"]).is_some();
     if let Some(class) = place.class.as_ref().filter(|_| is_field) {
@@ -421,9 +498,24 @@ fn plain_parameters(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                     None => {}
                 }
             }
+            "identifier" => {
+                let told = given_to_function(parameter, out);
+                out.variable(parameter, told, &place.block);
+            }
             _ => out.pattern(parameter, &PATTERN_NAMES, &place.block),
         }
     }
+}
+
+/// What the function `parameter` is one of is called with, for the first of
+/// them: `all.forEach((it) => …)`.
+fn given_to_function(parameter: Node<'_>, out: &Collector<'_>) -> Told {
+    let list = parameter.parent();
+    let is_first = list.is_some_and(|list| list.named_child(0) == Some(parameter));
+    let function = list.filter(|_| is_first).and_then(|list| list.parent());
+    let function = function
+        .filter(|function| matches!(function.kind(), "arrow_function" | "function_expression"));
+    function.map_or(Told::Unknown, |function| out.given_to(function))
 }
 
 /// A method of a class.

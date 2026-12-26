@@ -19,6 +19,7 @@ use crate::models::{
 };
 use crate::pipeline::parser::declared_types::{DeclaredTypes, POINTS_TO, StandsFor};
 use crate::pipeline::parser::lines::Lines;
+use crate::pipeline::parser::passed::{is_handed_over, passed};
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
 
 /// What is called as a function is, and is none.
@@ -164,8 +165,14 @@ impl References<'_> {
             "declaration" if self.creates => self.declared(node),
             "field_initializer" => return self.initialized(node),
             "type_identifier" => return self.type_or_macro(node),
-            "qualified_identifier" => return self.path(node),
-            "identifier" => return self.macro_used(node),
+            "qualified_identifier" => {
+                self.function_passed(node);
+                return self.path(node);
+            }
+            "identifier" => {
+                self.function_passed(node);
+                return self.macro_used(node);
+            }
             "base_class_clause" => return,
             _ => {}
         }
@@ -253,6 +260,22 @@ impl References<'_> {
         }
         let scope = self.scope_of(&names, callee.start_byte());
         self.call(call, name, scope, arg_count);
+    }
+
+    /// `open`, `&eng::Motor::open`, handed over as they are.
+    fn function_passed(&mut self, path: Node<'_>) {
+        let (mut names, last) = names_of(path, self.source);
+        let Some(name) = names.pop() else {
+            return;
+        };
+        let at = path.start_byte();
+        let is_variable = names.is_empty() && self.types.is_variable(&name, at);
+        let is_type = last.kind() == "type_identifier";
+        if is_variable || is_type || is_macro_name(&name) || !is_handed_over(path) {
+            return;
+        }
+        let scope = self.scope_of(&names, at);
+        self.push(path, |line| passed(name, scope, line));
     }
 
     /// `repo.open()`, `repo->Base::open()`.

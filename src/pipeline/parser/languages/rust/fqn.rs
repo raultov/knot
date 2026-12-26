@@ -258,6 +258,7 @@ impl Anchor {
                     *written = self.named(written);
                 }
             }
+            ReferenceIntent::PassedFunction { call } => self.qualify(call),
             _ => {}
         }
     }

@@ -2,8 +2,11 @@
 
 use tree_sitter::Node;
 
+use super::items::item_among;
 use super::table::Told;
-use super::{CONTAINER, Collector, Dialect, Place, Shape, child_of_kind, jvm_type};
+use super::{
+    CONTAINER, Collector, Dialect, Place, Shape, child_of_kind, jvm_type, last_named_child,
+};
 use crate::models::BUILTIN_RECEIVER;
 use crate::pipeline::parser::utils::node_text;
 
@@ -31,6 +34,7 @@ pub(super) const DIALECT: Dialect = Dialect {
     supertypes,
     declare,
     type_name,
+    item,
     shape,
     created: None,
     implicit_this: true,
@@ -102,6 +106,23 @@ pub(crate) fn inner_creation(creation: Node<'_>) -> Option<(Node<'_>, Node<'_>)>
     is_inner.then_some((outer, created))
 }
 
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    match type_node.kind() {
+        "array_type" => type_node.child_by_field_name("element"),
+        "generic_type" => {
+            let arguments = child_of_kind(type_node, &["type_arguments"])?;
+            let name = type_path(type_node, source)?;
+            let argument = item_among(&name, arguments)?;
+            // `? extends Repo`
+            if argument.kind() == "wildcard" {
+                return last_named_child(argument);
+            }
+            Some(argument)
+        }
+        _ => None,
+    }
+}
+
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
     match node.kind() {
         // `Outer.this`
@@ -160,16 +181,22 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                 }
             }
         }
-        "inferred_parameters" => out.pattern(node, &["identifier"], &place.block),
+        "inferred_parameters" if only_name(node).is_none() => {
+            out.pattern(node, &["identifier"], &place.block);
+        }
         "lambda_expression" => {
-            if let Some(name) = field("parameters").filter(|p| p.kind() == "identifier") {
-                out.variable(name, Told::Unknown, &place.block);
+            if let Some(name) = field("parameters").and_then(only_name) {
+                let told = out.given_to(node);
+                out.variable(name, told, &place.block);
             }
         }
         // `for (Type x : xs)`: not visible in `xs`.
         "enhanced_for_statement" => {
             if let (Some(name), Some(body)) = (field("name"), field("body")) {
-                let told = out.told(field("type"), None);
+                let told = match out.told(field("type"), None) {
+                    Told::Unknown => out.item_of(field("value")),
+                    told => told,
+                };
                 out.variable(name, told, &body.byte_range());
             }
         }
@@ -220,6 +247,17 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
     }
 }
 
+/// The parameter of `it -> …` or `(it) -> …`, the only one.
+fn only_name(parameters: Node<'_>) -> Option<Node<'_>> {
+    match parameters.kind() {
+        "identifier" => Some(parameters),
+        "inferred_parameters" => parameters
+            .named_child(0)
+            .filter(|_| parameters.named_child_count() == 1),
+        _ => None,
+    }
+}
+
 /// A record, whose components are its fields.
 fn record(node: Node<'_>, out: &mut Collector<'_>) {
     let field = |name| node.child_by_field_name(name);
@@ -265,7 +303,7 @@ fn declarators<'t>(declaration: Node<'t>, out: &Collector<'_>) -> Vec<(Node<'t>,
         .filter_map(|declarator| {
             let name = declarator.child_by_field_name("name")?;
             let told = if declarator.child_by_field_name("dimensions").is_some() {
-                Told::Written(CONTAINER.to_string())
+                out.array_of(declaration.child_by_field_name("type"))
             } else {
                 let value = declarator.child_by_field_name("value");
                 out.told(declaration.child_by_field_name("type"), value)
@@ -277,18 +315,24 @@ fn declarators<'t>(declaration: Node<'t>, out: &Collector<'_>) -> Vec<(Node<'t>,
 
 /// `Type a`, `Type a[]`, `Type... a`.
 fn parameter<'t>(parameter: Node<'t>, out: &Collector<'_>) -> Option<(Node<'t>, Told)> {
-    let array = || Told::Written(CONTAINER.to_string());
     match parameter.kind() {
         "formal_parameter" => {
             let name = parameter.child_by_field_name("name")?;
             if parameter.child_by_field_name("dimensions").is_some() {
-                return Some((name, array()));
+                return Some((name, out.array_of(parameter.child_by_field_name("type"))));
             }
             Some((name, out.told(parameter.child_by_field_name("type"), None)))
         }
         "spread_parameter" => {
             let declarator = child_of_kind(parameter, &["variable_declarator"])?;
-            Some((declarator.child_by_field_name("name")?, array()))
+            let mut cursor = parameter.walk();
+            let written = parameter
+                .named_children(&mut cursor)
+                .find(|child| !matches!(child.kind(), "modifiers" | "variable_declarator"));
+            Some((
+                declarator.child_by_field_name("name")?,
+                out.array_of(written),
+            ))
         }
         _ => None,
     }

@@ -96,7 +96,7 @@ impl Module {
     }
 
     /// Its file, unless it is a namespace.
-    fn whole_file(&self) -> Option<&str> {
+    pub(super) fn whole_file(&self) -> Option<&str> {
         self.file.as_deref().filter(|_| self.namespace.is_empty())
     }
 }
@@ -655,6 +655,18 @@ impl ModuleIndex {
             modules = of_default;
         }
         None
+    }
+
+    /// Whether `file`, whose imports are `scope`, imports the module `other`.
+    pub(super) fn imports(&self, file: &str, scope: &ImportScope, other: &str) -> bool {
+        scope.module_sources.iter().any(|(_, specifier)| {
+            let Denoted::Module(modules) = self.specified(file, specifier) else {
+                return false;
+            };
+            modules
+                .iter()
+                .any(|module| module.file.as_deref() == Some(other))
+        })
     }
 
     /// What the entity `uuid` stands for: itself, unless another module

@@ -1,5 +1,6 @@
 use crate::models::{EntityKind, ReferenceIntent};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::languages::javascript::Holder;
 use crate::pipeline::parser::languages::{
     cpp, csharp, css, groovy, html, java, javascript, kotlin, markdown, python, rust, typescript,
 };
@@ -29,6 +30,11 @@ pub(crate) struct CaptureState<'a> {
     pub signature: Option<String>,
     /// C and C++: the namespaces and the classes it is in.
     pub scope: Option<String>,
+    /// JavaScript: the function whose prototype has it.
+    pub prototype: Option<String>,
+    /// Whether it is an arrow function of an object: its `this` is that of
+    /// the code around the object.
+    pub has_outer_this: bool,
     pub start_line: usize,
     /// Byte of the name.
     pub start_byte: usize,
@@ -134,6 +140,14 @@ fn dispatch_capture<'a>(
         "kotlin_function.name" => handle_kotlin_function_capture(&text, ctx, state),
         "function.name" | "constant.name" => {
             handle_function_captures(cap_name, &text, ctx, state);
+        }
+        "function.declared" => {
+            if find_parent_by_kind(node, "ambient_declaration").is_some() {
+                state.name = Some(text);
+                state.kind = Some(EntityKind::Function);
+                state.start_line = node.start_position().row + 1;
+                state.entity_node = node.parent();
+            }
         }
         "function.value" | "class.value" => handle_bound_value(cap_name, ctx, state),
         "enum.name" => {
@@ -391,7 +405,8 @@ fn handle_kotlin_function_capture<'a>(
     state.entity_node = find_parent_by_kind(ctx.node, "function_declaration");
 
     // Determine if this function is actually a method (enclosed in a
-    // class_declaration, object_declaration, companion_object, or interface_declaration).
+    // class_declaration, object_declaration, companion_object, object_literal, or
+    // interface_declaration).
     let is_method = state.entity_node.is_some_and(|n| {
         let mut current = n.parent();
         while let Some(p) = current {
@@ -399,6 +414,7 @@ fn handle_kotlin_function_capture<'a>(
                 "class_declaration"
                 | "object_declaration"
                 | "companion_object"
+                | "object_literal"
                 | "interface_declaration" => return true,
                 _ => {}
             }
@@ -440,7 +456,15 @@ fn handle_bound_value<'a>(cap_name: &str, ctx: &CaptureCtx<'a>, state: &mut Capt
         state.kind = Some(EntityKind::Class);
         state.class_node = Some(ctx.node);
     } else {
-        state.kind = Some(EntityKind::Function);
+        state.kind = Some(match &binding.holder {
+            Holder::Scope => EntityKind::Function,
+            Holder::Object | Holder::Prototype(_) => EntityKind::Method,
+        });
+        state.has_outer_this =
+            binding.holder == Holder::Object && ctx.node.kind() == "arrow_function";
+        if let Holder::Prototype(owner) = binding.holder {
+            state.prototype = Some(owner);
+        }
         state.signature = javascript::signature(ctx.node, ctx.source_bytes);
         extract_call_reference_intents(binding.statement, ctx, state);
     }
@@ -523,7 +547,10 @@ fn handle_function_captures<'a>(
                 javascript::first_name(names).is_none_or(|first| first != ctx.node)
             });
             if let Some(const_node) = state.entity_node.filter(|_| !is_other) {
-                extract_call_reference_intents(const_node, ctx, state);
+                for part in javascript::own_parts(const_node, ctx.source_bytes) {
+                    extract_call_reference_intents(part, ctx, state);
+                }
+                state.calls_of = Some(const_node);
             }
         }
         _ => {}

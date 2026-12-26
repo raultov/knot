@@ -4,6 +4,7 @@
 
 use tree_sitter::Node;
 
+use super::bindings::{binding, is_function_or_class};
 use super::modules::{ModuleName, WHOLE_MODULE};
 use crate::pipeline::parser::utils::node_text;
 
@@ -65,6 +66,79 @@ fn declared_objects<'t>(
         }
         _ => {}
     }
+}
+
+/// The member of a class the object `node`, one with functions, is written in:
+/// `store` of `store = { open() {} }`. None for one in another such object.
+pub(crate) fn member_around(node: Node<'_>) -> Option<Node<'_>> {
+    if !has_functions(node) {
+        return None;
+    }
+    let mut inner = node;
+    while let Some(around) = inner.parent() {
+        if around.kind() == "class_body" {
+            let field = |name| inner.child_by_field_name(name);
+            return field("name").or_else(|| field("property"));
+        }
+        if has_functions(around) {
+            return None;
+        }
+        inner = around;
+    }
+    None
+}
+
+/// Whether `node` is an object with functions among its members.
+fn has_functions(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "object"
+        && node
+            .named_children(&mut cursor)
+            .any(|member| match member.kind() {
+                "method_definition" => true,
+                "pair" => member
+                    .child_by_field_name("value")
+                    .is_some_and(is_function_or_class),
+                _ => false,
+            })
+}
+
+/// The parts of `declaration`, that of a constant, whose references are its
+/// own: all of it but, for an object, the functions in it that are entities.
+pub(crate) fn own_parts<'t>(declaration: Node<'t>, source: &[u8]) -> Vec<Node<'t>> {
+    let value = declaration.child_by_field_name("value");
+    let Some(object) = value.and_then(|value| object_of(value, source)) else {
+        return vec![declaration];
+    };
+    let mut cursor = declaration.walk();
+    let children = declaration.named_children(&mut cursor);
+    let mut own: Vec<Node<'t>> = children.filter(|child| Some(*child) != value).collect();
+    let mut pending = vec![object];
+    while let Some(part) = pending.pop() {
+        let value = part.child_by_field_name("value");
+        let is_entity = match part.kind() {
+            "method_definition" => part
+                .child_by_field_name("name")
+                .is_some_and(|name| name.kind() == "property_identifier"),
+            "pair" => value.is_some_and(|value| {
+                is_function_or_class(value) && binding(value, source).is_some()
+            }),
+            _ => false,
+        };
+        let is_object = part.kind() == "object";
+        if is_object || value.is_some_and(|value| value.kind() == "object") {
+            let object = if is_object {
+                part
+            } else {
+                value.unwrap_or(part)
+            };
+            let mut cursor = object.walk();
+            pending.extend(object.named_children(&mut cursor));
+        } else if !is_entity {
+            own.push(part);
+        }
+    }
+    own
 }
 
 fn is_function(node: Node<'_>) -> bool {

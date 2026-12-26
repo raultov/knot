@@ -380,9 +380,9 @@ void outside(Leaf &leaf, Leaf *pointer) { leaf.open(); pointer->close(); }
 }
 
 /// The type of a field is in a header, which the file does not hold: a call is
-/// of the only method of its name, though a type has the name of the field.
+/// of a method of that type, and of no other's, whatever the name of the field.
 #[test]
-fn a_value_of_a_type_of_a_header_calls_its_only_method() {
+fn a_field_is_of_the_type_its_header_writes() {
     let tree = "
 === http.h
 namespace http { class Client { public: void get(); }; }
@@ -397,13 +397,15 @@ void Service::run() { this->client->connection_index(); client->close(); client-
     assert_eq!(
         calls(tree),
         [
+            "Service::run -> BleClient::close",
             "Service::run -> BleClient::connection_index",
-            "Service::run -> http::Client::get",
         ]
     );
 }
-/// The types of what headers declare are not read: a value is taken for one of
-/// the type it is named after, the longest name first, that has the method.
+
+/// Nothing tells the type of a field a library declares: a value is taken for
+/// one of the type it is named after, the longest name first, that has the
+/// method.
 #[test]
 fn a_value_is_of_the_type_it_is_named_after() {
     let tree = "
@@ -420,11 +422,7 @@ class Motor { public: void start(); };
 === service.h
 #include \"types.h\"
 extern App App;
-class Service {
-  Client client_;
-  Signal m_waitSignal;
-  CallbackManager callback_manager_;
-  Manager other_;
+class Service : public generated::Fields {
   void run();
 };
 === service.cpp

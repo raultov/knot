@@ -111,6 +111,7 @@ impl EntityMappings {
                     signature,
                     default_export: row.default_export,
                     given_names: row.given_names,
+                    value_types: row.value_types,
                     alias_module_path: row.alias_module_path,
                     original_export_name: row.original_export_name,
                     in_class: row.in_class,
@@ -166,6 +167,7 @@ struct MappingRow {
     rust_file: RustFileFacts,
     default_export: Option<String>,
     given_names: Vec<String>,
+    value_types: Vec<String>,
     alias_module_path: Option<String>,
     original_export_name: Option<String>,
     in_class: bool,
@@ -209,6 +211,8 @@ pub struct StoredEntity {
     /// batch's are (issue #204).
     pub default_export: Option<String>,
     pub given_names: Vec<String>,
+    /// See [`crate::models::ParsedEntity::value_types`].
+    pub value_types: Vec<String>,
     pub alias_module_path: Option<String>,
     pub original_export_name: Option<String>,
     pub in_class: bool,
@@ -265,6 +269,7 @@ const MAPPINGS_QUERY: &str = "MATCH (e:Entity)
             e.included_sources AS included_sources, e.reexports AS reexports,
             e.ffi_names AS ffi_names, e.trait_methods AS trait_methods,
             e.default_export AS default_export, e.given_names AS given_names,
+            e.value_types AS value_types,
             e.alias_module_path AS alias_module_path,
             e.original_export_name AS original_export_name,
             COALESCE(e.enclosing_class, '') <> '' AS in_class";
@@ -560,6 +565,7 @@ impl UpsertExt for GraphDb {
                 },
                 default_export: written("default_export"),
                 given_names: row.get("given_names").unwrap_or_default(),
+                value_types: row.get("value_types").unwrap_or_default(),
                 alias_module_path: written("alias_module_path"),
                 original_export_name: written("original_export_name"),
                 in_class: row.get("in_class").unwrap_or_default(),
@@ -659,6 +665,7 @@ impl UpsertExt for GraphDb {
                       n.alias_module_path = e.alias_module_path,
                      n.default_export = e.default_export,
                      n.given_names = e.given_names,
+                     n.value_types = e.value_types,
                      n.is_test_context = e.is_test_context,
                      n.trait_impls = e.trait_impls,
                      n.internal_linkage = e.internal_linkage,
@@ -935,6 +942,7 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
                 ("ffi_names", &e.entity.rust_file.ffi_names),
                 ("trait_methods", &e.entity.rust_file.trait_methods),
                 ("given_names", &e.entity.given_names),
+                ("value_types", &e.entity.value_types),
             ] {
                 if !values.is_empty() {
                     map.insert(property.to_string(), values.clone().into());
@@ -965,6 +973,7 @@ mod tests {
             rust_file: super::RustFileFacts::default(),
             default_export: None,
             given_names: Vec::new(),
+            value_types: Vec::new(),
             alias_module_path: None,
             original_export_name: None,
             in_class: false,

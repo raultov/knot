@@ -1260,3 +1260,79 @@ fn the_files_compiled_as_a_part_of_one() {
         assert_eq!(found.unwrap_or_default(), expected, "{file}: {source}");
     }
 }
+
+/// Issue #238: the type of what a function of the file returns, of a field, or
+/// of an item of either.
+#[test]
+fn the_type_of_a_value_is_the_one_its_file_writes() {
+    let declared = "struct Token; struct Tree { items: Vec<Token>, by: HashMap<String, Token>, one: Token }\n\
+        type Node = ts::Node;\n\
+        fn tree() -> Vec<ts::Node<'static>> { x }\n\
+        fn maybe() -> Option<Token> { x }\n\
+        fn walk<'a>() -> impl Iterator<Item = &'a Token> + 'a { x }\n\
+        fn any<T>() -> T { x }\n\
+        fn pair() -> (Token, ts::Node) { x }\n\
+        impl Tree { fn new() -> Self { x } fn all(&self) -> &[Token] { x } \
+        fn tried(&self) -> Result<ts::Node> { x } }\n\
+        impl<T> Cell<T> { fn get(&self) -> T { x } }\n";
+    let token = Some(vec!["self::Token"]);
+    let node = Some(vec!["ts::Node"]);
+    for (body, expected) in [
+        ("for it in tree() { it.probe(); }", &node),
+        ("for it in tree().iter().rev() { it.probe(); }", &node),
+        (
+            "for (at, it) in tree().iter().enumerate() { it.probe(); }",
+            &node,
+        ),
+        ("let it = maybe()?; it.probe();", &token),
+        ("let it = maybe().unwrap(); it.probe();", &token),
+        ("if let Some(it) = maybe() { it.probe(); }", &token),
+        (
+            "let Some(it) = maybe() else { return }; it.probe();",
+            &token,
+        ),
+        (
+            "match maybe() { Some(it) => it.probe(), None => {} }",
+            &token,
+        ),
+        ("while let Some(it) = tree().pop() { it.probe(); }", &node),
+        ("for it in walk() { it.probe(); }", &token),
+        ("walk().for_each(|it| it.probe());", &token),
+        ("tree().iter().map(|&it| it.probe());", &node),
+        ("let (a, it) = pair(); it.probe();", &node),
+        (
+            "let tree = Tree::new(); for it in tree.all() { it.probe(); }",
+            &token,
+        ),
+        (
+            "let tree = Tree::new(); let it = tree.tried()?; it.probe();",
+            &node,
+        ),
+        ("let tree = Tree::new(); tree.tried()?.probe();", &node),
+        ("for it in &own.items { it.probe(); }", &token),
+        ("own.items[0].probe();", &token),
+        ("own.one.probe();", &token),
+        ("for (key, it) in &own.by { it.probe(); }", &token),
+        ("if let Some(it) = own.by.get(key) { it.probe(); }", &token),
+        ("maybe().probe();", &Some(vec!["Option"])),
+        ("own.items.first().probe();", &Some(vec![])),
+        // What nothing tells: a type parameter, an item of another file, the
+        // other names of a pattern, a macro.
+        ("any().probe();", &None),
+        ("cell.get().probe();", &None),
+        ("for it in other() { it.probe(); }", &None),
+        ("let it = other.items(); it.probe();", &None),
+        (
+            "for (it, node) in tree().iter().enumerate() { it.probe(); }",
+            &None,
+        ),
+        ("let maybe = 1; let tree = other(); tree.probe();", &None),
+        ("tree().iter().fold(0, |it, node| it.probe());", &None),
+    ] {
+        let source = format!("{declared}fn run(own: &Tree, cell: &Cell<u8>) {{ {body} }}\n");
+        let expected: Option<Vec<String>> = expected
+            .as_ref()
+            .map(|types| types.iter().map(|name| name.to_string()).collect());
+        assert_eq!(probe_types(&source), expected, "{body}");
+    }
+}

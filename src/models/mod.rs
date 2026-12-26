@@ -14,6 +14,7 @@ mod relationship;
 mod repo_scope;
 mod rust_file;
 mod subgraph;
+pub(crate) mod value_types;
 
 pub use cli_args::{Cli, Commands};
 pub(crate) use entity::EntityIdentity;

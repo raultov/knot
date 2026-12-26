@@ -47,6 +47,7 @@ public class Pool {
         [
             "qa.Pool.Inner.outer -> qa.Pool.close",
             "qa.Pool.Inner.own -> qa.Pool.Inner.close",
+            "qa.Pool.chained -> qa.Conn.close",
             "qa.Pool.chained -> qa.Link.open",
             "qa.Pool.chained -> qa.Pool.make",
             "qa.Pool.close -> qa.Link.close",
@@ -102,6 +103,7 @@ class Pool(private val link: Link) {
             "qa.Pool.Inner.outer -> qa.Pool.close",
             "qa.Pool.Inner.own -> qa.Pool.Inner.close",
             "qa.Pool.cast -> qa.Link.close",
+            "qa.Pool.chained -> qa.Conn.close",
             "qa.Pool.chained -> qa.Link.open",
             "qa.Pool.chained -> qa.Pool.make",
             "qa.Pool.close -> qa.Link.close",
@@ -149,9 +151,11 @@ public class Pool
     assert_eq!(
         calls(tree),
         [
+            "Qa.Pool.Chained -> Qa.Conn.Close",
             "Qa.Pool.Chained -> Qa.Link.Open",
             "Qa.Pool.Chained -> Qa.Pool.Make",
             "Qa.Pool.Close -> Qa.Link.Close",
+            "Qa.Pool.Each -> Qa.Link.Close",
             "Qa.Pool.Local -> Qa.Link",
             "Qa.Pool.Local -> Qa.Link.Close",
             "Qa.Pool.Param -> Qa.Link.Close",
@@ -190,6 +194,7 @@ class Pool {
     assert_eq!(
         calls(tree),
         [
+            "qa.Pool.chained -> qa.Conn.close",
             "qa.Pool.chained -> qa.Link.open",
             "qa.Pool.chained -> qa.Pool.make",
             "qa.Pool.close -> qa.Link.close",
@@ -239,6 +244,7 @@ public:
         calls(tree),
         [
             "Link::open -> Conn",
+            "Pool::chained -> Conn::close",
             "Pool::chained -> Link::open",
             "Pool::chained -> Pool::make",
             "Pool::close -> Link::close",
@@ -285,6 +291,7 @@ export class Pool {
         [
             "Link.open -> Conn",
             "Pool.cast -> Link.close",
+            "Pool.chained -> Conn.close",
             "Pool.chained -> Link.open",
             "Pool.chained -> Pool.make",
             "Pool.close -> Link.close",
@@ -512,9 +519,9 @@ export class B4 { list() {} }
 package qa;
 class Lamp { void glow() {} void close() {} }
 class Hall {
-    void many(java.util.List<Lamp> lamps) { for (var one : lamps) one.glow(); }
-    void standard(java.util.List<Lamp> lamps) { for (var one : lamps) one.close(); }
-    void result(java.util.List<Lamp> lamps) { lamps.get(0).glow(); }
+    void many(java.util.List lamps) { for (var one : lamps) one.glow(); }
+    void standard(java.util.List lamps) { for (var one : lamps) one.close(); }
+    void result(java.util.List lamps) { lamps.get(0).glow(); }
 }
 class A1 { void close() {} }
 === qa/Other.java
@@ -526,7 +533,6 @@ class O1 { void glow() {} } class O2 { void glow() {} } class O3 { void glow() {
         [
             "all -> list",
             "few -> Lamp.dim",
-            "made -> list",
             "qa.Hall.many -> qa.Lamp.glow",
         ]
     );
@@ -554,6 +560,7 @@ void given() { GetOther()->save(); }
         calls(tree),
         [
             "given -> GetOther",
+            "given -> Other::save",
             "made -> Repo",
             "made -> Repo::save",
             "shared -> Repo::get_instance",

@@ -1057,8 +1057,8 @@ class Users
             "IStore.Before",
             "IArchive.InForeach",
             "IStore.AfterForeach",
-            // The element type is not written: the field's never applies.
-            "a.InVarForeach",
+            // The element type is that of the collection, never the field's.
+            "IArchive.InVarForeach",
             "IStore.First",
             "IArchive.Second",
             "IArchive.InWhile",
@@ -1068,7 +1068,7 @@ class Users
             "IArchive.InCase",
             "Audit.InRecursive",
             "Failure.InCatch",
-            "a.InLambda",
+            "IArchive.InLambda",
             "IArchive.InTypedLambda",
             "IArchive.InLocal",
             "IStore.Captured",
@@ -1142,7 +1142,7 @@ class Service
             "Generic.Make",
             "IArchive.Save",
             "IStore.Save",
-            "cache.Hit",
+            "cache=Lookup().Hit",
             "new.Generic",
         ]
     );

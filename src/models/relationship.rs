@@ -203,6 +203,12 @@ pub enum ReferenceIntent {
         /// Line number where this unused declaration occurs.
         line: usize,
     },
+    /// A function handed over as a value, which is not called there.
+    /// Example: `handle` in `register(handle)`, `bus.Done += OnDone`
+    PassedFunction {
+        /// What a call of it there would be.
+        call: Box<ReferenceIntent>,
+    },
     /// An HTTP endpoint routes requests to its handler method.
     /// Example: `@GET @Path("/{id}") Response read(..)`
     RoutesTo {
@@ -238,6 +244,7 @@ impl ReferenceIntent {
             | Self::VclVmodImport { line, .. }
             | Self::VclUnusedRef { line, .. }
             | Self::RoutesTo { line, .. } => *line,
+            Self::PassedFunction { call } => call.line(),
         }
     }
 }

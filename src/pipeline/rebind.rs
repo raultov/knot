@@ -34,8 +34,10 @@ use given::{Given, Packages, given_by, segment_of_specifier, supertypes_of};
 
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
 use crate::db::graph::{
-    Declaration, DeclarationExt, GraphDb, RepoQueryExt, StoredEdge, Supertypes,
+    Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, StoredEdge, Supertypes, ToldTypes,
+    with_owners,
 };
+use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
 use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
 use crate::pipeline::ingest::{NpmPackage, npm_package};
@@ -88,6 +90,7 @@ const PYTHON_CONSTRUCTOR: &str = "__init__";
 pub(crate) struct DeclaredBefore {
     declarations: BTreeSet<Declaration>,
     supertypes: Supertypes,
+    told_types: Vec<ToldTypes>,
     /// Whether the previous run did not end: the graph may already hold what
     /// this one declares, without the edges into it.
     after_unfinished_run: bool,
@@ -104,6 +107,7 @@ impl DeclaredBefore {
         Ok(Self {
             declarations: graph_db.declarations_in_files(repo_name, files).await?,
             supertypes: graph_db.supertypes_in_files(repo_name, files).await?,
+            told_types: graph_db.told_types_in_files(repo_name, files).await?,
             after_unfinished_run,
         })
     }
@@ -138,13 +142,21 @@ impl DeclaredBefore {
         repo_name: &str,
         graph_db: &GraphDb,
     ) -> Result<ChangedDeclarations> {
-        let after: BTreeSet<Declaration> = reindexed.iter().map(Declaration::from).collect();
+        let after: BTreeSet<Declaration> =
+            with_owners(reindexed.iter().map(Placed::from).collect());
         let before = if self.after_unfinished_run {
             self.declarations.difference(&after).cloned().collect()
         } else {
             self.declarations
         };
         let mut changed = ChangedDeclarations::between(&before, &after);
+        let told: Vec<ToldTypes> = reindexed.iter().filter_map(ToldTypes::of).collect();
+        if self.after_unfinished_run {
+            changed.add_told_types(&self.told_types, &[]);
+            changed.add_told_types(&[], &told);
+        } else {
+            changed.add_told_types(&self.told_types, &told);
+        }
         if !changed.compiled.is_empty() {
             changed.follow_included(&graph_db.included_sources(repo_name).await?);
         }
@@ -317,6 +329,17 @@ impl ChangedDeclarations {
         changed
     }
 
+    /// Record the names whose type is no longer what `before` told, as `after`
+    /// tells it: another one, or one another import brings (issue #235).
+    fn add_told_types(&mut self, before: &[ToldTypes], after: &[ToldTypes]) {
+        let (before, after) = (facts_by_name(before), facts_by_name(after));
+        for (_, _, names) in before.symmetric_difference(&after) {
+            for name in names {
+                self.rebase(name);
+            }
+        }
+    }
+
     /// Record that a Rust file no longer says `fact`, or says it now
     /// ([`crate::models::RustFileFacts::persisted`]).
     fn add_fact(&mut self, fact: &str) {
@@ -474,6 +497,44 @@ impl ChangedDeclarations {
             && self.packages.is_empty()
             && self.compiled.is_empty()
     }
+}
+
+/// A fact with where it is told, what the names it holds are imported as, and
+/// the names other files read it by.
+type ToldFact<'a> = ((&'a str, &'a str, &'a str), BTreeSet<&'a str>, Vec<String>);
+
+/// What `told` says of the type of each name.
+fn facts_by_name(told: &[ToldTypes]) -> BTreeSet<ToldFact<'_>> {
+    let mut of_files: HashMap<&str, Vec<&str>> = HashMap::new();
+    for entity in told {
+        let facts = entity.facts.iter().map(String::as_str);
+        let imports = facts.filter(|fact| is_import(fact));
+        of_files
+            .entry(&entity.file_path)
+            .or_default()
+            .extend(imports);
+    }
+    let mut facts = BTreeSet::new();
+    for entity in told {
+        for fact in entity.facts.iter().filter(|fact| !is_import(fact)) {
+            let root = root_of(fact.split_once('=').map_or("", |(_, told)| told));
+            let imports = of_files[entity.file_path.as_str()].iter().copied();
+            facts.insert((
+                (
+                    entity.file_path.as_str(),
+                    entity.fqn.as_str(),
+                    fact.as_str(),
+                ),
+                imports_naming(imports, root),
+                names_told(fact, &entity.name, is_jvm(&entity.file_path)),
+            ));
+        }
+    }
+    facts
+}
+
+fn is_jvm(file: &str) -> bool {
+    LanguageFamily::of_file(file) == Some(LanguageFamily::Jvm)
 }
 
 /// What a JavaScript, TypeScript or Python file is for those importing it.
@@ -802,6 +863,7 @@ async fn parse_unchanged(
 mod tests {
     use super::*;
     use crate::models::{ImportScope, ReferenceIntent};
+    use crate::pipeline::parser::test_utils::parse_repo;
 
     fn declaration(file: &str, fqn: &str, kind: &str, signature: &str) -> Declaration {
         Declaration {
@@ -819,6 +881,7 @@ mod tests {
             original_export_name: String::new(),
             given_names: Vec::new(),
             is_local: false,
+            owner: String::new(),
         }
     }
 
@@ -875,6 +938,73 @@ mod tests {
         let local = changed(std::slice::from_ref(&old), &[made_local]);
         assert_eq!(local.mentioned.names, helper);
         assert_eq!(changed(&[], &[old]).mentioned.names, helper);
+    }
+
+    /// Issue #242: a method of the object a function returns, and a function
+    /// declared in another, are of that function.
+    #[test]
+    fn a_method_moved_to_another_function_changed() {
+        let declared = |makes_a: &str, makes_b: &str| {
+            let source = format!(
+                "export function makeA() {{ return {{ {makes_a}() {{}} }}; }}\n\
+                 export function makeB() {{\n  function {makes_b}() {{}}\n  \
+                 return {{ {makes_b} }};\n}}\n"
+            );
+            let parsed = parse_repo(&[("make.ts", &source)]);
+            let placed = parsed.iter().map(ResolutionEntity::from);
+            with_owners(placed.map(|entity| Placed::from(&entity)).collect())
+        };
+        let owners = |declared: &BTreeSet<Declaration>| -> Vec<(String, String)> {
+            let inner = declared.iter().filter(|d| !d.owner.is_empty());
+            inner.map(|d| (d.name.clone(), d.owner.clone())).collect()
+        };
+        let before = declared("open", "close");
+        let owned = |name: &str, owner: &str| (name.to_string(), owner.to_string());
+        assert_eq!(
+            owners(&before),
+            [owned("close", "makeB"), owned("open", "makeA")]
+        );
+        let changed = ChangedDeclarations::between(&before, &declared("close", "open"));
+        let expected = names(&["close", "open"]);
+        assert_eq!(changed.mentioned.names, expected);
+    }
+
+    /// Issue #235: a member of another type changes the calls of the files
+    /// reading it, and what others give from it.
+    #[test]
+    fn a_name_of_another_type_changed() {
+        let told = |source: &str| -> Vec<ResolutionEntity> {
+            let parsed = parse_repo(&[("types.ts", source)]);
+            parsed.iter().map(ResolutionEntity::from).collect()
+        };
+        let source = |imported: &str, log: &str, made: &str| {
+            format!(
+                "import {{ Logger, Clock }} from '{imported}';\n\
+                 export class Page {{ private log: {log}; other: Clock; }}\n\
+                 export function make() {{ return {made}(); }}\n"
+            )
+        };
+        let before = told(&source("./a", "Logger", "open"));
+        for (after, expected) in [
+            (source("./a", "Logger", "open"), &[][..]),
+            (source("./a", "Clock", "open"), &["log"]),
+            (source("./b", "Logger", "open"), &["log", "other"]),
+            (source("./a", "Logger", "close"), &["make"]),
+        ] {
+            let mut changed = ChangedDeclarations::default();
+            let after = told(&after);
+            let types = |entities: &[ResolutionEntity]| -> Vec<ToldTypes> {
+                entities.iter().filter_map(ToldTypes::of).collect()
+            };
+            changed.add_told_types(&types(&before), &types(&after));
+            assert_eq!(changed.mentioned.names, names(expected));
+        }
+        let mut rebased = Mentioned {
+            names: names(&["open"]),
+            ..Mentioned::default()
+        };
+        let given = given_from(before.iter(), &Packages::default(), &mut rebased);
+        assert_eq!(given.names, names(&["make"]));
     }
 
     #[test]

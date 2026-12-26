@@ -43,6 +43,7 @@ fn described(reference: &ReferenceIntent) -> String {
         }
         ReferenceIntent::TypeReference { type_name, .. } => format!(": {type_name}"),
         ReferenceIntent::Extends { parent, .. } => format!("extends {parent}"),
+        ReferenceIntent::PassedFunction { call } => format!("&{}", described(call)),
         other => format!("{other:?}"),
     }
 }
@@ -370,6 +371,7 @@ struct Widget : public eng::Base<Key>, Other {
             "new Point/2",
             ": Point",
             ": Mode",
+            "&Mode:: On",
             ": Mode",
             ": Size",
             "Repo size/0",
@@ -385,7 +387,7 @@ struct Widget : public eng::Base<Key>, Other {
             "new std vector/0",
             ": Repo",
             ": std::vector",
-            "() open/0",
+            "Repo open/0",
         ]
     );
     let widgets: Vec<Vec<String>> = entities("a.cpp", source)
@@ -537,6 +539,7 @@ static int run(int x) {
         .collect();
     let on_run = [
         "va_arg/1",
+        "&list",
         "log/2",
         "is_fast/1",
         ": point",
@@ -712,4 +715,98 @@ fn a_macro_refers_to_what_its_value_does() {
         })
         .collect();
     assert_eq!(lines, [2, 3]);
+}
+/// Issue #240: K&R C leaves out the type of a function, which is `int`.
+#[test]
+fn a_function_is_declared_without_a_type() {
+    let source = "\
+int before(void) { return 1; }
+main() { before(); after(); }
+static helper(x) int x; { before(x); }
+usage(msg, count)
+char *msg; /* what { to say */
+unsigned count[];
+{
+  printf(msg);
+}
+start(void) { stop(1); }
+run(int (*each)(int), char *name) { each(name); }
+int after(a, b) int a, b; { return a; }
+LIMIT(3)
+declared(int a);
+";
+    let mut functions = entities("old.c", source);
+    functions.retain(|entity| entity.name != "<module>");
+    functions.sort_by_key(|entity| entity.start_line);
+    let functions: Vec<String> = functions
+        .iter()
+        .map(|entity| {
+            let calls = entity.reference_intents.iter().map(described);
+            format!(
+                "{} {}-{} {} {:?}",
+                entity.kind,
+                entity.start_line,
+                entity.end_line,
+                entity.signature.as_deref().unwrap_or_default(),
+                calls.collect::<Vec<_>>()
+            )
+        })
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            r#"c_function 1-1 before(void) []"#,
+            r#"c_function 2-2 main() [": main", "before/0", "after/0"]"#,
+            r#"c_function 3-3 helper(x) [": helper", "before/1"]"#,
+            r#"c_function 4-9 usage(msg, count) [": usage", "printf/1"]"#,
+            r#"c_function 10-10 start(void) [": start", "stop/1"]"#,
+            r#"c_function 11-11 run(int (*each)(int), char *name) [": run"]"#,
+            r#"c_function 12-12 after(a, b) []"#,
+        ]
+    );
+    let helper = entities("old.c", source);
+    assert!(
+        helper
+            .iter()
+            .any(|e| e.name == "helper" && e.internal_linkage)
+    );
+}
+
+/// Issue #240: a header files of assembler include too.
+#[test]
+fn the_assembler_of_a_header_is_no_code() {
+    let source = "\
+#ifndef __ASSEMBLY__
+struct first { int a; };
+#else
+  ldr x0, [x1], #16 // it's {
+#endif
+#ifdef __ASSEMBLER__
+#define SAVE 1
+.macro kernel_ventry el:req
+#ifdef FAST
+  sub sp, sp, #16
+#endif
+  mrs x0, { tpidr_el1
+.endm
+#elif defined(OTHER)
+int other(void);
+#else
+static inline int second(void) { return third(); }
+#endif
+.macro ventry, el
+  mov x0, x1 ; {
+.endm
+int third(void);
+";
+    let expected = [
+        "c_struct first",
+        "macro_definition SAVE",
+        "cpp_method other",
+        "cpp_method second",
+        "cpp_method third",
+    ];
+    assert_eq!(declared("a.h", source), expected);
+    let module = references("a.h", &format!("{source}int last = third();"), "<module>");
+    assert_eq!(module, ["#define FAST", "#define OTHER", "third/0"]);
 }

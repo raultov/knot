@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use crate::models::{ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::lines::Lines;
-use crate::pipeline::parser::orphans::module_entity;
+use crate::pipeline::parser::orphans::{first_entity, module_entity};
 use crate::pipeline::parser::settle::settle_references;
 use declarations::{Declared, File};
 
@@ -60,6 +60,13 @@ pub(crate) fn extract_entities_groovy(
     // Two overloads written on one line have one identity.
     let mut known = HashSet::new();
     entities.retain(|entity| known.insert(entity.uuid));
+    let facts = declared
+        .types
+        .record_facts(&mut entities, &lines, Some(scope.as_ref()));
+    if !facts.is_empty() {
+        let first = first_entity(&mut entities, "groovy", file_path, repo_name);
+        first.value_types.extend(facts);
+    }
     for entity in &mut entities {
         entity.import_scope = Some(Arc::clone(&scope));
     }

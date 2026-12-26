@@ -1,6 +1,6 @@
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::comments::{extract_comments, extract_decorators};
-use crate::pipeline::parser::context::compute_fqn_and_context;
+use crate::pipeline::parser::context::{class_around, compute_fqn_and_context};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::languages::{
     cpp, csharp, java, javascript, kotlin, markdown, python, rust, typescript,
@@ -176,6 +176,13 @@ impl Identity {
             enclosing_class,
             enclosing_class_fqn: None,
         };
+        if let Some(owner) = state.prototype.take() {
+            fqns.fqn = format!("{owner}.{name}");
+            fqns.enclosing_class = Some(owner);
+        }
+        if std::mem::take(&mut state.has_outer_this) {
+            fqns.enclosing_class_fqn = class_around(state.start_byte, &file.classes);
+        }
         fqns.apply_java_package();
         fqns.apply_kotlin_package();
         fqns.apply_cpp_scope(state.scope.take());

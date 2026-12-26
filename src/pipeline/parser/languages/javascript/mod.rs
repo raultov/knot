@@ -29,7 +29,7 @@ mod refs;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use bindings::{binding, first_name, is_function_or_class, signature};
+pub(crate) use bindings::{Holder, binding, first_name, is_function_or_class, signature};
 pub(crate) use dom_css::{collect_dom_css_references, handle_dom_css_capture};
 pub(crate) use imports::{
     collect_import_intents_javascript, collect_require_destructure_intents,
@@ -38,7 +38,7 @@ pub(crate) use imports::{
 pub(crate) use inheritance::{extract_class_inheritance_js, parent_types};
 pub(crate) use jsx::{extract_jsx_component_invocation, extract_jsx_html_attributes};
 pub(crate) use modules::{DEFAULT_EXPORT, ModuleName, ModuleNames, WHOLE_MODULE, is_module};
-pub(crate) use objects::renamed_members;
+pub(crate) use objects::{member_around, own_parts, renamed_members};
 pub(crate) use refs::{
     collect_all_reference_intents_javascript, extract_call_intents_javascript,
     extract_enum_usages_javascript, extract_member_accesses_javascript,

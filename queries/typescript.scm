@@ -71,6 +71,12 @@
   name: (identifier) @function.name
   parameters: (formal_parameters) @signature)
 
+; Matches: declare function boot(): void; those of a `declare module 'x' {}` too.
+; The other signatures are the overloads of a function.
+(function_signature
+  name: (identifier) @function.declared
+  parameters: (formal_parameters) @signature)
+
 ; --- Functions and classes written as expressions ---
 ; Matches: const foo = () => {}; let bar = x => x; var baz = function* () {};
 ;          exports.foo = function () {}; export default async () => {}; export default class {}
@@ -82,6 +88,10 @@
   right: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
 (export_statement
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
+
+; One an object holds, or a prototype is given: { open: () => {} }; Pump.prototype.start = function () {}
+(pair
   value: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
 ; One of the values an export is chosen from: module.exports = Object.is || function () {}

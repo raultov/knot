@@ -19,7 +19,7 @@ pub(crate) fn collect_all_reference_intents_javascript(
     let line = node.start_position().row + 1;
 
     match node.kind() {
-        "call_expression" | "new_expression" => {
+        "call_expression" | "new_expression" | "jsx_attribute" => {
             // Use non-recursive extraction to avoid double-processing children
             let call_intents = extract_single_call_intent_javascript(node, source, types);
             for call in call_intents {
@@ -233,6 +233,12 @@ fn is_this_member(node: Node<'_>, source: &[u8]) -> bool {
             .is_some_and(|object| node_text(object, source) == "this")
 }
 
+/// Whether `node` is what an attribute of a JSX element is given.
+fn is_attribute_value(node: Node<'_>) -> bool {
+    let attribute = node.parent().and_then(|expression| expression.parent());
+    attribute.is_some_and(|it| it.kind() == "jsx_attribute" && attribute_value(it) == Some(node))
+}
+
 /// A member that is not called (issue #49): a `this.<member>` read, written or
 /// passed, or the one of another value passed as an argument
 /// (`app.use(auth.handler)`). The callee of a call (`this.m()`) is recorded by
@@ -251,7 +257,7 @@ fn member_access(node: Node<'_>, source: &[u8], types: &DeclaredTypes) -> Option
         return None;
     } else if is_this_member(node, source) {
         "this".to_string()
-    } else if parent.kind() == "arguments" {
+    } else if parent.kind() == "arguments" || is_attribute_value(node) {
         types.receiver(node.child_by_field_name("object")?, source)
     } else {
         return None;
@@ -303,10 +309,42 @@ pub(crate) fn extract_single_call_intent_javascript(
         "jsx_self_closing_element" | "jsx_opening_element" => {
             extract_jsx_component_invocation(node, source, &mut intents);
         }
+        "jsx_attribute" => {
+            let value = attribute_value(node).filter(|value| value.kind() == "identifier");
+            let line = node.start_position().row + 1;
+            intents.extend(value.and_then(|name| passed_by_name(name, source, types, line)));
+        }
         _ => {}
     }
 
     intents
+}
+
+/// What the attribute of a JSX element is given: `onSave` in
+/// `onClick={onSave}`.
+fn attribute_value(attribute: Node<'_>) -> Option<Node<'_>> {
+    let value = attribute.named_child(1)?;
+    (value.kind() == "jsx_expression").then(|| value.named_child(0))?
+}
+
+/// The function `name`, passed as a value, may be: none for a keyword, a
+/// parameter or a variable.
+fn passed_by_name(
+    name: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    line: usize,
+) -> Option<CallIntent> {
+    let method = node_text(name, source);
+    let is_name = !is_reserved_keyword(&method)
+        && method.starts_with(char::is_alphabetic)
+        && !types.is_local_value(&method, name.start_byte());
+    is_name.then_some(CallIntent {
+        method,
+        receiver: None,
+        line,
+        arg_count: None,
+    })
 }
 
 /// Extract callback arguments from a call expression.
@@ -327,19 +365,7 @@ fn extract_callback_arguments(
         while let Some(a) = arg {
             if a.kind() == "identifier" {
                 // Sometimes callbacks are just identifiers: app.use(authHandler)
-                let name = node_text(a, source);
-                // Only treat as callback if it looks like a method name (not a keyword or literal)
-                if !is_reserved_keyword(&name)
-                    && name.chars().next().is_some_and(|c| c.is_alphabetic())
-                    && !types.is_local_value(&name, a.start_byte())
-                {
-                    intents.push(CallIntent {
-                        method: name,
-                        receiver: None,
-                        line,
-                        arg_count: None,
-                    });
-                }
+                intents.extend(passed_by_name(a, source, types, line));
             }
             arg = a.next_sibling();
         }

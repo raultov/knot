@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::modules::ModuleIndex;
 use super::rust_calls::RustIndex;
+use super::told::ValueTypes;
 use crate::models::{EntityKind, ImportScope, LanguageFamily, RustFileFacts};
 
 pub struct RunMetrics {
@@ -106,6 +107,8 @@ pub struct ResolutionContext<'a> {
     /// FQN of the other name a C++ file gives a namespace → the path of the
     /// namespace, as the file writes it.
     pub namespace_aliases: &'a HashMap<String, String>,
+    /// The types the files write of the values they declare.
+    pub(crate) value_types: &'a ValueTypes,
 }
 
 /// What each file compiles with it: the names of the source files `included`

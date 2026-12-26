@@ -109,6 +109,7 @@ mod tests {
             original_export_name: None,
             default_export: default_export.map(|s| s.to_string()),
             given_names: Vec::new(),
+            value_types: Vec::new(),
             is_test_context: false,
             internal_linkage: false,
             included_sources: Vec::new(),

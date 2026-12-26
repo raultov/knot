@@ -99,6 +99,15 @@ pub(crate) struct FileContext<'a> {
 }
 
 impl FileContext<'_> {
+    /// The classes of the file, each before those in it.
+    pub(crate) fn classes(&self) -> &[ClassContext] {
+        &self.classes
+    }
+
+    pub(crate) fn package(&self) -> Option<&str> {
+        self.package.as_deref()
+    }
+
     /// The package of a file of Java or Kotlin, and the file-scoped namespace
     /// of C# (C# 10+), which has no body and cannot be reached by the ancestor
     /// walk (plan §3.2).
@@ -175,7 +184,15 @@ pub(crate) fn extract_entities(
         let first = first_entity(&mut entities, lang_name, file_path, repo_name);
         first.included_sources = included_sources;
     }
-    if let Some(scope) = import_scope(root, &file, &mut entities).map(Arc::new) {
+    let scope = import_scope(root, &file, &mut entities);
+    let facts = file
+        .types
+        .record_facts(&mut entities, &file.lines, scope.as_ref());
+    if !facts.is_empty() {
+        let first = first_entity(&mut entities, lang_name, file_path, repo_name);
+        first.value_types.extend(facts);
+    }
+    if let Some(scope) = scope.map(Arc::new) {
         for entity in &mut entities {
             entity.import_scope = Some(Arc::clone(&scope));
         }

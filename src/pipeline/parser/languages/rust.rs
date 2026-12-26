@@ -29,6 +29,7 @@ mod names;
 mod receivers;
 mod references;
 mod uses;
+mod values;
 
 pub(crate) use capture::handle_rust_capture;
 pub(crate) use facts::USED_AS;

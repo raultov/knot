@@ -2,6 +2,7 @@
 
 use tree_sitter::Node;
 
+use super::items::item_among;
 use super::table::Told;
 use super::{
     CONTAINER, Collector, Dialect, Place, Shape, block_around, child_of_kind, last_named_child,
@@ -60,6 +61,7 @@ pub(super) const DIALECT: Dialect = Dialect {
     supertypes,
     declare,
     type_name,
+    item,
     shape,
     created: None,
     implicit_this: true,
@@ -115,6 +117,22 @@ fn returned_type(type_node: Node<'_>, source: &[u8]) -> Option<String> {
         }
     }
     type_name(type_node, source)
+}
+
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    match type_node.kind() {
+        "nullable_type" | "ref_type" | "scoped_type" => {
+            item(type_node.child_by_field_name("type")?, source)
+        }
+        "array_type" => type_node.child_by_field_name("type"),
+        "qualified_name" => item(type_node.child_by_field_name("name")?, source),
+        "generic_name" => {
+            let name = node_text(child_of_kind(type_node, &["identifier"])?, source);
+            let arguments = child_of_kind(type_node, &["type_argument_list"])?;
+            item_among(&name, arguments)
+        }
+        _ => None,
+    }
 }
 
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
@@ -177,13 +195,20 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
             }
         }
         // `x => …`
-        "implicit_parameter" => out.variable(node, Told::Unknown, &place.block),
+        "implicit_parameter" => {
+            let function = node.parent().filter(|it| it.kind() == "lambda_expression");
+            let told = function.map_or(Told::Unknown, |function| out.given_to(function));
+            out.variable(node, told, &place.block);
+        }
         // The collection is evaluated outside the scope of the variable.
         "foreach_statement" => {
             if let (Some(name), Some(body)) = (field("left"), field("body")) {
                 let scope = body.byte_range();
                 if name.kind() == "identifier" {
-                    let told = out.told(field("type"), None);
+                    let told = match out.told(field("type"), None) {
+                        Told::Unknown => out.item_of(field("right")),
+                        told => told,
+                    };
                     out.variable(name, told, &scope);
                 } else {
                     out.pattern(name, &["identifier"], &scope);
@@ -282,7 +307,7 @@ fn parameters(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                 child.child_by_field_name("name"),
                 out.told(child.child_by_field_name("type"), None),
             ),
-            "identifier" if array.is_some() => (Some(child), Told::Written(CONTAINER.to_string())),
+            "identifier" if array.is_some() => (Some(child), out.told(array, None)),
             _ => continue,
         };
         match (name, class) {

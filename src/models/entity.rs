@@ -361,6 +361,27 @@ impl EntityKind {
         )
     }
 
+    /// Whether entities of this kind are functions or methods.
+    pub fn is_function_like(&self) -> bool {
+        matches!(
+            self,
+            Self::Function
+                | Self::Method
+                | Self::KotlinFunction
+                | Self::KotlinMethod
+                | Self::GroovyMethod
+                | Self::GroovyFunction
+                | Self::CSharpMethod
+                | Self::CSharpLocalFunction
+                | Self::PythonFunction
+                | Self::PythonMethod
+                | Self::RustFunction
+                | Self::RustMethod
+                | Self::CFunction
+                | Self::CppMethod
+        )
+    }
+
     /// Type-like kinds that may be the target of an inheritance or
     /// type-usage reference. C# constructor entities share their class's
     /// name (`BaseService` class + `BaseService` constructor), so name-only
@@ -527,6 +548,12 @@ pub struct ParsedEntity {
     /// Persisted.
     pub given_names: Vec<String>,
 
+    /// The types of the values this entity gives those using it, as its file
+    /// writes them (`log=Logger`, `getUsage()=Usage`, `()=Usage`), and on the
+    /// first entity of a file what is of the file alone: see
+    /// `models::value_types`. Not for Rust. Persisted.
+    pub value_types: Vec<String>,
+
     /// Source language (`"java"` or `"typescript"`).
     pub language: String,
 
@@ -628,6 +655,8 @@ pub struct ResolutionEntity {
     pub default_export: Option<String>,
     /// See [`ParsedEntity::given_names`].
     pub given_names: Vec<String>,
+    /// See [`ParsedEntity::value_types`].
+    pub value_types: Vec<String>,
     pub is_test_context: bool,
     pub internal_linkage: bool,
     pub included_sources: Vec<String>,
@@ -656,6 +685,7 @@ impl From<&ParsedEntity> for ResolutionEntity {
             original_export_name: entity.original_export_name.clone(),
             default_export: entity.default_export.clone(),
             given_names: entity.given_names.clone(),
+            value_types: entity.value_types.clone(),
             is_test_context: entity.is_test_context,
             internal_linkage: entity.internal_linkage,
             included_sources: entity.included_sources.clone(),
@@ -740,6 +770,7 @@ impl ParsedEntity {
             original_export_name: None,
             default_export: None,
             given_names: Vec::new(),
+            value_types: Vec::new(),
             enclosing_class_fqn: None,
             object_types: ObjectTypes::default(),
             is_test_context: false,

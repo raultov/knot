@@ -130,6 +130,13 @@ pub(super) fn referenced_cpp_type(
     names.nearest_type(&names.type_named(path).or_else(around)?)
 }
 
+/// The class around `caller`, by its FQN.
+pub(super) fn own_class(caller: &CallerScope<'_>, ctx: &ResolutionContext<'_>) -> Option<String> {
+    let names = Names::of(caller, ctx);
+    let class = names.scopes().into_iter().next()?;
+    names.has(&class, Declares::Type).then_some(class)
+}
+
 /// The method `intent` calls on a value of the type `fqn`, its own or an
 /// inherited one.
 pub(super) fn member_of_type(
@@ -236,6 +243,10 @@ pub(super) fn is_defined_without_namespace(
                 .is_some_and(|scope| scope.ends_with("::"))
         })
 }
+
+/// How many names given to a type are followed to it: two may stand for each
+/// other.
+const MAX_ALIASES: usize = 4;
 
 impl<'a, 'c> Names<'a, 'c> {
     fn of(caller: &'a CallerScope<'a>, ctx: &'a ResolutionContext<'c>) -> Self {
@@ -410,8 +421,27 @@ impl<'a, 'c> Names<'a, 'c> {
 
     /// The FQN of the type `path` names.
     fn type_named(&self, path: &str) -> Option<String> {
-        let is_type = |fqn: &String| self.has(fqn, Declares::Type);
-        let found = self.places(path).into_iter().find(is_type);
+        self.type_at(path, MAX_ALIASES)
+    }
+
+    /// The same, `steps` being how many other names of a type are followed: a
+    /// header may give one (`typedef struct Motor motor_t;`), which an entity
+    /// of a type of the same name hides.
+    fn type_at(&self, path: &str, steps: usize) -> Option<String> {
+        let found = self.places(path).into_iter().find_map(|fqn| {
+            if self.has(&fqn, Declares::Type) {
+                return Some(fqn);
+            }
+            let (file, stands_for) = self.ctx.value_types.aliased(&fqn)?;
+            let scope = fqn.rsplit_once("::").map(|(scope, _)| scope);
+            let declaring = CallerScope {
+                enclosing_class: scope,
+                enclosing_class_fqn: scope,
+                ..CallerScope::of_file(file, "")
+            };
+            let stands_for = stands_for.trim_matches(['<', '>']);
+            Names::of(&declaring, self.ctx).type_at(stands_for, steps.checked_sub(1)?)
+        });
         found.or_else(|| self.only_ending_with(path, Declares::Type))
     }
 

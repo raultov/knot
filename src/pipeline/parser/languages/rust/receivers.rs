@@ -6,8 +6,9 @@
 //! scope at the node visited, innermost last.
 //!
 //! A declaration that writes no type (a closure parameter, a loop variable, a
-//! pattern, `let x = f()`) still hides the outer ones: the call is then left
-//! with the name of its variable.
+//! pattern, `let x = f()`) has the type the rest of the file tells
+//! ([`super::values`]). It hides the outer ones all the same: a call on one
+//! nothing tells the type of is left with the name of its variable.
 
 use std::collections::HashMap;
 
@@ -16,6 +17,7 @@ use super::impls::{named_type_path, peeled};
 use super::items::{FILE, Items};
 use super::names::{is_type_name, without_variant};
 use super::uses::{GLOB, segments};
+use super::values::{Matched, Typed, Written};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
@@ -47,7 +49,7 @@ const SHARED_POINTERS: &[&str] = &["Arc", "Rc"];
 /// Where a declaration tells the type of its variable.
 #[derive(Debug, Clone, Copy)]
 enum Declared<'t> {
-    Type(Node<'t>),
+    Type(Typed<'t>),
     /// `&self`.
     SelfType,
     /// The value of a `let` without a type.
@@ -79,9 +81,9 @@ struct TypeParameter<'t> {
 /// What `Self` stands for: the type of an `impl` block, or a trait by its
 /// name.
 #[derive(Debug, Clone, Copy)]
-struct SelfOf<'t> {
-    written: Node<'t>,
-    scope: usize,
+pub(super) struct SelfOf<'t> {
+    pub(super) written: Node<'t>,
+    pub(super) scope: usize,
 }
 
 /// What is in scope at a node, to go back to once it is left.
@@ -99,8 +101,9 @@ pub(super) struct Mark<'t> {
 /// The variables in scope at the node a walk visits.
 #[derive(Debug)]
 pub(super) struct Variables<'a, 't> {
-    source: &'a [u8],
-    items: &'a Items,
+    pub(super) source: &'a [u8],
+    pub(super) items: &'a Items,
+    pub(super) written: Written<'t>,
     /// The scope of `items` the node is in.
     pub(super) scope: usize,
     declared: Vec<Variable<'t>>,
@@ -119,10 +122,11 @@ pub(super) struct Variables<'a, 't> {
 }
 
 impl<'a, 't> Variables<'a, 't> {
-    pub(super) fn new(source: &'a [u8], items: &'a Items) -> Self {
+    pub(super) fn new(root: Node<'t>, source: &'a [u8], items: &'a Items) -> Self {
         Self {
             source,
             items,
+            written: Written::of(root, source, items),
             scope: FILE,
             declared: Vec::new(),
             by_name: HashMap::new(),
@@ -235,22 +239,67 @@ impl<'a, 't> Variables<'a, 't> {
     /// a `for` once its iterator is read.
     pub(super) fn declare_after(&mut self, parent: Node<'t>, child: Node<'t>) {
         let field = |node: Node<'t>, name: &str| node.child_by_field_name(name);
-        let (pattern, declared) = match (parent.kind(), child.kind()) {
+        let matched_value = |node| self.type_of(node).map(Matched::One);
+        let (pattern, declared, matched) = match (parent.kind(), child.kind()) {
             (_, "let_declaration") => {
-                let declared = field(child, "type")
-                    .map(Declared::Type)
-                    .or_else(|| field(child, "value").map(Declared::Value));
-                (field(child, "pattern"), declared)
+                let value = field(child, "value");
+                let written = field(child, "type").filter(|written| is_told(*written, self.source));
+                let declared = match (written, value) {
+                    (Some(written), _) => Some(Declared::Type(self.typed(written))),
+                    (None, Some(value)) => {
+                        let types = self.reading("", self.scope).types_of_value(value);
+                        types.map(|_| Declared::Value(value))
+                    }
+                    (None, None) => None,
+                };
+                let matched = match written {
+                    Some(written) => Some(Matched::One(self.typed(written))),
+                    None => value.and_then(matched_value),
+                };
+                (field(child, "pattern"), declared, matched)
             }
-            (_, "let_condition") => (field(child, "pattern"), None),
-            ("match_pattern", _) if parent.child(0) == Some(child) => (Some(child), None),
+            (_, "let_condition") => {
+                let value = field(child, "value");
+                (field(child, "pattern"), None, value.and_then(matched_value))
+            }
+            ("match_pattern", _) if parent.child(0) == Some(child) => {
+                let value = Self::matched_by(parent);
+                (Some(child), None, value.and_then(matched_value))
+            }
             ("for_expression", _) if field(parent, "value") == Some(child) => {
-                (field(parent, "pattern"), None)
+                (field(parent, "pattern"), None, self.items_of(child))
             }
             _ => return,
         };
         if let Some(pattern) = pattern {
-            self.declare_pattern(pattern, declared.unwrap_or(Declared::Untold));
+            match (declared, matched) {
+                (Some(declared), _) if is_name(pattern) => self.declare_pattern(pattern, declared),
+                (_, matched) => self.declare_matched(pattern, matched),
+            }
+        }
+    }
+
+    /// Declare the names `pattern` binds, each with the type `matched`, what
+    /// the pattern matches, tells of it.
+    fn declare_matched(&mut self, pattern: Node<'t>, matched: Option<Matched<'t>>) {
+        self.declare_names(pattern, Declared::Untold);
+        let parts = matched.map(|matched| self.parts_of(pattern, matched));
+        for (part, typed) in parts.into_iter().flatten() {
+            let name = self.text(part);
+            let place = self.by_name.get(&name).and_then(|places| places.last());
+            if let Some(place) = place {
+                self.declared[*place].declared = Declared::Type(typed);
+            }
+        }
+    }
+
+    /// The type `written` where the walk is.
+    fn typed(&self, written: Node<'t>) -> Typed<'t> {
+        Typed {
+            written,
+            scope: self.scope,
+            self_type: self.self_type,
+            is_held: false,
         }
     }
 
@@ -356,11 +405,50 @@ impl<'a, 't> Variables<'a, 't> {
         let variable = self.in_scope(name)?;
         let reading = self.reading(method, variable.scope);
         match variable.declared {
-            Declared::Type(node) => reading.types(node),
+            Declared::Type(typed) => self.types_of_typed(&typed, method),
             Declared::SelfType => reading.self_types(),
             Declared::Value(node) => reading.types_of_value(node),
             Declared::Untold | Declared::Doubtful => None,
         }
+    }
+
+    /// The type the variable `name` is declared with, as the file writes it.
+    pub(super) fn type_of_variable(&self, name: &str) -> Option<Typed<'t>> {
+        match self.in_scope(name)?.declared {
+            Declared::Type(typed) => Some(typed),
+            Declared::SelfType => {
+                let of_block = self.self_type?;
+                Some(Typed {
+                    written: of_block.written,
+                    scope: of_block.scope,
+                    self_type: None,
+                    is_held: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::types_of`] for a value of the type `typed`.
+    pub(super) fn types_of_typed(&self, typed: &Typed<'t>, method: &str) -> Option<Vec<String>> {
+        // An `Option`, an iterator.
+        if typed.is_held {
+            return Some(Vec::new());
+        }
+        let reading = Reading {
+            self_type: typed.self_type,
+            ..self.reading(method, typed.scope)
+        };
+        reading.types(typed.written)
+    }
+
+    /// The types of what the expression `value` builds, or of the variable it
+    /// is.
+    pub(super) fn types_of_expression(&self, value: Node<'t>) -> Option<Vec<String>> {
+        if value.kind() == "identifier" {
+            return self.types_of(&self.text(value), "");
+        }
+        self.reading("", self.scope).types_of_value(value)
     }
 
     /// The types of what the expression `receiver` builds, as the calls render
@@ -413,7 +501,7 @@ impl<'a, 't> Variables<'a, 't> {
     /// Whether the generic type `written` is a pointer of the std.
     fn is_pointer(&self, written: Node<'t>) -> bool {
         named_type_path(written, self.source)
-            .and_then(|path| path.last().map(|name| POINTERS.contains(&name.as_str())))
+            .and_then(|path| path.last().map(|name| is_pointer(name)))
             .unwrap_or_default()
     }
 
@@ -464,7 +552,7 @@ impl<'a, 't> Variables<'a, 't> {
                     item.child_by_field_name("type"),
                 )
             {
-                self.push(self.text(name), Declared::Type(written), true);
+                self.push(self.text(name), Declared::Type(self.typed(written)), true);
             }
         }
     }
@@ -474,16 +562,22 @@ impl<'a, 't> Variables<'a, 't> {
         let Some(parameters) = node.child_by_field_name("parameters") else {
             return;
         };
+        let mut given = self.given_to(node);
         for parameter in parameters.named_children(&mut parameters.walk()) {
             if parameter.kind() == "self_parameter" {
                 self.push("self".to_string(), Declared::SelfType, false);
             } else if parameter.kind() != "parameter" {
-                self.declare_pattern(parameter, Declared::Untold);
+                self.declare_matched(parameter, given.take());
             } else if let Some(pattern) = parameter.child_by_field_name("pattern") {
-                let declared = parameter
+                let written = parameter
                     .child_by_field_name("type")
-                    .map_or(Declared::Untold, Declared::Type);
-                self.declare_pattern(pattern, declared);
+                    .map(|written| self.typed(written));
+                match written {
+                    Some(typed) if is_name(pattern) => {
+                        self.declare_pattern(pattern, Declared::Type(typed));
+                    }
+                    typed => self.declare_matched(pattern, typed.map(Matched::One)),
+                }
             }
         }
     }
@@ -491,8 +585,7 @@ impl<'a, 't> Variables<'a, 't> {
     /// The names `pattern` binds. `declared` tells the type of the whole of
     /// it, so not that of the names within one (`(a, b)`, `Some(x)`).
     fn declare_pattern(&mut self, pattern: Node<'t>, declared: Declared<'t>) {
-        // `self: Arc<Self>`.
-        let is_name = matches!(pattern.kind(), "identifier" | "self");
+        let is_name = is_name(pattern);
         self.declare_names(pattern, if is_name { declared } else { Declared::Untold });
     }
 
@@ -569,6 +662,22 @@ impl<'a, 't> Variables<'a, 't> {
             }
         }
     }
+}
+
+/// Whether `pattern` is a name, `self` included (`self: Arc<Self>`).
+fn is_name(pattern: Node<'_>) -> bool {
+    matches!(pattern.kind(), "identifier" | "self")
+}
+
+/// Whether the type `written` is none left to the compiler: `_`, `Vec<_>`.
+fn is_told(written: Node<'_>, source: &[u8]) -> bool {
+    node_text(written, source) != "_"
+}
+
+/// Whether `name` is that of a type whose methods are those of what it points
+/// to.
+pub(super) fn is_pointer(name: &str) -> bool {
+    POINTERS.contains(&name)
 }
 
 /// Reads the type of a variable for a call of its `method`.

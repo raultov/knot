@@ -1,10 +1,11 @@
 //! The declarations of each name of a file, found by position.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use super::FILE;
+use super::items::ITEMS;
+use super::{FILE, Root};
 
 /// What the value of a name is read from, a name or a call to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,17 +28,28 @@ pub(crate) struct Read {
     pub at: usize,
 }
 
+/// A value read from another: `r.getUsage()`, `useCopy().copy`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Expression {
+    pub root: Root,
+    /// The names read from it, the last one first.
+    pub path: Vec<String>,
+    /// The byte it is at.
+    pub at: usize,
+}
+
 /// What a declaration tells of the type of its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Told {
-    /// Written beside the name: `repo: Repo`.
+    /// Written beside the name: `repo: Repo`. That of a container is followed
+    /// by the one of its items: `List[]Repo`.
     Written(String),
     /// Shown by the value the name is given: `repo = Repo()`.
     Shown(String),
     /// The type of another name: `this.repo = repo`.
     Copied(Read),
-    /// What a call gives, `db.open()`, or a part of it: `useCopy().copy`.
-    Made(String),
+    /// What another value gives.
+    Made(Expression),
     /// The object written at a byte: `{ open() {} }`.
     Object(usize),
     /// The name is given a value of a type the file does not tell.
@@ -79,8 +91,8 @@ pub(super) enum Binding<'a> {
     Typed(&'a str),
     /// Of the type of what it is a copy of.
     Copied(&'a Read),
-    /// What a call gives, or a part of it.
-    Made(&'a str),
+    /// What another value gives.
+    Made(&'a Expression),
     /// The object written at a byte.
     Object(usize),
     /// Declared, with no type the file tells.
@@ -103,7 +115,7 @@ impl Declaration {
         match &self.told {
             Told::Written(name) | Told::Shown(name) => Binding::Typed(name),
             Told::Copied(from) => Binding::Copied(from),
-            Told::Made(path) => Binding::Made(path),
+            Told::Made(made) => Binding::Made(made),
             Told::Object(at) => Binding::Object(*at),
             Told::Unknown | Told::Nothing => Binding::Untyped,
         }
@@ -122,9 +134,42 @@ pub(super) struct Declarations {
 impl Declarations {
     pub(super) fn add(&mut self, name: impl Into<String>, told: Told, scope: Range<usize>) {
         let name = name.into();
-        if !name.is_empty() {
-            self.added.push((name, told, scope));
+        if name.is_empty() {
+            return;
         }
+        let (told, items) = match told {
+            Told::Written(written) => {
+                let (told, items) = of_container(&written);
+                (Told::Written(told), items.map(Told::Written))
+            }
+            Told::Shown(shown) => {
+                let (told, items) = of_container(&shown);
+                (Told::Shown(told), items.map(Told::Shown))
+            }
+            told => (told, None),
+        };
+        if let Some(items) = items {
+            self.add(format!("{name}{ITEMS}"), items, scope.clone());
+        }
+        self.added.push((name, told, scope));
+    }
+
+    /// The names declared in each scope, sorted.
+    pub(super) fn by_scope(&self) -> Vec<(Range<usize>, Vec<&str>)> {
+        let mut by_scope: BTreeMap<(usize, usize), Vec<&str>> = BTreeMap::new();
+        for (name, declarations) in &self.by_name {
+            for Declaration { scope, .. } in declarations {
+                let names = by_scope.entry((scope.start, scope.end)).or_default();
+                names.push(name);
+            }
+        }
+        by_scope
+            .into_iter()
+            .map(|((start, end), mut names)| {
+                names.sort_unstable();
+                (start..end, names)
+            })
+            .collect()
     }
 
     /// Makes the declarations added searchable. Several of one name in one
@@ -229,6 +274,15 @@ impl Declarations {
     pub(super) fn scope_at(&self, name: &str, at: usize) -> Option<&Range<usize>> {
         self.innermost(name, at)
             .map(|declaration| &declaration.scope)
+    }
+}
+
+/// The type of a container, and that of its items: `List`, `Repo` for
+/// `List[]Repo`.
+fn of_container(told: &str) -> (String, Option<String>) {
+    match told.split_once(ITEMS) {
+        Some((container, items)) => (container.to_string(), Some(items.to_string())),
+        None => (told.to_string(), None),
     }
 }
 

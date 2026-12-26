@@ -11,6 +11,7 @@
 //! | `base_list` on `interface_declaration` | `Extends` for every entry |
 //! | `base_list` on `struct_declaration` / record-struct | `Implements` for every entry |
 //! | `base_list` on `class_declaration` / record-class | first entry `Extends` unless `^I[A-Z]`, rest `Implements` |
+//! | `identifier`, `member_access_expression` as an argument, an assigned value… | `PassedFunction`, kept for a method |
 //! | `attribute name:` | `Call { receiver: "[]" }` (mirrors the Java annotation pass) |
 //! | parameter / returns / property / variable types | `TypeReference` ([`super::named`]) |
 //! | `using_directive` | `TypeReference` (the whole path) |
@@ -32,6 +33,7 @@
 use super::named::named_types;
 use crate::models::{ATTRIBUTE_RECEIVER, CREATION_RECEIVER, CallIntent, ReferenceIntent};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::passed::{is_handed_over, passed_by_name};
 use crate::pipeline::parser::utils::{node_text, push_calls};
 use tree_sitter::Node;
 
@@ -51,6 +53,45 @@ pub(crate) fn extract_reference_intents_csharp(
     extract_call_intents_csharp(node, source, types, &mut calls);
     push_calls(calls, out);
     extract_type_references_csharp(node, source, types, out);
+    passed_functions(node, source, types, &mut |passed, _| out.push(passed));
+}
+
+/// Gives `found` the methods handed over as values in `node`, each with the
+/// byte it is at: `Handle` in `bus.Register(Handle)`, `OnDone` in
+/// `bus.Done += this.OnDone`.
+fn passed_functions(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    found: &mut impl FnMut(ReferenceIntent, usize),
+) {
+    let passed = match node.kind() {
+        "identifier" => passed_by_name(node, source, types),
+        "member_access_expression" if is_handed_over(node) => {
+            let read = member_call_intent(
+                node,
+                node,
+                node.child_by_field_name("expression"),
+                source,
+                types,
+            );
+            read.map(|read| ReferenceIntent::PassedFunction {
+                call: Box::new(ReferenceIntent::MemberAccess {
+                    member: read.method,
+                    receiver: read.receiver.unwrap_or_default(),
+                    line: read.line,
+                }),
+            })
+        }
+        _ => None,
+    };
+    if let Some(passed) = passed {
+        found(passed, node.start_byte());
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        passed_functions(child, source, types, found);
+    }
 }
 
 /// Extract the EXTENDS/IMPLEMENTS heuristic from a type declaration's
@@ -177,6 +218,9 @@ pub(crate) fn collect_all_reference_intents_csharp(
         out.push((reference, named.start_byte()));
     });
     collect_all_calls_csharp(root, source, types, out);
+    passed_functions(root, source, types, &mut |passed, at| {
+        out.push((passed, at));
+    });
 }
 
 fn collect_all_calls_csharp(

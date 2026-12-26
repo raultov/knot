@@ -22,16 +22,7 @@ pub(crate) fn run_post_passes(
     } = *file;
     // Must run AFTER entity dedup so existing_entities have correct line ranges.
     if lang_name == "kotlin" {
-        let mut anon_entities = Vec::new();
-        kotlin::extract_anonymous_object_implementations(
-            tree_root,
-            source_bytes,
-            file_path,
-            repo_name,
-            entities,
-            &mut anon_entities,
-        );
-        entities.extend(anon_entities);
+        kotlin::add_objects(tree_root, file, entities);
     }
 
     // Third pass: capture orphaned reference intents (calls in top-level statements,

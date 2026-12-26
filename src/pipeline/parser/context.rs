@@ -1,7 +1,18 @@
-use super::languages::javascript;
+use super::languages::{javascript, kotlin};
 use super::utils::*;
 use crate::models::EntityKind;
 use tree_sitter::Node;
+
+/// What names the entities written in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextKind {
+    Class,
+    /// A TypeScript namespace: it names what it contains, and is no class.
+    Namespace,
+    /// An object written in a member of a JavaScript class, known by the name
+    /// of that member: what it contains is no member of the class.
+    Object,
+}
 
 /// Helper struct to track class context for FQN computation.
 #[derive(Debug, Clone)]
@@ -11,8 +22,9 @@ pub(crate) struct ClassContext {
     /// class written on one line included.
     pub(crate) start: usize,
     pub(crate) end: usize,
-    /// A TypeScript namespace: it names what it contains, and is no class.
-    pub(crate) is_namespace: bool,
+    pub(crate) kind: ContextKind,
+    /// The function or the property an object without a class is written in.
+    pub(crate) declaration: Option<String>,
 }
 
 /// Extract all class/interface/object declarations and their byte ranges.
@@ -49,7 +61,8 @@ pub(crate) fn extract_class_contexts(
                 name: node_text(name, source),
                 start: name.start_byte(),
                 end: node.end_byte(),
-                is_namespace: false,
+                kind: ContextKind::Class,
+                declaration: None,
             });
         }
     } else if node.kind() == "class"
@@ -61,7 +74,8 @@ pub(crate) fn extract_class_contexts(
             name: binding.name,
             start: node.start_byte(),
             end: node.end_byte(),
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         });
     } else if matches!(node.kind(), "internal_module" | "module")
         && let Some(name) = node.child_by_field_name("name")
@@ -72,7 +86,27 @@ pub(crate) fn extract_class_contexts(
             name: node_text(name, source),
             start: name.start_byte(),
             end: node.end_byte(),
-            is_namespace: true,
+            kind: ContextKind::Namespace,
+            declaration: None,
+        });
+    }
+
+    if let Some(member) = javascript::member_around(node) {
+        contexts.push(ClassContext {
+            name: node_text(member, source),
+            start: node.start_byte(),
+            end: node.end_byte(),
+            kind: ContextKind::Object,
+            declaration: None,
+        });
+    }
+    if node.kind() == "object_literal" {
+        contexts.push(ClassContext {
+            name: kotlin::object_name(node),
+            start: node.start_byte(),
+            end: node.end_byte(),
+            kind: ContextKind::Class,
+            declaration: kotlin::declaration_around(node, source),
         });
     }
 
@@ -166,10 +200,25 @@ fn fqn_shape(kind: &EntityKind) -> FqnShape {
 fn dot_qualified(enclosing: &[&ClassContext], name: &str) -> String {
     enclosing
         .iter()
-        .map(|ctx| ctx.name.as_str())
+        .flat_map(|ctx| ctx.declaration.as_deref().into_iter().chain([&*ctx.name]))
         .chain(std::iter::once(name))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The FQN of the innermost class around the byte `at`, whose instance the
+/// arrow functions of an object written in it have as `this`.
+pub(crate) fn class_around(at: usize, contexts: &[ClassContext]) -> Option<String> {
+    let mut around: Vec<&ClassContext> = contexts
+        .iter()
+        .filter(|ctx| at > ctx.start && at < ctx.end)
+        .collect();
+    let class = around
+        .iter()
+        .rposition(|ctx| ctx.kind == ContextKind::Class)?;
+    around.truncate(class + 1);
+    let class = around.pop()?;
+    Some(dot_qualified(&around, &class.name))
 }
 
 /// Compute FQN and enclosing_class of the entity named at byte `at`.
@@ -189,9 +238,11 @@ pub(crate) fn compute_fqn_and_context(
         .iter()
         .filter(|ctx| at > ctx.start && at < ctx.end)
         .collect();
-    let (namespaces, classes): (Vec<&ClassContext>, Vec<&ClassContext>) =
-        enclosing.iter().partition(|ctx| ctx.is_namespace);
-    let enclosing_class = classes.last().map(|ctx| ctx.name.clone());
+    let (namespaces, classes): (Vec<&ClassContext>, Vec<&ClassContext>) = enclosing
+        .iter()
+        .partition(|ctx| ctx.kind == ContextKind::Namespace);
+    let innermost = classes.last().filter(|ctx| ctx.kind == ContextKind::Class);
+    let enclosing_class = innermost.map(|ctx| ctx.name.clone());
 
     let fqn = match fqn_shape(kind) {
         FqnShape::DotQualified => dot_qualified(&enclosing, name),
@@ -223,7 +274,8 @@ mod tests {
             name: "MyClass".to_string(),
             start: 5,
             end: 20,
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         }];
         let (fqn, enclosing_class) =
             compute_fqn_and_context("myMethod", &EntityKind::Method, 10, &contexts);
@@ -255,7 +307,8 @@ mod tests {
             name: "Constants".to_string(),
             start: 1,
             end: 50,
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         }];
         let (fqn, enclosing_class) =
             compute_fqn_and_context("CONST_VALUE", &EntityKind::Constant, 25, &contexts);
@@ -342,7 +395,8 @@ mod tests {
             name: "NodeUtils".to_string(),
             start: 1,
             end: 3,
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         }];
         let (fqn, enclosing_class) =
             compute_fqn_and_context("stream", &EntityKind::KotlinMethod, 2, &contexts);
@@ -356,7 +410,8 @@ mod tests {
             name: "OuterClass".to_string(),
             start: 1,
             end: 50,
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         }];
         let (fqn, enclosing_class) =
             compute_fqn_and_context("InnerObject", &EntityKind::KotlinObject, 25, &contexts);
@@ -372,7 +427,8 @@ mod tests {
             name: name.to_string(),
             start,
             end,
-            is_namespace: false,
+            kind: ContextKind::Class,
+            declaration: None,
         };
         let contexts = vec![
             context("Outer", 1, 30),

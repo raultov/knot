@@ -54,6 +54,10 @@
 (export_statement
   value: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
+; One an object holds, or a prototype is given: { open: () => {} }; Pump.prototype.start = function () {}
+(pair
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
+
 ; One of the values an export is chosen from: module.exports = Object.is || function () {}
 (binary_expression
   [(arrow_function) (function_expression)] @function.value)

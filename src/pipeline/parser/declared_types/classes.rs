@@ -75,6 +75,24 @@ impl Classes {
         }
     }
 
+    /// The class of the bytes `body`.
+    fn of_body(&self, body: &Range<usize>) -> Option<&Class> {
+        let place = |body: &Range<usize>| (body.start, Reverse(body.end));
+        let first = self
+            .classes
+            .partition_point(|class| place(&class.body) < place(body));
+        self.classes.get(first).filter(|class| class.body == *body)
+    }
+
+    pub(super) fn has(&self, body: &Range<usize>) -> bool {
+        self.of_body(body).is_some()
+    }
+
+    /// The name of the class of the bytes `body`.
+    pub(super) fn name_of(&self, body: &Range<usize>) -> Option<&str> {
+        self.of_body(body)?.name.as_deref()
+    }
+
     fn innermost(&self, at: usize) -> Option<Index> {
         let started = self.classes.partition_point(|class| class.body.start <= at);
         let mut class = started.checked_sub(1)?;

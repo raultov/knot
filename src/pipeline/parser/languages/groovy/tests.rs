@@ -1605,7 +1605,7 @@ class Service {
         .find(|e| e.name == "run")
         .expect("run not found");
     let has_recv_call = run.reference_intents.iter().any(|r| {
-        matches!(r, ReferenceIntent::Call { method, receiver: Some(rec), .. } if method == "compute" && rec == "obj")
+        matches!(r, ReferenceIntent::Call { method, receiver: Some(rec), .. } if method == "compute" && rec == "obj=this.obj")
     });
     assert!(
         has_recv_call,
@@ -1924,7 +1924,7 @@ class Report {
     );
     assert_eq!(
         groovy_method_calls(&entities, "joined"),
-        vec!["List.each", "log.log"]
+        vec!["List.each", "log=this.log.log"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "countdown"),
@@ -1972,7 +1972,7 @@ class Report {
     );
     assert_eq!(
         groovy_method_calls(&entities, "nested"),
-        vec!["Formatter.format", "other.trim", "pad"]
+        vec!["Formatter.format", "other=this.other.trim", "pad"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "selfCall"),

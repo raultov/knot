@@ -107,7 +107,7 @@ fn java_receivers() {
             ),
             (
                 "class A { void m(Repo r) { r.go(); } void n() { r.go(); } }",
-                &["Repo", "r"],
+                &["Repo", "r=this.r"],
             ),
             (
                 "class A { void m() { var r = new Repo(); r.go(); } }",
@@ -117,7 +117,7 @@ fn java_receivers() {
                 "class A { void m() { var r = (Repo) f(); r.go(); } }",
                 &["Repo"],
             ),
-            ("class A { void m() { var r = f(); r.go(); } }", &["r"]),
+            ("class A { void m() { var r = f(); r.go(); } }", &["r=f()"]),
             (
                 "class A { Repo f() { var r = f(); r.go(); var s = r; s.go(); } }",
                 &["Repo", "Repo"],
@@ -159,11 +159,11 @@ fn java_receivers() {
             ),
             (
                 "class A { void m(List<Repo> l) { l.get(0).go(); } }",
-                &["List.get()"],
+                &["Repo"],
             ),
             (
                 "class A { void m(Repo[] rs) { rs[0].go(); for (Repo r : rs) r.go(); } }",
-                &["()", "Repo"],
+                &["Repo", "Repo"],
             ),
             (
                 "class A<T extends Repo> { T t; void m() { t.go(); } }",
@@ -205,7 +205,7 @@ fn kotlin_receivers() {
                 "class A { val r: Repo? = null\n fun m() { r!!.go(); r?.go() } }",
                 &["Repo", "Repo"],
             ),
-            ("fun m() { val r = make(); r.go() }", &["r"]),
+            ("fun m() { val r = make(); r.go() }", &["r=make()"]),
             (
                 "fun make(): Repo = Repo()\nfun m() { make().go() }",
                 &["Repo"],
@@ -229,7 +229,7 @@ fn kotlin_receivers() {
             ),
             (
                 "fun m(xs: List<Repo>) { xs.forEach { it.go() }\n for (x in xs) { x.go() } }",
-                &["it", "x"],
+                &["Repo", "Repo"],
             ),
             ("fun m(vararg xs: Repo) { xs.go() }", &["<builtin>"]),
             (
@@ -263,7 +263,7 @@ fn kotlin_receivers() {
             ),
             (
                 "context(r: Repo, m: Map<Int, Repo>)\nfun m() { r.go(); m.go() }\nfun n() { r.go() }",
-                &["Repo", "Map", "r"],
+                &["Repo", "Map", "r=this.r"],
             ),
             (
                 "fun m(x: Any) { when (x) { is Repo if x.open -> x.go()\n else -> x.go() } }",
@@ -321,13 +321,16 @@ fn csharp_receivers() {
             ),
             (
                 "class A { void m() { foreach (Repo r in rs) r.go(); foreach (var x in rs) x.go(); } }",
-                &["Repo", "x"],
+                &["Repo", "x=this.rs.[]"],
             ),
             (
                 "class A<T> where T : Repo { T t; void m() { t.go(); } }",
                 &["Repo"],
             ),
-            ("class A { void m() { xs.Select(x => x.go()); } }", &["x"]),
+            (
+                "class A { void m() { xs.Select(x => x.go()); } }",
+                &["x=this.xs.[]"],
+            ),
             ("class A { void m(Ns.Repo r) { r.go(); } }", &["Ns.Repo"]),
             (
                 "class A { void m() { base.go(); base.f().go(); } }",
@@ -398,13 +401,13 @@ fn javascript_receivers() {
                 &["<builtin>"; 5],
             ),
             ("[1].map(f).go()", &["().map()"]),
-            ("rs[0].go(); (a || b).go()", &["()", "()"]),
+            ("rs[0].go(); (a || b).go()", &["()=rs.[]", "()"]),
             ("r = 1; r.go()", &["r"]),
             (
                 "function f(x) { if (x instanceof Repo) { x.go() } x.go() }",
                 &["Repo", "x"],
             ),
-            ("for (const x of xs) x.go()", &["x"]),
+            ("for (const x of xs) x.go()", &["x=xs.[]"]),
             ("try {} catch (e) { e.go() }", &["e"]),
             (
                 "document.getElementById('a').go()",
@@ -459,7 +462,7 @@ fn typescript_receivers() {
             ("function f(r: any) { r.go() }", &["r"]),
             (
                 "function f(r: string, s: Repo[]) { r.go(); s.go(); s[0].go() }",
-                &["<builtin>", "<builtin>", "()"],
+                &["<builtin>", "<builtin>", "Repo"],
             ),
             (
                 "function f(): Repo { return f() } f().go(); const r = f(); r.go()",
@@ -483,7 +486,7 @@ fn typescript_receivers() {
             ("class A { f(): Repo { return this.f().go() } }", &["Repo"]),
             (
                 "function f(r: Array<Repo>, m: Map<string, Repo>) { r.go(); m.get('a').go() }",
-                &["Array", "Map.get()"],
+                &["Array", "Repo"],
             ),
         ],
     );
@@ -499,7 +502,7 @@ fn python_receivers() {
                 &["Repo"],
             ),
             ("r = Repo()\nr.go()", &["Repo"]),
-            ("r = make()\nr.go()", &["r"]),
+            ("r = make()\nr.go()", &["r=make()"]),
             ("os.go()", &["<os>"]),
             ("import os\nos.go()\nos.path.go()", &["os", "os.path"]),
             (
@@ -524,20 +527,20 @@ fn python_receivers() {
                 "class repo:\n    pass\nr = repo()\nr.go()\nrepo().go()",
                 &["<repo>", "<repo>"],
             ),
-            ("with open(p) as f:\n    f.go()", &["f"]),
+            ("with open(p) as f:\n    f.go()", &["f=open()"]),
             (
                 "def f(x):\n    if isinstance(x, Repo):\n        x.go()\n    x.go()",
                 &["Repo", "x"],
             ),
-            ("for x in xs:\n    x.go()", &["x"]),
-            ("[x.go() for x in xs]", &["x"]),
+            ("for x in xs:\n    x.go()", &["x=xs.[]"]),
+            ("[x.go() for x in xs]", &["x=xs.[]"]),
             (
                 "def f(self):\n    self.go()\n    super().f().go()",
                 &["self", "().f()"],
             ),
             (
                 "def f() -> Repo: ...\nr = f()\nr.go()\ndef g(self):\n    self.r = f()\n    s = self.r\n    s.go()",
-                &["Repo", "s"],
+                &["Repo", "s=this.r"],
             ),
             (
                 "class A:\n    def f(self):\n        self.r = Repo()\n        s = self.r\n        s.go()",
@@ -579,7 +582,7 @@ fn cpp_receivers() {
             ),
             (
                 "void f() { Repo r; r.go(); auto s = Repo(); s.go(); auto t = make(); t.go(); }",
-                &["Repo", "s", "t"],
+                &["Repo", "s=Repo()", "t=make()"],
             ),
             (
                 "struct A { Repo r; void m() { r.go(); this->r.go(); this->go(); } };",
@@ -591,7 +594,7 @@ fn cpp_receivers() {
             ),
             (
                 "void f(std::vector<Repo> v, std::string s) { v.go(); s.go(); v[0].go(); }",
-                &["<std::vector>", "<std::string>", "()"],
+                &["<std::vector>", "<std::string>", "Repo"],
             ),
             (
                 "void f(int n, char c) { static_cast<Repo *>(p)->go(); \"a\"s.go(); }",
@@ -610,7 +613,7 @@ fn cpp_receivers() {
             ("template <typename T> void f(T t) { t.go(); }", &["t"]),
             (
                 "void f(ns::Repo r) { r.go(); for (auto &x : r) x.go(); }",
-                &["ns::Repo", "x"],
+                &["ns::Repo", "x=ns::Repo.[]"],
             ),
         ],
     );
@@ -733,7 +736,7 @@ fn cpp_functions_defined_outside_their_class() {
             // Of another class.
             (
                 "class A { Repo r; }; class B { void m(); }; void B::m() { r.go(); this->r.go(); }",
-                &["r", "this.r"],
+                &["r=this.r", "this.r"],
             ),
             (
                 "class A { Repo r; void m(); }; void A::m() { struct L { Zeta z; void n() { \

@@ -35,6 +35,7 @@ pub(crate) fn mock_resolution_entity_with_kind(
         original_export_name: None,
         default_export: None,
         given_names: Vec::new(),
+        value_types: Vec::new(),
         is_test_context: false,
         internal_linkage: false,
         included_sources: Vec::new(),
@@ -96,7 +97,7 @@ pub(crate) fn located_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> 
 }
 
 /// The files (path, content) written in `tree`.
-fn files_of_tree(tree: &str) -> Vec<(&str, &str)> {
+pub(crate) fn files_of_tree(tree: &str) -> Vec<(&str, &str)> {
     let files = tree
         .split("\n=== ")
         .filter_map(|file| file.split_once('\n'));

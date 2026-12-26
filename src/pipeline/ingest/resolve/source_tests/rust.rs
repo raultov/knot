@@ -807,3 +807,37 @@ fn a_type_reference_follows_a_reexport() {
         "{references:?}"
     );
 }
+
+/// Issue #238: a value has the type the functions and the fields of its file
+/// write, which may be of a crate outside the index.
+#[test]
+fn a_method_is_that_of_what_a_function_of_the_file_returns() {
+    let tree = "
+=== src/lib.rs
+pub mod token;
+use token::Token;
+pub fn walk() { for node in tree() { node.kind(); } }
+fn tree() -> Vec<tree_sitter::Node<'static>> { Vec::new() }
+pub fn read() { for token in tokens() { token.kind(); } }
+fn tokens() -> Vec<Token> { Vec::new() }
+pub struct Line { tokens: Vec<Token>, node: tree_sitter::Node<'static> }
+impl Line {
+    fn first(&self) { self.tokens[0].kind(); }
+    fn all(&self) { self.tokens.iter().any(|it| it.kind()); }
+    fn own(&self) { self.node.kind(); }
+}
+=== src/token.rs
+pub struct Token;
+impl Token { pub fn kind(&self) {} }
+";
+    assert_eq!(
+        calls(tree),
+        [
+            "Line::all -> token::Token::kind",
+            "Line::first -> token::Token::kind",
+            "read -> token::Token::kind",
+            "read -> tokens",
+            "walk -> tree",
+        ]
+    );
+}

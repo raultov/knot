@@ -23,20 +23,23 @@ use super::calls::{
     is_single_declaration, lookup_in_type_hierarchy, overloads_of, receiver_type_names,
     receiver_type_paths, resolve_implicit_this_call, snake_to_camel, visible_from_jvm_caller,
 };
-use super::chains::type_of_chain;
 use super::context::{ResolutionContext, simple_type_name};
 use super::cpp;
-use super::hierarchy::{class_member, is_or_extends, nested_class, own_class, type_hierarchy};
+use super::hierarchy::{
+    class_in, class_member, is_or_extends, may_have_members, nested_class, own_class,
+    type_hierarchy,
+};
 use super::modules::{Denoted, Followed, Module, Used};
 use super::named_types::{NamedType, enclosing_types, imported_member, named_type};
 use super::standard_methods::is_standard;
+use super::told::{ValueType, type_of_value};
 use crate::models::{
     BUILTIN_RECEIVER, CallIntent, EntityKind, ImportScope, LanguageFamily, UNKNOWN_RECEIVER,
 };
 
 /// The names what a type gives of its only instance is read from: a call on it
 /// is one of a method of the type.
-const INSTANCES: [&str; 9] = [
+pub(super) const INSTANCES: [&str; 9] = [
     "INSTANCE",
     "Instance",
     "instance",
@@ -57,7 +60,7 @@ const MAX_HOMONYMS: usize = 3;
 
 /// `<motor_t>` → `motor_t`, `<com.x.Pool>.get()` → `com.x.Pool.get()`: a name
 /// the parser tells is no variable of the file. Any other receiver as it is.
-fn unmarked(receiver: &str) -> String {
+pub(super) fn unmarked(receiver: &str) -> String {
     match receiver.strip_prefix('<').and_then(|r| r.split_once('>')) {
         Some((name, rest)) => format!("{name}{rest}"),
         None => receiver.to_string(),
@@ -65,7 +68,7 @@ fn unmarked(receiver: &str) -> String {
 }
 
 /// Whether `name` is written as a type is: `Repo`, `ns::Repo`, `java.util.Map`.
-fn names_type(name: &str) -> bool {
+pub(super) fn names_type(name: &str) -> bool {
     let last = simple_type_name(name);
     last.starts_with(char::is_uppercase)
         && last
@@ -95,6 +98,22 @@ pub(super) fn is_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
         ),
         None => true,
     }
+}
+
+/// Whether `read` from the type `owner` is an object of that type: a
+/// constant of an enum, a companion object.
+pub(super) fn is_instance_of(owner: &str, read: &str, ctx: &ResolutionContext<'_>) -> bool {
+    let is_enum = ctx.kind_of_fqn(owner).is_some_and(|kind| {
+        matches!(
+            kind,
+            EntityKind::Enum
+                | EntityKind::KotlinEnum
+                | EntityKind::GroovyEnum
+                | EntityKind::CSharpEnum
+        )
+    });
+    let read = ctx.kind_of_fqn(&format!("{owner}.{read}"));
+    is_enum || read == Some(&EntityKind::KotlinCompanionObject)
 }
 
 /// The scope an entity is declared in: its FQN without its name.
@@ -129,8 +148,8 @@ pub(super) fn resolve_member_access(
 struct Call<'a, 'c> {
     intent: &'a CallIntent,
     receiver: &'a str,
-    /// The call giving the receiver, or the lines of the object it is, in a
-    /// language whose files write objects with their methods.
+    /// What the receiver is read from, when its file does not tell its type,
+    /// or the lines of the object it is (`{3-9}`).
     maker: Option<&'a str>,
     is_access: bool,
     caller: &'a CallerScope<'a>,
@@ -145,9 +164,7 @@ impl<'a, 'c> Call<'a, 'c> {
         ctx: &'a ResolutionContext<'c>,
     ) -> Option<Self> {
         let receiver = intent.receiver.as_deref()?;
-        let made = receiver
-            .split_once('=')
-            .filter(|_| caller.language == Language::JavaScript);
+        let made = receiver.split_once('=');
         let (receiver, maker) = made.map_or((receiver, None), |(it, maker)| (it, Some(maker)));
         Some(Self {
             intent,
@@ -160,8 +177,13 @@ impl<'a, 'c> Call<'a, 'c> {
     }
 
     fn target(&self) -> Option<Uuid> {
-        if let Some(uuid) = self.maker.and_then(|maker| self.of_maker(maker)) {
+        let is_javascript = self.caller.language == Language::JavaScript;
+        let maker = self.maker.filter(|_| is_javascript);
+        if let Some(uuid) = maker.and_then(|maker| self.of_maker(maker)) {
             return Some(uuid);
+        }
+        if let Some(target) = self.on_told_type() {
+            return target;
         }
         // A part of what a call gives is a value of its own.
         if self.receiver.is_empty() {
@@ -181,6 +203,41 @@ impl<'a, 'c> Call<'a, 'c> {
             (Language::JavaScript, None) => self.in_module(&Arc::default()),
             (Language::JavaScript | Language::Python, Some(scope)) => self.in_module(scope),
             _ => self.on_type(),
+        }
+    }
+
+    /// A call on a value of a type some file tells: none inside when that type
+    /// has no such method. `None` when no file does.
+    fn on_told_type(&self) -> Option<Option<Uuid>> {
+        let (caller, ctx) = (self.caller, self.ctx);
+        // A name alone may be that of a type, unless a module gives a value.
+        let of_module = matches!(caller.language, Language::JavaScript | Language::Python);
+        let read = Some(self.receiver)
+            .filter(|receiver| of_module || receiver.contains(['.', ')']))
+            .filter(|receiver| !receiver.is_empty() && !caller.is_this(receiver));
+        let mut expressions = self.maker.into_iter().chain(read);
+        let told = expressions.find_map(|expression| type_of_value(expression, caller, ctx));
+        match told? {
+            ValueType::Indexed(fqn) => Some(self.member_or_extension(&fqn)),
+            ValueType::Class(class) => {
+                let member = class_member(class, &self.intent.method, caller.file_path, ctx);
+                let member = member.map(|uuid| self.overload(uuid));
+                // The methods of an interface are no entities.
+                let is_class = matches!(
+                    ctx.kind_of(&class),
+                    Some(EntityKind::Class | EntityKind::PythonClass)
+                );
+                (member.is_some() || is_class).then_some(member)
+            }
+            ValueType::Library(name) => Some(match caller.language {
+                Language::JavaScript | Language::Python if name == BUILTIN_RECEIVER => None,
+                Language::JavaScript | Language::Python => self.of_dependency(),
+                Language::Groovy => {
+                    let extension = self.extension(Some(&name));
+                    extension.or_else(|| self.extension_of_groovy())
+                }
+                _ => self.extension(Some(&name)),
+            }),
         }
     }
 
@@ -315,6 +372,20 @@ impl<'a, 'c> Call<'a, 'c> {
         })
     }
 
+    /// The only method of the name called that an extension module of Groovy
+    /// may add to the type of a library: it is static and takes the receiver
+    /// first (`static String indent(String self, String prefix = ' ')`).
+    fn extension_of_groovy(&self) -> Option<Uuid> {
+        let given = self.intent.arg_count?;
+        let takes_receiver = |uuid: &Uuid| {
+            let declared = self.ctx.uuid_to_arg_count.and_then(|all| all.get(uuid));
+            declared.is_some_and(|declared| *declared > given)
+        };
+        let named = self.candidates();
+        let first = named.iter().copied().find(takes_receiver)?;
+        is_single_declaration(&named, self.ctx).then_some(first)
+    }
+
     /// `this.m()`: a method of the class around the call or of one of its
     /// supertypes.
     fn on_this(&self) -> Option<Uuid> {
@@ -324,7 +395,15 @@ impl<'a, 'c> Call<'a, 'c> {
         {
             return member;
         }
-        let class = own_class(caller, ctx);
+        // `function Pump() { this.start(); }`
+        let constructor = || {
+            let is_constructor = caller.enclosing_class.is_none();
+            is_constructor.then(|| class_in(caller.file_path, caller.fqn, caller.line, ctx))?
+        };
+        let class = own_class(caller, ctx).or_else(|| {
+            let is_javascript = caller.language == Language::JavaScript;
+            is_javascript.then(constructor)?
+        });
         let own = match class {
             Some(class) => class_member(class, &self.intent.method, caller.file_path, ctx)
                 .map(|uuid| self.overload(uuid)),
@@ -376,7 +455,7 @@ impl<'a, 'c> Call<'a, 'c> {
             Some(NamedType::Indexed(fqn)) => return self.member_or_extension(&fqn),
             Some(NamedType::MemberOf { owner, members }) => {
                 let is_instance = matches!(members.as_slice(), [read] if
-                    INSTANCES.contains(&read.as_str()) || self.is_instance(&owner, read));
+                    INSTANCES.contains(&read.as_str()) || is_instance_of(&owner, read, ctx));
                 let member = self.member_of(&owner).filter(|_| is_instance);
                 return member.or_else(|| self.on_value());
             }
@@ -410,9 +489,6 @@ impl<'a, 'c> Call<'a, 'c> {
     /// A call on what `path`, starting with a call to `called`, gives.
     fn on_result(&self, path: &str, called: &str) -> Option<Uuid> {
         let (caller, ctx) = (self.caller, self.ctx);
-        if let Some(fqn) = type_of_chain(path, caller, ctx) {
-            return self.member_or_extension(&fqn);
-        }
         let (owner, function) = match called.rfind(['.', ':']) {
             Some(end) => (called[..end].trim_end_matches(':'), &called[end + 1..]),
             None => ("", called),
@@ -436,22 +512,6 @@ impl<'a, 'c> Call<'a, 'c> {
             Some(NamedType::External) => self.extension(None),
             _ => self.on_value(),
         }
-    }
-
-    /// Whether `read` from the type `owner` is an object of that type: a
-    /// constant of an enum, a companion object.
-    fn is_instance(&self, owner: &str, read: &str) -> bool {
-        let is_enum = self.ctx.kind_of_fqn(owner).is_some_and(|kind| {
-            matches!(
-                kind,
-                EntityKind::Enum
-                    | EntityKind::KotlinEnum
-                    | EntityKind::GroovyEnum
-                    | EntityKind::CSharpEnum
-            )
-        });
-        let read = self.ctx.kind_of_fqn(&format!("{owner}.{read}"));
-        is_enum || read == Some(&EntityKind::KotlinCompanionObject)
     }
 
     /// Whether some name of `path` is one a loaded repository declares: a type
@@ -544,9 +604,15 @@ impl<'a, 'c> Call<'a, 'c> {
         std::iter::successors(Some(maker), returned)
             .take(MAX_WRAPPERS)
             .find_map(|maker| {
-                let declared = self.only(&modules.declared_by(&maker, file, method));
-                let renamed = || modules.renamed_in(&maker, self.ctx.fqn_of(&maker)?, file, method);
-                declared.map(Some).or_else(renamed)
+                // Of an object with a function by its name, and of another with
+                // one written there, the first is worth telling.
+                let renamed = self.ctx.fqn_of(&maker);
+                let renamed = renamed.and_then(|fqn| modules.renamed_in(&maker, fqn, file, method));
+                let declared = || self.only(&modules.declared_by(&maker, file, method));
+                match renamed {
+                    Some(Some(uuid)) => Some(Some(uuid)),
+                    renamed => declared().map(Some).or(renamed),
+                }
             })
     }
 
@@ -582,7 +648,7 @@ impl<'a, 'c> Call<'a, 'c> {
         let (caller, ctx) = (self.caller, self.ctx);
         let method = &self.intent.method;
         let kind = ctx.kind_of(&uuid);
-        if kind.is_none_or(EntityKind::is_type_like)
+        if kind.is_none_or(may_have_members)
             && let Some(member) = class_member(uuid, method, caller.file_path, ctx)
         {
             return Some(self.overload(member));
@@ -613,8 +679,29 @@ impl<'a, 'c> Call<'a, 'c> {
     /// The candidates a value may have as methods.
     fn methods(&self) -> Vec<Uuid> {
         let mut methods = self.candidates();
-        methods.retain(|uuid| is_method(uuid, self.ctx));
+        methods.retain(|uuid| is_method(uuid, self.ctx) && self.may_hold(uuid));
         methods
+    }
+
+    /// Whether a value of the file may be the object `method` is a function
+    /// of. That of a class goes from file to file, but the object written for
+    /// one place, a mock or the options of a call, is seldom that of another:
+    /// it is when the file imports the one writing it.
+    fn may_hold(&self, method: &Uuid) -> bool {
+        let (caller, ctx) = (self.caller, self.ctx);
+        if caller.language != Language::JavaScript {
+            return true;
+        }
+        let file = ctx.file_of(method).unwrap_or(caller.file_path);
+        let is_of_class = || {
+            let owner = owner_of(method, ctx).and_then(|fqn| class_in(file, fqn, 0, ctx));
+            owner.is_some_and(|owner| ctx.kind_of(&owner).is_some_and(EntityKind::is_type_like))
+        };
+        let is_imported = || {
+            let scope = ctx.import_scopes.get(caller.file_path);
+            scope.is_some_and(|scope| ctx.modules.imports(caller.file_path, scope, file))
+        };
+        file == caller.file_path || is_of_class() || is_imported()
     }
 
     /// A call on a value whose type its file does not tell.

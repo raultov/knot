@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use tree_sitter::Node;
 
+use super::items::item_argument;
 use super::table::{Table, Told};
 use super::{CONTAINER, Collector, Dialect, FILE, Place, Shape, block_around, child_of_kind};
 use crate::models::BUILTIN_RECEIVER;
@@ -23,6 +24,7 @@ pub(super) const DIALECT: Dialect = Dialect {
     supertypes,
     declare,
     type_name,
+    item,
     shape,
     created: Some(|path| Some(path.to_string())),
     implicit_this: false,
@@ -136,6 +138,45 @@ fn split_outside_brackets(text: &str, separator: char) -> Vec<&str> {
     parts
 }
 
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let (name, arguments) = match type_node.kind() {
+        "type" => return item(type_node.named_child(0)?, source),
+        // `list[Repo] | None`
+        "union_type" | "binary_operator" => {
+            let mut cursor = type_node.walk();
+            let mut members = type_node
+                .named_children(&mut cursor)
+                .filter(|member| node_text(*member, source) != "None");
+            let only = members.next().filter(|_| members.next().is_none());
+            return item(only?, source);
+        }
+        "generic_type" => {
+            let list = child_of_kind(type_node, &["type_parameter"])?;
+            let mut cursor = list.walk();
+            let arguments: Vec<Node<'_>> = list.named_children(&mut cursor).collect();
+            (type_node.named_child(0)?, arguments)
+        }
+        "subscript" => {
+            let mut cursor = type_node.walk();
+            let arguments = type_node.children_by_field_name("subscript", &mut cursor);
+            let arguments: Vec<Node<'_>> = arguments.collect();
+            (type_node.child_by_field_name("value")?, arguments)
+        }
+        _ => return None,
+    };
+    let name = node_text(name, source);
+    let name = name.rsplit('.').next().unwrap_or(&name);
+    if TRANSPARENT.contains(&name) {
+        return item(*arguments.first()?, source);
+    }
+    // `tuple[Repo, ...]`
+    let is_repeated = arguments
+        .last()
+        .is_some_and(|last| node_text(*last, source) == "...");
+    let count = arguments.len() - usize::from(is_repeated);
+    arguments.get(item_argument(name, count)?).copied()
+}
+
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
     let is_self =
         node.kind() == "identifier" && matches!(node_text(node, source).as_str(), "self" | "cls");
@@ -174,7 +215,8 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         }
         "for_statement" | "for_in_clause" => {
             if let Some(target) = field("left") {
-                assign(target, Told::Unknown, place, out);
+                let told = out.item_of(field("right"));
+                assign(target, told, place, out);
             }
         }
         "as_pattern" => named_by_as(node, place, out),

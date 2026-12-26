@@ -2,14 +2,15 @@
 //! what an incremental run needs to bind again the references of the files it
 //! did not re-index (issues #192, #193, see `crate::pipeline::rebind`).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use uuid::Uuid;
 
-use super::GraphDb;
-use crate::models::ResolutionEntity;
+use super::{GraphDb, utils};
+use crate::models::{EntityKind, LanguageFamily, ResolutionEntity};
 
 /// Sources or edges per query.
 const EDGE_BATCH: usize = 5_000;
@@ -55,6 +56,111 @@ pub struct Declaration {
     pub given_names: Vec<String>,
     /// Whether a function declares it, for itself alone.
     pub is_local: bool,
+    /// What the function around it, or the object holding it, is named, for
+    /// a method of an object and for what a function declares: the values
+    /// made there have it (issue #242). `""` for anything else.
+    pub owner: String,
+}
+
+/// The types an entity tells of the values it, or its file, declares
+/// ([`crate::models::value_types`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ToldTypes {
+    pub file_path: String,
+    pub fqn: String,
+    pub name: String,
+    pub facts: Vec<String>,
+}
+
+impl ToldTypes {
+    /// Those of `entity`, when it tells any.
+    pub(crate) fn of(entity: &ResolutionEntity) -> Option<Self> {
+        (!entity.value_types.is_empty()).then(|| Self {
+            file_path: entity.file_path.clone(),
+            fqn: entity.fqn.clone(),
+            name: entity.name.clone(),
+            facts: entity.value_types.clone(),
+        })
+    }
+}
+
+/// A declaration with its lines, first and last, which tell what is around it.
+#[derive(Debug, Clone)]
+pub(crate) struct Placed {
+    pub(crate) declaration: Declaration,
+    pub(crate) lines: (usize, usize),
+    pub(crate) in_class: bool,
+}
+
+impl Placed {
+    /// Whether something else than its FQN tells what it belongs to.
+    fn is_inner(&self) -> bool {
+        self.declaration.is_local || self.is_of_object()
+    }
+
+    fn is_of_object(&self) -> bool {
+        self.declaration.kind == EntityKind::Method.to_string()
+            && !self.in_class
+            && LanguageFamily::of_file(&self.declaration.file_path)
+                == Some(LanguageFamily::JavaScript)
+    }
+
+    /// Whether functions, or an object with methods, may be written in it.
+    fn may_hold_functions(&self) -> bool {
+        [EntityKind::PythonFunction, EntityKind::PythonMethod]
+            .iter()
+            .chain([&EntityKind::Function, &EntityKind::Method])
+            .chain([&EntityKind::Constant])
+            .any(|kind| self.declaration.kind == kind.to_string())
+    }
+}
+
+/// The declarations of `placed`, each with its [`Declaration::owner`].
+pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
+    let place = |p: &Placed| {
+        let (first, last) = p.lines;
+        (first, Reverse(last), p.is_inner())
+    };
+    placed.sort_by(|a, b| {
+        let (one, other) = (&a.declaration, &b.declaration);
+        let by_file = one.file_path.cmp(&other.file_path);
+        by_file
+            .then_with(|| place(a).cmp(&place(b)))
+            .then_with(|| one.cmp(other))
+    });
+    // What is around the current one, outermost first.
+    let mut around: Vec<Placed> = Vec::new();
+    let mut declarations = BTreeSet::new();
+    for current in placed {
+        let is_around = |outer: &Placed| {
+            outer.declaration.file_path == current.declaration.file_path
+                && outer.lines.1 >= current.lines.1
+        };
+        while around.last().is_some_and(|outer| !is_around(outer)) {
+            around.pop();
+        }
+        let mut declaration = current.declaration.clone();
+        if current.is_inner() {
+            let of_others = |outer: &&Placed| !outer.is_inner() || outer.lines != current.lines;
+            let owner = around.iter().rfind(of_others);
+            declaration.owner = owner.map_or(String::new(), |o| o.declaration.name.clone());
+        }
+        declarations.insert(declaration);
+        if current.may_hold_functions() {
+            around.push(current);
+        }
+    }
+    declarations
+}
+
+impl From<&ResolutionEntity> for Placed {
+    fn from(entity: &ResolutionEntity) -> Self {
+        Self {
+            declaration: Declaration::from(entity),
+            lines: (entity.start_line, entity.end_line),
+            in_class: entity.enclosing_class.is_some(),
+        }
+    }
 }
 
 impl From<&ResolutionEntity> for Declaration {
@@ -78,6 +184,7 @@ impl From<&ResolutionEntity> for Declaration {
             original_export_name: entity.original_export_name.clone().unwrap_or_default(),
             given_names: entity.given_names.clone(),
             is_local: entity.scope_lines.is_some(),
+            owner: String::new(),
         }
     }
 }
@@ -96,6 +203,12 @@ pub trait DeclarationExt {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<BTreeSet<Declaration>>;
+    /// The types the entities of the files `file_paths` of `repo_name` tell.
+    async fn told_types_in_files(
+        &self,
+        repo_name: &str,
+        file_paths: &[String],
+    ) -> Result<Vec<ToldTypes>>;
     /// The supertypes that the types of the files `file_paths` of
     /// `repo_name` are linked to: those no repository declares are not. The
     /// traits of a Rust type are left out: no call binds through them.
@@ -120,9 +233,9 @@ impl DeclarationExt for GraphDb {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<BTreeSet<Declaration>> {
-        let mut declarations = BTreeSet::new();
+        let mut placed = Vec::new();
         if file_paths.is_empty() {
-            return Ok(declarations);
+            return Ok(BTreeSet::new());
         }
         let mut rows = self
             .graph
@@ -142,7 +255,9 @@ impl DeclarationExt for GraphDb {
                             coalesce(e.alias_module_path, '') AS alias_module_path,
                             coalesce(e.original_export_name, '') AS original_export_name,
                             coalesce(e.given_names, []) AS given_names,
-                            e.scope_lines IS NOT NULL AS is_local",
+                            e.scope_lines IS NOT NULL AS is_local,
+                            e.start_line AS start_line, e.end_line AS end_line,
+                            coalesce(e.enclosing_class, '') <> '' AS in_class",
                 )
                 .param("repo_name", repo_name)
                 .param("file_paths", file_paths),
@@ -153,7 +268,7 @@ impl DeclarationExt for GraphDb {
             let column = |name: &str| row.get::<String>(name).unwrap_or_default();
             let mut rust_facts: Vec<String> = row.get("rust_facts").unwrap_or_default();
             rust_facts.sort();
-            declarations.insert(Declaration {
+            let declaration = Declaration {
                 file_path: column("file_path"),
                 fqn: column("fqn"),
                 name: column("name"),
@@ -168,9 +283,54 @@ impl DeclarationExt for GraphDb {
                 original_export_name: column("original_export_name"),
                 given_names: row.get("given_names").unwrap_or_default(),
                 is_local: row.get("is_local").unwrap_or_default(),
+                owner: String::new(),
+            };
+            placed.push(Placed {
+                declaration,
+                lines: (
+                    utils::line(&row, "start_line"),
+                    utils::line(&row, "end_line"),
+                ),
+                in_class: row.get("in_class").unwrap_or_default(),
             });
         }
-        Ok(declarations)
+        Ok(with_owners(placed))
+    }
+
+    async fn told_types_in_files(
+        &self,
+        repo_name: &str,
+        file_paths: &[String],
+    ) -> Result<Vec<ToldTypes>> {
+        let mut told = Vec::new();
+        if file_paths.is_empty() {
+            return Ok(told);
+        }
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Entity)
+                     WHERE e.repo_name = $repo_name AND e.file_path IN $file_paths
+                       AND size(coalesce(e.value_types, [])) > 0
+                     RETURN e.file_path AS file_path, coalesce(e.fqn, e.name) AS fqn,
+                            e.name AS name, e.value_types AS facts",
+                )
+                .param("repo_name", repo_name)
+                .param("file_paths", file_paths),
+            )
+            .await
+            .context("Failed to read the types the files to re-index tell")?;
+        while let Some(row) = rows.next().await.context("Failed to fetch told types")? {
+            let column = |name: &str| row.get::<String>(name).unwrap_or_default();
+            told.push(ToldTypes {
+                file_path: column("file_path"),
+                fqn: column("fqn"),
+                name: column("name"),
+                facts: row.get("facts").unwrap_or_default(),
+            });
+        }
+        Ok(told)
     }
 
     async fn supertypes_in_files(

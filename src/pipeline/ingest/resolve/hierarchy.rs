@@ -151,10 +151,16 @@ pub(super) fn class_in(
 ) -> Option<Uuid> {
     let named = ctx.modules.named_in(file, simple_type_name(fqn));
     let classes = named.filter(|(uuid, _)| {
-        ctx.fqn_of(uuid) == Some(fqn) && ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like)
+        ctx.fqn_of(uuid) == Some(fqn) && ctx.kind_of(uuid).is_some_and(may_have_members)
     });
     let last = classes.reduce(|found, class| if class.1 <= line { class } else { found });
     last.map(|(uuid, _)| uuid)
+}
+
+/// Whether the entities of `kind` have members: the types, and the functions of
+/// JavaScript, whose prototype may be given some.
+pub(super) fn may_have_members(kind: &EntityKind) -> bool {
+    kind.is_type_like() || *kind == EntityKind::Function
 }
 
 /// The class `names` read from the class `outer` in turn name:

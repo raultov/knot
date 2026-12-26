@@ -1,8 +1,9 @@
 //! JavaScript and TypeScript.
 
-use super::super::test_utils::{edges_of_repo, placed_edges_of_tree};
+use super::super::test_utils::{edges_of_repo, edges_of_tree, files_of_tree, placed_edges_of_tree};
 use super::calls;
 use crate::models::RelationshipType;
+use crate::pipeline::parser::test_utils::parse_repo;
 
 /// Issue #230: a default import is what the module exports by default,
 /// whatever the local name, in JavaScript and TypeScript, and wherever the
@@ -487,7 +488,7 @@ function onImported() {
     assert_eq!(
         placed_calls(tree),
         [
-            "Page.onField:26 -> Page.stop:25",
+            "Page.onField:26 -> Page.store.stop:25",
             "onImported:2 -> open:4",
             "onImported:2 -> send:7",
             "onImported:2 -> share:1",
@@ -547,5 +548,111 @@ function onArrow() { useMenu().stop(); }
             "onPart:6 -> reset:8",
             "onResult:5 -> onSubmit:7",
         ]
+    );
+}
+
+/// Issue #236: the functions an object holds, whatever way they are written,
+/// and those a prototype is given, are entities that calls reach.
+#[test]
+fn the_functions_of_an_object_are_entities() {
+    let tree = r#"
+=== src/nav.js
+export const nav = { back: () => { go(); }, next: function () { go(); }, up() { go(); } };
+export const at = { now: go(), then: { late: () => go() } };
+function go() {}
+function Pump() { this.stop(); }
+Pump.prototype.start = function () { go(); this.stop(); };
+Pump.prototype.stop = () => {};
+function Fan() {}
+Fan.prototype.start = function () {};
+export function run() { nav.back(); nav.next(); new Pump().start(); }
+export function each(list) { list.map({ inline: () => go() }); }
+export function make() { return { open: () => go(), inner: { shut: async () => {} } }; }
+export function use() { make().open(); }
+"#;
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Calls),
+        [
+            "Pump -> Pump.stop",
+            "Pump.start -> Pump.stop",
+            "Pump.start -> go",
+            "at -> go",
+            "back -> go",
+            "each -> go",
+            "late -> go",
+            "make -> go",
+            "next -> go",
+            "open -> go",
+            "run -> Pump",
+            "run -> Pump.start",
+            "run -> back",
+            "run -> next",
+            "up -> go",
+            "use -> make",
+            "use -> open",
+        ]
+    );
+}
+
+/// Issue #236: what a class field, a JSX attribute or a declaration file gives.
+#[test]
+fn a_function_is_found_by_what_uses_it() {
+    let tree = r#"
+=== src/view.tsx
+import { auth } from './auth';
+function onSave() {}
+function open() {}
+const label = 'x';
+export function View({ title }) {
+  return <button onClick={onSave} title={title} name={label} onBlur={auth.leave}>x</button>;
+}
+class Page {
+  store = { open() { this.shut(); }, shut: () => {} };
+  open() {}
+  run() { this.open(); this.store.open(); boot(); }
+  deps() { return { run: () => this.run(), open() {} }; }
+}
+declare function boot(): void;
+function over(a: string): void;
+function over(a: any) {}
+=== src/auth.ts
+export const auth = { leave() {} };
+"#;
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Calls),
+        [
+            "Page.deps -> Page.run",
+            "Page.deps.run -> Page.run",
+            "Page.run -> Page.open",
+            "Page.run -> Page.store.open",
+            "Page.run -> boot",
+            "Page.store.open -> Page.store.shut",
+            "View -> leave",
+            "View -> onSave",
+        ]
+    );
+    let parsed = parse_repo(&files_of_tree(tree));
+    let declared = parsed.iter().filter(|entity| entity.name == "over");
+    assert_eq!(declared.count(), 1);
+}
+
+/// A function of an object written for one place, a mock, is that of no value
+/// of a file that does not import it (issue #236). A method of a class is.
+#[test]
+fn a_mock_is_of_the_files_importing_it() {
+    let tree = "
+=== mock.js
+export const mock = { probe: () => {}, connect() {} };
+=== pool.js
+export class Pool { drain() {} }
+=== app.js
+export function run(client) { client.probe(); client.connect(); client.drain(); }
+=== app.test.js
+import { mock } from './mock';
+export function check(client) { client.probe(); mock.connect(); }
+";
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Calls),
+        ["check -> connect", "check -> probe", "run -> Pool.drain"]
     );
 }

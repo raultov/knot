@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{Mentioned, names_of_path};
+use super::{Mentioned, identifiers, is_jvm, names_of_path};
+use crate::models::value_types::names_told;
 use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
@@ -105,6 +106,16 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
     let names = entity.given_names.iter();
     let names = names.filter_map(|fact| fact.split_once('='));
     given.extend(names.map(|(name, path)| taken_from(name, path, file, packages)));
+    // `usage` is something else when `makeUsage` gives another type.
+    given.extend(entity.value_types.iter().flat_map(|fact| {
+        let told = fact.split_once('=').map_or("", |(_, told)| told);
+        let of = Mentioned {
+            names: identifiers(told).map(str::to_string).collect(),
+            ..Mentioned::default()
+        };
+        let names = names_told(fact, &entity.name, is_jvm(file)).into_iter();
+        names.map(move |name| Given::name(&name, of.clone()))
+    }));
     if let Some(name) = entity.default_export.as_deref() {
         let of = Given::name(name, Mentioned::default()).what;
         given.push(Given::module(file, packages, of));

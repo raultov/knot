@@ -4,10 +4,11 @@ use std::ops::Range;
 
 use tree_sitter::Node;
 
+use super::items::item_among;
 use super::table::Told;
 use super::{
-    CONTAINER, Collector, Dialect, FILE, Place, Shape, block_around, child_of_kind,
-    inner_expression, jvm_type, last_named_child,
+    Collector, Dialect, FILE, Place, Shape, block_around, child_of_kind, inner_expression,
+    jvm_type, last_named_child,
 };
 use crate::models::BUILTIN_RECEIVER;
 use crate::pipeline::parser::languages::kotlin::supertypes_of;
@@ -46,6 +47,7 @@ pub(super) const DIALECT: Dialect = Dialect {
     supertypes: supertypes_of,
     declare,
     type_name,
+    item,
     shape,
     created: Some(jvm_type),
     implicit_this: true,
@@ -79,6 +81,21 @@ fn type_name(type_node: Node<'_>, source: &[u8]) -> Option<String> {
                 .map(|segment| node_text(segment, source))
                 .collect();
             jvm_type(&path.join("."))
+        }
+        _ => None,
+    }
+}
+
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    match type_node.kind() {
+        "nullable_type" | "parenthesized_type" | "non_nullable_type" => {
+            item(child_of_kind(type_node, &TYPES)?, source)
+        }
+        "user_type" => {
+            let arguments = child_of_kind(type_node, &["type_arguments"])?;
+            let name = type_name(type_node, source)?;
+            let argument = item_among(name.trim_end_matches('>'), arguments)?;
+            child_of_kind(argument, &TYPES)
         }
         _ => None,
     }
@@ -127,21 +144,12 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                 out.member(name, told, class);
             }
         }
-        "function_value_parameters" => {
-            let mut cursor = node.walk();
-            let mut is_vararg = false;
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "parameter_modifiers" {
-                    is_vararg = out.text(child).split_whitespace().any(|m| m == "vararg");
-                } else if let Some((name, told)) = named_and_typed(child, out) {
-                    let told = if is_vararg {
-                        Told::Written(CONTAINER.to_string())
-                    } else {
-                        told
-                    };
-                    out.variable(name, told, &place.block);
-                    is_vararg = false;
-                }
+        "function_value_parameters" => parameters(node, place, out),
+        // `{ it.run() }`
+        "lambda_literal" if child_of_kind(node, &["lambda_parameters"]).is_none() => {
+            let told = out.given_to(node);
+            if told != Told::Unknown {
+                out.given_parameter("it".to_string(), told, &node.byte_range());
             }
         }
         "function_declaration" => function(node, place, out),
@@ -160,26 +168,16 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
                 if parameter.kind() == "multi_variable_declaration" {
                     components(parameter, &place.block, out);
                 } else if let Some((name, told)) = named_and_typed(parameter, out) {
+                    let is_only = node.named_child_count() == 1;
+                    let told = match (told, node.parent()) {
+                        (Told::Unknown, Some(function)) if is_only => out.given_to(function),
+                        (told, _) => told,
+                    };
                     out.variable(name, told, &place.block);
                 }
             }
         }
-        "for_statement" | "when_subject" => {
-            if let Some(variable) = child_of_kind(node, &["variable_declaration"])
-                && let Some((name, told)) = named_and_typed(variable, out)
-            {
-                let told = match (told, node.named_child(1)) {
-                    (Told::Unknown, Some(value)) if node.kind() == "when_subject" => {
-                        out.shown(value)
-                    }
-                    (told, _) => told,
-                };
-                out.variable(name, told, &place.block);
-            }
-            if let Some(variables) = child_of_kind(node, &["multi_variable_declaration"]) {
-                components(variables, &place.block, out);
-            }
-        }
+        "for_statement" | "when_subject" => given_variable(node, place, out),
         "catch_block" => {
             if let Some((name, told)) = named_and_typed(node, out) {
                 out.variable(name, told, &place.block);
@@ -203,6 +201,42 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
             }
         }
         _ => {}
+    }
+}
+
+/// `for (repo in repos)`, `when (val repo = open())`.
+fn given_variable(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
+    if let Some(variable) = child_of_kind(node, &["variable_declaration"])
+        && let Some((name, told)) = named_and_typed(variable, out)
+    {
+        let told = match (told, node.named_child(1)) {
+            (Told::Unknown, Some(value)) if node.kind() == "when_subject" => out.shown(value),
+            (Told::Unknown, value) => out.item_of(value),
+            (told, _) => told,
+        };
+        out.variable(name, told, &place.block);
+    }
+    if let Some(variables) = child_of_kind(node, &["multi_variable_declaration"]) {
+        components(variables, &place.block, out);
+    }
+}
+
+/// `(name: Type, vararg names: Type)`.
+fn parameters(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
+    let mut cursor = node.walk();
+    let mut is_vararg = false;
+    for child in node.named_children(&mut cursor) {
+        if child.kind() == "parameter_modifiers" {
+            is_vararg = out.text(child).split_whitespace().any(|m| m == "vararg");
+        } else if let Some((name, told)) = named_and_typed(child, out) {
+            let told = if is_vararg {
+                out.array_of(child_of_kind(child, &TYPES))
+            } else {
+                told
+            };
+            out.variable(name, told, &place.block);
+            is_vararg = false;
+        }
     }
 }
 
@@ -301,6 +335,8 @@ fn function(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
     };
     // An extension is called on a value of its type, not on `this`.
     if extended.is_some() {
+        let name = out.text(name);
+        out.types.add_function(name, returned, &node.byte_range());
         return;
     }
     if let Some(class) = class_of_companion(node) {

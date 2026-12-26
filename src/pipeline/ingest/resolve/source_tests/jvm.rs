@@ -153,7 +153,6 @@ fn kotlin_super_calls_start_above_the_class() {
     assert_eq!(
         calls(&files),
         [
-            "literal -> qa.Right.save",
             "load -> qa.Left.load",
             "ofClass -> qa.Base.save",
             "ofInterface -> qa.Left.save",
@@ -539,5 +538,56 @@ fun built() {
     assert_eq!(
         edges_of_tree(tree, &RelationshipType::Calls),
         ["qa.built -> qa.Base.begin", "qa.direct -> qa.Task.launch",]
+    );
+}
+
+/// Issue #239: the members of an object expression are named after it, and
+/// make their own calls.
+#[test]
+fn a_kotlin_object_expression_is_a_scope() {
+    let tree = r#"
+=== qb/Page.kt
+package qb
+interface Task { fun run() }
+class Page {
+    private val field = object : Task {
+        override fun run() { stop() }
+    }
+    fun start() {
+        val job = object : Task { override fun run() { stop() } }
+        job.run()
+        val nested = object : Task {
+            val size = count()
+            override fun run() {
+                own()
+                val other = object { fun run() { own(); stop() } }
+            }
+            fun own() { this.own() }
+        }
+    }
+    fun stop() {}
+    fun count() = 1
+}
+fun top() { object : Task { override fun run() { help() } } }
+fun help() {}
+"#;
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Calls),
+        [
+            "qb.Page.field.<anonymous@4>.run -> qb.Page.stop",
+            "qb.Page.start -> qb.Task.run",
+            "qb.Page.start.<anonymous@10>.own -> qb.Page.start.<anonymous@10>.own",
+            "qb.Page.start.<anonymous@10>.run -> qb.Page.start.<anonymous@10>.own",
+            "qb.Page.start.<anonymous@10>.run.<anonymous@14>.run -> qb.Page.start.<anonymous@10>.own",
+            "qb.Page.start.<anonymous@10>.run.<anonymous@14>.run -> qb.Page.stop",
+            "qb.Page.start.<anonymous@10>.size -> qb.Page.count",
+            "qb.Page.start.<anonymous@8>.run -> qb.Page.stop",
+            "qb.top.<anonymous@22>.run -> qb.help",
+        ]
+    );
+    let overrides = edges_of_tree(tree, &RelationshipType::Overrides);
+    assert!(
+        overrides.contains(&"qb.Page.start.<anonymous@8>.run -> qb.Task.run".to_string()),
+        "{overrides:?}"
     );
 }

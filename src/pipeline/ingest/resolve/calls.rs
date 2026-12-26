@@ -637,7 +637,7 @@ pub(crate) enum Language {
 }
 
 impl Language {
-    fn of_file(path: &str) -> Self {
+    pub(super) fn of_file(path: &str) -> Self {
         let extension = path.rsplit_once('.').map(|(_, extension)| extension);
         match (LanguageFamily::of_file(path), extension) {
             (Some(LanguageFamily::Jvm), Some("java")) => Self::Java,

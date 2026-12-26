@@ -4,13 +4,16 @@ use std::ops::Range;
 
 use tree_sitter::Node;
 
+use super::items::item_among;
 use super::table::Told;
 use super::{
     CONTAINER, Collector, Dialect, FILE, Outside, POINTS_TO, Place, Shape, block_around,
     child_of_kind,
 };
 use crate::models::BUILTIN_RECEIVER;
-use crate::pipeline::parser::languages::cpp::{is_in_body, names_of, namespace_path};
+use crate::pipeline::parser::languages::cpp::{
+    is_in_body, names_of, namespace_path, untyped_parameters,
+};
 use crate::pipeline::parser::utils::node_text;
 
 pub(super) const DIALECT: Dialect = Dialect {
@@ -31,6 +34,7 @@ pub(super) const DIALECT: Dialect = Dialect {
     supertypes,
     declare,
     type_name,
+    item,
     shape,
     created: None,
     implicit_this: true,
@@ -109,6 +113,23 @@ fn type_name(type_node: Node<'_>, source: &[u8]) -> Option<String> {
     }
 }
 
+fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let field = |name| type_node.child_by_field_name(name);
+    match type_node.kind() {
+        "type_descriptor" => item(field("type")?, source),
+        "qualified_identifier" => item(field("name")?, source),
+        "template_type" => {
+            let arguments = field("arguments")?;
+            let name = node_text(field("name")?, source);
+            if POINTERS.contains(&name.as_str()) {
+                return item(arguments.named_child(0)?, source);
+            }
+            item_among(&name, arguments)
+        }
+        _ => None,
+    }
+}
+
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
     let field = |name| node.child_by_field_name(name);
     match node.kind() {
@@ -171,6 +192,13 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
             if let Some(function) = function_declarator(node) {
                 parameters(function, &node.byte_range(), out);
             }
+            let untyped = untyped_parameters(node, out.source).unwrap_or_default();
+            let words = untyped.split(|c: char| !c.is_alphanumeric() && c != '_');
+            for name in words.filter(|word| !word.is_empty()) {
+                let scope = node.byte_range();
+                out.types
+                    .add_variable(name.to_string(), Told::Unknown, &scope);
+            }
             returned_by(node, place, out);
         }
         "lambda_expression" => {
@@ -181,6 +209,10 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         "catch_clause" => parameters(node, &node.byte_range(), out),
         "for_range_loop" => {
             for (name, told) in declarators(node, out) {
+                let told = match told {
+                    Told::Unknown => out.item_of(field("right")),
+                    told => told,
+                };
                 out.variable(name, told, &node.byte_range());
             }
         }
@@ -188,7 +220,7 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
             let name = field("name").or_else(|| field("declarator"));
             if let (Some(name), Some(written)) = (name, field("type"))
                 && name.kind() == "type_identifier"
-                && !matches!(written.kind(), "struct_specifier" | "enum_specifier")
+                && written.child_by_field_name("body").is_none()
             {
                 let stands_for = out.type_name(written);
                 let is_member = node
@@ -200,7 +232,7 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         }
         "namespace_definition" => {
             if let Some(path) = namespace_path(node, out.source) {
-                out.types.add_namespace(node.start_byte(), path);
+                out.types.add_namespace(&node.byte_range(), path);
             }
         }
         "type_parameter_declaration" | "optional_type_parameter_declaration" => {
@@ -225,6 +257,7 @@ fn declarators<'t>(declaration: Node<'t>, out: &Collector<'_>) -> Vec<(Node<'t>,
             .filter(|value| !matches!(value.kind(), "argument_list" | "initializer_list"));
         if let Some((name, made_of)) = declared_name(declarator) {
             let told = match made_of {
+                Some(CONTAINER) => out.array_of(written),
                 Some(made_of) => Told::Written(made_of.to_string()),
                 None => out.told(written, value),
             };

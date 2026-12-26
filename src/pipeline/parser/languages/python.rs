@@ -1,6 +1,7 @@
 use crate::models::{CallIntent, EntityKind, ImportScope, ReferenceIntent};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::languages::javascript::WHOLE_MODULE;
+use crate::pipeline::parser::passed::passed_by_name;
 use crate::pipeline::parser::utils::{is_capitalized, node_text, push_calls};
 use tree_sitter::Node;
 
@@ -242,8 +243,8 @@ pub(crate) fn extract_value_references_python(
     }
 }
 
-/// The value a keyword argument (`target=run`) or an attribute (`jobs.run`)
-/// reads: none for a parameter or a variable of the function.
+/// The value a keyword argument (`target=run`), an attribute (`jobs.run`) or
+/// a name (`start(run)`) reads: none for a parameter or a variable of the function.
 fn value_reference(
     node: Node<'_>,
     source: &[u8],
@@ -264,6 +265,7 @@ fn value_reference(
             receiver: types.receiver(node.child_by_field_name("object")?, source),
             line,
         }),
+        "identifier" => passed_by_name(node, source, types),
         _ => None,
     }
 }
@@ -914,10 +916,11 @@ class Host:
             );
             let read: Vec<String> = intents
                 .iter()
-                .map(|intent| match intent {
+                .filter_map(|intent| match intent {
                     ReferenceIntent::MemberAccess {
                         member, receiver, ..
-                    } => format!("{receiver} {member}"),
+                    } => Some(format!("{receiver} {member}")),
+                    ReferenceIntent::PassedFunction { .. } => None,
                     other => panic!("{other:?}"),
                 })
                 .collect();

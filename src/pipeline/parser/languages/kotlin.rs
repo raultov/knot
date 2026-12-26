@@ -1,16 +1,18 @@
-use crate::models::{CallIntent, EntityKind, ImportScope, ParsedEntity, ReferenceIntent};
+use crate::models::{CallIntent, ImportScope, ReferenceIntent};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::hidden::{HiddenAnnotation, ParsedFile};
 use crate::pipeline::parser::lines::Lines;
+use crate::pipeline::parser::passed::passed;
 use crate::pipeline::parser::utils::{
-    collect_recursive_call_intents, is_capitalized, node_text, parse_source, push_calls,
-    signature_text, types_of_path,
+    is_capitalized, node_text, parse_source, push_calls, signature_text, types_of_path,
 };
 use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree};
 
+mod objects;
 mod text;
 
+pub(crate) use objects::{add_objects, declaration_around, object_name};
 pub(crate) use text::{file_text, text_to_parse};
 
 /// How many times a file is parsed again without the annotations misread.
@@ -186,6 +188,8 @@ pub(crate) fn collect_all_reference_intents_kotlin(
         }
         _ => {}
     }
+    let passed = callable_reference(node, source, types);
+    intents.extend(passed.map(|passed| (passed, byte_pos)));
     let named = types_named(node, source, types).into_iter();
     intents.extend(named.map(|type_name| {
         let reference = ReferenceIntent::TypeReference { type_name, line };
@@ -358,7 +362,8 @@ pub(crate) fn extract_type_references(
     intents.extend(named.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
 
     let mut cursor = node.walk();
-    for child in children_naming_types(node, source, &mut cursor) {
+    let children = children_naming_types(node, source, &mut cursor).into_iter();
+    for child in children.filter(|child| !objects::is_member_of_object(*child)) {
         extract_type_references(child, source, types, intents);
     }
 }
@@ -555,6 +560,42 @@ pub(crate) fn extract_reference_intents_kotlin(
     let mut calls = Vec::new();
     extract_call_intents_kotlin(node, source, types, &mut calls);
     push_calls(calls, intents);
+    passed_functions(node, source, types, intents);
+}
+
+/// The functions `node` refers to without calling them.
+fn passed_functions(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    intents: &mut Vec<ReferenceIntent>,
+) {
+    intents.extend(callable_reference(node, source, types));
+    let mut cursor = node.walk();
+    let children = node.named_children(&mut cursor);
+    for child in children.filter(|child| !objects::is_member_of_object(*child)) {
+        passed_functions(child, source, types, intents);
+    }
+}
+
+/// The function `::handle`, `this::handle`, `repo::save` or `Repo::save`
+/// refers to.
+fn callable_reference(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<ReferenceIntent> {
+    let is_reference = matches!(node.kind(), "callable_reference" | "navigation_expression");
+    if !is_reference || child_of_kind(node, &["::"]).is_none() {
+        return None;
+    }
+    let name = last_child(node).filter(|name| name.kind() == "identifier")?;
+    let object = node.child(0).filter(|object| object.is_named());
+    let receiver = object
+        .filter(|object| *object != name)
+        .map(|object| types.receiver(object, source));
+    let line = name.start_position().row + 1;
+    Some(passed(node_text(name, source), receiver, line))
 }
 
 /// Extract function/method invocation call intents from a Kotlin method body.
@@ -564,9 +605,13 @@ pub(crate) fn extract_call_intents_kotlin(
     types: &DeclaredTypes,
     intents: &mut Vec<CallIntent>,
 ) {
-    collect_recursive_call_intents(node, intents, &|node| {
-        extract_single_call_intent_kotlin(node, source, types)
-    });
+    intents.extend(extract_single_call_intent_kotlin(node, source, types));
+    let mut cursor = node.walk();
+    // The members of an object make their own.
+    let children = node.children(&mut cursor);
+    for child in children.filter(|child| !objects::is_member_of_object(*child)) {
+        extract_call_intents_kotlin(child, source, types, intents);
+    }
 }
 
 /// The declaration `super` belongs to: the innermost class, object or enum
@@ -734,150 +779,6 @@ pub(crate) fn extract_single_call_intent_kotlin(
     intent.into_iter().collect()
 }
 
-/// Extract anonymous object implementations from Kotlin method bodies.
-///
-/// Kotlin frequently uses `object : Interface { ... }` expressions (anonymous objects)
-/// to implement interfaces inline. These `object_literal` nodes in the AST contain
-/// `delegation_specifiers` just like named class declarations.
-///
-/// This function walks the entire AST looking for `object_literal` nodes with delegation
-/// specifiers, finds the enclosing named entity, and creates a synthetic `ParsedEntity`
-/// (name: `<anonymous>`, kind: `KotlinObject`) with the appropriate `Implements`/`Extends`
-/// reference intents.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
-pub(crate) fn extract_anonymous_object_implementations(
-    root: Node<'_>,
-    source: &[u8],
-    file_path: &str,
-    repo_name: &str,
-    existing_entities: &[ParsedEntity],
-    out: &mut Vec<ParsedEntity>,
-) {
-    extract_anonymous_objects_recursive(
-        root,
-        source,
-        file_path,
-        repo_name,
-        existing_entities,
-        out,
-        &mut 0u32,
-    );
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
-fn extract_anonymous_objects_recursive(
-    node: Node<'_>,
-    source: &[u8],
-    file_path: &str,
-    repo_name: &str,
-    existing_entities: &[ParsedEntity],
-    out: &mut Vec<ParsedEntity>,
-    counter: &mut u32,
-) {
-    if node.kind() == "object_literal" {
-        // Check if this anonymous object has delegation specifiers (i.e., `object : X, Y`)
-        let has_delegation = node
-            .children(&mut node.walk())
-            .any(|c| c.kind() == "delegation_specifiers");
-
-        if has_delegation {
-            let line = node.start_position().row + 1;
-            let end_line = node.end_position().row + 1;
-
-            // Find enclosing entity (method, class, etc.) by line range
-            let enclosing_fqn = find_enclosing_fqn(line, existing_entities);
-
-            // Synthesize an FQN that includes the line number for uniqueness
-            let name = "<anonymous>".to_string();
-            let fqn = if let Some(ref enclosing) = enclosing_fqn {
-                format!("{enclosing}.<anonymous@{line}>")
-            } else {
-                format!("<anonymous@{line}>")
-            };
-
-            // Extract delegation specifiers using the existing helper
-            let mut intents = Vec::new();
-            let mut child = node.child(0);
-            while let Some(c) = child {
-                if c.kind() == "delegation_specifiers" {
-                    // Anonymous objects always create IMPLEMENTS for interfaces
-                    // and EXTENDS for constructor invocations.
-                    extract_delegation_specifiers(c, source, &mut intents, false);
-                    break;
-                }
-                child = c.next_sibling();
-            }
-
-            if !intents.is_empty() {
-                *counter += 1;
-                let mut entity = ParsedEntity::new(
-                    &name,
-                    EntityKind::KotlinObject,
-                    &fqn,
-                    None,
-                    None,
-                    "kotlin",
-                    file_path,
-                    line,
-                    end_line,
-                    enclosing_fqn,
-                    repo_name,
-                );
-                entity.reference_intents = intents;
-                out.push(entity);
-            }
-        }
-        // Even if no delegation, don't recurse into children of object_literal
-        // (they are method overrides, not new anonymous objects).
-        return;
-    }
-
-    // Recursively walk children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_anonymous_objects_recursive(
-            c,
-            source,
-            file_path,
-            repo_name,
-            existing_entities,
-            out,
-            counter,
-        );
-        child = c.next_sibling();
-    }
-}
-
-/// Find the FQN of the nearest enclosing entity that contains the given line.
-fn find_enclosing_fqn(line: usize, entities: &[ParsedEntity]) -> Option<String> {
-    let mut best: Option<&ParsedEntity> = None;
-    for e in entities {
-        if e.name == "<anonymous>" {
-            continue; // Skip synthetic entities
-        }
-        if line >= e.start_line && line <= e.end_line {
-            match best {
-                None => best = Some(e),
-                Some(b) => {
-                    // Pick the innermost (smallest range)
-                    let b_range = b.end_line - b.start_line;
-                    let e_range = e.end_line - e.start_line;
-                    if e_range < b_range {
-                        best = Some(e);
-                    }
-                }
-            }
-        }
-    }
-    best.map(|e| e.fqn.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,7 +907,10 @@ mod tests {
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "getUser");
-        assert_eq!(intents[0].receiver, Some("userService".to_string()));
+        assert_eq!(
+            intents[0].receiver,
+            Some("userService=this.userService".to_string())
+        );
     }
 
     #[test]
@@ -1166,106 +1070,6 @@ mod tests {
             implements,
             &["Iface"],
             "Expected IMPLEMENTS Iface via delegation"
-        );
-    }
-
-    #[test]
-    fn test_extract_anonymous_object_implements() {
-        let source = "class Foo {\n    fun bar() {\n        val x = object : Iface {\n            fun foo() {}\n        }\n    }\n}";
-        let tree = parse_kotlin(source);
-        // Build enclosing entity to test line-range resolution
-        let existing = vec![
-            ParsedEntity::new(
-                "Foo",
-                EntityKind::KotlinClass,
-                "Foo",
-                None,
-                None,
-                "kotlin",
-                "test.kt",
-                1,
-                7,
-                None,
-                "test",
-            ),
-            ParsedEntity::new(
-                "bar",
-                EntityKind::KotlinMethod,
-                "Foo.bar",
-                None,
-                None,
-                "kotlin",
-                "test.kt",
-                2,
-                6,
-                Some("Foo".to_string()),
-                "test",
-            ),
-        ];
-
-        let mut out = Vec::new();
-        extract_anonymous_object_implementations(
-            tree.root_node(),
-            source.as_bytes(),
-            "test.kt",
-            "test",
-            &existing,
-            &mut out,
-        );
-
-        assert_eq!(out.len(), 1, "Expected 1 anonymous object entity");
-        assert_eq!(out[0].name, "<anonymous>");
-        assert_eq!(out[0].kind, EntityKind::KotlinObject);
-        assert!(
-            out[0].fqn.contains("Foo.bar"),
-            "FQN should contain enclosing method: {}",
-            out[0].fqn
-        );
-        assert!(
-            out[0].fqn.contains("<anonymous@"),
-            "FQN should contain <anonymous@LINE>"
-        );
-
-        let implements =
-            crate::pipeline::parser::test_utils::collect_implements(&out[0].reference_intents);
-        assert_eq!(
-            implements,
-            &["Iface"],
-            "Expected IMPLEMENTS Iface from anonymous object"
-        );
-    }
-
-    #[test]
-    fn test_extract_anonymous_object_no_inheritance() {
-        let source = "fun main() { val x = object { fun foo() {} } }";
-        let tree = parse_kotlin(source);
-        let existing = vec![ParsedEntity::new(
-            "main",
-            EntityKind::KotlinFunction,
-            "main",
-            None,
-            None,
-            "kotlin",
-            "test.kt",
-            1,
-            1,
-            None,
-            "test",
-        )];
-
-        let mut out = Vec::new();
-        extract_anonymous_object_implementations(
-            tree.root_node(),
-            source.as_bytes(),
-            "test.kt",
-            "test",
-            &existing,
-            &mut out,
-        );
-
-        assert!(
-            out.is_empty(),
-            "Anonymous object without inheritance should not create entity"
         );
     }
 

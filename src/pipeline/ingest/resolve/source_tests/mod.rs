@@ -7,8 +7,10 @@ mod jvm;
 mod locals;
 mod modules;
 mod names;
+mod passed;
 mod receivers;
 mod rust;
+mod told;
 
 use super::test_utils::edges_of_repo;
 use crate::models::RelationshipType;

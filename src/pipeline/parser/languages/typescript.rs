@@ -25,7 +25,7 @@ pub(crate) fn collect_all_reference_intents_typescript(
     let line = node.start_position().row + 1;
 
     match node.kind() {
-        "call_expression" | "new_expression" => {
+        "call_expression" | "new_expression" | "jsx_attribute" => {
             // Use non-recursive extraction to avoid double-processing children
             // (this function already handles recursion via the child loop below)
             let call_intents = extract_single_call_intent_typescript(node, source, types);

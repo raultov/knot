@@ -63,6 +63,7 @@ fn names_something(intent: &mut ReferenceIntent, stands_for: impl Fn(&str) -> St
         ReferenceIntent::Call {
             method, receiver, ..
         } => return creates_something(method, receiver, stands_for),
+        ReferenceIntent::PassedFunction { call } => return names_something(call, stands_for),
         _ => return true,
     };
     match stands_for(path) {

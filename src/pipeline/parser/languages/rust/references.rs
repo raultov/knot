@@ -35,7 +35,7 @@ pub(crate) fn collect_rust_references(
     let mut walk = Walk {
         source,
         items,
-        variables: Variables::new(source, items),
+        variables: Variables::new(root, source, items),
         owner: None,
         names_types: false,
         named: HashSet::new(),
@@ -119,6 +119,25 @@ fn is_item(kind: &str) -> bool {
 /// enclose, and `$(…)*`.
 fn holds_tokens(kind: &str) -> bool {
     matches!(kind, "token_tree" | "token_repetition")
+}
+
+/// Whether `node`, the `field` of a node of the kind `parent`, is a path giving
+/// its value to a parameter, a variable, a field or an item of a list.
+fn is_handed_over(node: Node<'_>, parent: &str, field: Option<&str>) -> bool {
+    let is_value = match parent {
+        "arguments"
+        | "array_expression"
+        | "tuple_expression"
+        | "return_expression"
+        | "reference_expression"
+        | "type_cast_expression" => field != Some("type"),
+        "let_declaration" | "field_initializer" | "const_item" | "static_item" | "match_arm" => {
+            field == Some("value")
+        }
+        "assignment_expression" => field == Some("right"),
+        _ => false,
+    };
+    is_value && matches!(node.kind(), "identifier" | "scoped_identifier")
 }
 
 /// Whether the `name` of a node of that kind is the one it declares or binds,
@@ -248,6 +267,9 @@ impl<'t> Walk<'_, 't> {
     /// holds.
     fn read(&mut self, node: Node<'t>, parent: &str, field: Option<&str>) -> bool {
         let is_name = field == Some("name");
+        if is_handed_over(node, parent, field) {
+            self.pass(node);
+        }
         match node.kind() {
             "type_identifier" if !(is_name && declares_name(parent)) => {
                 self.name_type(&[self.text(node)], line_of(node));
@@ -424,7 +446,7 @@ impl<'t> Walk<'_, 't> {
             },
             "field_expression" => {
                 if let Some(call) = method_call(callee, self.source) {
-                    self.call_method(call, line);
+                    self.call_method(call, callee.child_by_field_name("value"), line);
                 }
             }
             _ => {}
@@ -433,24 +455,32 @@ impl<'t> Walk<'_, 't> {
 
     /// A call of the function or of the member of a type `written` names.
     fn call_path(&mut self, written: &[String], line: usize) {
-        let Some((name, owner)) = written.split_last() else {
-            return;
-        };
+        if let Some((_, owner)) = written.split_last()
+            && owner.last().is_some_and(|name| is_capitalized(name))
+        {
+            self.name_type(owner, line);
+        }
+        if let Some(call) = self.call_to(written, line) {
+            self.give(call);
+        }
+    }
+
+    /// What a call of the path `written` is, `None` for that of a closure.
+    fn call_to(&self, written: &[String], line: usize) -> Option<ReferenceIntent> {
+        let (name, owner) = written.split_last()?;
         if owner.is_empty() && self.variables.holds_closure(name) {
-            return;
+            return None;
         }
         if owner.last().is_some_and(|name| is_capitalized(name)) {
-            self.name_type(owner, line);
             let receiver_types = self.variables.types_named(owner, name).unwrap_or_default();
-            self.give(ReferenceIntent::RustTypedCall {
+            return Some(ReferenceIntent::RustTypedCall {
                 method: name.clone(),
                 receiver_types,
                 line,
             });
-            return;
         }
         let named = self.items.function_named(written, self.variables.scope);
-        self.give(match named {
+        Some(match named {
             Some(path) => ReferenceIntent::RustPathCall { path, line },
             None => ReferenceIntent::Call {
                 method: name.clone(),
@@ -458,7 +488,18 @@ impl<'t> Walk<'_, 't> {
                 line,
                 arg_count: None,
             },
-        });
+        })
+    }
+
+    /// The function the path `node` hands over as a value.
+    fn pass(&mut self, node: Node<'t>) {
+        let path = named_type_path(node, self.source);
+        // `CAPACITY`, `Mode::Fast`: a constant, a variant.
+        let path = path.filter(|path| path.last().is_some_and(|name| !is_capitalized(name)));
+        let call = path.and_then(|path| self.call_to(&path, line_of(node)));
+        if let Some(call) = call.map(Box::new) {
+            self.give(ReferenceIntent::PassedFunction { call });
+        }
     }
 
     /// `<Disk as Store>::open()`, `<Vec<u8>>::load()`.
@@ -491,7 +532,8 @@ impl<'t> Walk<'_, 't> {
     }
 
     /// A call of the method of a value, by its type when it is told.
-    fn call_method(&mut self, call: MethodCall, line: usize) {
+    /// `value` is the node of the receiver, which a macro body has none of.
+    fn call_method(&mut self, call: MethodCall, value: Option<Node<'t>>, line: usize) {
         let MethodCall {
             method,
             receiver,
@@ -499,7 +541,13 @@ impl<'t> Walk<'_, 't> {
         } = call;
         let receiver_types = match variable {
             Some(variable) => self.variables.types_of(&variable, &method),
-            None => self.variables.types_built_by(&receiver, &method),
+            None => {
+                let built = self.variables.types_built_by(&receiver, &method);
+                built.or_else(|| {
+                    let typed = self.variables.type_of(value?)?;
+                    self.variables.types_of_typed(&typed, &method)
+                })
+            }
         };
         self.give(match receiver_types {
             Some(receiver_types) => ReferenceIntent::RustTypedCall {
@@ -522,7 +570,7 @@ impl<'t> Walk<'_, 't> {
         let line = line_of(token.node());
         match token_call(token, self.source) {
             Some(TokenCall::Path(path)) => self.call_path(&path, line),
-            Some(TokenCall::Method(call)) => self.call_method(call, line),
+            Some(TokenCall::Method(call)) => self.call_method(call, None, line),
             None => {
                 let is_scope = token.next().is_some_and(|next| next.kind() == "::");
                 if token.kind() == "identifier"

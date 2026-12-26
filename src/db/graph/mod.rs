@@ -38,6 +38,7 @@ pub struct GraphDb {
 // Re-export traits so they're available with GraphDb imports
 pub use connection::ConnectExt;
 pub use declarations::{Declaration, DeclarationExt, StoredEdge, Supertypes};
+pub(crate) use declarations::{Placed, ToldTypes, with_owners};
 pub use delete::DeleteExt;
 pub use http_links::{
     HttpClientCallRow, HttpEndpointRow, HttpLinkExt, HttpLinkInputs, RelinkSummary, RepoHttpFacts,
@@ -194,6 +195,7 @@ pub(crate) mod test_utils {
             object_types: Default::default(),
             default_export: None,
             given_names: vec![],
+            value_types: vec![],
             is_test_context: false,
             import_scope: None,
         }

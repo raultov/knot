@@ -21,6 +21,8 @@
 mod classes;
 mod cpp;
 mod csharp;
+mod facts;
+pub(crate) mod items;
 pub(crate) mod java;
 mod javascript;
 mod kotlin;
@@ -39,8 +41,9 @@ use crate::models::{
 };
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
 use classes::Classes;
+use items::{Gives, ITEMS, given_by, split_items};
 use table::{Binding, Declarations};
-pub(crate) use table::{Read, Table, Told};
+pub(crate) use table::{Expression, Read, Table, Told};
 
 /// A value holding others: nothing the repository declares when a method is
 /// called on it, but its elements may be of any type.
@@ -107,12 +110,15 @@ enum Shape<'t> {
     Literal,
     /// An array, a map.
     Container,
+    /// `items[0]`
+    Item(Node<'t>),
     /// No value: `null`, `None`.
     Null,
     Other,
 }
 
 /// What the path to a value starts with.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Root {
     /// A variable, a type or a module.
     Named(String),
@@ -126,6 +132,17 @@ pub(crate) enum Root {
     Literal,
     Container,
     Unknown,
+}
+
+impl Root {
+    /// Whether something may tell the type of what is read from it.
+    fn is_told(&self) -> bool {
+        match self {
+            Self::Named(_) | Self::This(_) | Self::Called(_) => true,
+            Self::Of(written) => written.is_some(),
+            Self::Super | Self::Literal | Self::Container | Self::Unknown => false,
+        }
+    }
 }
 
 /// What a type parameter or an alias of a file is ([`DeclaredTypes::stands_for`]).
@@ -181,6 +198,9 @@ struct Dialect {
     /// The name of the type a node writes: `None` for one a variable takes
     /// from its value (`var`) or that may be anything.
     type_name: fn(Node<'_>, &[u8]) -> Option<String>,
+    /// The type a node writes for the items of the container it is of:
+    /// `Repo` for `Repo[]`, `List<Repo>`.
+    item: for<'t> fn(Node<'t>, &[u8]) -> Option<Node<'t>>,
     /// The shape of an expression this language alone writes that way.
     shape: for<'t> fn(Node<'t>, &[u8]) -> Option<Shape<'t>>,
     /// Where calling a class creates an object of it (`Repo()`), the type a
@@ -212,6 +232,7 @@ const NEUTRAL: Dialect = Dialect {
     supertypes: |_, _| Vec::new(),
     declare: |_, _, _| {},
     type_name: |_, _| None,
+    item: |_, _| None,
     shape: |_, _| None,
     created: None,
     implicit_this: false,
@@ -229,6 +250,28 @@ const LEXICAL: Dialect = Dialect {
     member_types: true,
     ..NEUTRAL
 };
+
+/// What a value is, as far as its file tells.
+#[derive(Debug)]
+struct Value {
+    text: String,
+    /// Whether that is its type, and no expression.
+    is_type: bool,
+}
+
+impl Value {
+    /// What `path`, the last name first, reads from `root`.
+    fn read(root: &str, path: &[String]) -> Self {
+        let mut text = root.to_string();
+        for read in path.iter().rev().take(MAX_PATH_SEGMENTS) {
+            text = format!("{text}.{read}");
+        }
+        Self {
+            text,
+            is_type: false,
+        }
+    }
+}
 
 /// Where a node is: the bytes in which what it declares is visible.
 #[derive(Debug, Clone)]
@@ -276,9 +319,9 @@ pub(crate) struct DeclaredTypes {
     /// bytes, each with those of the class ([`Outside`]).
     homes: Vec<(Range<usize>, Range<usize>)>,
     outside: Vec<Outside>,
-    /// The namespaces of the file, by their first byte, with those around
-    /// them: `eng::motors`.
-    namespaces: HashMap<usize, String>,
+    /// The namespaces of the file, by their first byte, with their last one
+    /// and those around them: `eng::motors`.
+    namespaces: HashMap<usize, (usize, String)>,
     /// What each is named by: `eng::motors` and `motors`.
     namespace_names: HashSet<String>,
 }
@@ -332,7 +375,7 @@ impl Collector<'_> {
         let class = if dialect.classes.contains(&kind) {
             let range = node.byte_range();
             // The members of a class are visible in its body for some.
-            let declaration = if kind.ends_with("_body") {
+            let declaration = if kind.ends_with("_body") || is_named_type(node) {
                 node.parent()
             } else {
                 Some(node)
@@ -376,7 +419,7 @@ impl Collector<'_> {
 
     /// What a type written beside a name tells of it.
     fn written(&self, type_node: Node<'_>) -> Told {
-        Told::written(self.type_name(type_node))
+        Told::written(self.type_with_items(type_node))
     }
 
     /// What the value a name is given shows of its type.
@@ -392,7 +435,7 @@ impl Collector<'_> {
                     value = inner;
                     continue;
                 }
-                Shape::Of(type_node) => Told::shown(self.type_name(type_node)),
+                Shape::Of(type_node) => Told::shown(self.type_with_items(type_node)),
                 Shape::Literal => Told::Shown(BUILTIN_RECEIVER.to_string()),
                 Shape::Container if self.types.dialect.makers && value.kind() == "object" => {
                     Told::Object(value.start_byte())
@@ -412,31 +455,14 @@ impl Collector<'_> {
                     let dialect = self.types.dialect;
                     match created_by_path(dialect, object, name, self.source) {
                         Some(created) => Told::Shown(created),
-                        None => self.maker(value).map_or(Told::Unknown, Told::Made),
+                        None => self.read_from(value).map_or(Told::Unknown, Told::Made),
                     }
+                }
+                Shape::Member(..) | Shape::Item(_) => {
+                    self.read_from(value).map_or(Told::Unknown, Told::Made)
                 }
                 _ => Told::Unknown,
             };
-        }
-    }
-
-    /// The call giving `value`, by the path to the function: `db.open()`.
-    fn maker(&self, value: Node<'_>) -> Option<String> {
-        let dialect = self.types.dialect;
-        let mut value = dialect.makers.then_some(value)?;
-        loop {
-            let path = match shape_of(dialect, value, self.source) {
-                Shape::Same(inner) => {
-                    value = inner;
-                    continue;
-                }
-                Shape::Call(None, name) => self.text(name),
-                Shape::Call(Some(object), name) => {
-                    dotted_path(dialect, object, name, self.source)?.join(".")
-                }
-                _ => return None,
-            };
-            return Some(path + "()");
         }
     }
 
@@ -650,14 +676,14 @@ impl DeclaredTypes {
         self.named_classes.add(name, supertypes, body);
     }
 
-    /// The namespace starting at byte `start`, by its path.
-    fn add_namespace(&mut self, start: usize, path: String) {
+    /// The namespace of these `bytes`, by its path.
+    fn add_namespace(&mut self, bytes: &Range<usize>, path: String) {
         let around = path
             .match_indices("::")
             .map(|(end, _)| path[end + 2..].to_string());
         self.namespace_names.extend(around);
         self.namespace_names.insert(path.clone());
-        self.namespaces.insert(start, path);
+        self.namespaces.insert(bytes.start, (bytes.end, path));
     }
 
     /// The body of the class of an object made from `types`, which has no name:
@@ -883,69 +909,231 @@ impl DeclaredTypes {
         Some(format!("{marker}{}>", types.join(",")))
     }
 
-    /// What a call made on `expression` carries as its receiver: with the
-    /// call giving that value after a `=`, when its type is not told.
+    /// What a call made on `expression` carries as its receiver: see
+    /// [`Self::receiver_of`].
     pub(crate) fn receiver(&self, expression: Node<'_>, source: &[u8]) -> String {
         let (root, path, at) = self.path_to(expression, source);
-        let maker = self.maker_of(&root, &path, at);
-        let receiver = self.receiver_of(root, path, at);
-        match maker {
-            Some(maker) if unmarked(&receiver) != maker => format!("{receiver}={maker}"),
+        self.receiver_of(root, path, at)
+    }
+
+    /// What a call made on the value `path` reads from `root`, which starts at
+    /// byte `at`, carries as its receiver: `c()`, `b` for `root.b.c()`, the
+    /// last one read first. When the type of the value is not told, what it is
+    /// read from follows a `=`, by the type of that if the file tells it:
+    /// `log=Options.log`.
+    pub(crate) fn receiver_of(&self, root: Root, path: Vec<String>, at: usize) -> String {
+        let value = Expression { root, path, at };
+        let read = self.read_from(&value);
+        let Expression { root, mut path, at } = value;
+        if let Some(Value { text, is_type }) = &read
+            && *is_type
+            && text != THIS
+        {
+            return text.clone();
+        }
+        // An item is of no type its container tells.
+        let item = path.iter().position(|read| read == ITEMS);
+        let receiver = match item {
+            Some(item) => {
+                path.truncate(item);
+                self.named_receiver(Root::Unknown, path, at)
+            }
+            None => self.named_receiver(root, path, at),
+        };
+        match read {
+            Some(read) if unmarked(&receiver) != unmarked(&read.text) => {
+                format!("{receiver}={}", read.text)
+            }
             _ => receiver,
         }
     }
 
-    /// The call giving the value `path` is read from, or the lines of the
-    /// object it is written as (`{3-9}`): see [`Self::receiver_of`].
-    fn maker_of(&self, root: &Root, path: &[String], at: usize) -> Option<String> {
-        if !self.dialect.makers {
+    /// What `value` is: its type, or what it is read from.
+    fn read_from(&self, value: &Expression) -> Option<Value> {
+        self.follow(value.clone(), MAX_STEPS * 2)
+    }
+
+    fn follow(&self, value: Expression, steps: usize) -> Option<Value> {
+        let steps = steps.checked_sub(1)?;
+        let Expression { root, mut path, at } = value;
+        match root {
+            Root::Named(name) => self.follow_name((Table::Names, &name, at), path, steps),
+            Root::Called(name) => self.follow_name((Table::Functions, &name, at), path, steps),
+            Root::Of(written) => {
+                let created = self.type_receiver(&written?, at)?;
+                self.members_from(created, path, at)
+            }
+            Root::This(text) => {
+                let extended = self.this(text.clone(), at);
+                if extended != text {
+                    return self.members_from(extended, path, at);
+                }
+                let read = path.pop()?;
+                let (table, name) = match read.strip_suffix("()") {
+                    Some(method) => (Table::Methods, method),
+                    None => (Table::Members, read.as_str()),
+                };
+                self.follow_name((table, name, at), path, steps)
+            }
+            Root::Super | Root::Literal | Root::Container | Root::Unknown => None,
+        }
+    }
+
+    /// What `path` reads from the value `name` of `table` at byte `at`.
+    fn follow_name(
+        &self,
+        (table, name, at): (Table, &str, usize),
+        mut path: Vec<String>,
+        steps: usize,
+    ) -> Option<Value> {
+        // `const that = this`, or `super().open()` in Python.
+        if name == THIS || (name == "super" && table == Table::Functions) {
+            return self.typed(table, name, &mut path, at).and_then(|own| {
+                let is_own = own == THIS && !path.is_empty();
+                is_own.then(|| Value::read(THIS, &path))
+            });
+        }
+        let is_known = |told: &String| !matches!(told.as_str(), CONTAINER | UNKNOWN_RECEIVER);
+        if let Some(told) = self.typed(table, name, &mut path, at).filter(is_known) {
+            return self.members_from(told, path, at);
+        }
+        let text = |root: &str, path: &[String]| Some(Value::read(root, path));
+        let own = match table {
+            Table::Names => name.to_string(),
+            Table::Functions => format!("{name}()"),
+            Table::Members => format!("{THIS}.{name}"),
+            Table::Methods => format!("{THIS}.{name}()"),
+        };
+        // What a variable holds is called: its name is of no function.
+        if table == Table::Functions
+            && self.functions.scope_at(name, at).is_none()
+            && self.is_local_value(name, at)
+        {
             return None;
         }
-        let is_read = path.iter().all(|name| !name.ends_with(')'));
-        match (root, path) {
-            (Root::Named(name), _) if is_read => self.made_by(Table::Names, name, at, None),
-            (Root::This(_), [.., name]) if is_read => self.made_by(Table::Members, name, at, None),
-            (Root::Called(name), []) => {
-                self.made_by(Table::Functions, name, at, Some(format!("{name}()")))
+        let Some((read_at, _)) = self.read_at(table, name, at) else {
+            return text(&own, &path);
+        };
+        let is_function = table == Table::Functions;
+        match self.declarations(table).at(name, read_at) {
+            Binding::Copied(from) => {
+                let made = if from.table == Table::Functions || !is_function {
+                    None
+                } else {
+                    text(&own, &path)
+                };
+                self.follow_name(
+                    (from.table, &from.name, from.at),
+                    path,
+                    steps.checked_sub(1)?,
+                )
+                .or(made)
+            }
+            // What the file declares or imports, which others may too.
+            Binding::Made(_) | Binding::Untyped
+                if table == Table::Names
+                    && self.dialect.globals
+                    && !path.is_empty()
+                    && self.names.scope_at(name, read_at) == Some(&FILE) =>
+            {
+                text(&own, &path)
+            }
+            Binding::Made(made) => {
+                path.extend(made.path.iter().cloned());
+                let made = Expression {
+                    root: made.root.clone(),
+                    path,
+                    at: made.at,
+                };
+                self.follow(made, steps)
+            }
+            Binding::Object(object) if !is_function => {
+                let is_read = path.iter().all(|name| !name.ends_with(')'));
+                let (first, last) = self.objects.get(&object)?.lines;
+                if is_read {
+                    text(&format!("{{{first}-{last}}}"), &[])
+                } else {
+                    text(&own, &path)
+                }
+            }
+            _ if is_function => text(&own, &path),
+            Binding::Unbound if table == Table::Names => {
+                if self.dialect.globals {
+                    text(&own, &path).filter(|_| !path.is_empty())
+                } else {
+                    // One its class inherits from one of another file, or one
+                    // of a file of Kotlin.
+                    let may_be_member = self.dialect.implicit_this
+                        && (self.class_at(at).is_some() || self.dialect.created.is_some())
+                        && !is_capitalized(name)
+                        && !name.contains([':', '.']);
+                    let member = may_be_member.then(|| format!("{THIS}.{name}"))?;
+                    text(&member, &path)
+                }
             }
             _ => None,
         }
     }
 
-    /// The call giving what is read from `table`, else `maker`, else the lines
-    /// of the object that is; `None` when its type is told.
-    fn made_by(
+    /// The type of the value `name` of `table`, or of an item of it that
+    /// `path` reads, which is then taken from it.
+    fn typed(&self, table: Table, name: &str, path: &mut Vec<String>, at: usize) -> Option<String> {
+        self.typed_item(path, |items| {
+            self.type_of(table, &format!("{name}{items}"), at)
+        })
+    }
+
+    /// The type `of` gives what the first names of `path` read: the value
+    /// itself, its items (`[]`), or those of its items.
+    fn typed_item(
         &self,
-        table: Table,
-        name: &str,
-        at: usize,
-        maker: Option<String>,
+        path: &mut Vec<String>,
+        of: impl Fn(&str) -> Option<String>,
     ) -> Option<String> {
-        let (mut table, mut name, mut at, mut maker) = (table, name, at, maker);
-        for _ in 0..MAX_STEPS {
-            at = self.read_at(table, name, at)?.0;
-            match self.declarations(table).at(name, at) {
-                Binding::Made(path) => return Some(path.to_string()),
-                Binding::Object(at) => {
-                    let lines = self.objects.get(&at).map(|object| object.lines);
-                    let lines = lines.map(|(first, last)| format!("{{{first}-{last}}}"));
-                    return maker.or(lines);
-                }
-                Binding::Copied(from) => {
-                    (table, name, at) = (from.table, &from.name, from.at);
-                    match table {
-                        Table::Functions => maker = Some(format!("{name}()")),
-                        Table::Methods => return None,
-                        Table::Names | Table::Members => {}
-                    }
-                }
-                Binding::Typed(told) if ![BUILTIN_RECEIVER, CONTAINER].contains(&told) => {
-                    return None;
-                }
-                Binding::Typed(_) | Binding::Untyped | Binding::Unbound => break,
+        let mut told = of("")?;
+        let mut items = String::new();
+        let mut left = path.len();
+        while let Some(read) = left.checked_sub(1).map(|last| path[last].as_str()) {
+            let Some(gives) = given_by(read) else {
+                break;
+            };
+            let Some(item) = of(&format!("{items}{ITEMS}")) else {
+                break;
+            };
+            left -= 1;
+            if gives == Gives::One {
+                items.push_str(ITEMS);
+                told = item;
+                path.truncate(left);
             }
         }
-        maker
+        Some(told)
+    }
+
+    /// What `path` reads from a value of the type `told`.
+    fn members_from(&self, told: String, mut path: Vec<String>, at: usize) -> Option<Value> {
+        let mut told = told;
+        while let Some(read) = path.pop() {
+            let member = self.typed_item(&mut path, |items| {
+                self.type_of_member(&told, &format!("{read}{items}"), at)
+            });
+            match member {
+                Some(member) => told = member,
+                None => {
+                    path.push(read);
+                    break;
+                }
+            }
+        }
+        if path.is_empty() {
+            let is_type = told != CONTAINER;
+            return is_type.then_some(Value {
+                text: told,
+                is_type,
+            });
+        }
+        let is_known = ![BUILTIN_RECEIVER, CONTAINER, UNKNOWN_RECEIVER].contains(&told.as_str());
+        is_known.then(|| Value::read(&told, &path))
     }
 
     /// The functions of the file returning what another of its functions
@@ -991,12 +1179,25 @@ impl DeclaredTypes {
 
     /// The name of the part of a value the variable `name` of a function is at
     /// byte `at`, and the call giving that value: `const { copy } = useCopy()`.
-    pub(crate) fn part_of_result(&self, name: &str, at: usize) -> Option<(&str, &str)> {
-        let Binding::Made(path) = self.names.at(name, at) else {
+    pub(crate) fn part_of_result(&self, name: &str, at: usize) -> Option<(&str, String)> {
+        let Binding::Made(made) = self.names.at(name, at) else {
             return None;
         };
-        let (maker, part) = path.rsplit_once('.').filter(|_| !path.ends_with(')'))?;
-        self.is_local_value(name, at).then_some((part, maker))
+        let (part, maker) = made.path.split_first()?;
+        let is_part = part != ITEMS && !part.ends_with(')');
+        let is_call = match maker.first() {
+            Some(read) => read.ends_with(')'),
+            None => matches!(made.root, Root::Called(_)),
+        };
+        if !is_part || !is_call || !self.is_local_value(name, at) {
+            return None;
+        }
+        let maker = Expression {
+            root: made.root.clone(),
+            path: maker.to_vec(),
+            at: made.at,
+        };
+        Some((part, self.read_from(&maker)?.text))
     }
 
     /// What the path to `expression` starts with and the byte that is at, and
@@ -1030,16 +1231,19 @@ impl DeclaredTypes {
                 }
                 Shape::Literal => break Root::Literal,
                 Shape::Container => break Root::Container,
+                Shape::Item(container) => {
+                    path.push(ITEMS.to_string());
+                    current = container;
+                }
                 Shape::Null | Shape::Other => break Root::Unknown,
             }
         };
         (root, path, current.start_byte())
     }
 
-    /// What a call made on the value `path` reads from `root`, which starts at
-    /// byte `at`, carries as its receiver: `c()`, `b` for `root.b.c()`, the
-    /// last one read first.
-    pub(crate) fn receiver_of(&self, root: Root, mut path: Vec<String>, at: usize) -> String {
+    /// The value `path` reads from `root`, by the type of `root` or by its
+    /// name.
+    fn named_receiver(&self, root: Root, mut path: Vec<String>, at: usize) -> String {
         let unknown = || UNKNOWN_RECEIVER.to_string();
         let mut root = match root {
             Root::Named(name) => self.named(name, at),
@@ -1092,6 +1296,7 @@ impl DeclaredTypes {
     ) -> Option<String> {
         let inner = (self.dialect.type_name)(inner, source)?;
         let outer = self.receiver(outer, source);
+        let outer = outer.split_once('=').map_or(&*outer, |(outer, _)| outer);
         if outer == THIS {
             return Some(inner);
         }
@@ -1105,8 +1310,9 @@ impl DeclaredTypes {
 
     /// The type of the member `name` (`size`, `open()`) read from `this`.
     fn type_of_own(&self, name: &str, at: usize) -> Option<String> {
-        match name.strip_suffix("()") {
-            Some(method) => self.type_of(Table::Methods, method, at),
+        let (read, items) = split_items(name);
+        match read.strip_suffix("()") {
+            Some(method) => self.type_of(Table::Methods, &format!("{method}{items}"), at),
             None => self.type_of(Table::Members, name, at),
         }
     }
@@ -1232,7 +1438,7 @@ impl DeclaredTypes {
         let is_named = |bytes: &Range<usize>| {
             let namespace = self.namespaces.get(&bytes.start);
             class == Some(bytes)
-                || namespace.is_some_and(|path| {
+                || namespace.is_some_and(|(_, path)| {
                     let around = path.strip_suffix(scope);
                     around.is_some_and(|around| around.is_empty() || around.ends_with("::"))
                 })
@@ -1245,6 +1451,18 @@ impl DeclaredTypes {
     /// Whether `name` is at byte `at` a parameter or a variable of a block, or
     /// a member of a class visible by its name: nothing else declares it.
     pub(crate) fn is_local_value(&self, name: &str, at: usize) -> bool {
+        self.variable_scope(name, at)
+            .is_some_and(|scope| *scope != FILE)
+    }
+
+    /// Whether `name` is at byte `at` that of a variable, one of the file
+    /// included, and of no function nor class.
+    pub(crate) fn is_variable(&self, name: &str, at: usize) -> bool {
+        self.variable_scope(name, at).is_some()
+    }
+
+    /// The scope of the variable `name` read at byte `at`.
+    fn variable_scope(&self, name: &str, at: usize) -> Option<&Range<usize>> {
         let at = self
             .read_at(Table::Names, name, at)
             .map_or(at, |(at, _)| at);
@@ -1254,7 +1472,7 @@ impl DeclaredTypes {
         };
         self.names
             .scope_at(name, at)
-            .is_some_and(|scope| *scope != FILE && !is_item(scope))
+            .filter(|scope| !is_item(scope))
     }
 
     /// Whether byte `at` is in a function.
@@ -1338,30 +1556,53 @@ impl DeclaredTypes {
         }
     }
 
-    /// The receiver a value read from `table` is, when its type is told.
+    /// The receiver a value read from `table` is, when its type is told: that
+    /// of the items of a container for `all[]`.
     fn type_of(&self, table: Table, name: &str, at: usize) -> Option<String> {
         let mut class = self.class_at(at);
+        let (name, items) = split_items(name);
         let (mut table, mut name, mut at) = (table, name, at);
         for _ in 0..MAX_STEPS {
             if name == THIS {
                 // `const that = this` in the class around the call.
-                return (self.class_at(at) == class).then(|| THIS.to_string());
+                let is_own = self.class_at(at) == class && items.is_empty();
+                return is_own.then(|| THIS.to_string());
             }
             let (read_at, declaring) = self.read_at(table, name, at)?;
             at = read_at;
             // What a class gives is one of those extending it.
             class = declaring.or(class);
-            match self.declarations(table).at(name, at) {
-                Binding::Typed(declared) => return self.type_receiver(declared, at),
+            let declarations = self.declarations(table);
+            match declarations.at(name, at) {
+                Binding::Typed(declared) if items.is_empty() => {
+                    return self.type_receiver(declared, at);
+                }
+                Binding::Typed(declared) => {
+                    let of_items = format!("{name}{items}");
+                    let scope = declarations.scope_at(name, at);
+                    if declarations.scope_at(&of_items, at) == scope
+                        && let Binding::Typed(item) = declarations.at(&of_items, at)
+                    {
+                        return self.type_receiver(item, at);
+                    }
+                    // `type Repos = Repo[]`
+                    return match self.type_names.at(&format!("{declared}{items}"), at) {
+                        Binding::Typed(item) => self.type_receiver(item, at),
+                        _ => None,
+                    };
+                }
                 Binding::Copied(from) => (table, name, at) = (from.table, &from.name, from.at),
                 Binding::Unbound
                     if table == Table::Functions
                         && self.dialect.created.is_some()
-                        && is_capitalized(name) =>
+                        && is_capitalized(name)
+                        && items.is_empty() =>
                 {
-                    return self.type_receiver(name, at);
+                    // `Model = Fast if fast else Slow`
+                    let is_value = self.is_local_value(name, at);
+                    return (!is_value).then(|| self.type_receiver(name, at))?;
                 }
-                Binding::Object(_) => return Some(CONTAINER.to_string()),
+                Binding::Object(_) => return items.is_empty().then(|| CONTAINER.to_string()),
                 Binding::Made(_) | Binding::Untyped | Binding::Unbound => return None,
             }
         }
@@ -1389,6 +1630,12 @@ impl DeclaredTypes {
                     }
                     name = stands_for;
                 }
+                // `type Options = { log: Logger }`
+                Some(Alias { scope, .. })
+                    if self.dialect.makers && self.class_named(name, scope.start).is_some() =>
+                {
+                    return Some(name.to_string());
+                }
                 Some(_) => return None,
                 None => {
                     if self.dialect.member_types
@@ -1408,6 +1655,25 @@ impl DeclaredTypes {
         }
         None
     }
+}
+
+/// Whether `node` is what a TypeScript alias stands for, written out:
+/// `type Options = { log: Logger }`.
+fn is_named_type(node: Node<'_>) -> bool {
+    let is_aliased = |parent: Node<'_>| parent.kind() == "type_alias_declaration";
+    node.kind() == "object_type" && node.parent().is_some_and(is_aliased)
+}
+
+/// `items[0]`: neither `items["name"]`, a member of an object, nor
+/// `items[1:3]`, some of them.
+fn item_shape(access: Node<'_>) -> Shape<'_> {
+    let read = access.named_child(0);
+    let index = access.named_child(1);
+    let is_item = index.is_some_and(|index| {
+        let is_text = index.kind() == "string" && access.kind() == "subscript_expression";
+        !is_text && index.kind() != "slice"
+    });
+    read.filter(|_| is_item).map_or(Shape::Other, Shape::Item)
 }
 
 /// The first child of `node` of one of `kinds`.
@@ -1538,6 +1804,11 @@ fn shape_of<'t>(dialect: &Dialect, node: Node<'t>, source: &[u8]) -> Shape<'t> {
         "member_access_expression" => member("expression", "name"),
         "attribute" => member("object", "attribute"),
         "field_expression" => member("argument", "field"),
+        "array_access"
+        | "subscript_expression"
+        | "subscript"
+        | "index_expression"
+        | "element_access_expression" => item_shape(node),
         "method_invocation" => {
             let name = node.child_by_field_name("name");
             name.map_or(Shape::Other, |name| {
