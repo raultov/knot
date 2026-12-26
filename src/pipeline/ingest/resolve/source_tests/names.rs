@@ -1,7 +1,7 @@
 //! What a name of a file stands for before any other file is looked at: the
 //! names it declares, its type parameters and its aliases, in every language.
 
-use super::super::test_utils::edges_of_tree;
+use super::super::test_utils::{edges_of_tree, located_edges_of_tree};
 use crate::models::RelationshipType;
 
 /// The references of `tree`, those of the `<module>` entities aside.
@@ -389,4 +389,86 @@ class User:
             "run -> Page.show",
         ]
     );
+}
+
+/// Issue #245: a type of another language declared under the same path, as one
+/// without a namespace is, hides none and is none.
+#[test]
+fn a_type_is_one_of_the_languages_of_its_file() {
+    let declared = "
+=== Usage.cs
+namespace Qa;
+public class Usage { public Usage(int a) { } public int Total() => 0; }
+=== Reply.cs
+namespace Qa;
+public class Reply { public Usage Item; }
+=== Other.cs
+namespace Qa;
+public class Other { public int Total() => 0; }
+=== Use.cs
+using Qa;
+namespace App;
+class Use {
+    void Make() { new Usage(1); }
+    int Go(Reply r) => r.Item.Total();
+    Library Field;
+}
+class Sub : Usage { }
+=== Bare.cs
+class Plain { public int Run() => 0; }
+class Asks : Plain { int Go(Plain p) => p.Run(); }
+=== Motor.java
+public class Motor { public static int start() { return 0; } }
+=== Car.java
+class Car extends Motor { Motor motor; int go(Motor m) { return Motor.start() + m.start(); } Library field; }
+=== Wheel.kt
+open class Wheel { fun turn() {} }
+fun spin() {}
+=== Bike.kt
+class Bike : Wheel() { fun go(w: Wheel) { w.turn(); spin() } }
+";
+    let homonyms = "
+=== a.ts
+export class Usage { total() {} }
+export class Library {}
+export class Plain { Run() {} }
+export class Motor { start() {} }
+export function spin() {}
+=== a.py
+class Reply:
+    pass
+class Wheel:
+    def turn(self): pass
+def spin(): pass
+=== a.h
+struct Usage { int a; };
+struct Motor { int b; };
+";
+    let of_types = |tree: &str| {
+        let kinds = [
+            RelationshipType::Calls,
+            RelationshipType::Extends,
+            RelationshipType::References,
+        ];
+        kinds.map(|kind| located_edges_of_tree(tree, &kind))
+    };
+    let alone = of_types(declared);
+    let [calls, extends, references] = &alone;
+    for (edges, edge) in [
+        (calls, "Use.cs#App.Use.Make -> Usage.cs#Qa.Usage.Usage"),
+        (calls, "Use.cs#App.Use.Go -> Usage.cs#Qa.Usage.Total"),
+        (calls, "Bare.cs#Asks.Go -> Bare.cs#Plain.Run"),
+        (calls, "Car.java#Car.go -> Motor.java#Motor.start"),
+        (calls, "Bike.kt#Bike.go -> Wheel.kt#Wheel.turn"),
+        (calls, "Bike.kt#Bike.go -> Wheel.kt#spin"),
+        (extends, "Use.cs#App.Sub -> Usage.cs#Qa.Usage"),
+        (extends, "Bare.cs#Asks -> Bare.cs#Plain"),
+        (extends, "Car.java#Car -> Motor.java#Motor"),
+        (extends, "Bike.kt#Bike -> Wheel.kt#Wheel"),
+        (references, "Use.cs#App.Use.Go -> Reply.cs#Qa.Reply"),
+    ] {
+        assert!(edges.iter().any(|it| it == edge), "{edge}: {edges:#?}");
+    }
+    let beside = of_types(&format!("{homonyms}{}", declared.trim_start_matches('\n')));
+    assert_eq!(beside, alone);
 }

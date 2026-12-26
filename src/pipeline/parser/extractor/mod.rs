@@ -267,7 +267,9 @@ fn import_scope(
             let wrappers = file.types.wrappers().into_iter();
             let wrappers = wrappers.map(|(name, wrapped)| format!("{name}()={wrapped}"));
             let renamed = javascript::renamed_members(root, source, &names.imported);
-            let given = names.given().into_iter().chain(wrappers).chain(renamed);
+            let parts = javascript::parts(root, source, &names.imported);
+            let given = names.given().into_iter().chain(wrappers);
+            let given = given.chain(renamed).chain(parts);
             give(given.collect(), entities);
             Some(modules::import_scope(&names))
         }

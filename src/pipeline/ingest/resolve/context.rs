@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
+use super::calls::overloads_of;
 use super::modules::ModuleIndex;
 use super::rust_calls::RustIndex;
 use super::told::ValueTypes;
@@ -219,9 +220,19 @@ impl ResolutionContext<'_> {
         self.uuid_to_kind.and_then(|kinds| kinds.get(uuid))
     }
 
-    /// The kind of the first entity declared as `fqn`.
-    pub(crate) fn kind_of_fqn(&self, fqn: &str) -> Option<&EntityKind> {
-        self.kind_of(self.fqn_to_uuid.get(fqn)?)
+    /// The entities declared as `fqn` in a language code of `file` can name.
+    /// The FQN of one in no package, namespace or module is its name, which
+    /// other languages may declare too (issue #245).
+    pub(crate) fn declared_as(&self, fqn: &str, file: &str) -> impl Iterator<Item = Uuid> {
+        let first = self.fqn_to_uuid.get(fqn);
+        let declared = first.map(|first| overloads_of(fqn, first, self));
+        let declared = declared.into_iter().flatten().copied();
+        declared.filter(move |uuid| self.is_of_callable_language(uuid, file))
+    }
+
+    /// The kind of the first of them.
+    pub(crate) fn kind_of_fqn(&self, fqn: &str, file: &str) -> Option<&EntityKind> {
+        self.kind_of(&self.declared_as(fqn, file).next()?)
     }
 
     /// The FQN of a local entity.

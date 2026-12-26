@@ -1051,7 +1051,13 @@ impl DeclaredTypes {
                 let is_read = path.iter().all(|name| !name.ends_with(')'));
                 let (first, last) = self.objects.get(&object)?.lines;
                 if is_read {
-                    text(&format!("{{{first}-{last}}}"), &[])
+                    // Two objects may be on one line: a name others see tells
+                    // which one it is.
+                    let is_seen = table == Table::Members
+                        || self.names.scope_at(name, read_at) == Some(&FILE);
+                    let named = is_seen.then(|| Value::read(&own, &path).text);
+                    let named = named.unwrap_or_default();
+                    text(&format!("{{{first}-{last}}}{named}"), &[])
                 } else {
                     text(&own, &path)
                 }
@@ -1118,8 +1124,8 @@ impl DeclaredTypes {
                 self.type_of_member(&told, &format!("{read}{items}"), at)
             });
             match member {
-                Some(member) => told = member,
-                None => {
+                Some(member) if !self.is_object(&told, &read, at) => told = member,
+                _ => {
                     path.push(read);
                     break;
                 }
@@ -1134,6 +1140,14 @@ impl DeclaredTypes {
         }
         let is_known = ![BUILTIN_RECEIVER, CONTAINER, UNKNOWN_RECEIVER].contains(&told.as_str());
         is_known.then(|| Value::read(&told, &path))
+    }
+
+    /// Whether the member `name` of the type `class`, as byte `at` names it, is
+    /// an object the class writes: `store = { open() {} }`.
+    fn is_object(&self, class: &str, name: &str, at: usize) -> bool {
+        let class = self.class_named(class, at).filter(|_| self.dialect.makers);
+        let read = class.and_then(|class| self.read_at(Table::Members, name, class.start));
+        read.is_some_and(|(at, _)| matches!(self.members.at(name, at), Binding::Object(_)))
     }
 
     /// The functions of the file returning what another of its functions

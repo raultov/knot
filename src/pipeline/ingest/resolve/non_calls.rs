@@ -4,35 +4,8 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::calls::find_entity_in_same_file;
-use super::context::RunMetrics;
-use crate::models::EntityKind;
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
-pub(crate) fn resolve_non_call_reference(
-    name: &str,
-    source_file: &str,
-    enclosing_class: Option<&str>,
-    fqn_to_uuid: &HashMap<String, Uuid>,
-    name_to_uuids: &HashMap<String, Vec<Uuid>>,
-    uuid_to_file: &HashMap<Uuid, String>,
-    uuid_to_fqn: Option<&HashMap<Uuid, String>>,
-    metrics: &RunMetrics,
-) -> Option<Uuid> {
-    resolve_non_call_reference_typed(
-        name,
-        source_file,
-        enclosing_class,
-        fqn_to_uuid,
-        name_to_uuids,
-        uuid_to_file,
-        None,
-        uuid_to_fqn,
-        metrics,
-    )
-}
+use super::context::{ResolutionContext, RunMetrics};
+use crate::models::{EntityKind, ResolutionEntity};
 
 /// Web-reference resolution: DOM element ids (`REFERENCES_DOM`) and CSS
 /// class usages (`USES_CSS_CLASS`) must resolve against their exact kind —
@@ -46,11 +19,10 @@ pub(crate) fn resolve_non_call_reference(
 /// kind up front, and an empty filtered set means NO edge rather than a
 /// guess (a DOM lookup never points at a CSS class).
 ///
-/// (7 args like its [`resolve_non_call_reference_typed`] sibling — clippy
-/// expectation below, shape dictated by the shared lookup maps.)
+/// (7 args — clippy expectation below, shape dictated by the lookup maps.)
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirror of resolve_non_call_reference_typed's lookup-map signature"
+    reason = "one argument per lookup map read"
 )]
 pub(crate) fn resolve_web_reference(
     name: &str,
@@ -111,100 +83,63 @@ pub(crate) fn resolve_web_reference(
     }
 }
 
-/// Type-aware variant of [`resolve_non_call_reference`]: when
-/// `type_targets_only` is set, candidates are first filtered to type-like
-/// kinds (see [`EntityKind::is_type_like`]) before the disambiguation ladder
-/// runs. `uuid_to_kind` holds the kinds of the batch and of the entities
-/// read from the graph, so a type outside the batch stays a candidate
-/// (issue #67).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
-pub(crate) fn resolve_non_call_reference_typed(
+/// What a reference of `entity` to `name` leads to by that name alone. One to a type (`is_type`)
+/// is to none of the constructors and methods sharing its name; the kinds of
+/// the entities read from the graph are known, so a type outside the batch is
+/// a candidate too (issue #67). What another language declares is none (issue
+/// #245).
+pub(crate) fn resolve_non_call_reference(
     name: &str,
-    source_file: &str,
-    enclosing_class: Option<&str>,
-    fqn_to_uuid: &HashMap<String, Uuid>,
-    name_to_uuids: &HashMap<String, Vec<Uuid>>,
-    uuid_to_file: &HashMap<Uuid, String>,
-    uuid_to_kind: Option<&HashMap<Uuid, EntityKind>>,
-    uuid_to_fqn: Option<&HashMap<Uuid, String>>,
+    entity: &ResolutionEntity,
+    is_type: bool,
+    ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> Option<Uuid> {
+    let source_file = entity.file_path.as_str();
+    let enclosing_class = entity.enclosing_class.as_deref();
+    let resolved = |uuid: Uuid| {
+        metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
+        Some(uuid)
+    };
+    let exact = |fqn: &str| ctx.declared_as(fqn, source_file).next();
     if name.contains('.') || name.contains("::") {
         // Exact FQN wins outright.
-        if let Some(&uuid) = fqn_to_uuid.get(name) {
-            metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
-            return Some(uuid);
+        if let Some(uuid) = exact(name) {
+            return resolved(uuid);
         }
         // Otherwise fall back to candidates whose FQN ends with the qualified
         // name — this catches partially qualified refs (`GestureOwner.Off`).
-        let candidates =
-            qualified_suffix_candidates(name, name_to_uuids, uuid_to_fqn).unwrap_or_default();
-        return pick_unambiguous_candidate(&candidates, source_file, uuid_to_file, metrics);
+        let mut candidates = qualified_suffix_candidates(name, ctx.name_to_uuids, ctx.uuid_to_fqn)
+            .unwrap_or_default();
+        candidates.retain(|uuid| ctx.is_of_callable_language(uuid, source_file));
+        return pick_unambiguous_candidate(&candidates, source_file, ctx.uuid_to_file, metrics);
     }
 
-    let Some(all_candidates) = name_to_uuids.get(name) else {
-        metrics
-            .references_unresolved
-            .fetch_add(1, Ordering::Relaxed);
-        return None;
+    let named = ctx.name_to_uuids.get(name).into_iter().flatten().copied();
+    let is_candidate = |uuid: &Uuid| {
+        let is_wanted = !is_type || ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
+        is_wanted && ctx.is_of_callable_language(uuid, source_file)
     };
-
-    let candidate_uuids: Vec<Uuid> = match uuid_to_kind {
-        // Type targets (Extends/Implements/TypeReference): a constructor or
-        // method sharing the name is never the right target.
-        Some(kinds) => all_candidates
-            .iter()
-            .filter(|u| kinds.get(*u).is_some_and(EntityKind::is_type_like))
-            .copied()
-            .collect(),
-        None => all_candidates.clone(),
-    };
-
-    if candidate_uuids.is_empty() {
-        metrics
-            .references_unresolved
-            .fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-
-    if let Some(same_file_uuid) =
-        find_entity_in_same_file(&candidate_uuids, source_file, uuid_to_file)
+    let candidates: Vec<Uuid> = named.filter(is_candidate).collect();
+    if let Some(enclosing) = enclosing_class.filter(|_| !candidates.is_empty())
+        && find_entity_in_same_file(&candidates, source_file, ctx.uuid_to_file).is_none()
     {
-        metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
-        return Some(same_file_uuid);
-    }
-
-    if let Some(enclosing) = enclosing_class {
-        let dot_fqn = format!("{}.{}", enclosing, name);
-        if let Some(&uuid) = fqn_to_uuid.get(&dot_fqn) {
-            metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
-            return Some(uuid);
-        }
-        let colon_fqn = format!("{}::{}", enclosing, name);
-        if let Some(&uuid) = fqn_to_uuid.get(&colon_fqn) {
-            metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
-            return Some(uuid);
+        let mut nested = [".", "::"].into_iter();
+        let nested = nested.find_map(|separator| exact(&format!("{enclosing}{separator}{name}")));
+        if let Some(uuid) = nested {
+            return resolved(uuid);
         }
     }
-
-    if candidate_uuids.len() == 1 {
-        metrics.references_resolved.fetch_add(1, Ordering::Relaxed);
-        return candidate_uuids.first().copied();
+    let found = pick_unambiguous_candidate(&candidates, source_file, ctx.uuid_to_file, metrics);
+    if found.is_none() && !candidates.is_empty() {
+        debug!(
+            name = name,
+            candidates = candidates.len(),
+            source_file = source_file,
+            "Ambiguous reference skipped: multiple candidates with no disambiguating context"
+        );
     }
-
-    debug!(
-        name = name,
-        candidates = candidate_uuids.len(),
-        source_file = source_file,
-        "Ambiguous reference skipped: multiple candidates with no disambiguating context"
-    );
-    metrics
-        .references_ambiguous_skipped
-        .fetch_add(1, Ordering::Relaxed);
-    None
+    found
 }
 
 /// Pick a single target from `candidates`, preferring one declared in

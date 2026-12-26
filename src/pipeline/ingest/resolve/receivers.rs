@@ -26,13 +26,13 @@ use super::calls::{
 use super::context::{ResolutionContext, simple_type_name};
 use super::cpp;
 use super::hierarchy::{
-    class_in, class_member, is_or_extends, may_have_members, nested_class, own_class,
-    type_hierarchy,
+    class_hierarchy, class_in, class_member, is_or_extends, may_have_members, nested_class,
+    own_class, type_hierarchy,
 };
-use super::modules::{Denoted, Followed, Module, Used};
+use super::modules::{Denoted, Followed, Module, Part, Used};
 use super::named_types::{NamedType, enclosing_types, imported_member, named_type};
 use super::standard_methods::is_standard;
-use super::told::{ValueType, type_of_value};
+use super::told::{ValueType, class_of, type_of_value};
 use crate::models::{
     BUILTIN_RECEIVER, CallIntent, EntityKind, ImportScope, LanguageFamily, UNKNOWN_RECEIVER,
 };
@@ -54,6 +54,9 @@ pub(super) const INSTANCES: [&str; 9] = [
 /// How many functions returning what another does are followed.
 const MAX_WRAPPERS: usize = 4;
 
+/// How many objects made of others are followed.
+const MAX_PARTS: usize = 8;
+
 /// How many types may declare a method, in a language that writes few types,
 /// for the one a file declares to be that of a value of the file.
 const MAX_HOMONYMS: usize = 3;
@@ -65,6 +68,14 @@ pub(super) fn unmarked(receiver: &str) -> String {
         Some((name, rest)) => format!("{name}{rest}"),
         None => receiver.to_string(),
     }
+}
+
+/// The first and the last line of the object `{3-9}store`, with the name the
+/// file or the class gives it, empty for one of a function.
+fn object_written(maker: &str) -> Option<((usize, usize), &str)> {
+    let (lines, name) = maker.strip_prefix('{')?.split_once('}')?;
+    let (first, last) = lines.split_once('-')?;
+    Some(((first.parse().ok()?, last.parse().ok()?), name))
 }
 
 /// Whether `name` is written as a type is: `Repo`, `ns::Repo`, `java.util.Map`.
@@ -86,7 +97,10 @@ pub(super) fn is_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
     match ctx.kind_of(uuid) {
         // A C++ function has the kind of a method.
         Some(EntityKind::CppMethod) if ctx.fqn_of(uuid).is_some() => owner_of(uuid, ctx)
-            .is_some_and(|owner| ctx.kind_of_fqn(owner) != Some(&EntityKind::CppNamespace)),
+            .is_some_and(|owner| {
+                let file = ctx.file_of(uuid).unwrap_or("");
+                ctx.kind_of_fqn(owner, file) != Some(&EntityKind::CppNamespace)
+            }),
         Some(kind) => matches!(
             kind,
             EntityKind::Method
@@ -100,10 +114,15 @@ pub(super) fn is_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
     }
 }
 
-/// Whether `read` from the type `owner` is an object of that type: a
-/// constant of an enum, a companion object.
-pub(super) fn is_instance_of(owner: &str, read: &str, ctx: &ResolutionContext<'_>) -> bool {
-    let is_enum = ctx.kind_of_fqn(owner).is_some_and(|kind| {
+/// Whether `read` from the type `owner` of `file` is an object of that type:
+/// a constant of an enum, a companion object.
+pub(super) fn is_instance_of(
+    owner: &str,
+    read: &str,
+    file: &str,
+    ctx: &ResolutionContext<'_>,
+) -> bool {
+    let is_enum = ctx.kind_of_fqn(owner, file).is_some_and(|kind| {
         matches!(
             kind,
             EntityKind::Enum
@@ -112,7 +131,7 @@ pub(super) fn is_instance_of(owner: &str, read: &str, ctx: &ResolutionContext<'_
                 | EntityKind::CSharpEnum
         )
     });
-    let read = ctx.kind_of_fqn(&format!("{owner}.{read}"));
+    let read = ctx.kind_of_fqn(&format!("{owner}.{read}"), file);
     is_enum || read == Some(&EntityKind::KotlinCompanionObject)
 }
 
@@ -149,7 +168,7 @@ struct Call<'a, 'c> {
     intent: &'a CallIntent,
     receiver: &'a str,
     /// What the receiver is read from, when its file does not tell its type,
-    /// or the lines of the object it is (`{3-9}`).
+    /// or the lines of the object it is (`{3-9}this.store`).
     maker: Option<&'a str>,
     is_access: bool,
     caller: &'a CallerScope<'a>,
@@ -179,6 +198,9 @@ impl<'a, 'c> Call<'a, 'c> {
     fn target(&self) -> Option<Uuid> {
         let is_javascript = self.caller.language == Language::JavaScript;
         let maker = self.maker.filter(|_| is_javascript);
+        if is_javascript && let Some(target) = self.on_field() {
+            return target;
+        }
         if let Some(uuid) = maker.and_then(|maker| self.of_maker(maker)) {
             return Some(uuid);
         }
@@ -239,6 +261,77 @@ impl<'a, 'c> Call<'a, 'c> {
                 _ => self.extension(Some(&name)),
             }),
         }
+    }
+
+    /// `p.store.open()`, with `store = { open() {} }` in the class of `p`:
+    /// the method carries the field (`Page.store.open`). None inside when the
+    /// object has no such method, `None` when the receiver is no such field.
+    fn on_field(&self) -> Option<Option<Uuid>> {
+        let (caller, ctx) = (self.caller, self.ctx);
+        let method = &self.intent.method;
+        let of_class = |expression: &'a str| {
+            let mut ends = expression.rmatch_indices('.').map(|(end, _)| end);
+            ends.find_map(|end| {
+                let class = class_of(&expression[..end], caller, ctx)?;
+                let field = expression[end + 1..].split('.').next()?;
+                Some((class, field))
+            })
+        };
+        let maker = self.maker;
+        let maker = maker.map(|maker| object_written(maker).map_or(maker, |(_, name)| name));
+        let expressions = maker.into_iter().chain([self.receiver]);
+        expressions.filter_map(of_class).find_map(|(class, field)| {
+            let path = format!("{field}.{method}");
+            if let Some(member) = class_member(class, &path, caller.file_path, ctx) {
+                return Some(Some(member));
+            }
+            class_hierarchy(class, ctx).find_map(|class| {
+                let path = format!("{}.{field}", ctx.fqn_of(&class)?);
+                let file = ctx.file_of(&class)?;
+                let renamed = ctx.modules.renamed_in(&class, &path, file, method);
+                renamed.or_else(|| self.in_parts(file, &path, MAX_PARTS))
+            })
+        })
+    }
+
+    /// The method called that the parts of the object, or of the prototype,
+    /// `path` of `file` have. None inside when none has it, `None` when the
+    /// file does not tell them all.
+    fn in_parts(&self, file: &str, path: &str, steps: usize) -> Option<Option<Uuid>> {
+        let steps = steps.checked_sub(1)?;
+        let parts = self.ctx.modules.parts_of(file, path);
+        let mut are_known = !parts.is_empty();
+        for part in parts {
+            let had = match part {
+                Part::Written | Part::Foreign => Some(None),
+                Part::Of(uuid) => self.had_by(uuid, steps),
+                Part::ResultOf(function) => self.made_by(function),
+                Part::Unknown => None,
+            };
+            match had {
+                Some(Some(uuid)) => return Some(Some(uuid)),
+                had => are_known &= had.is_some(),
+            }
+        }
+        are_known.then_some(None)
+    }
+
+    /// The method called that `uuid`, a class, a function or an object, has.
+    /// None inside when it has none, `None` when its file does not tell.
+    fn had_by(&self, uuid: Uuid, steps: usize) -> Option<Option<Uuid>> {
+        let (caller, ctx) = (self.caller, self.ctx);
+        let kind = ctx.kind_of(&uuid);
+        if kind.is_none_or(may_have_members)
+            && let Some(member) = class_member(uuid, &self.intent.method, caller.file_path, ctx)
+        {
+            return Some(Some(self.overload(member)));
+        }
+        if matches!(kind, Some(EntityKind::Class | EntityKind::PythonClass)) {
+            return Some(None);
+        }
+        // An object, whose methods are entities of its file.
+        self.made_by(uuid)
+            .or_else(|| self.in_parts(ctx.file_of(&uuid)?, ctx.fqn_of(&uuid)?, steps))
     }
 
     /// The declarations of the name called that code of the file can call.
@@ -325,7 +418,7 @@ impl<'a, 'c> Call<'a, 'c> {
             return None;
         }
         let (caller, ctx) = (self.caller, self.ctx);
-        let owners: HashSet<&str> = enclosing_types(caller.enclosing_class_fqn, ctx)
+        let owners: HashSet<&str> = enclosing_types(caller, ctx)
             .flat_map(|class| type_hierarchy(class, ctx))
             .collect();
         let method = self.intent.method.as_str();
@@ -446,16 +539,16 @@ impl<'a, 'c> Call<'a, 'c> {
         // A function or a type written with its package.
         let exact = format!("{path}.{}", self.intent.method);
         if path.contains('.')
-            && let Some(uuid) = ctx.fqn_to_uuid.get(&exact)
-            && ctx.is_callable_from(uuid, caller.file_path)
+            && let Some(uuid) = ctx.declared_as(&exact, caller.file_path).next()
+            && ctx.is_callable_from(&uuid, caller.file_path)
         {
-            return Some(self.overload(*uuid));
+            return Some(self.overload(uuid));
         }
         let of_library = match named_type(&path, caller, ctx) {
             Some(NamedType::Indexed(fqn)) => return self.member_or_extension(&fqn),
             Some(NamedType::MemberOf { owner, members }) => {
                 let is_instance = matches!(members.as_slice(), [read] if
-                    INSTANCES.contains(&read.as_str()) || is_instance_of(&owner, read, ctx));
+                    INSTANCES.contains(&read.as_str()) || is_instance_of(&owner, read, caller.file_path, ctx));
                 let member = self.member_of(&owner).filter(|_| is_instance);
                 return member.or_else(|| self.on_value());
             }
@@ -578,15 +671,22 @@ impl<'a, 'c> Call<'a, 'c> {
     /// called, or the object on the lines `{3-9}` of the file has.
     fn of_maker(&self, maker: &str) -> Option<Uuid> {
         let (caller, ctx) = (self.caller, self.ctx);
-        if let Some(lines) = maker.strip_prefix('{') {
-            let (first, last) = lines.strip_suffix('}')?.split_once('-')?;
-            let lines = (first.parse().ok()?, last.parse().ok()?);
-            let method = &self.intent.method;
-            return self.only(&ctx.modules.declared_on(caller.file_path, lines, method));
-        }
         let scope = ctx.import_scopes.get(caller.file_path);
         let none = Arc::default();
         let scope = scope.unwrap_or(&none);
+        if let Some((lines, name)) = object_written(maker) {
+            let method = &self.intent.method;
+            let written = ctx.modules.declared_on(caller.file_path, lines, method);
+            return self.only(&written).or_else(|| {
+                let named = ctx.modules.denoted(name, caller, scope, Used::AsType);
+                match named.denoted {
+                    Denoted::Declared(uuid) if named.rest.is_empty() => {
+                        self.had_by(uuid, MAX_PARTS).flatten()
+                    }
+                    _ => None,
+                }
+            });
+        }
         let function = maker.strip_suffix("()")?;
         let Followed { denoted, rest } = ctx.modules.denoted(function, caller, scope, Used::Called);
         match denoted {
@@ -645,24 +745,27 @@ impl<'a, 'c> Call<'a, 'c> {
 
     /// A call on what a file declares as `uuid`: a class, or a value.
     fn on_declared(&self, uuid: Uuid) -> Option<Uuid> {
-        let (caller, ctx) = (self.caller, self.ctx);
-        let method = &self.intent.method;
-        let kind = ctx.kind_of(&uuid);
-        if kind.is_none_or(may_have_members)
-            && let Some(member) = class_member(uuid, method, caller.file_path, ctx)
-        {
-            return Some(self.overload(member));
-        }
-        if matches!(kind, Some(EntityKind::Class | EntityKind::PythonClass)) {
-            return None;
-        }
-        // An object, whose methods are entities of its file, or an instance of
-        // a class beside it.
-        if let Some(own) = self.made_by(uuid) {
+        let ctx = self.ctx;
+        let is_function = ctx.kind_of(&uuid) == Some(&EntityKind::Function);
+        let had = self.had_by(uuid, MAX_PARTS);
+        if let Some(own) = had.filter(|own| own.is_some() || !is_function) {
             return own;
         }
         let file = ctx.file_of(&uuid)?;
-        let beside: Vec<Uuid> = ctx.modules.members_in(file, method).collect();
+        let mut beside: Vec<Uuid> = ctx.modules.members_in(file, &self.intent.method).collect();
+        // A function has the methods its prototype is given, in an object that
+        // is of nothing else, and those of no other function (issue #246).
+        let is_told = || {
+            let parts = ctx.modules.parts_of(file, ctx.fqn_of(&uuid)?);
+            Some(had.is_some() || parts.is_empty())
+        };
+        if is_function && is_told()? {
+            beside.retain(|member| {
+                owner_of(member, ctx).is_none() && !ctx.modules.is_held_apart(file, member, &uuid)
+            });
+            return self.only(&beside);
+        }
+        // An instance of a class beside it.
         self.only(&beside)
             .filter(|target| !self.is_caller(target))
             .or_else(|| self.on_value())

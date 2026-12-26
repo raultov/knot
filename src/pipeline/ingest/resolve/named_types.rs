@@ -4,7 +4,7 @@
 
 use uuid::Uuid;
 
-use super::calls::{CallerScope, Language, lookup_in_type_hierarchy, overloads_of};
+use super::calls::{CallerScope, Language, lookup_in_type_hierarchy};
 use super::context::ResolutionContext;
 use super::cpp;
 use super::hierarchy::{class_in, nested_class};
@@ -41,12 +41,11 @@ fn is_constant_name(name: &str) -> bool {
     name.len() > 1 && !name.contains(char::is_lowercase)
 }
 
-/// The type some loaded repository declares as `fqn`: a function may share it
-/// (`fun Repo(url: String): Repo`).
-pub(super) fn type_of_fqn(fqn: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
-    let first = ctx.fqn_to_uuid.get(fqn)?;
-    let declared = overloads_of(fqn, first, ctx).iter();
-    declared.copied().find(|uuid| is_type(uuid, ctx))
+/// The type some loaded repository declares as `fqn` for `file`: a function may
+/// share it (`fun Repo(url: String): Repo`).
+pub(super) fn type_of_fqn(fqn: &str, file: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let mut declared = ctx.declared_as(fqn, file);
+    declared.find(|uuid| is_type(uuid, ctx))
 }
 
 /// Whether `uuid` is a type, or may be one: its kind is not always known.
@@ -76,12 +75,14 @@ pub(super) fn imported_member<'a>(
     found.map(|(fqn, uuid)| (fqn.as_str(), uuid))
 }
 
-/// The types around `fqn`, itself first, from the innermost to the outermost.
+/// The types around `caller`, from the innermost to the outermost.
 pub(super) fn enclosing_types<'a>(
-    fqn: Option<&'a str>,
+    caller: &CallerScope<'a>,
     ctx: &'a ResolutionContext<'_>,
 ) -> impl Iterator<Item = &'a str> {
-    scopes_around(fqn).filter(|scope| type_of_fqn(scope, ctx).is_some())
+    let file = caller.file_path;
+    scopes_around(caller.enclosing_class_fqn)
+        .filter(move |scope| type_of_fqn(scope, file, ctx).is_some())
 }
 
 /// `a.b.C` → `a.b.C`, `a.b`, `a`.
@@ -108,7 +109,7 @@ pub(crate) fn named_type(
     if is_type {
         let member = |around: &str| member_type(around, names[0], caller.file_path, ctx);
         let outer = member_of_object(names[0], caller.object_types, caller, ctx)
-            .or_else(|| enclosing_types(caller.enclosing_class_fqn, ctx).find_map(member));
+            .or_else(|| enclosing_types(caller, ctx).find_map(member));
         if let Some(outer) = outer {
             return Some(read_from(outer, &names[1..], caller, ctx));
         }
@@ -163,7 +164,7 @@ fn read_from(
         let rest = &names[read..];
         // The members of a companion object have the FQN of those of its type.
         let is_companion = *name == "Companion"
-            || ctx.kind_of_fqn(&format!("{owner}.{name}"))
+            || ctx.kind_of_fqn(&format!("{owner}.{name}"), caller.file_path)
                 == Some(&EntityKind::KotlinCompanionObject);
         if is_companion && rest.len() > 1 {
             continue;
@@ -196,13 +197,13 @@ fn jvm_type(
     let imported = scope.imported(name).filter(|_| first_type == 0);
     let outer = if first_type > 0 {
         let outer = names[..=first_type].join(".");
-        type_of_fqn(&outer, ctx).map(|_| outer)
+        type_of_fqn(&outer, caller.file_path, ctx).map(|_| outer)
     } else if let Some(imported) = imported {
-        type_of_fqn(imported, ctx).map(|_| imported.to_string())
+        type_of_fqn(imported, caller.file_path, ctx).map(|_| imported.to_string())
     } else {
         scope
             .implicit_candidates(name)
-            .find(|fqn| type_of_fqn(fqn, ctx).is_some())
+            .find(|fqn| type_of_fqn(fqn, caller.file_path, ctx).is_some())
     };
     match outer {
         Some(outer) => Some(read_from(outer, rest, caller, ctx)),
@@ -220,7 +221,7 @@ pub(super) fn member_type(
     ctx: &ResolutionContext<'_>,
 ) -> Option<String> {
     let declared = format!("{outer}.{member}");
-    if type_of_fqn(&declared, ctx).is_some() {
+    if type_of_fqn(&declared, caller_file, ctx).is_some() {
         return Some(declared);
     }
     let found = lookup_in_type_hierarchy(outer, member, caller_file, ctx)?;
@@ -228,13 +229,14 @@ pub(super) fn member_type(
     ctx.fqn_of(&found).filter(|_| is_member).map(str::to_string)
 }
 
-/// The FQNs of the local types whose path ends with `path`, each once.
-fn types_ending_with<'a>(path: &str, ctx: &'a ResolutionContext<'_>) -> Vec<&'a str> {
+/// The FQNs of the local types whose path ends with `path` for `file`, each
+/// once.
+fn types_ending_with<'a>(path: &str, file: &str, ctx: &'a ResolutionContext<'_>) -> Vec<&'a str> {
     let last = path.rsplit('.').next().unwrap_or(path);
     let named = ctx.name_to_uuids.get(last).into_iter().flatten();
     let mut fqns: Vec<&str> = Vec::new();
     for fqn in named
-        .filter(|uuid| is_type(uuid, ctx))
+        .filter(|uuid| is_type(uuid, ctx) && ctx.is_of_callable_language(uuid, file))
         .filter_map(|uuid| ctx.fqn_of(uuid))
     {
         let is_named = fqn
@@ -267,29 +269,34 @@ fn csharp_type(
             .map(|around| format!("{around}.{path}"))
             .chain([path.to_string()])
             .chain(scope.wildcards.iter().map(|used| format!("{used}.{path}")))
-            .find(|fqn| type_of_fqn(fqn, ctx).is_some())
+            .find(|fqn| type_of_fqn(fqn, caller.file_path, ctx).is_some())
     };
-    let is_value = |name: &str| ctx.name_to_uuids.contains_key(name);
+    let file = caller.file_path;
+    let is_value = |name: &str| {
+        let mut named = ctx.name_to_uuids.get(name).into_iter().flatten();
+        named.any(|uuid| ctx.is_of_callable_language(uuid, file))
+    };
     let mut is_ambiguous = false;
     for read in (1..=names.len()).rev() {
         if !is_type_identifier(names[read - 1]) {
             continue;
         }
         let path = names[..read].join(".");
-        let named = in_scope(&path).or_else(|| match types_ending_with(&path, ctx).as_slice() {
-            [only] => Some(only.to_string()),
-            several => {
-                is_ambiguous |= !several.is_empty();
-                None
-            }
-        });
+        let named =
+            in_scope(&path).or_else(|| match types_ending_with(&path, file, ctx).as_slice() {
+                [only] => Some(only.to_string()),
+                several => {
+                    is_ambiguous |= !several.is_empty();
+                    None
+                }
+            });
         if let Some(outer) = named {
             return Some(read_from(outer, &names[read..], caller, ctx));
         }
     }
     // A property is capitalized as a type is, and so is a namespace.
     let is_type = names.iter().all(|name| is_type_identifier(name)) && !is_value(names[0]);
-    let is_known = is_ambiguous || ctx.fqn_to_uuid.contains_key(&names.join("."));
+    let is_known = is_ambiguous || ctx.declared_as(&names.join("."), file).next().is_some();
     (is_type && !is_known).then_some(NamedType::External)
 }
 
@@ -358,10 +365,10 @@ fn imported_value(
     let (owner, member) = path.rsplit_once('.')?;
     // The members of a companion object have the FQN of those of its type.
     let owner = owner.strip_suffix(".Companion").unwrap_or(owner);
-    if type_of_fqn(owner, ctx).is_some() {
+    if type_of_fqn(owner, caller.file_path, ctx).is_some() {
         return lookup_in_type_hierarchy(owner, member, caller.file_path, ctx);
     }
-    ctx.fqn_to_uuid.get(path).copied()
+    ctx.declared_as(path, caller.file_path).next()
 }
 
 /// The function or the constant that `name`, which is no type, stands for in
@@ -380,7 +387,7 @@ pub(super) fn named_value(
         Some(imported) => imported_value(imported, caller, ctx),
         None => scope
             .implicit_candidates(name)
-            .find_map(|fqn| ctx.fqn_to_uuid.get(&fqn).copied()),
+            .find_map(|fqn| ctx.declared_as(&fqn, caller.file_path).next()),
     }
 }
 
@@ -441,11 +448,11 @@ pub(super) fn referenced_type(
     );
     let value = || is_jvm.then(|| named_value(name, caller, ctx)).flatten();
     match named_type(name, caller, ctx) {
-        Some(NamedType::Indexed(fqn)) => Some(type_of_fqn(&fqn, ctx)),
+        Some(NamedType::Indexed(fqn)) => Some(type_of_fqn(&fqn, caller.file_path, ctx)),
         // The type, when what is read from it is not indexed.
         Some(NamedType::MemberOf { owner, members }) => Some(
             lookup_in_type_hierarchy(&owner, &members[0], caller.file_path, ctx)
-                .or_else(|| type_of_fqn(&owner, ctx)),
+                .or_else(|| type_of_fqn(&owner, caller.file_path, ctx)),
         ),
         Some(NamedType::External) => Some(value()),
         None => value().map(Some),

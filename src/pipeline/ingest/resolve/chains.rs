@@ -35,7 +35,7 @@ pub(super) fn given_by(
     } else if !builds && MAKERS.contains(&method) {
         builder_of(current, file, ctx)
     } else if builds && method == "build" {
-        built_by(current, ctx)
+        built_by(current, file, ctx)
     } else if builds && !method.starts_with("get") && has(method).is_some() {
         Some(current.to_string())
     } else {
@@ -47,12 +47,12 @@ pub(super) fn given_by(
 fn builder_of(built: &str, file: &str, ctx: &ResolutionContext<'_>) -> Option<String> {
     member_type(built, "Builder", file, ctx).or_else(|| {
         let beside = format!("{built}Builder");
-        type_of_fqn(&beside, ctx).map(|_| beside)
+        type_of_fqn(&beside, file, ctx).map(|_| beside)
     })
 }
 
 /// `a.Request.Builder`, `a.RequestBuilder` → `a.Request`.
-fn built_by(builder: &str, ctx: &ResolutionContext<'_>) -> Option<String> {
+fn built_by(builder: &str, file: &str, ctx: &ResolutionContext<'_>) -> Option<String> {
     let built = builder.strip_suffix("Builder")?.trim_end_matches('.');
-    type_of_fqn(built, ctx).map(|_| built.to_string())
+    type_of_fqn(built, file, ctx).map(|_| built.to_string())
 }

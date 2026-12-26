@@ -840,7 +840,7 @@ fn resolve_on_named_type(
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let is_fqn = type_name.contains('.') && type_of_fqn(type_name, ctx).is_some();
+    let is_fqn = type_name.contains('.') && type_of_fqn(type_name, caller.file_path, ctx).is_some();
     let named = named_type(type_name, caller, ctx).filter(|_| !is_fqn);
     let class = match &named {
         Some(NamedType::Indexed(fqn)) => fqn,

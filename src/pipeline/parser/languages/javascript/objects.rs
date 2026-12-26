@@ -17,19 +17,49 @@ pub(crate) fn renamed_members(
     source: &[u8],
     imported: &[ModuleName],
 ) -> Vec<String> {
-    let mut objects = Vec::new();
-    let mut cursor = root.walk();
-    for statement in root.named_children(&mut cursor) {
-        let declaration = statement.child_by_field_name("declaration");
-        declared_objects(declaration.unwrap_or(statement), source, &mut objects);
-    }
-    let mut renamed: Vec<String> = objects
+    let mut renamed: Vec<String> = objects_of(root, source)
         .into_iter()
         .flat_map(|(owner, object)| members(&owner, object, source, imported))
         .collect();
     renamed.sort();
     renamed.dedup();
     renamed
+}
+
+/// The objects of the module `root`, each with what it is read from: the name
+/// of a constant, the path of a field (`Page.store`), a call to the function
+/// returning it (`useForm()`).
+pub(super) fn objects_of<'t>(root: Node<'t>, source: &[u8]) -> Vec<(String, Node<'t>)> {
+    let mut objects = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = statement.child_by_field_name("declaration");
+        let declaration = declaration.unwrap_or(statement);
+        declared_objects(declaration, source, &mut objects);
+        fields(declaration, source, &mut objects);
+    }
+    objects
+}
+
+/// The objects the fields of the class `declaration` are given, by the path of
+/// the field.
+fn fields<'t>(declaration: Node<'t>, source: &[u8], objects: &mut Vec<(String, Node<'t>)>) {
+    let is_class = matches!(
+        declaration.kind(),
+        "class_declaration" | "abstract_class_declaration"
+    );
+    let field = |node: Node<'t>, name: &str| node.child_by_field_name(name);
+    let (Some(name), Some(body)) = (field(declaration, "name"), field(declaration, "body")) else {
+        return;
+    };
+    let class = node_text(name, source);
+    let mut cursor = body.walk();
+    let members = body.named_children(&mut cursor).filter(|_| is_class);
+    objects.extend(members.filter_map(|member| {
+        let name = field(member, "name").or_else(|| field(member, "property"))?;
+        let object = object_of(field(member, "value")?, source)?;
+        Some((format!("{class}.{}", node_text(name, source)), object))
+    }));
 }
 
 /// The objects `declaration` gives a name, each with what it is read from:
@@ -184,7 +214,7 @@ fn returned_objects<'t>(
 
 /// The object `value` is written as: `({ … })`, `{ … } as const`,
 /// `Object.freeze({ … })`.
-fn object_of<'t>(value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+pub(super) fn object_of<'t>(value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
     let mut value = value;
     loop {
         value = match value.kind() {
@@ -228,7 +258,8 @@ fn members(owner: &str, object: Node<'_>, source: &[u8], imported: &[ModuleName]
                 format!("{}#{original}", name.module)
             }
             Some(_) => return None,
-            None if key == value => return None,
+            // One a function returns is found among what it declares.
+            None if key == value && owner.ends_with(')') => return None,
             None => value,
         };
         Some(format!("{owner}.{key}()={what}"))

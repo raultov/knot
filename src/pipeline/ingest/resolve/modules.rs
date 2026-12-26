@@ -16,7 +16,9 @@ use super::named_types::scopes_around;
 use super::python_modules::{PythonModules, relative_start};
 use crate::db::graph::StoredEntity;
 use crate::models::{EntityKind, ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
-use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
+use crate::pipeline::parser::languages::javascript::{
+    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE,
+};
 
 /// How many modules are followed to the one exporting the default export of
 /// another.
@@ -113,6 +115,21 @@ enum Place {
     Class,
     /// In a function ([`LocalDeclarations`]).
     Function,
+}
+
+/// What an object, or the prototype of a function, is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// The members written in the object.
+    Written,
+    /// Those of a declaration: `{ ...base }`.
+    Of(Uuid),
+    /// Those of what a function returns: `{ ...make() }`.
+    ResultOf(Uuid),
+    /// Those of something of a package.
+    Foreign,
+    /// Those of what the repository does not tell.
+    Unknown,
 }
 
 /// What a name is used as: a file may declare one name twice, as a type and
@@ -977,10 +994,66 @@ impl ModuleIndex {
         let Denoted::Module(modules) = self.specified(file, module) else {
             return Some(None);
         };
-        Some(if original == DEFAULT_EXPORT {
-            self.default_of(&modules)
+        Some(self.exported_as(&modules, original))
+    }
+
+    /// What `modules` export as `name`, by default for [`DEFAULT_EXPORT`].
+    fn exported_as(&self, modules: &[Module], name: &str) -> Option<Uuid> {
+        if name == DEFAULT_EXPORT {
+            self.default_of(modules)
         } else {
-            self.exported(&modules, original, Used::Called)
+            self.exported(modules, name, Used::Called)
+        }
+    }
+
+    /// What the object `path` of `file`, or the prototype of the function of
+    /// that name, is made of: [`Part::Written`] at least for an object.
+    pub(super) fn parts_of(&self, file: &str, path: &str) -> Vec<Part> {
+        let given = self.given.get(file).into_iter().flatten();
+        let parts = given.filter(|(name, _)| name.strip_suffix(PARTS) == Some(path));
+        parts.map(|(_, part)| self.part(file, part)).collect()
+    }
+
+    fn part(&self, file: &str, part: &str) -> Part {
+        let (name, is_result) = match part.strip_suffix("()") {
+            Some(function) => (function, true),
+            None => (part, false),
+        };
+        let found = match name.rsplit_once('#') {
+            None if name.is_empty() => return Part::Written,
+            None if name == ANY_PART => return Part::Unknown,
+            None => self.given_by(file, name, Used::Called),
+            Some((module, original)) => match self.specified(file, module) {
+                Denoted::Module(modules) => self.exported_as(&modules, original),
+                Denoted::Foreign => return Part::Foreign,
+                _ => return Part::Unknown,
+            },
+        };
+        let found = found.map(|uuid| self.aliases.get(&uuid).copied().unwrap_or(uuid));
+        match found {
+            Some(uuid) if is_result => Part::ResultOf(uuid),
+            Some(uuid) => Part::Of(uuid),
+            None => Part::Unknown,
+        }
+    }
+
+    /// Whether the function or the method `member` of `file` is written in a
+    /// function or in a value of the file that `other` is not in.
+    pub(super) fn is_held_apart(&self, file: &str, member: &Uuid, other: &Uuid) -> bool {
+        let first_line = |uuid| self.lines.get(uuid).map(|(first, _)| *first);
+        let (Some(line), Some(other_line)) = (first_line(member), first_line(other)) else {
+            return false;
+        };
+        let declared = self.by_file.get(file).into_iter().flat_map(HashMap::values);
+        let mut holders = declared.flatten().filter(|declared| {
+            declared.place == Place::Module && ![*member, *other].contains(&declared.uuid)
+        });
+        holders.any(|holder| {
+            let lines = self.lines.get(&holder.uuid);
+            lines.is_some_and(|&(first, last)| {
+                let holds = |line| (first..=last).contains(&line);
+                holds(line) && !holds(other_line)
+            })
         })
     }
 

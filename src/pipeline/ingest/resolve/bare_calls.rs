@@ -34,7 +34,7 @@ pub(super) fn resolve_bare_call(
                 && is_type_identifier(&intent.method);
             if is_creation {
                 match named_type(&intent.method, caller, ctx) {
-                    Some(NamedType::Indexed(fqn)) => return created(&fqn, intent, ctx),
+                    Some(NamedType::Indexed(fqn)) => return created(&fqn, intent, caller, ctx),
                     Some(NamedType::External) if caller.language == Language::Java => return None,
                     _ => {}
                 }
@@ -111,17 +111,22 @@ fn functions_named(name: &str, caller_file: &str, ctx: &ResolutionContext<'_>) -
 /// The class `fqn`, or the constructor of it taking the arguments of `intent`
 /// where the constructors are entities (C#). A function may have the FQN of a
 /// type (Kotlin).
-fn created(fqn: &str, intent: &CallIntent, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
-    let first = ctx.fqn_to_uuid.get(fqn)?;
+fn created(
+    fqn: &str,
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let file = caller.file_path;
+    let first = ctx.declared_as(fqn, file).next()?;
     let is_type = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
-    let functions: Vec<Uuid> = overloads_of(fqn, first, ctx)
-        .iter()
-        .copied()
+    let functions: Vec<Uuid> = ctx
+        .declared_as(fqn, file)
         .filter(|uuid| !is_type(uuid) && has_arity(uuid, intent, ctx))
         .collect();
-    match (type_of_fqn(fqn, ctx), functions.first()) {
+    match (type_of_fqn(fqn, file, ctx), functions.first()) {
         (Some(class), _) => Some(constructor_of(class, fqn, intent, ctx).unwrap_or(class)),
-        (None, function) => Some(*function.unwrap_or(first)),
+        (None, function) => Some(*function.unwrap_or(&first)),
     }
 }
 
@@ -169,7 +174,7 @@ pub(super) fn resolve_creation(
         format!("{qualifier}.{}", intent.method)
     };
     match named_type(&path, caller, ctx) {
-        Some(NamedType::Indexed(fqn)) => created(&fqn, intent, ctx),
+        Some(NamedType::Indexed(fqn)) => created(&fqn, intent, caller, ctx),
         Some(_) => None,
         None => by_name(intent, caller, ctx),
     }
@@ -213,7 +218,7 @@ fn of_enclosing_types(
     extended
         .as_deref()
         .and_then(member)
-        .or_else(|| enclosing_types(caller.enclosing_class_fqn, ctx).find_map(member))
+        .or_else(|| enclosing_types(caller, ctx).find_map(member))
 }
 
 /// A static member a Java or C# file imports.
@@ -241,17 +246,17 @@ fn kotlin_function(
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     let name = intent.method.as_str();
-    let fitting = |fqn: &str, first: &Uuid| {
-        let overloads = overloads_of(fqn, first, ctx);
-        let fitting = overloads.iter().find(|uuid| has_arity(uuid, intent, ctx));
-        *fitting.unwrap_or(first)
+    let fitting = |fqn: &str| {
+        let declared = || ctx.declared_as(fqn, caller.file_path);
+        let fitting = declared().find(|uuid| has_arity(uuid, intent, ctx));
+        fitting.or_else(|| declared().next())
     };
     if scope.imported(name).is_some() {
-        return imported_member(scope, name, ctx).map(|(fqn, first)| fitting(fqn, first));
+        return imported_member(scope, name, ctx).and_then(|(fqn, _)| fitting(fqn));
     }
     let of_scope = scope
         .implicit_candidates(name)
-        .find_map(|fqn| Some(fitting(&fqn, ctx.fqn_to_uuid.get(&fqn)?)));
+        .find_map(|fqn| fitting(&fqn));
     if of_scope.is_some() || is_standard(name, Some(LanguageFamily::Jvm)) {
         return of_scope;
     }
@@ -276,7 +281,8 @@ fn script_function(
     let is_function = |uuid: &&Uuid| {
         ctx.file_of(uuid) == Some(caller.file_path)
             && is_method(uuid, ctx)
-            && owner_of(uuid, ctx).is_none_or(|owner| type_of_fqn(owner, ctx).is_none())
+            && owner_of(uuid, ctx)
+                .is_none_or(|owner| type_of_fqn(owner, caller.file_path, ctx).is_none())
     };
     named
         .iter()
@@ -322,7 +328,7 @@ fn by_name(
     let is_constructor = |uuid: &Uuid| {
         owner_of(uuid, ctx).is_some_and(|owner| {
             owner.rsplit('.').next() == Some(intent.method.as_str())
-                && type_of_fqn(owner, ctx).is_some()
+                && type_of_fqn(owner, caller.file_path, ctx).is_some()
         })
     };
     let mut callable: Vec<Uuid> = named

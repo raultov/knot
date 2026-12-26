@@ -1259,16 +1259,7 @@ fn resolve_plain(
     ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> Option<Uuid> {
-    non_calls::resolve_non_call_reference(
-        name,
-        &entity.file_path,
-        entity.enclosing_class.as_deref(),
-        ctx.fqn_to_uuid,
-        ctx.name_to_uuids,
-        ctx.uuid_to_file,
-        ctx.uuid_to_fqn,
-        metrics,
-    )
+    non_calls::resolve_non_call_reference(name, entity, false, ctx, metrics)
 }
 
 /// Web-reference resolution (REFERENCES_DOM / USES_CSS_CLASS): routed to the
@@ -1306,29 +1297,24 @@ fn resolve_type_name(
     if let Some(target) = named_types::referenced_type(name, caller, ctx) {
         return counted(target, metrics);
     }
-    if let Some(uuid) = type_in_enclosing_scopes(name, &entity.fqn, ctx) {
+    if let Some(uuid) = type_in_enclosing_scopes(name, entity, ctx) {
         return counted(Some(uuid), metrics);
     }
-    non_calls::resolve_non_call_reference_typed(
-        name,
-        &entity.file_path,
-        entity.enclosing_class.as_deref(),
-        ctx.fqn_to_uuid,
-        ctx.name_to_uuids,
-        ctx.uuid_to_file,
-        ctx.uuid_to_kind,
-        ctx.uuid_to_fqn,
-        metrics,
-    )
+    non_calls::resolve_non_call_reference(name, entity, true, ctx, metrics)
 }
 
-/// The type a simple `name` denotes from inside `scope_fqn`, looked up in the
+/// The type a simple `name` denotes from inside `entity`, looked up in the
 /// scopes enclosing it, innermost first: from `qa.two.Page`, `Base` is
 /// `qa.two.Base` whatever other `Base` the repositories declare (issue #118).
 /// A package or module scope (lowercase last segment) is the last one tried:
 /// Java, Kotlin, Groovy and Rust see a parent package's types only through
 /// an import. `None` leaves the name to the name-based ladder.
-fn type_in_enclosing_scopes(name: &str, scope_fqn: &str, ctx: &ResolutionContext) -> Option<Uuid> {
+fn type_in_enclosing_scopes(
+    name: &str,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let scope_fqn = entity.fqn.as_str();
     let is_simple = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
     let (Some(kinds), Some(fqns)) = (ctx.uuid_to_kind, ctx.uuid_to_fqn) else {
         return None;
@@ -1341,6 +1327,7 @@ fn type_in_enclosing_scopes(name: &str, scope_fqn: &str, ctx: &ResolutionContext
         .get(name)?
         .iter()
         .filter(|uuid| kinds.get(*uuid).is_some_and(EntityKind::is_type_like))
+        .filter(|uuid| ctx.is_of_callable_language(uuid, &entity.file_path))
         .copied()
         .collect();
     let separator = if scope_fqn.contains("::") { "::" } else { "." };

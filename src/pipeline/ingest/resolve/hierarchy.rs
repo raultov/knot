@@ -133,6 +133,23 @@ pub(super) fn inherited_member(
     None
 }
 
+/// `class`, of a file of these languages, and the classes it extends, the
+/// nearest first.
+pub(super) fn class_hierarchy<'a>(
+    class: Uuid,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = Uuid> + 'a {
+    let mut seen: HashSet<Uuid> = HashSet::from([class]);
+    let mut queue: VecDeque<Uuid> = VecDeque::from([class]);
+    std::iter::from_fn(move || {
+        let class = queue.pop_front()?;
+        let parents = ctx.class_parents.get(&class).into_iter().flatten();
+        let parents = parents.map(|(parent, _)| *parent);
+        queue.extend(parents.filter(|parent| seen.insert(*parent)));
+        Some(class)
+    })
+}
+
 /// The class around `caller`, in a JavaScript, TypeScript or Python file.
 pub(super) fn own_class(caller: &CallerScope<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
     let fqn = caller.enclosing_class_fqn.or(caller.enclosing_class)?;

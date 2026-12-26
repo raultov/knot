@@ -8,7 +8,9 @@ use super::{Mentioned, identifiers, is_jvm, names_of_path};
 use crate::models::value_types::names_told;
 use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
-use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
+use crate::pipeline::parser::languages::javascript::{
+    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE,
+};
 
 /// The npm packages of a repository.
 #[derive(Debug, Default)]
@@ -136,9 +138,10 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
 }
 
 /// The name others call what a file gives as `given` by: `stop` for
-/// `api.stop()`.
+/// `api.stop()`, `api` for `api.*`.
 pub(super) fn called_as(given: &str) -> &str {
     let given = given.strip_suffix("()").unwrap_or(given);
+    let given = given.strip_suffix(PARTS).unwrap_or(given);
     given.rsplit('.').next().unwrap_or(given)
 }
 
@@ -146,14 +149,17 @@ pub(super) fn called_as(given: &str) -> &str {
 /// [`ResolutionEntity::given_names`].
 fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given {
     let mut of = Mentioned::default();
-    // `open()=make`, `api.stop()=halt`, `api.find()=./users#findUser`
-    if let Some(function) = name.strip_suffix("()") {
+    // `open()=make`, `api.stop()=halt`, `api.find()=./users#findUser`,
+    // `api.*=./users#make()`
+    let made_of = name.strip_suffix("()").or_else(|| name.strip_suffix(PARTS));
+    if let Some(function) = made_of {
+        let path = path.strip_suffix("()").unwrap_or(path);
         let (module, made) = path.rsplit_once('#').unzip();
         of.modules
             .extend(module.map(|module| segment_of_specifier(file, module)));
         let made = made.unwrap_or(path);
-        of.names
-            .extend((made != DEFAULT_EXPORT).then(|| made.to_string()));
+        let is_name = !matches!(made, DEFAULT_EXPORT | ANY_PART | "");
+        of.names.extend(is_name.then(|| made.to_string()));
         return Given::name(called_as(function), of);
     }
     if LanguageFamily::of_file(file) == Some(LanguageFamily::Python) {

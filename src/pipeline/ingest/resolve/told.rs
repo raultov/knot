@@ -9,15 +9,15 @@
 //! before it, whose own type is named where its file declares it.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use super::calls::{CallerScope, Language, overloads_of, resolve_single_call_intent};
+use super::calls::{CallerScope, Language, resolve_single_call_intent};
 use super::chains;
 use super::context::ResolutionContext;
 use super::cpp;
-use super::hierarchy::{nested_class, own_class, type_hierarchy};
+use super::hierarchy::{class_hierarchy, nested_class, own_class, type_hierarchy};
 use super::modules::{Denoted, Followed, Module, Used};
 use super::named_types::{NamedType, enclosing_types, named_type, named_value, type_of_fqn};
 use super::receivers::{INSTANCES, names_type, owner_of, unmarked};
@@ -164,10 +164,7 @@ pub(super) fn type_of_value<'a>(
     caller: &CallerScope<'a>,
     ctx: &'a ResolutionContext<'a>,
 ) -> Option<ValueType> {
-    let reader = Reader {
-        ctx,
-        left: Cell::new(MAX_READS),
-    };
+    let reader = Reader::of(caller, ctx);
     let value = reader.value(expression, caller, MAX_STEPS)?;
     let is_name = !expression.contains(['.', ')']);
     if is_name && !matches!(value, Value::Told { .. }) {
@@ -179,13 +176,41 @@ pub(super) fn type_of_value<'a>(
     }
 }
 
+/// The class of JavaScript, TypeScript or Python that `expression` names, or
+/// that the value it is is one of.
+pub(super) fn class_of<'a>(
+    expression: &str,
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'a>,
+) -> Option<Uuid> {
+    if caller.is_this(expression) {
+        return own_class(caller, ctx);
+    }
+    let reader = Reader::of(caller, ctx);
+    let value = reader.value(expression, caller, MAX_STEPS)?;
+    match reader.typed(value, MAX_STEPS)? {
+        Value::Typed(ValueType::Class(class)) => Some(class),
+        _ => None,
+    }
+}
+
 struct Reader<'a> {
     ctx: &'a ResolutionContext<'a>,
+    /// The file writing the expression, whose languages the types are of.
+    file: &'a str,
     /// How many expressions may still be read.
     left: Cell<usize>,
 }
 
 impl<'a> Reader<'a> {
+    fn of(caller: &CallerScope<'a>, ctx: &'a ResolutionContext<'a>) -> Self {
+        Self {
+            ctx,
+            file: caller.file_path,
+            left: Cell::new(MAX_READS),
+        }
+    }
+
     fn value(&self, expression: &str, scope: &CallerScope<'a>, steps: usize) -> Option<Value<'a>> {
         let steps = steps.checked_sub(1)?;
         self.left.set(self.left.get().checked_sub(1)?);
@@ -378,7 +403,7 @@ impl<'a> Reader<'a> {
             }
             Language::Cpp => member(ValueType::Indexed(cpp::own_class(scope, self.ctx)?)),
             _ => {
-                let mut around = enclosing_types(scope.enclosing_class_fqn, self.ctx);
+                let mut around = enclosing_types(scope, self.ctx);
                 let own = around.find_map(|class| member(ValueType::Indexed(class.to_string())));
                 // A property of a Kotlin file is seen as those of a class are.
                 own.or_else(|| self.of_entity(named_value(name, scope, self.ctx)?, ""))
@@ -425,7 +450,7 @@ impl<'a> Reader<'a> {
         if let Some(given) = self.of_entity(uuid, "()") {
             return Some(given);
         }
-        let owner = type_of_fqn(owner_of(&uuid, ctx)?, ctx)?;
+        let owner = type_of_fqn(owner_of(&uuid, ctx)?, scope.file_path, ctx)?;
         let name = path.rsplit(['.', ':']).next()?;
         let class = self.type_at(owner)?;
         // Its name is that of its class for a constructor.
@@ -503,13 +528,13 @@ impl<'a> Reader<'a> {
     /// its supertypes, tells, or else what a name says by convention.
     fn member_of_type(&self, fqn: String, read: &str, steps: usize) -> Option<Value<'a>> {
         let ctx = self.ctx;
-        let file = ctx.file_of(ctx.fqn_to_uuid.get(&fqn)?)?;
+        let file = ctx.file_of(&ctx.declared_as(&fqn, self.file).next()?)?;
         let language = Language::of_file(file);
         // A method the type declares is what is read, whatever it tells.
         let is_method = |class| {
             let method = read.strip_suffix("()").unwrap_or(read);
-            let first = ctx.fqn_to_uuid.get(&format!("{class}.{method}"));
-            first.is_some_and(|uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_function_like))
+            let kind = ctx.kind_of_fqn(&format!("{class}.{method}"), file);
+            kind.is_some_and(EntityKind::is_function_like)
         };
         let names = if read.ends_with(')') && type_hierarchy(&fqn, ctx).any(is_method) {
             vec![read.to_string()]
@@ -520,11 +545,9 @@ impl<'a> Reader<'a> {
             }
         };
         let told = type_hierarchy(&fqn, ctx).find_map(|class| {
-            let first = ctx.fqn_to_uuid.get(class)?;
             // A C# class may be declared in parts, a C++ one defined after it
             // is named.
-            let parts = overloads_of(class, first, ctx).iter();
-            let parts: Vec<Uuid> = parts.copied().collect();
+            let parts: Vec<Uuid> = ctx.declared_as(class, file).collect();
             names.iter().find_map(|name| {
                 let mut parts = parts.iter();
                 parts.find_map(|part| self.of_entity(*part, name))
@@ -539,7 +562,7 @@ impl<'a> Reader<'a> {
                 return Some(told);
             }
         }
-        if INSTANCES.contains(&read) || super::receivers::is_instance_of(&fqn, read, ctx) {
+        if INSTANCES.contains(&read) || super::receivers::is_instance_of(&fqn, read, file, ctx) {
             return same();
         }
         let method = read.strip_suffix("()")?;
@@ -595,22 +618,10 @@ impl<'a> Reader<'a> {
     fn member_of_class(&self, class: Uuid, read: &str) -> Option<Value<'a>> {
         let ctx = self.ctx;
         let itself = Value::Typed(ValueType::Class(class));
-        let mut seen: HashSet<Uuid> = HashSet::from([class]);
-        let mut queue: VecDeque<Uuid> = VecDeque::from([class]);
-        while let Some(class) = queue.pop_front() {
-            if let Some(told) = self.of_entity(class, read) {
-                let is_itself = matches!(&told, Value::Told { types, name, .. }
-                    if types.get(name).is_some_and(|written| written == "this"));
-                return Some(if is_itself { itself } else { told });
-            }
-            let parents = ctx.class_parents.get(&class).into_iter().flatten();
-            queue.extend(
-                parents
-                    .map(|(parent, _)| *parent)
-                    .filter(|it| seen.insert(*it)),
-            );
-        }
-        None
+        let told = class_hierarchy(class, ctx).find_map(|class| self.of_entity(class, read))?;
+        let is_itself = matches!(&told, Value::Told { types, name, .. }
+            if types.get(name).is_some_and(|written| written == "this"));
+        Some(if is_itself { itself } else { told })
     }
 }
 
