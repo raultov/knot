@@ -27,7 +27,7 @@
 //!
 //! **Behavior & Return:**
 //! - Read-only graph traversal with no side effects.
-//! - Returns a JSON array of dependency repository names.
+//! - Returns a Markdown tree of dependency repository names.
 //! - When `reverse: true`, returns repositories that depend ON the target
 //!   (transitive, up to `max_depth`).
 //! - Empty results are explained in the response text with a three-way
@@ -67,7 +67,7 @@ use crate::mcp_handler::KnotMcpHandler;
                    \n\nUsage: Use BEFORE cross-repo analysis to discover which other indexed repos are available for call tracing. \
                    Use reverse mode for impact analysis before making breaking changes in shared libraries. \
                    \n\nBehaviour & Return: Read-only graph traversal with no side effects. \
-                   Returns a JSON array of repository names. Empty results mean no DEPENDS_ON relationships exist for that repo. \
+                   Returns a Markdown tree of repository names, each under the one it was reached from. Empty results mean no DEPENDS_ON relationships exist for that repo. \
                    Empty lookups are explained in the response text with a three-way classification: \
                    declares-but-resolves-without-edge (stale graph, re-index hint), declares-but-nothing-resolves (not indexed), \
                    or nothing declared; the reverse direction names consumers that declare the repo without an edge yet. \

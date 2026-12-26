@@ -74,22 +74,26 @@ impl RepoScope {
     /// Accepts:
     /// - `None` or `null` -> `All`.
     /// - JSON string -> parsed via `RepoScope::parse`.
-    /// - non-empty JSON array of strings -> tokens joined in order then parsed.
+    /// - JSON array of strings -> tokens joined in order then parsed.
     ///
     /// Any other value is refused, naming what is expected: read as `All`, a
-    /// scope of the wrong type would answer from every repository (issue #216).
+    /// scope of the wrong type would answer from every repository (issue
+    /// #216). So is one holding no name, `""` or `[" "]`, which a client with
+    /// an unset variable sends (issue #249).
     pub fn from_json(value: Option<&serde_json::Value>) -> Result<Self, String> {
-        match value {
-            None | Some(serde_json::Value::Null) => Some(Self::All),
-            Some(serde_json::Value::String(s)) => Some(Self::parse(s)),
-            Some(serde_json::Value::Array(items)) if !items.is_empty() => items
+        let names = match value {
+            None | Some(serde_json::Value::Null) => return Ok(Self::All),
+            Some(serde_json::Value::String(names)) => Some(names.clone()),
+            Some(serde_json::Value::Array(items)) => items
                 .iter()
                 .map(serde_json::Value::as_str)
                 .collect::<Option<Vec<&str>>>()
-                .map(|names| Self::parse(&names.join(","))),
+                .map(|names| names.join(",")),
             Some(_) => None,
-        }
-        .ok_or_else(|| {
+        };
+        let has_name = |names: &String| names.split(',').any(|name| !name.trim().is_empty());
+        let names = names.filter(has_name);
+        names.map(|names| Self::parse(&names)).ok_or_else(|| {
             let received = value.unwrap_or(&serde_json::Value::Null);
             format!(
                 "Invalid 'repo_name': {received}. Expected a repository name, a comma-separated \
@@ -263,10 +267,18 @@ mod tests {
             json!(42),
             json!(true),
             json!({"name": "a"}),
+            // Issue #249: no name at all.
+            json!(""),
+            json!(" , "),
+            json!([""]),
+            json!([" ", ""]),
+            json!([","]),
         ] {
             let refused = RepoScope::from_json(Some(&value)).expect_err("refused");
             assert!(refused.contains(&value.to_string()), "{refused}");
         }
+        let named = RepoScope::from_json(Some(&json!(["", "a"])));
+        assert_eq!(named, Ok(RepoScope::One("a".to_string())));
     }
 
     #[test]

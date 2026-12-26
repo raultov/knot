@@ -27,7 +27,7 @@ use crate::mcp_tools::repo_scope_from_args;
                    Paths are relative to the application: the context path (server.servlet.context-path, @ApplicationPath) is not applied to the listed paths. \
                    'ANY' marks a @RequestMapping without 'method'. Declarative HTTP clients (@FeignClient, @RegisterRestClient, @HttpExchange interfaces) are not endpoints: their methods, like RestTemplate / WebClient / RestClient call sites, are 'http_client_call' entities, linked to the endpoints they hit. \
                    \n\nUsage: Use this for API-surface questions; then run 'find_callers' on the handler FQN for its callers, or on an endpoint name ('GET /api/owners/{id}') for the handler it routes to. Every endpoint is also an 'http_endpoint' entity reachable from 'search_hybrid_context' and 'explore_file', and a handler's 'find_callers' lists the endpoints routing to it under 'HTTP routes' and the client calls hitting them under 'HTTP callers (heuristic)'. \
-                   \n\nBehaviour & Return: Read-only query with no side effects. Returns a Markdown table with columns: Method, Path, Handler, Location, Repository, ordered by (repository, path, method). At most 1000 rows; the reply states when more matched. When nothing matches, returns 'No HTTP endpoints matched.'. \
+                   \n\nBehaviour & Return: Read-only query with no side effects. Returns a Markdown table with columns: Method, Path, Handler, Location, ordered by (repository, path, method); the repository is named above the table, or in a last column, Repository, when the repositories in the answer are several. At most 1000 rows; the reply states when more matched. When nothing matches, returns 'No HTTP endpoints matched.'. \
                    \n\nParameter guidance: 'method' is optional and case-insensitive ('GET'); 'ANY' endpoints match every method. 'path' is optional and matches segment by segment as a prefix ('/api/owners' matches '/api/owners/{id}' but not '/api/ownership'); an endpoint's '{variable}' segment matches any concrete segment, so a concrete URL path finds its endpoint. 'repo_name' scopes the catalogue.",
     read_only_hint = true,
     destructive_hint = false,
@@ -64,8 +64,10 @@ impl ListEndpointsTool {
         use crate::cli_tools;
 
         let args = params.arguments.unwrap_or_default();
-        let method = args.get("method").and_then(|v| v.as_str());
-        let path = args.get("path").and_then(|v| v.as_str());
+        let method =
+            crate::mcp_tools::text_arg(&args, "method").map_err(CallToolError::from_message)?;
+        let path =
+            crate::mcp_tools::text_arg(&args, "path").map_err(CallToolError::from_message)?;
         let repo = repo_scope_from_args(&args)?;
 
         let Some(graph_db) = handler.graph_db.as_ref() else {

@@ -100,7 +100,7 @@ pub struct SearchHybridContextTool {
 pub(crate) fn parse_search_format(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> std::result::Result<format::SearchFormat, String> {
-    let detail = match args.get("detail").and_then(|v| v.as_str()) {
+    let detail = match crate::mcp_tools::text_arg(args, "detail")? {
         None => format::Detail::default(),
         Some(value) => format::Detail::parse(value).ok_or_else(|| {
             format!("Invalid 'detail' value '{value}': expected 'full' or 'brief'")
@@ -154,8 +154,10 @@ impl SearchHybridContextTool {
         let limit = parse_max_results(&args);
 
         let repo = repo_scope_from_args(&args)?;
-        let kinds = args.get("kinds").and_then(|v| v.as_str());
-        let path = args.get("path").and_then(|v| v.as_str());
+        let kinds =
+            crate::mcp_tools::text_arg(&args, "kinds").map_err(CallToolError::from_message)?;
+        let path =
+            crate::mcp_tools::text_arg(&args, "path").map_err(CallToolError::from_message)?;
         let search_format = parse_search_format(&args).map_err(CallToolError::from_message)?;
 
         // Check if in offline mode

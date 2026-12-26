@@ -35,7 +35,7 @@ use crate::mcp_tools::repo_scope_from_args;
                    \n\nUsage: Use this BEFORE 'search_hybrid_context' when you do not know the codebase layout; then pass the same prefix to the search's optional 'path' parameter to scope results to those files. \
                    Do NOT use this to enumerate entities — use 'explore_file' on a file from this listing for its anatomy. \
                    \n\nBehaviour & Return: Read-only query with no side effects. \
-                   Returns a Markdown table with columns: REPOSITORY, FILE, ENTITIES, ordered by (repository, path). \
+                   Returns a Markdown table with columns: File, Entities, ordered by (repository, path); the repository is named above the table, or in a first column, Repository, when the repositories in the answer are several. \
                    When output exceeds 2000 files, the table displays the first 2000 matches alongside a truncation notice stating the exact total when known, or an explicit lower bound when the scan stopped early. \
                    When nothing matches the prefix, returns 'No indexed files matched the given path'. \
                    \n\nParameter guidance: 'path' is optional. PREFERRED: a repo-relative directory prefix (e.g. 'src/api') matched on a path boundary, or a glob ('src/**/*_test.rs'). Prefixes and globs page all indexed files in pages with per-page boundary filtering without dropping candidates. Absolute paths under the local checkout are accepted and normalized like 'explore_file'. Omit to list every indexed file (capped; the reply notes truncation). \
@@ -71,7 +71,8 @@ impl ListFilesTool {
 
         let args = params.arguments.unwrap_or_default();
 
-        let path = args.get("path").and_then(|v| v.as_str());
+        let path =
+            crate::mcp_tools::text_arg(&args, "path").map_err(CallToolError::from_message)?;
         let repo = repo_scope_from_args(&args)?;
 
         if handler.graph_db.is_none() {

@@ -110,7 +110,8 @@ impl FindCallersTool {
         let repo = repo_scope_from_args(&args)?;
 
         let max_targets = parse_max_targets(&args);
-        let kinds = args.get("kinds").and_then(|v| v.as_str());
+        let kinds =
+            crate::mcp_tools::text_arg(&args, "kinds").map_err(CallToolError::from_message)?;
         let format = cli_tools::CallersFormat {
             include_tests: args
                 .get("include_tests")

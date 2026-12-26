@@ -13,12 +13,26 @@ use rust_mcp_sdk::schema::{Tool, schema_utils::CallToolError};
 
 /// Extract the repository scope from tool-call arguments.
 /// Accepts: absent/null → All · string (comma-separated, "all"/"*" sentinel) → parse
-/// · non-empty array of strings → joined then parsed. Anything else is an
-/// error, never a wider scope (issue #216).
+/// · array of strings → joined then parsed. Anything else, a value without any
+/// name included, is an error, never a wider scope (issues #216, #249).
 pub(crate) fn repo_scope_from_args(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<RepoScope, CallToolError> {
     RepoScope::from_json(args.get("repo_name")).map_err(CallToolError::from_message)
+}
+
+/// The optional argument `name`, which the schema declares a string or null. A
+/// value of another type is an error: a filter read as absent would answer for
+/// everything while looking like a filtered answer (issue #250).
+pub(crate) fn text_arg<'a>(
+    args: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<&'a str>, String> {
+    match args.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text)),
+        Some(received) => Err(format!("Invalid '{name}': {received}. Expected a string")),
+    }
 }
 
 /// An argument the schema declares `integer`, read as the caller wrote it:
@@ -124,6 +138,26 @@ mod tests {
             repo_scope_from_args(&args).unwrap(),
             RepoScope::Many(vec!["a".to_string(), "b".to_string()])
         );
+    }
+
+    /// Issue #250: a filter of another type is not an absent one.
+    #[test]
+    fn text_args_are_strings_or_null() {
+        use serde_json::json;
+        let read = |value: serde_json::Value| {
+            let args = serde_json::Map::from_iter([("path".to_string(), value)]);
+            text_arg(&args, "path").map(|text| text.map(str::to_string))
+        };
+        assert_eq!(text_arg(&serde_json::Map::new(), "path"), Ok(None));
+        assert_eq!(read(json!(null)), Ok(None));
+        assert_eq!(read(json!("api")), Ok(Some("api".to_string())));
+        for value in [json!(["api"]), json!([]), json!(1), json!(true), json!({})] {
+            let refused = read(value.clone()).expect_err("refused");
+            assert_eq!(
+                refused,
+                format!("Invalid 'path': {value}. Expected a string")
+            );
+        }
     }
 
     /// Issue #130: integral floats and integers beyond `i64` are integers.
@@ -259,6 +293,27 @@ mod tests {
         assert!(!deps.description.unwrap().is_empty());
         assert!(!repos.description.unwrap().is_empty());
         assert!(!files.description.unwrap().is_empty());
+    }
+
+    /// Issue #251: what the descriptions say of the answers is what
+    /// `cli_tools` renders.
+    #[test]
+    fn descriptions_tell_the_form_of_the_answers() {
+        let description = |tool: Tool| tool.description.unwrap();
+        let dependencies = description(ListRepoDependenciesTool::tool());
+        assert!(!dependencies.contains("JSON"), "{dependencies}");
+        assert!(dependencies.contains("Returns a Markdown tree"));
+        for (tool, columns) in [
+            (ListFilesTool::tool(), "columns: File, Entities,"),
+            (
+                list_endpoints::ListEndpointsTool::tool(),
+                "columns: Method, Path, Handler, Location,",
+            ),
+        ] {
+            let description = description(tool);
+            assert!(description.contains(columns), "{description}");
+            assert!(description.contains("the repositories in the answer are several"));
+        }
     }
 
     #[test]

@@ -76,7 +76,8 @@ impl ListRepositoriesTool {
 
         let args = params.arguments.unwrap_or_default();
 
-        let filter = args.get("filter").and_then(|v| v.as_str());
+        let filter =
+            crate::mcp_tools::text_arg(&args, "filter").map_err(CallToolError::from_message)?;
 
         if handler.graph_db.is_none() {
             return Err(CallToolError::from_message(
