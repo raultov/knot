@@ -36,10 +36,8 @@ pub(crate) struct LeftOut {
 
 /// The text to give the grammar for `source`, which is C++ or C.
 pub(crate) fn text_to_parse(source: &str, is_cpp: bool) -> Text<'_> {
-    let code = Code {
-        is_cpp,
-        ..Code::of(source)
-    };
+    let (code, assembler) = Code::of(source).without_assembler();
+    let code = Code { is_cpp, ..code };
     let mut state = State::default();
     let mut conditionals = Conditionals::of(&code);
     let mut changed = Changed {
@@ -79,6 +77,9 @@ pub(crate) fn text_to_parse(source: &str, is_cpp: bool) -> Text<'_> {
     let mut text = source.as_bytes().to_vec();
     for found in &left_out {
         blank(&mut text[found.bytes.clone()]);
+    }
+    for bytes in assembler {
+        blank(&mut text[bytes]);
     }
     for (at, byte) in written {
         text[at] = byte;
@@ -230,6 +231,17 @@ impl Changed<'_> {
                 let start = start_of(tokens.start);
                 self.written.extend([(start, b'{'), (start + 1, b'}')]);
                 (tokens.clone(), tokens.start, true)
+            }
+            Change::Untyped { tokens, declared } => {
+                // `main(argc)` → `main x    `
+                let bytes = start_of(tokens.start)..self.code.bytes(tokens.end - 1).end;
+                let written = self.code.source.as_bytes()[bytes.clone()].iter();
+                let written = bytes.clone().zip(written);
+                let written = written.filter(|(_, byte)| !matches!(byte, b'\n' | b'\r'));
+                self.written.extend(written.map(|(at, _)| (at, b' ')));
+                self.written.push((start_of(tokens.start + 1), b'x'));
+                self.left_out[declared].fill(true);
+                return false;
             }
             Change::Write { tokens, byte } => {
                 // `operator ()` is one word.

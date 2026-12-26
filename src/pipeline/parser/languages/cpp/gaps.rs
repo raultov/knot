@@ -28,6 +28,10 @@ const NO_LABELS: [&str; 4] = ["default", "public", "private", "protected"];
 /// The words before a condition.
 pub(super) const TAKES_CONDITION: [&str; 3] = ["if", "switch", "while"];
 
+/// How many tokens the declarations of the parameters of a function are read
+/// for, at most.
+const MAX_DECLARED: usize = 256;
+
 /// What to change for the grammar to read the code at token `at`.
 pub(super) fn changes_at(code: &Code<'_>, at: usize, state: &State) -> Vec<Change> {
     let gap = Gap { code, state, at };
@@ -57,7 +61,55 @@ impl Gap<'_> {
         self.state.last.is_some_and(|last| is_name(self.code, last))
     }
 
+    /// `main(argc, argv) char **argv; { … }`: a function of C whose type is
+    /// not written, which is `int`.
+    fn untyped_function(&self) -> Option<Change> {
+        let (code, state, at) = (self.code, self.state, self.at);
+        let start = state.start_of_statement();
+        let follows_storage = || at == start + 1 && matches!(code.text(start), "static" | "extern");
+        let is_first = state.starts_statement() || follows_storage();
+        if code.is_cpp
+            || !is_first
+            || state.around() != Around::Declarations
+            || !is_name(code, at)
+            || is_macro_name(code.text(at))
+        {
+            return None;
+        }
+        let after = code.after_arguments(at + 1);
+        let end = if after == at + 1 {
+            return None;
+        } else {
+            self.after_declared_parameters(after)?
+        };
+        Some(Change::Untyped {
+            tokens: at + 1..end,
+            declared: after..end,
+        })
+    }
+
+    /// The `{` at token `at`, or after the declarations of parameters there.
+    fn after_declared_parameters(&self, at: usize) -> Option<usize> {
+        let code = self.code;
+        let mut end = at;
+        while !code.is_symbol(end, b'{') {
+            let is_declaration = match code.token(end)? {
+                Token::Word | Token::Literal => true,
+                Token::Symbol(symbol) => matches!(symbol, b'*' | b',' | b';' | b'[' | b']'),
+                Token::Scope => false,
+            };
+            if !is_declaration || end - at > MAX_DECLARED {
+                return None;
+            }
+            end += 1;
+        }
+        (end == at || code.is_symbol(end - 1, b';')).then_some(end)
+    }
+
     fn at_word(&self) -> Option<Change> {
+        if let Some(untyped) = self.untyped_function() {
+            return Some(untyped);
+        }
         let (code, state, at) = (self.code, self.state, self.at);
         let text = code.text(at);
         let last = state.last.map_or("", |last| code.text(last));

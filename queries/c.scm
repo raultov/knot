@@ -21,6 +21,11 @@
   type: (type_identifier) @c_function.name
   declarator: (parenthesized_declarator))
 
+; --- Those without a type: `main() { ... }` (cpp/gaps.rs) ---
+(function_definition
+  type: (type_identifier) @c_function.name
+  declarator: (identifier))
+
 (preproc_include path: (_) @preproc.include)
 (preproc_def name: (identifier) @preproc.macro)
 ; --- Function-like macros: #define SQUARE(x) ((x) * (x)) ---

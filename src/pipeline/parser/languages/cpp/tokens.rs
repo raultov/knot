@@ -29,6 +29,25 @@ pub(super) enum Token {
     Symbol(u8),
 }
 
+/// The macros defined for the files of assembler alone.
+const FOR_ASSEMBLER: [&str; 2] = ["__ASSEMBLER__", "__ASSEMBLY__"];
+
+/// Whether the branch the conditional `line` opens is for assembler alone, and
+/// whether its `#else` is: `#ifdef __ASSEMBLER__`, `#ifndef __ASSEMBLY__`.
+fn asks_for_assembler(line: &str) -> (bool, bool) {
+    let code = Code::of(line.trim_start_matches('#'));
+    let words: Vec<&str> = (0..code.tokens.len()).map(|at| code.text(at)).collect();
+    match words[..] {
+        ["ifdef", name] | ["if", "defined", "(", name, ")"] | ["if", "defined", name] => {
+            (FOR_ASSEMBLER.contains(&name), false)
+        }
+        ["ifndef", name]
+        | ["if", "!", "defined", "(", name, ")"]
+        | ["if", "!", "defined", name] => (false, FOR_ASSEMBLER.contains(&name)),
+        _ => (false, false),
+    }
+}
+
 /// What a line starting with `#` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Directive {
@@ -69,6 +88,81 @@ impl<'s> Code<'s> {
             tokens,
             directives,
         }
+    }
+
+    /// The same without the assembler of a header that assembler files include
+    /// too, its directives aside, and the bytes of its tokens: what
+    /// `#ifdef __ASSEMBLER__` holds, and what is from `.macro` to `.endm`.
+    pub(super) fn without_assembler(mut self) -> (Self, Vec<Range<usize>>) {
+        let mut parts = self.for_assembler();
+        parts.extend(self.macros_of_assembler());
+        if parts.is_empty() {
+            return (self, Vec::new());
+        }
+        let is_assembler = |at: usize| parts.iter().any(|part| part.contains(&at));
+        let is_left_out: Vec<bool> = (0..self.tokens.len()).map(is_assembler).collect();
+        let mut kept_before = Vec::with_capacity(is_left_out.len() + 1);
+        let mut kept = 0;
+        for left_out in &is_left_out {
+            kept_before.push(kept);
+            kept += usize::from(!left_out);
+        }
+        kept_before.push(kept);
+        for (_, _, before) in &mut self.directives {
+            *before = kept_before[*before];
+        }
+        let tokens = std::mem::take(&mut self.tokens).into_iter();
+        let (left_out, tokens): (Vec<_>, Vec<_>) =
+            tokens.zip(is_left_out).partition(|(_, left_out)| *left_out);
+        self.tokens = tokens.into_iter().map(|(token, _)| token).collect();
+        let bytes = left_out.into_iter().map(|((_, bytes), _)| bytes);
+        (self, bytes.collect())
+    }
+
+    /// The tokens of the branches of conditionals that are read for a file of
+    /// assembler alone.
+    fn for_assembler(&self) -> Vec<Range<usize>> {
+        let mut found = Vec::new();
+        // For each conditional open, whether a branch may be for assembler:
+        // the one read, and the next.
+        let mut open: Vec<(Option<usize>, bool)> = Vec::new();
+        for (directive, bytes, before) in &self.directives {
+            let end_of_branch = |start: Option<usize>| start.map(|start| start..*before);
+            match directive {
+                Directive::If => {
+                    let (this, next) = asks_for_assembler(&self.source[bytes.clone()]);
+                    open.push((this.then_some(*before), next));
+                }
+                Directive::Else => {
+                    if let Some((branch, next)) = open.last_mut() {
+                        found.extend(end_of_branch(branch.take()));
+                        let is_last = word_of(&self.source[bytes.clone()]) == "else";
+                        *branch = (*next && is_last).then_some(*before);
+                    }
+                }
+                Directive::EndIf => {
+                    found.extend(open.pop().and_then(|(branch, _)| end_of_branch(branch)));
+                }
+                Directive::Other => {}
+            }
+        }
+        found
+    }
+
+    /// The tokens from each `.macro` starting a line to its `.endm`.
+    fn macros_of_assembler(&self) -> Vec<Range<usize>> {
+        let is = |at: usize, word: &str| self.is_symbol(at, b'.') && self.text(at + 1) == word;
+        let starts = |at: &usize| is(*at, "macro") && (*at == 0 || self.starts_line(*at));
+        let mut found: Vec<Range<usize>> = Vec::new();
+        for start in (0..self.tokens.len()).filter(starts) {
+            if found.last().is_some_and(|last| last.contains(&start)) {
+                continue;
+            }
+            if let Some(end) = (start..self.tokens.len()).find(|at| is(*at, "endm")) {
+                found.push(start..end + 2);
+            }
+        }
+        found
     }
 
     /// The token `at`, if there is one.

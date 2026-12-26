@@ -186,6 +186,12 @@ pub(super) enum Change {
     /// These tokens are the body of the function read: `{ … }` is what the
     /// macro stands for.
     Body(Range<usize>),
+    /// These tokens are what is between the name of a function without a type
+    /// and its body: its parameters, and those of them `declared` after.
+    Untyped {
+        tokens: Range<usize>,
+        declared: Range<usize>,
+    },
     /// The text of these tokens is this byte.
     Write { tokens: Range<usize>, byte: u8 },
 }

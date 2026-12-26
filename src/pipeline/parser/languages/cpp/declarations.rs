@@ -156,13 +156,37 @@ pub(crate) fn declared_function<'t>(captured: Node<'t>, source: &[u8]) -> Option
 
 /// The function named after the macro `name` that writes its start: `TEST` for
 /// `TEST(suite, name) { … }`, which C reads as something of the type `TEST`.
+/// So is one whose type is not written: `main(argc, argv) { … }`.
 fn function_of_macro<'t>(name: Node<'t>, source: &[u8]) -> Option<Declared<'t>> {
     let node = name.parent()?;
     let arguments = node.child_by_field_name("declarator")?;
     let mut declared = Declared::named(name, node, Vec::new(), source);
-    let written = [name, arguments].map(|part| signature_text(part, source));
-    declared.signature = Some(written.concat());
+    let arguments = match untyped_parameters(node, source) {
+        // Those declared after the brackets are left out.
+        Some(written) => {
+            let mut depth = 0_i32;
+            let end = written.find(|c: char| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            })?;
+            written[..=end].to_string()
+        }
+        None if arguments.kind() == "identifier" => return None,
+        None => signature_text(arguments, source),
+    };
+    declared.signature = Some(signature_text(name, source) + &arguments);
     Some(declared)
+}
+
+/// What is between the name of the function `definition` and its body, when its
+/// type is not written: `(argc, argv) char **argv;`. The grammar is given a
+/// name instead ([`super::gaps`]).
+pub(crate) fn untyped_parameters<'s>(definition: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    let field = |name| definition.child_by_field_name(name);
+    field("declarator").filter(|declarator| declarator.kind() == "identifier")?;
+    let written = field("type")?.end_byte()..field("body")?.start_byte();
+    let written = std::str::from_utf8(source.get(written)?).ok()?.trim();
+    written.starts_with('(').then_some(written)
 }
 
 /// The statement the declarator of a function is of, through those of the type
