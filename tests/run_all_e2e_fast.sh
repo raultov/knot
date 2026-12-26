@@ -85,6 +85,7 @@ SUITES=(
     "run_build_systems_e2e.sh"
     "run_javascript_e2e.sh"
     "run_cpp_e2e.sh"
+    "run_value_calls_e2e.sh"
     "run_config_e2e.sh"
     "run_cross_lang_ref_e2e.sh"
     "run_k8s_helm_e2e.sh"

@@ -22,7 +22,7 @@
 #   scratch_expect <actual> <expected> <what> fail unless both are equal
 #   scratch_expect_every_run <dir> <repo> <probe> <expected> [file...]
 #                                             index <dir> in full, then with each <file> alone
-#                                             edited (a `//` comment is appended): the function
+#                                             edited (a comment is appended): the function
 #                                             <probe> prints <expected> after every run
 
 scratch_fail() {
@@ -72,7 +72,10 @@ scratch_expect_every_run() {
     scratch_index "$dir" "$name" --clean
     scratch_expect "$("$probe")" "$expected" "$probe after a full index"
     for file in "$@"; do
-        printf '\n// touched\n' >> "$dir/$file"
+        case "$file" in
+            *.py) printf '\n# touched\n' >> "$dir/$file" ;;
+            *) printf '\n// touched\n' >> "$dir/$file" ;;
+        esac
         scratch_index "$dir" "$name"
         scratch_expect "$("$probe")" "$expected" "$probe after re-indexing $file alone"
     done

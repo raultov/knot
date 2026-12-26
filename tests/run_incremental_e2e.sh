@@ -1196,14 +1196,86 @@ index_repo "$RSCALL_DIR" "$RSCALL_REPO" --clean
 [ "$(rust_calls)" = "$SIZED" ] || fail "full index: expected [$SIZED], got [$(rust_calls)]"
 # app.rs, unchanged, calls what each edit gives it.
 printf 'pub trait Store {\n    fn describe(&self) {}\n}\nimpl Store for crate::disk::Disk {}\n' > "$RSCALL_DIR/src/store.rs"
-DESCRIBED="described qa_calls::store::describe,$SIZED"
+DESCRIBED="described qa_calls::store::Store::describe,$SIZED"
 rust_step "$DESCRIBED" "the trait implemented for Disk"
 printf 'pub struct Tape;\nimpl Tape {\n    pub fn spin(&self) {}\n}\n' > "$RSCALL_DIR/src/tape.rs"
-rust_step "described qa_calls::store::describe,looped qa_calls::tape::Tape::spin,$SIZED" "a method made public"
+rust_step "described qa_calls::store::Store::describe,looped qa_calls::tape::Tape::spin,$SIZED" "a method made public"
 printf 'pub mod app;\npub mod disk;\npub mod store;\npub mod tape;\nextern "C" {\n    fn c_probe(x: i32) -> i32;\n}\n' > "$RSCALL_DIR/src/lib.rs"
-rust_step "described qa_calls::store::describe,looped qa_calls::tape::Tape::spin,native c_probe,$SIZED" "a C function declared"
+rust_step "described qa_calls::store::Store::describe,looped qa_calls::tape::Tape::spin,native c_probe,$SIZED" "a C function declared"
 expect_full_index_edges "$RSCALL_DIR" "$RSCALL_REPO" "a trait implemented, a method made public and a C function declared"
 echo -e "${GREEN}✓ An unchanged caller is bound again when a trait, a visibility or an extern block changes${NC}"
+
+echo ""
+echo "Test 34: calls follow what a module takes from another one..."
+GIVEN_DIR="$WORK_DIR/given"
+GIVEN_REPO="incremental_given_names_e2e_repo"
+mkdir -p "$GIVEN_DIR/app" "$GIVEN_DIR/web/pkg" "$GIVEN_DIR/packages/database/src"
+printf 'def add(x):\n    pass\n\ndef helper():\n    pass\n' > "$GIVEN_DIR/app/gen.py"
+printf 'def add(x):\n    pass\n\ndef deepest():\n    pass\n' > "$GIVEN_DIR/app/extra.py"
+printf 'from app.gen import add, helper as assist\n' > "$GIVEN_DIR/app/cg.py"
+printf 'from app.cg import assist as plus\n' > "$GIVEN_DIR/app/facade.py"
+printf 'import app.cg as cg\nfrom app.facade import plus\n\ndef go():\n    cg.add(1)\n    plus()\n    cg.deepest()\n' > "$GIVEN_DIR/app/use.py"
+printf 'export function save() {}\nexport default function main() {}\n' > "$GIVEN_DIR/web/store.ts"
+printf 'export function save() {}\nexport function later() {}\n' > "$GIVEN_DIR/web/more.ts"
+printf 'export * from "../store";\n' > "$GIVEN_DIR/web/pkg/index.ts"
+printf 'import { save } from "./pkg";\nimport * as all from "./pkg";\nimport start from "./store";\nexport function run() { save(); all.later(); start(); }\n' > "$GIVEN_DIR/web/use.ts"
+printf '{ "name": "@qa/db", "version": "1.0.0" }\n' > "$GIVEN_DIR/packages/database/package.json"
+printf 'export function open() {}\n' > "$GIVEN_DIR/packages/database/src/pool.ts"
+printf 'export * from "./pool";\n' > "$GIVEN_DIR/packages/database/src/index.ts"
+printf 'import { open } from "@qa/db";\nexport function connect() { open(); }\n' > "$GIVEN_DIR/web/connect.ts"
+printf 'export function open() {}\n' > "$GIVEN_DIR/web/other.ts"
+given_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$GIVEN_REPO'})-[:CALLS]->(b:Entity)
+        WITH a.name + ' ' + b.file_path + '#' + b.name AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+given_step() { # <calls> <what>
+    index_repo "$GIVEN_DIR" "$GIVEN_REPO"
+    [ "$(given_calls)" = "$1" ] || fail "$2: expected [$1], got [$(given_calls)]"
+}
+GIVEN_OPEN="connect packages/database/src/pool.ts#open"
+GIVEN_GO="go app/gen.py#add,go app/gen.py#helper"
+GIVEN_RUN="run web/store.ts#main,run web/store.ts#save"
+index_repo "$GIVEN_DIR" "$GIVEN_REPO" --clean
+[ "$(given_calls)" = "$GIVEN_OPEN,$GIVEN_GO,$GIVEN_RUN" ] || fail "full index: got [$(given_calls)]"
+# use.py and use.ts, unchanged, call what each edit gives them.
+printf 'from app.gen import add, helper as assist\nfrom .extra import *\n' > "$GIVEN_DIR/app/cg.py"
+given_step "$GIVEN_OPEN,go app/extra.py#deepest,$GIVEN_GO,$GIVEN_RUN" "every name of extra.py taken"
+printf 'from app.extra import *\nfrom app.gen import helper as assist\n' > "$GIVEN_DIR/app/cg.py"
+GIVEN_GO="go app/extra.py#add,go app/extra.py#deepest,go app/gen.py#helper"
+given_step "$GIVEN_OPEN,$GIVEN_GO,$GIVEN_RUN" "add taken from another module"
+printf 'def add(x):\n    pass\n\ndef helper(x=1):\n    pass\n' > "$GIVEN_DIR/app/gen.py"
+given_step "$GIVEN_OPEN,$GIVEN_GO,$GIVEN_RUN" "signature of a function given two other names"
+printf 'export * from "../more";\n' > "$GIVEN_DIR/web/pkg/index.ts"
+given_step "$GIVEN_OPEN,$GIVEN_GO,run web/more.ts#later,run web/more.ts#save,run web/store.ts#main" "export * from another module"
+printf 'export function save() {}\nexport default function main(x?: number) {}\n' > "$GIVEN_DIR/web/store.ts"
+given_step "$GIVEN_OPEN,$GIVEN_GO,run web/more.ts#later,run web/more.ts#save,run web/store.ts#main" "signature of a default export"
+printf '{ "name": "@qa/pool", "version": "1.0.0" }\n' > "$GIVEN_DIR/packages/database/package.json"
+given_step "$GIVEN_GO,run web/more.ts#later,run web/more.ts#save,run web/store.ts#main" "package renamed"
+expect_full_index_edges "$GIVEN_DIR" "$GIVEN_REPO" "modules given other names"
+echo -e "${GREEN}✓ An unchanged caller follows the modules its names come through${NC}"
+
+echo ""
+echo "Test 35: a function declared in another one is called from there alone, in any run..."
+LOCAL_DIR="$WORK_DIR/locals"
+LOCAL_REPO="incremental_local_functions_e2e_repo"
+mkdir -p "$LOCAL_DIR"
+printf 'export function save() {}\nexport function outer() {\n  function save() {}\n  function inner() { save(); }\n  inner();\n}\nexport function other() { save(); }\n' > "$LOCAL_DIR/a.ts"
+printf 'import { save } from "./a";\nexport function go() { save(); }\n' > "$LOCAL_DIR/b.ts"
+printf 'def outer():\n    def step():\n        pass\n    step()\n\ndef step():\n    pass\n\ndef other():\n    step()\n' > "$LOCAL_DIR/c.py"
+printf 'from c import step\n\ndef go_py():\n    step()\n' > "$LOCAL_DIR/d.py"
+local_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$LOCAL_REPO'})-[:CALLS]->(b:Entity)
+        WITH a.name + ' ' + b.name + ':' + toString(b.start_line) AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+LOCAL_CALLS="go save:1,go_py step:6,inner save:3,other save:1,other step:6,outer inner:4,outer save:3,outer step:2"
+index_repo "$LOCAL_DIR" "$LOCAL_REPO" --clean
+[ "$(local_calls)" = "$LOCAL_CALLS" ] || fail "full index: expected [$LOCAL_CALLS], got [$(local_calls)]"
+for file in b.ts d.py a.ts c.py; do
+    echo >> "$LOCAL_DIR/$file"
+    index_repo "$LOCAL_DIR" "$LOCAL_REPO"
+    [ "$(local_calls)" = "$LOCAL_CALLS" ] || fail "$file edited: expected [$LOCAL_CALLS], got [$(local_calls)]"
+done
+echo -e "${GREEN}✓ Each call keeps the function its block declares, or the one of the file${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1241,6 +1313,8 @@ echo "  ✓ Calls follow a C function that becomes static, or visible again (#20
 echo "  ✓ A VCL file added after the files including it is linked to them (#203)"
 echo "  ✓ JavaScript and TypeScript imports under another name keep their targets (#204)"
 echo "  ✓ Calls follow the traits, visibility and extern blocks of other Rust files (#205, #206)"
+echo "  ✓ Calls follow what a Python, JavaScript or TypeScript module takes from another one"
+echo "  ✓ A function declared in another one is called from there alone, in any run"
 echo ""
 
 exit 0

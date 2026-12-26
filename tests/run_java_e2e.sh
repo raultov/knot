@@ -1245,7 +1245,7 @@ public class Client {
 }
 JAVA
 printf 'package qa.client;\n\nimport qa.zed.Outer;\n\npublic class Sub extends Outer.Zeta {\n}\n' > "$MEMBER_SCRATCH/qa/client/Sub.java"
-MEMBER_EXPECTED="qa.client.Client.viaField CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaNew CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta.execute,qa.client.Sub EXTENDS qa.zed.Outer.Zeta"
+MEMBER_EXPECTED="qa.client.Client.viaField CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaNew CALLS qa.zed.Outer.Zeta,qa.client.Client.viaNew CALLS qa.zed.Outer.Zeta.execute,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta,qa.client.Client.viaVar CALLS qa.zed.Outer.Zeta.execute,qa.client.Sub EXTENDS qa.zed.Outer.Zeta"
 member_calls() {
     scratch_edges "$MEMBER_REPO" "CALLS|EXTENDS" "a.file_path STARTS WITH 'qa/client/'"
 }
@@ -1260,7 +1260,7 @@ scratch_expect "$(member_calls)" "$MEMBER_EXPECTED" "CALLS and EXTENDS from qa/c
 scratch_expect "$(scratch_callers qa.zed.Outer.Zeta.execute "$MEMBER_REPO")" "viaField,viaNew,viaVar" "callers of qa.zed.Outer.Zeta.execute"
 scratch_expect "$(scratch_callers qa.alpha.Outer.Zeta.execute "$MEMBER_REPO")" "" "callers of qa.alpha.Outer.Zeta.execute"
 rm -rf "$MEMBER_SCRATCH"
-echo -e "${GREEN}✓ zeta.execute() and new Outer.Zeta().execute() call qa.zed.Outer.Zeta.execute, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
+echo -e "${GREEN}✓ zeta.execute() and new Outer.Zeta().execute() call qa.zed.Outer.Zeta.execute, new Outer.Zeta() creates a qa.zed.Outer.Zeta, zeta.stop() binds to nothing, Sub extends qa.zed.Outer.Zeta${NC}"
 
 # A custom annotation type (`public @interface CacheEvict`) is indexed as an
 # interface, and the method it annotates references it, so `knot callers`

@@ -2,7 +2,10 @@
 // as an object constant (wire kind `constant`, no callable kind), whose
 // name `screenshot` competes with a Markdown section titled the same way
 // (docs.md). A natural-language query naming the tool must rank this
-// definition above the same-titled prose.
+// definition above the same-titled prose. Nothing documents the tool: two
+// empty lines keep this comment from doing it.
+
+
 export const screenshot = {
 	name: "screenshot",
 	capture: "full",

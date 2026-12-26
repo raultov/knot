@@ -1,9 +1,9 @@
 /**
  * Fixture for the TypeScript search-ranking E2E suite. Deliberately models
- * the reported failure mode: `useChangePassword` has no doc comment, so its
- * behaviour is only observable through the API call in its body, while the
- * surrounding constants carry prose rich in "change / password / user"
- * vocabulary.
+ * the reported failure mode: `useChangePassword` has no comment above it, on
+ * purpose, so its behaviour is only observable through the API call in its
+ * body, while the surrounding constants carry prose rich in "change /
+ * password / user" vocabulary.
  *
  * For the paraphrase "change password current user me hook" the ranking
  * contract (v1.9.7) promotes `submitChangePassword` — the orchestrator that
@@ -45,7 +45,6 @@ async function postSelfChangePassword(
   void newPassword;
 }
 
-// No doc comment on purpose: this is the fixture's definition-under-test.
 export function useChangePassword() {
   return { submit: submitChangePassword };
 }

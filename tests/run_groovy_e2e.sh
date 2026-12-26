@@ -761,18 +761,19 @@ else
     FAILED=1
 fi
 
-# Test D7: find_callers("Comparable") must NOT surface Box (a generic bound
-# `T extends Comparable` is not an EXTENDS edge), but SHOULD surface
+# Test D7: Box only refers to Comparable (a generic bound `T extends Comparable`
+# is not an EXTENDS edge), and find_callers("Comparable") SHOULD surface
 # HelloExtension under Implements because it implements `Comparable<HelloExtension>`.
 echo ""
-echo "Test D7: find_callers(Comparable) ignores Box (anti-false-positive) but reports HelloExtension..."
+echo "Test D7: Box refers to Comparable without extending it, and find_callers(Comparable) reports HelloExtension..."
 RESP_D7=$(call_mcp "$REPO_D" "$COLL_D" \
     '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find_callers","arguments":{"entity_name":"Comparable","repo_name":"'"$REPO_D"'"}}}')
-if echo "$RESP_D7" | grep -q "Box"; then
-    echo -e "${RED}✗ Box should NOT appear as a subclass of Comparable (generic bound is not EXTENDS)${NC}"
-    FAILED=1
+D7_BOX=$(neo4j_query_rows "MATCH (:Entity {name: 'Box', repo_name: '$REPO_D'})-[r]->(:Entity {name: 'Comparable', repo_name: '$REPO_D'}) RETURN type(r) AS x ORDER BY x" | paste -sd, -)
+if [ "$D7_BOX" = "REFERENCES" ]; then
+    echo -e "${GREEN}✓ The bound of Box is a reference to Comparable, not a supertype${NC}"
 else
-    echo -e "${GREEN}✓ Box correctly absent from Comparable callers${NC}"
+    echo -e "${RED}✗ Box should only refer to Comparable (generic bound is not EXTENDS), got: '$D7_BOX'${NC}"
+    FAILED=1
 fi
 if echo "$RESP_D7" | grep -qi "Implements" && echo "$RESP_D7" | grep -q "HelloExtension"; then
     echo -e "${GREEN}✓ HelloExtension correctly listed under Implements of Comparable${NC}"
@@ -821,18 +822,19 @@ else
 fi
 
 # Test E4: Qdrant parity — the points for PluginExtensionPoint.groovy exist
-# (graph ↔ vector parity: class + checkInit + init + property + 3 accessors = 7 points).
+# (graph ↔ vector parity: class + checkInit + init + field = 4 points, a private
+# field having no accessors).
 echo ""
-echo "Test E4: Qdrant points for PluginExtensionPoint.groovy (expect 7)..."
+echo "Test E4: Qdrant points for PluginExtensionPoint.groovy (expect 4)..."
 E4_RAW=$(curl -s --max-time 20 -X POST "$QDRANT_REST_URL/collections/$COLL_D/points/scroll" \
     -H 'Content-Type: application/json' \
     -d '{"limit":100,"with_payload":true}' || true)
 E4=$(echo "$E4_RAW" | jq '[.result.points[] | select(.payload.file_path | tostring | endswith("PluginExtensionPoint.groovy"))] | length' 2>/dev/null || echo "jq_error")
 E4=${E4:-0}
-if [ "$E4" -eq 7 ] 2>/dev/null; then
-    echo -e "${GREEN}✓ Qdrant holds the 7 points of PluginExtensionPoint.groovy${NC}"
+if [ "$E4" -eq 4 ] 2>/dev/null; then
+    echo -e "${GREEN}✓ Qdrant holds the 4 points of PluginExtensionPoint.groovy${NC}"
 else
-    echo -e "${RED}✗ expected 3 Qdrant points for PluginExtensionPoint.groovy, got $E4${NC}"
+    echo -e "${RED}✗ expected 4 Qdrant points for PluginExtensionPoint.groovy, got $E4${NC}"
     echo -e "${YELLOW}  scroll response excerpt: $(echo "$E4_RAW" | head -c 400)${NC}"
     FAILED=1
 fi
@@ -1382,7 +1384,7 @@ assert_groovy_rows() {
 }
 
 assert_groovy_rows M1 "MATCH (e:Entity {repo_name: '$REPO_M', kind: 'groovy_property'}) WITH e.fqn AS x RETURN x ORDER BY x" \
-    "qa.One.after,qa.One.before,qa.Text.block,qa.Text.last,qa.Text.open,qa.Text.pattern,qa.marker" \
+    "qa.One.after,qa.One.before,qa.Text.block,qa.Text.last,qa.Text.open,qa.Text.pattern,qa.Text.quoted,qa.marker" \
     "The properties after any member, and a script variable after the class"
 assert_groovy_rows M2 "MATCH (e:Entity {repo_name: '$REPO_M'}) WHERE e.name IN ['getAfter', 'setLast', 'Fake'] WITH e.kind + ' ' + e.fqn AS x RETURN x ORDER BY x" \
     "groovy_method qa.One.getAfter,groovy_method qa.Text.setLast" \

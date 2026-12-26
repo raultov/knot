@@ -1025,7 +1025,7 @@ scratch_index "$EQ_DIR" qa-rseq
 scratch_expect "$(eq_fqn)" "qa_eq_renamed::eq_fn" "FQN after renaming the crate"
 rm "$EQ_DIR/crates/a=b/Cargo.toml"
 scratch_index "$EQ_DIR" qa-rseq
-EQ_LOOSE="__loose::crates::a=b::src::lib::eq_fn"
+EQ_LOOSE="__loose::crates::a=b::src::eq_fn"
 scratch_expect "$(eq_fqn)" "$EQ_LOOSE" "FQN after deleting the manifest"
 scratch_index "$EQ_DIR" qa-rseq --clean
 scratch_expect "$(eq_fqn)" "$EQ_LOOSE" "FQN after a full index of the edited tree"
