@@ -66,10 +66,10 @@ Every edge type the pipeline produces is consulted:
 
 | Bucket | Edge | Meaning |
 |---|---|---|
-| Calls | `CALLS` | function/method invocations |
+| Calls | `CALLS` | function/method invocations, objects created, constants called (`const useStore = create(…)`) |
 | Extends | `EXTENDS` | class inheritance |
 | Implements | `IMPLEMENTS` | interface implementation |
-| References | `REFERENCES` | type annotations/usages |
+| References | `REFERENCES` | type annotations/usages, fields read, functions and constants passed as values |
 | Macro calls | `MACRO_CALLS` | Rust macro invocation sites |
 | DOM references | `REFERENCES_DOM` | JS → HTML element id |
 | CSS class usage | `USES_CSS_CLASS` | JS → CSS class |
