@@ -11,8 +11,11 @@
 
 use std::collections::HashMap;
 
-use super::impls::named_type_path;
-use super::uses::segments;
+use super::calls::Token;
+use super::impls::{named_type_path, peeled};
+use super::items::{FILE, Items};
+use super::names::{is_type_name, without_variant};
+use super::uses::{GLOB, segments};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
@@ -45,6 +48,8 @@ const SHARED_POINTERS: &[&str] = &["Arc", "Rc"];
 #[derive(Debug, Clone, Copy)]
 enum Declared<'t> {
     Type(Node<'t>),
+    /// `&self`.
+    SelfType,
     /// The value of a `let` without a type.
     Value(Node<'t>),
     Untold,
@@ -59,6 +64,8 @@ struct Variable<'t> {
     declared: Declared<'t>,
     /// A `const` or `static`, which the functions nested below it see too.
     is_item: bool,
+    /// The scope it is declared in.
+    scope: usize,
 }
 
 /// A type parameter with one of the places bounding it.
@@ -66,6 +73,15 @@ struct Variable<'t> {
 struct TypeParameter<'t> {
     name: String,
     bounds: Option<Node<'t>>,
+    scope: usize,
+}
+
+/// What `Self` stands for: the type of an `impl` block, or a trait by its
+/// name.
+#[derive(Debug, Clone, Copy)]
+struct SelfOf<'t> {
+    written: Node<'t>,
+    scope: usize,
 }
 
 /// What is in scope at a node, to go back to once it is left.
@@ -73,36 +89,60 @@ struct TypeParameter<'t> {
 pub(super) struct Mark<'t> {
     variables: usize,
     type_parameters: usize,
+    generics: usize,
     function: usize,
     module: usize,
-    self_type: Option<Node<'t>>,
+    self_type: Option<SelfOf<'t>>,
+    scope: usize,
 }
 
 /// The variables in scope at the node a walk visits.
-#[derive(Debug, Default)]
-pub(super) struct Variables<'t> {
+#[derive(Debug)]
+pub(super) struct Variables<'a, 't> {
+    source: &'a [u8],
+    items: &'a Items,
+    /// The scope of `items` the node is in.
+    pub(super) scope: usize,
     declared: Vec<Variable<'t>>,
     /// The places in `declared` of each name.
     by_name: HashMap<String, Vec<usize>>,
     type_parameters: Vec<TypeParameter<'t>>,
+    /// The place in `type_parameters` those of the innermost item start at:
+    /// one written in a function sees none of its.
+    generics: usize,
     /// The place in `declared` the innermost function starts at: it sees the
     /// items declared before it, not the variables.
     function: usize,
     /// The place the innermost module starts at: it sees nothing before it.
     module: usize,
-    /// What `Self` stands for: the type of an `impl` block, or the name of a
-    /// trait.
-    self_type: Option<Node<'t>>,
+    self_type: Option<SelfOf<'t>>,
 }
 
-impl<'t> Variables<'t> {
+impl<'a, 't> Variables<'a, 't> {
+    pub(super) fn new(source: &'a [u8], items: &'a Items) -> Self {
+        Self {
+            source,
+            items,
+            scope: FILE,
+            declared: Vec::new(),
+            by_name: HashMap::new(),
+            type_parameters: Vec::new(),
+            generics: 0,
+            function: 0,
+            module: 0,
+            self_type: None,
+        }
+    }
+
     pub(super) fn mark(&self) -> Mark<'t> {
         Mark {
             variables: self.declared.len(),
             type_parameters: self.type_parameters.len(),
+            generics: self.generics,
             function: self.function,
             module: self.module,
             self_type: self.self_type,
+            scope: self.scope,
         }
     }
 
@@ -113,9 +153,11 @@ impl<'t> Variables<'t> {
             }
         }
         self.type_parameters.truncate(mark.type_parameters);
+        self.generics = mark.generics;
         self.function = mark.function;
         self.module = mark.module;
         self.self_type = mark.self_type;
+        self.scope = mark.scope;
     }
 
     /// Whether what is declared under a node of that kind ends with it.
@@ -126,7 +168,13 @@ impl<'t> Variables<'t> {
                 | "mod_item"
                 | "impl_item"
                 | "trait_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "type_item"
+                | "associated_type"
                 | "function_item"
+                | "function_signature_item"
                 | "closure_expression"
                 | "block"
                 | "if_expression"
@@ -134,42 +182,58 @@ impl<'t> Variables<'t> {
                 | "for_expression"
                 | "match_arm"
                 | "token_tree"
+                | "token_repetition"
         )
     }
 
     /// Enter `node`: what it declares for the whole of its content.
-    pub(super) fn enter(&mut self, node: Node<'t>, source: &[u8]) {
+    pub(super) fn enter(&mut self, node: Node<'t>) {
         match node.kind() {
             "mod_item" => {
                 self.module = self.declared.len();
                 self.function = self.declared.len();
+                self.generics = self.type_parameters.len();
                 self.self_type = None;
             }
-            "impl_item" => {
-                self.self_type = node.child_by_field_name("type");
-                self.declare_type_parameters(node, source);
-            }
-            "trait_item" => {
-                self.self_type = node.child_by_field_name("name");
-                self.declare_type_parameters(node, source);
-            }
-            "function_item" => {
+            "impl_item" => self.enter_block(node, "type"),
+            "trait_item" => self.enter_block(node, "name"),
+            "function_item" | "function_signature_item" => {
+                let item = self.items.entered(node.start_byte()).item;
+                if item.is_some_and(|item| self.items.declared[item].block.is_none()) {
+                    self.generics = self.type_parameters.len();
+                }
                 self.function = self.declared.len();
-                self.declare_type_parameters(node, source);
-                self.declare_parameters(node, source);
+                self.declare_type_parameters(node);
+                self.declare_parameters(node);
             }
-            "closure_expression" => self.declare_parameters(node, source),
+            "struct_item" | "enum_item" | "union_item" => {
+                self.generics = self.type_parameters.len();
+                self.declare_type_parameters(node);
+            }
+            "type_item" | "associated_type" => self.declare_type_parameters(node),
+            "closure_expression" => self.declare_parameters(node),
             // Its items are visible before the line they are written on.
-            "source_file" | "block" => self.declare_items(node, source),
-            "declaration_list" if self.self_type.is_none() => self.declare_items(node, source),
+            "source_file" | "block" => self.declare_items(node),
+            "declaration_list" if self.self_type.is_none() => self.declare_items(node),
             _ => {}
         }
+    }
+
+    /// Enter the block `node`, whose `Self` is what its `field` writes.
+    fn enter_block(&mut self, node: Node<'t>, field: &str) {
+        let written = node.child_by_field_name(field);
+        self.self_type = written.map(|written| SelfOf {
+            written,
+            scope: self.scope,
+        });
+        self.generics = self.type_parameters.len();
+        self.declare_type_parameters(node);
     }
 
     /// Declare what `child` of `parent`, just visited, binds for what follows
     /// it: a `let`, the pattern of a match arm before its guard, and that of
     /// a `for` once its iterator is read.
-    pub(super) fn declare_after(&mut self, parent: Node<'t>, child: Node<'t>, source: &[u8]) {
+    pub(super) fn declare_after(&mut self, parent: Node<'t>, child: Node<'t>) {
         let field = |node: Node<'t>, name: &str| node.child_by_field_name(name);
         let (pattern, declared) = match (parent.kind(), child.kind()) {
             (_, "let_declaration") => {
@@ -186,7 +250,7 @@ impl<'t> Variables<'t> {
             _ => return,
         };
         if let Some(pattern) = pattern {
-            self.declare_pattern(pattern, declared.unwrap_or(Declared::Untold), source);
+            self.declare_pattern(pattern, declared.unwrap_or(Declared::Untold));
         }
     }
 
@@ -195,45 +259,46 @@ impl<'t> Variables<'t> {
     /// longer are the variables around the macro: `let x`, `x in`, `x =>`,
     /// `|x, (y, z)|`, `Some(x) =`, `Some(x) =>`, `x = future =>`. In
     /// `info!(total = total.len())`, `total` names an argument.
-    pub(super) fn declare_in_macro(&mut self, token: Node<'t>, source: &[u8]) {
-        let binds = |node: Node<'t>| {
-            node.next_sibling().is_some_and(|next| {
-                matches!(next.kind(), "=" | "=>") || &*node_text(next, source) == "in"
-            })
+    pub(super) fn declare_in_macro(&mut self, token: Token<'_, 't>) {
+        let source = self.source;
+        let binds = || {
+            token
+                .next()
+                .is_some_and(|next| matches!(next.kind(), "=" | "=>") || next.text(source) == "in")
         };
         match token.kind() {
             "identifier" if names_argument(token) => {}
-            "identifier" | "token_tree" if binds(token) => {
-                self.declare_names(token, Declared::Doubtful, source);
+            "identifier" | "token_tree" if binds() => {
+                self.declare_names(token.node(), Declared::Doubtful);
             }
             "let" => {
                 let named = token
-                    .next_sibling()
+                    .next()
                     .and_then(|next| match next.kind() {
-                        "mutable_specifier" => next.next_sibling(),
+                        "mutable_specifier" => next.next(),
                         _ => Some(next),
                     })
                     .filter(|name| name.kind() == "identifier");
                 if let Some(name) = named {
-                    self.declare_pattern(name, Declared::Untold, source);
+                    self.declare_pattern(name.node(), Declared::Untold);
                 }
             }
             "|" => {
-                let mut parameter = token.next_sibling();
+                let mut parameter = token.next();
                 let mut parameters = Vec::new();
-                while let Some(node) = parameter {
-                    match node.kind() {
+                while let Some(token) = parameter {
+                    match token.kind() {
                         "|" => {
                             for node in parameters {
-                                self.declare_pattern(node, Declared::Untold, source);
+                                self.declare_pattern(node, Declared::Untold);
                             }
                             break;
                         }
-                        "identifier" | "token_tree" => parameters.push(node),
+                        "identifier" | "token_tree" => parameters.push(token.node()),
                         "," | "&" | "_" | ":" | "mutable_specifier" => {}
                         _ => break,
                     }
-                    parameter = node.next_sibling();
+                    parameter = token.next();
                 }
             }
             _ => {}
@@ -260,19 +325,39 @@ impl<'t> Variables<'t> {
         })
     }
 
-    /// The paths of the types the variable `name` is declared with, for a
-    /// call of its `method`: the type itself, or the bounds of a type
-    /// parameter, of `impl Trait` or `dyn Trait`; none for a type without a
-    /// name. `None` when no declaration in scope writes its type.
-    pub(super) fn types_of(&self, name: &str, method: &str, source: &[u8]) -> Option<Vec<String>> {
+    /// The places bounding the type parameter `name`, none when it is no
+    /// type parameter in scope.
+    fn bounds_of(&self, name: &str) -> impl Iterator<Item = &TypeParameter<'t>> {
+        let in_scope = self.type_parameters[self.generics..].iter();
+        in_scope.filter(move |parameter| parameter.name == name)
+    }
+
+    pub(super) fn is_type_parameter(&self, name: &str) -> bool {
+        self.bounds_of(name).next().is_some()
+    }
+
+    /// The path of the type `Self` stands for, as [`super::names`] writes it:
+    /// that behind a reference (`impl Put for &Sink`), and none for one
+    /// without a name.
+    pub(super) fn self_type(&self) -> Option<String> {
+        let of_block = self.self_type?;
+        let written = peeled(of_block.written);
+        let path = named_type_path(written, self.source)?;
+        let is_named = !(path.len() == 1 && self.is_type_parameter(&path[0]));
+        is_named.then(|| self.items.type_named(&path, of_block.scope))
+    }
+
+    /// The paths ([`super::names`]) of the types the variable `name` is
+    /// declared with, for a call of its `method`: the type itself, or the
+    /// bounds of a type parameter, of `impl Trait` or `dyn Trait`; none for a
+    /// type without a name. `None` when no declaration in scope writes its
+    /// type.
+    pub(super) fn types_of(&self, name: &str, method: &str) -> Option<Vec<String>> {
         let variable = self.in_scope(name)?;
-        let reading = Reading {
-            variables: self,
-            method,
-            source,
-        };
+        let reading = self.reading(method, variable.scope);
         match variable.declared {
             Declared::Type(node) => reading.types(node),
+            Declared::SelfType => reading.self_types(),
             Declared::Value(node) => reading.types_of_value(node),
             Declared::Untold | Declared::Doubtful => None,
         }
@@ -280,27 +365,78 @@ impl<'t> Variables<'t> {
 
     /// The types of what the expression `receiver` builds, as the calls render
     /// it: `Pcm::new()`, `Mode::Load()`. `None` when it is no constructor.
-    pub(super) fn types_built_by(
-        &self,
-        receiver: &str,
-        method: &str,
-        source: &[u8],
-    ) -> Option<Vec<String>> {
+    pub(super) fn types_built_by(&self, receiver: &str, method: &str) -> Option<Vec<String>> {
         let path: Vec<String> = segments(receiver.strip_suffix("()")?).collect();
         // `Settings::from_env().client()` calls `client`, of another type.
         if !path.last().is_some_and(|name| is_plain(name)) {
             return None;
         }
-        let reading = Reading {
-            variables: self,
-            method,
-            source,
-        };
         let owner = built_by(&path)?;
         let is_pointer = owner
             .last()
             .is_some_and(|name| POINTERS.contains(&name.as_str()));
-        (!is_pointer).then(|| reading.named_by(owner))?
+        (!is_pointer).then(|| self.types_named(owner, method))?
+    }
+
+    /// The types the path `written` names, for a call of their `method`:
+    /// `Self` and the type parameters by what they stand for. `None` for an
+    /// associated type (`T::Item`).
+    pub(super) fn types_named(&self, written: &[String], method: &str) -> Option<Vec<String>> {
+        self.reading(method, self.scope).named_by(written)
+    }
+
+    /// What a value of the type `written` is used as: its types, or [`GLOB`]
+    /// for that of a type parameter or one this module does not read.
+    pub(super) fn stands_for(&self, written: Node<'t>) -> Vec<String> {
+        let field = |node: Node<'t>, name: &str| node.child_by_field_name(name);
+        let mut pointed = written;
+        loop {
+            let next = match pointed.kind() {
+                "reference_type" => field(pointed, "type"),
+                "generic_type" if self.is_pointer(pointed) => {
+                    field(pointed, "type_arguments").and_then(|arguments| arguments.named_child(0))
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                break;
+            };
+            pointed = next;
+        }
+        let is_parameter =
+            pointed.kind() == "type_identifier" && self.is_type_parameter(&self.text(pointed));
+        self.types_written(written, "")
+            .filter(|_| !is_parameter)
+            .unwrap_or_else(|| vec![GLOB.to_string()])
+    }
+
+    /// Whether the generic type `written` is a pointer of the std.
+    fn is_pointer(&self, written: Node<'t>) -> bool {
+        named_type_path(written, self.source)
+            .and_then(|path| path.last().map(|name| POINTERS.contains(&name.as_str())))
+            .unwrap_or_default()
+    }
+
+    /// The traits of the `bounds` of a trait or of a type parameter.
+    pub(super) fn bounds_written(&self, bounds: Node<'t>) -> Vec<String> {
+        let mut found = Vec::new();
+        self.reading("", self.scope)
+            .collect_bounds(bounds, self.scope, &mut found);
+        found
+    }
+
+    /// The types the node `written` names, as [`Variables::types_named`].
+    pub(super) fn types_written(&self, written: Node<'t>, method: &str) -> Option<Vec<String>> {
+        self.reading(method, self.scope).types(written)
+    }
+
+    fn reading<'v>(&'v self, method: &'v str, scope: usize) -> Reading<'v, 'a, 't> {
+        Reading {
+            variables: self,
+            method,
+            scope,
+            self_type: self.self_type,
+        }
     }
 
     fn push(&mut self, name: String, declared: Declared<'t>, is_item: bool) {
@@ -312,10 +448,15 @@ impl<'t> Variables<'t> {
             name,
             declared,
             is_item,
+            scope: self.scope,
         });
     }
 
-    fn declare_items(&mut self, scope: Node<'t>, source: &[u8]) {
+    fn text(&self, node: Node<'t>) -> String {
+        node_text(node, self.source)
+    }
+
+    fn declare_items(&mut self, scope: Node<'t>) {
         for item in scope.named_children(&mut scope.walk()) {
             if matches!(item.kind(), "const_item" | "static_item")
                 && let (Some(name), Some(written)) = (
@@ -323,48 +464,52 @@ impl<'t> Variables<'t> {
                     item.child_by_field_name("type"),
                 )
             {
-                let name = node_text(name, source).to_string();
-                self.push(name, Declared::Type(written), true);
+                self.push(self.text(name), Declared::Type(written), true);
             }
         }
     }
 
     /// The parameters of a function or a closure.
-    fn declare_parameters(&mut self, node: Node<'t>, source: &[u8]) {
+    fn declare_parameters(&mut self, node: Node<'t>) {
         let Some(parameters) = node.child_by_field_name("parameters") else {
             return;
         };
         for parameter in parameters.named_children(&mut parameters.walk()) {
-            if parameter.kind() != "parameter" {
-                self.declare_pattern(parameter, Declared::Untold, source);
+            if parameter.kind() == "self_parameter" {
+                self.push("self".to_string(), Declared::SelfType, false);
+            } else if parameter.kind() != "parameter" {
+                self.declare_pattern(parameter, Declared::Untold);
             } else if let Some(pattern) = parameter.child_by_field_name("pattern") {
                 let declared = parameter
                     .child_by_field_name("type")
                     .map_or(Declared::Untold, Declared::Type);
-                self.declare_pattern(pattern, declared, source);
+                self.declare_pattern(pattern, declared);
             }
         }
     }
 
     /// The names `pattern` binds. `declared` tells the type of the whole of
     /// it, so not that of the names within one (`(a, b)`, `Some(x)`).
-    fn declare_pattern(&mut self, pattern: Node<'t>, declared: Declared<'t>, source: &[u8]) {
-        let is_name = pattern.kind() == "identifier";
-        self.declare_names(
-            pattern,
-            if is_name { declared } else { Declared::Untold },
-            source,
-        );
+    fn declare_pattern(&mut self, pattern: Node<'t>, declared: Declared<'t>) {
+        // `self: Arc<Self>`.
+        let is_name = matches!(pattern.kind(), "identifier" | "self");
+        self.declare_names(pattern, if is_name { declared } else { Declared::Untold });
     }
 
     /// Declare every name `pattern` binds.
-    fn declare_names(&mut self, pattern: Node<'t>, declared: Declared<'t>, source: &[u8]) {
+    fn declare_names(&mut self, pattern: Node<'t>, declared: Declared<'t>) {
         let mut names = Vec::new();
         let mut stack = vec![pattern];
         while let Some(node) = stack.pop() {
             match node.kind() {
-                "identifier" | "shorthand_field_identifier" => {
-                    names.push(node_text(node, source).to_string());
+                // The last ones in a macro body ([`Token::kind`]).
+                "identifier"
+                | "shorthand_field_identifier"
+                | "self"
+                | "default"
+                | "gen"
+                | "union" => {
+                    names.push(self.text(node));
                 }
                 // `Mode::Fast`, and the `Some` of `Some(x)`: what is matched.
                 "scoped_identifier" => {}
@@ -387,22 +532,19 @@ impl<'t> Variables<'t> {
 
     /// The type parameters of `node` and the bounds its `where` clause adds
     /// to them or to those of the block around it.
-    fn declare_type_parameters(&mut self, node: Node<'t>, source: &[u8]) {
-        let mut declare = |named: Option<Node<'t>>, bounds: Option<Node<'t>>| {
-            if let Some(named) = named {
-                self.type_parameters.push(TypeParameter {
-                    name: node_text(named, source).to_string(),
-                    bounds,
-                });
-            }
-        };
-        if let Some(parameters) = node.child_by_field_name("type_parameters") {
+    fn declare_type_parameters(&mut self, node: Node<'t>) {
+        let scope = self.scope;
+        let field = |node: Node<'t>, name: &str| node.child_by_field_name(name);
+        if let Some(parameters) = field(node, "type_parameters") {
             for parameter in parameters.named_children(&mut parameters.walk()) {
-                if parameter.kind() == "type_parameter" {
-                    declare(
-                        parameter.child_by_field_name("name"),
-                        parameter.child_by_field_name("bounds"),
-                    );
+                if parameter.kind() == "type_parameter"
+                    && let Some(name) = field(parameter, "name")
+                {
+                    self.type_parameters.push(TypeParameter {
+                        name: self.text(name),
+                        bounds: field(parameter, "bounds"),
+                        scope,
+                    });
                 }
             }
         }
@@ -411,20 +553,17 @@ impl<'t> Variables<'t> {
                 continue;
             }
             for predicate in clause.named_children(&mut clause.walk()) {
-                let left = predicate
-                    .child_by_field_name("left")
-                    .filter(|left| left.kind() == "type_identifier");
-                let bounds = predicate.child_by_field_name("bounds");
                 // `where Vec<T>: X` declares no parameter, and one that names
                 // a type (`where Disk: Store`) says nothing of its own.
-                let is_parameter = left.is_some_and(|left| {
-                    let name = node_text(left, source);
-                    self.type_parameters.iter().any(|known| known.name == name)
-                });
-                if is_parameter && let Some(left) = left {
+                let bounded = field(predicate, "left")
+                    .filter(|left| left.kind() == "type_identifier")
+                    .map(|left| self.text(left))
+                    .filter(|name| self.is_type_parameter(name));
+                if let Some(name) = bounded {
                     self.type_parameters.push(TypeParameter {
-                        name: node_text(left, source).to_string(),
-                        bounds,
+                        name,
+                        bounds: field(predicate, "bounds"),
+                        scope,
                     });
                 }
             }
@@ -433,15 +572,33 @@ impl<'t> Variables<'t> {
 }
 
 /// Reads the type of a variable for a call of its `method`.
-struct Reading<'a, 't> {
-    variables: &'a Variables<'t>,
-    method: &'a str,
-    source: &'a [u8],
+struct Reading<'v, 'a, 't> {
+    variables: &'v Variables<'a, 't>,
+    method: &'v str,
+    /// The scope the type is written in.
+    scope: usize,
+    self_type: Option<SelfOf<'t>>,
 }
 
-impl<'t> Reading<'_, 't> {
+impl<'t> Reading<'_, '_, 't> {
     fn text(&self, node: Node<'t>) -> String {
-        node_text(node, self.source).to_string()
+        self.variables.text(node)
+    }
+
+    fn path(&self, written: Node<'t>) -> Option<Vec<String>> {
+        named_type_path(written, self.variables.source)
+    }
+
+    /// The types `Self` stands for.
+    fn self_types(&self) -> Option<Vec<String>> {
+        let of_block = self.self_type?;
+        // The header of a block does not name `Self`.
+        let reading = Reading {
+            scope: of_block.scope,
+            self_type: None,
+            ..*self
+        };
+        reading.types(of_block.written)
     }
 
     /// The types `written` names, `None` for one this module does not read
@@ -453,7 +610,7 @@ impl<'t> Reading<'_, 't> {
             "type_identifier" | "scoped_type_identifier" => self.named(written),
             "generic_type" => {
                 let base = written.child_by_field_name("type")?;
-                let pointer = named_type_path(base, self.source)?;
+                let pointer = self.path(base)?;
                 if !POINTERS.contains(&pointer.last()?.as_str()) {
                     return self.named(base);
                 }
@@ -467,7 +624,7 @@ impl<'t> Reading<'_, 't> {
             }
             "dynamic_type" | "abstract_type" | "bounded_type" => {
                 let mut bounds = Vec::new();
-                self.collect_bounds(written, &mut bounds);
+                self.collect_bounds(written, self.scope, &mut bounds);
                 Some(bounds)
             }
             "array_type" | "tuple_type" | "unit_type" | "function_type" | "pointer_type"
@@ -492,54 +649,52 @@ impl<'t> Reading<'_, 't> {
         } else {
             pointed()?
         };
-        types.push(pointer.join("::"));
+        types.push(self.variables.items.type_named(pointer, self.scope));
         Some(types)
     }
 
     /// The type a name or a path denotes: `Self` and the type parameters by
     /// what they stand for. `None` for an associated type of one of them.
     fn named(&self, written: Node<'t>) -> Option<Vec<String>> {
-        self.named_by(&named_type_path(written, self.source)?)
+        self.named_by(&self.path(written)?)
     }
 
     fn named_by(&self, path: &[String]) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
-        if first == "_" || !path.iter().all(|segment| is_plain(segment)) {
+        let is_read = |segment: &String| is_plain(segment) || segment == "$crate";
+        if first == "_" || !path.iter().all(is_read) {
             return None;
         }
-        let bounds: Vec<&TypeParameter<'t>> = self
-            .variables
-            .type_parameters
-            .iter()
-            .filter(|parameter| parameter.name == *first)
-            .collect();
-        match (first.as_str(), bounds.is_empty()) {
-            ("Self", _) | (_, false) if !rest.is_empty() => None,
-            // Its generic arguments name the parameters of the block, not
-            // `Self` again.
-            ("Self", _) => Some(vec![
-                named_type_path(self.variables.self_type?, self.source)?.join("::"),
-            ]),
-            (_, false) => {
-                let mut found = Vec::new();
-                for bound in bounds.iter().filter_map(|parameter| parameter.bounds) {
-                    self.collect_bounds(bound, &mut found);
-                }
-                Some(found)
-            }
-            _ => Some(vec![path.join("::")]),
+        let is_self = first == "Self";
+        if (is_self || self.variables.is_type_parameter(first)) && !rest.is_empty() {
+            return None;
         }
+        if is_self {
+            return self.self_types();
+        }
+        if !self.variables.is_type_parameter(first) {
+            return Some(vec![self.variables.items.type_named(path, self.scope)]);
+        }
+        let mut found = Vec::new();
+        for parameter in self.variables.bounds_of(first) {
+            if let Some(bounds) = parameter.bounds {
+                self.collect_bounds(bounds, parameter.scope, &mut found);
+            }
+        }
+        Some(found)
     }
 
-    /// The traits of `A + B<u8> + 'a`, lifetimes and `Fn(..)` aside.
-    fn collect_bounds(&self, node: Node<'t>, out: &mut Vec<String>) {
+    /// The traits of `A + B<u8> + 'a`, written in `scope`, lifetimes and
+    /// `Fn(..)` aside.
+    fn collect_bounds(&self, node: Node<'t>, scope: usize, out: &mut Vec<String>) {
         for bound in node.named_children(&mut node.walk()) {
             match bound.kind() {
-                "type_identifier" | "scoped_type_identifier" | "generic_type" => out.extend(
-                    named_type_path(bound, self.source).map(|segments| segments.join("::")),
-                ),
+                "type_identifier" | "scoped_type_identifier" | "generic_type" => {
+                    let path = self.path(bound);
+                    out.extend(path.map(|path| self.variables.items.type_named(&path, scope)));
+                }
                 "dynamic_type" | "abstract_type" | "bounded_type" | "higher_ranked_trait_bound" => {
-                    self.collect_bounds(bound, out);
+                    self.collect_bounds(bound, scope, out);
                 }
                 _ => {}
             }
@@ -556,11 +711,11 @@ impl<'t> Reading<'_, 't> {
                 self.types_of_value(value.named_child(0)?)
             }
             "struct_expression" => {
-                let path = named_type_path(value.child_by_field_name("name")?, self.source)?;
+                let path = self.path(value.child_by_field_name("name")?)?;
                 self.named_by(without_variant(&path))
             }
             "scoped_identifier" => {
-                let path = self.path_of(value)?;
+                let path = self.path(value)?;
                 let owner = without_variant(&path);
                 (owner.len() < path.len()).then(|| self.named_by(owner))?
             }
@@ -572,8 +727,8 @@ impl<'t> Reading<'_, 't> {
             "char_literal" => std_type("char"),
             "array_expression" | "tuple_expression" => Some(Vec::new()),
             "macro_invocation" => match self.text(value.child_by_field_name("macro")?).as_str() {
-                "vec" => std_type("Vec"),
-                "format" => std_type("String"),
+                "vec" => std_type("std::vec::Vec"),
+                "format" => std_type("std::string::String"),
                 _ => None,
             },
             _ => None,
@@ -595,7 +750,7 @@ impl<'t> Reading<'_, 't> {
         if function.kind() != "scoped_identifier" {
             return None;
         }
-        let path = self.path_of(function)?;
+        let path = self.path(function)?;
         let owner = built_by(&path)?;
         let owner_name = owner.last()?;
         if POINTERS.contains(&owner_name.as_str()) {
@@ -606,34 +761,18 @@ impl<'t> Reading<'_, 't> {
         }
         self.named_by(owner)
     }
-
-    /// The segments of the path of a function or a variant, generic arguments
-    /// aside. `None` for one that is not plain (`<T as Make>::make`).
-    fn path_of(&self, path: Node<'t>) -> Option<Vec<String>> {
-        let mut found: Vec<String> = match path.child_by_field_name("path") {
-            None => Vec::new(),
-            Some(scope) => match scope.kind() {
-                "scoped_identifier" => self.path_of(scope)?,
-                "generic_type" => named_type_path(scope, self.source)?,
-                "bracketed_type" => return None,
-                _ => segments(&node_text(scope, self.source)).collect(),
-            },
-        };
-        found.push(self.text(path.child_by_field_name("name")?));
-        Some(found)
-    }
 }
 
 /// Whether the identifier `token` of a macro body, followed by `=`, names an
 /// argument (`total = total()`) and not the pattern of an arm
 /// (`total = future => ..`).
-fn names_argument(token: Node<'_>) -> bool {
+fn names_argument(token: Token<'_, '_>) -> bool {
     /// How far the `=>` of an arm is looked for.
     const MAX_TOKENS: usize = 32;
-    let Some(equals) = token.next_sibling().filter(|next| next.kind() == "=") else {
+    let Some(equals) = token.next().filter(|next| next.kind() == "=") else {
         return false;
     };
-    let arrow = std::iter::successors(equals.next_sibling(), Node::next_sibling)
+    let arrow = std::iter::successors(equals.next(), Token::next)
         .take(MAX_TOKENS)
         .find(|token| matches!(token.kind(), "=>" | "," | ";"));
     arrow.is_none_or(|token| token.kind() != "=>")
@@ -653,28 +792,9 @@ fn built_by(path: &[String]) -> Option<&[String]> {
     (is_constructor(name) && is_written).then_some(owner)
 }
 
-/// The path of the enum when `path` names one of its variants
-/// (`Kind::Open`), else `path`.
-fn without_variant(path: &[String]) -> &[String] {
-    match path {
-        [owner @ .., variant]
-            if owner.last().is_some_and(|name| is_type_name(name)) && is_type_name(variant) =>
-        {
-            owner
-        }
-        _ => path,
-    }
-}
-
 /// Whether a segment of a path is an identifier alone.
 fn is_plain(segment: &str) -> bool {
     segment.chars().all(|c| c.is_alphanumeric() || c == '_')
-}
-
-/// `Pcm`, `Self`, `T`, neither a function (`new`) nor a constant (`MAX_LEN`).
-fn is_type_name(name: &str) -> bool {
-    name.starts_with(char::is_uppercase)
-        && (name.len() == 1 || name.contains(|c: char| c.is_lowercase()))
 }
 
 /// Whether a function of that name returns its type, by convention (Rust API

@@ -15,6 +15,7 @@
 //!    have a `body` and nest) and containing types, joined outermost-first
 //!    with `.`.
 
+use crate::models::ImportScope;
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
@@ -35,6 +36,54 @@ pub(crate) fn extract_file_scoped_namespace(root: Node<'_>, source: &[u8]) -> Op
         child = c.next_sibling();
     }
     None
+}
+
+/// What the `using` directives of a file bring in, those written in one of
+/// its namespaces included: namespaces, types under another name and types
+/// whose static members are named alone.
+pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope {
+    let mut scope = ImportScope {
+        package: extract_file_scoped_namespace(root, source),
+        ..ImportScope::default()
+    };
+    collect_usings(root, source, &mut scope);
+    scope
+}
+
+fn collect_usings(node: Node<'_>, source: &[u8], scope: &mut ImportScope) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "using_directive" => add_using(child, source, scope),
+            "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {
+                collect_usings(child, source, scope);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_using(directive: Node<'_>, source: &[u8], scope: &mut ImportScope) {
+    let alias = directive.child_by_field_name("name");
+    let mut cursor = directive.walk();
+    let path = directive
+        .named_children(&mut cursor)
+        .filter(|child| Some(*child) != alias)
+        .last();
+    let Some(path) = path else {
+        return;
+    };
+    let path: String = node_text(path, source).split_whitespace().collect();
+    let path = path.split('<').next().unwrap_or("");
+    let path = path.strip_prefix("global::").unwrap_or(path).to_string();
+    let is_static = directive
+        .children(&mut directive.walk())
+        .any(|child| child.kind() == "static");
+    match alias {
+        Some(alias) => scope.imports.push((node_text(alias, source), path)),
+        None if is_static => scope.static_wildcards.push(path),
+        None => scope.wildcards.push(path),
+    }
 }
 
 /// Dotted chain of enclosing block namespaces and containing types, built by

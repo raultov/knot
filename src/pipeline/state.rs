@@ -107,7 +107,7 @@ pub type ReadHashes = HashMap<PathBuf, String>;
 /// those of every directory (issue #114). A dependency
 /// `jvm-package:<package>` ([`PACKAGE_DEPENDENCY`]) stands for the Java and
 /// Kotlin files declaring that package, wherever they are (issue #105), and
-/// `rust-crate:<manifest>=<crate>` ([`RUST_CRATE_DEPENDENCY`]) for the
+/// `rust-crate:<manifest>=<layout>` ([`RUST_CRATE_DEPENDENCY`]) for the
 /// crate a Rust file was qualified against (issue #147).
 pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
 
@@ -117,12 +117,14 @@ pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
 pub(crate) const PACKAGE_DEPENDENCY: &str = "jvm-package:";
 
 /// Prefix of a [`FileDependencies`] entry naming the crate a Rust file's
-/// FQNs are anchored at: `rust-crate:<manifest>=<crate name>`, or
-/// `rust-crate:` for a file of no crate. The file is re-parsed when that
-/// manifest declares another crate name or is deleted, and when a manifest
-/// is added (or gains a name) between the file and that manifest's
-/// directory, or anywhere above a file of no crate (issue #147). An edit
-/// keeping the name (a version or dependency bump) re-parses nothing.
+/// FQNs are anchored at: `rust-crate:<manifest>=<layout>`, the crate name
+/// and the files its manifest makes the root of a crate
+/// (`CrateRoot::layout`), or `rust-crate:` for a file of no crate. The file
+/// is re-parsed when that manifest declares another layout or is deleted,
+/// and when a manifest is added (or gains a name) between the file and that
+/// manifest's directory, or anywhere above a file of no crate (issue #147).
+/// An edit keeping the layout (a version or dependency bump) re-parses
+/// nothing.
 pub(crate) const RUST_CRATE_DEPENDENCY: &str = "rust-crate:";
 
 /// The hash of a file an unfinished run was indexing: that of no content, so
@@ -576,8 +578,8 @@ fn names_changed(dep: &str, changed: &HashSet<String>) -> bool {
 const ANY_DIRECTORY: &str = "**";
 
 /// The changed `Cargo.toml` files among the modified, added and deleted
-/// ones, by repo-relative path, with the crate name each declares now:
-/// `None` when it declares none or was deleted.
+/// ones, by repo-relative path, with the layout of the crate each declares
+/// now: `None` when it declares none or was deleted.
 fn changed_manifests(
     modified: &[PathBuf],
     added: &[PathBuf],
@@ -586,7 +588,7 @@ fn changed_manifests(
 ) -> HashMap<String, Option<String>> {
     let present = modified.iter().chain(added).filter_map(|path| {
         let key = to_repo_relative(path, repo_root);
-        is_crate_manifest(&key).then(|| (key, CrateDiscovery::crate_name_of(path)))
+        is_crate_manifest(&key).then(|| (key, CrateDiscovery::layout_of(path)))
     });
     let gone = deleted
         .iter()
@@ -596,27 +598,27 @@ fn changed_manifests(
 }
 
 /// Whether the crate the Rust `file` was qualified against, recorded as
-/// `entry` (`<manifest>=<crate name>`, or empty for no crate; see
+/// `entry` (`<manifest>=<layout>`, or empty for no crate; see
 /// [`RUST_CRATE_DEPENDENCY`]), is no longer the one it belongs to.
 fn crate_dependency_changed(
     file: &str,
     entry: &str,
     changes: &HashMap<String, Option<String>>,
 ) -> bool {
-    // A crate name never holds a `=`, the manifest's path may (issue #159).
-    let (manifest, crate_name) = entry.rsplit_once('=').unwrap_or(("", ""));
+    // A layout never holds a `=`, the manifest's path may (issue #159).
+    let (manifest, layout) = entry.rsplit_once('=').unwrap_or(("", ""));
     let owner_dir = (!manifest.is_empty()).then(|| manifest_dir(manifest));
     if owner_dir.is_some()
-        && let Some(name_now) = changes.get(manifest)
-        && name_now.as_deref() != Some(crate_name)
+        && let Some(layout_now) = changes.get(manifest)
+        && layout_now.as_deref() != Some(layout)
     {
         return true;
     }
     // A manifest added, or gaining a name, nearer to the file than its
     // crate's: crate discovery takes the innermost one declaring a name.
-    changes.iter().any(|(path, name_now)| {
+    changes.iter().any(|(path, layout_now)| {
         let dir = manifest_dir(path);
-        name_now.is_some()
+        layout_now.is_some()
             && path != manifest
             && (dir.is_empty() || file.starts_with(&format!("{dir}/")))
             && owner_dir.is_none_or(|owner| {

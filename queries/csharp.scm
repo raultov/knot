@@ -67,7 +67,8 @@
 
 ; --- Constructor declarations ---
 (constructor_declaration
-  name: (identifier) @csharp.constructor.name)
+  name: (identifier) @csharp.constructor.name
+  parameters: (parameter_list) @csharp.signature)
 
 ; --- Property declarations ---
 (property_declaration

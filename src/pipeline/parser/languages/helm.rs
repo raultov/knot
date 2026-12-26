@@ -1,5 +1,6 @@
 use super::yaml::{key_to_string, parse_with_key_texts};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
+use crate::pipeline::files::read_source;
 use crate::pipeline::parser::utils::truncate_string;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ impl ChartLookup {
     pub(crate) fn name(&self, file: &Path) -> String {
         self.chart_yaml
             .as_deref()
-            .and_then(|chart_yaml| std::fs::read_to_string(chart_yaml).ok())
+            .and_then(|chart_yaml| read_source(chart_yaml).ok())
             .and_then(|source| serde_yaml::from_str::<serde_yaml::Value>(&source).ok())
             .and_then(|yaml| yaml.get("name")?.as_str().map(str::to_string))
             .or_else(|| Some(file.parent()?.file_name()?.to_str()?.to_string()))

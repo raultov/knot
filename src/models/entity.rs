@@ -344,6 +344,23 @@ impl EntityKind {
             .map(|(kind, _)| kind.clone())
     }
 
+    /// Whether an entity of this kind holds a value: a property, a field or a
+    /// constant.
+    pub fn is_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Constant
+                | Self::KotlinProperty
+                | Self::GroovyProperty
+                | Self::CSharpProperty
+                | Self::CSharpField
+                | Self::CSharpConstant
+                | Self::PythonConstant
+                | Self::RustConstant
+                | Self::RustStatic
+        )
+    }
+
     /// Type-like kinds that may be the target of an inheritance or
     /// type-usage reference. C# constructor entities share their class's
     /// name (`BaseService` class + `BaseService` constructor), so name-only
@@ -382,6 +399,17 @@ impl EntityKind {
                 | Self::RustTrait
         )
     }
+}
+
+/// The types the objects without a class of their own (`new Thread() { … }`)
+/// near an entity are made from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectTypes {
+    /// Those of the objects around it, the innermost first: their members are
+    /// visible in it.
+    pub around: Vec<String>,
+    /// Those of the objects in it: what it refers to may be a member of one.
+    pub within: Vec<String>,
 }
 
 /// A raw entity extracted from the AST before embedding.
@@ -485,6 +513,20 @@ pub struct ParsedEntity {
     /// to resolve bare module imports to the correct entity within the target file.
     pub default_export: Option<String>,
 
+    /// On the first entity of a Python file, the names it imports, which
+    /// others may read from it, each with the path it stands for
+    /// (`add=.generator.add`), and `*` for the modules it imports every name
+    /// of. On that of a JavaScript or TypeScript one, the modules it exports
+    /// every name of (`*=./store`), and `default` for the one it is exported
+    /// as (`module.exports = require('./store')`), the functions returning
+    /// what another one of the file does (`open()=make`), and the members its
+    /// objects have under another name than that of the function they are, or
+    /// from another module (`api.stop()=halt`, `useApi().find()=./db#find`).
+    /// On the identity of a `package.json`, the modules others import from the package, each after
+    /// its path in it (`entry=lib/logger.js`, `entry/v2/*=src/v2/*.ts`).
+    /// Persisted.
+    pub given_names: Vec<String>,
+
     /// Source language (`"java"` or `"typescript"`).
     pub language: String,
 
@@ -498,6 +540,12 @@ pub struct ParsedEntity {
     /// Used to determine if an orphaned reference is contained within this entity.
     pub end_line: usize,
 
+    /// The first and the last line of the block declaring this entity, when it
+    /// is one of the body of a function: its name is seen there alone. Told for
+    /// the functions, the classes and the constants of JavaScript, TypeScript
+    /// and Python, and for the functions of Kotlin and C#. Persisted.
+    pub scope_lines: Option<(usize, usize)>,
+
     /// Enclosing class name for methods. Used to resolve local calls.
     /// `None` for class/interface entities and top-level functions.
     pub enclosing_class: Option<String>,
@@ -509,6 +557,10 @@ pub struct ParsedEntity {
     /// Populated by language-specific qualifier passes; `None` for non-Rust or
     /// when the enclosing class FQN is unknown.
     pub enclosing_class_fqn: Option<String>,
+
+    /// Java, Kotlin and Groovy: the objects near this entity that have no class
+    /// of their own.
+    pub object_types: ObjectTypes,
 
     /// Logical repository name for multi-repository isolation.
     /// Used to separate entities from different codebases in shared databases.
@@ -561,15 +613,21 @@ pub struct ResolutionEntity {
     pub file_path: String,
     /// 1-based. Orders the entities sharing an FQN or a name (issue #195).
     pub start_line: usize,
+    pub end_line: usize,
+    /// See [`ParsedEntity::scope_lines`].
+    pub scope_lines: Option<(usize, usize)>,
     pub kind: EntityKind,
     pub enclosing_class: Option<String>,
     pub enclosing_class_fqn: Option<String>,
+    pub object_types: ObjectTypes,
     pub signature: Option<String>,
     pub reference_intents: Vec<ReferenceIntent>,
     pub relationships: Vec<(Uuid, RelationshipType)>,
     pub alias_module_path: Option<String>,
     pub original_export_name: Option<String>,
     pub default_export: Option<String>,
+    /// See [`ParsedEntity::given_names`].
+    pub given_names: Vec<String>,
     pub is_test_context: bool,
     pub internal_linkage: bool,
     pub included_sources: Vec<String>,
@@ -585,15 +643,19 @@ impl From<&ParsedEntity> for ResolutionEntity {
             fqn: entity.fqn.clone(),
             file_path: entity.file_path.clone(),
             start_line: entity.start_line,
+            end_line: entity.end_line,
+            scope_lines: entity.scope_lines,
             kind: entity.kind.clone(),
             enclosing_class: entity.enclosing_class.clone(),
             enclosing_class_fqn: entity.enclosing_class_fqn.clone(),
+            object_types: entity.object_types.clone(),
             signature: entity.signature.clone(),
             reference_intents: entity.reference_intents.clone(),
             relationships: Vec::new(),
             alias_module_path: entity.alias_module_path.clone(),
             original_export_name: entity.original_export_name.clone(),
             default_export: entity.default_export.clone(),
+            given_names: entity.given_names.clone(),
             is_test_context: entity.is_test_context,
             internal_linkage: entity.internal_linkage,
             included_sources: entity.included_sources.clone(),
@@ -657,6 +719,7 @@ impl ParsedEntity {
             file_path,
             start_line,
             end_line,
+            scope_lines: None,
             enclosing_class,
             repo_name,
             reference_intents: Vec::new(),
@@ -676,7 +739,9 @@ impl ParsedEntity {
             alias_module_path: None,
             original_export_name: None,
             default_export: None,
+            given_names: Vec::new(),
             enclosing_class_fqn: None,
+            object_types: ObjectTypes::default(),
             is_test_context: false,
             import_scope: None,
             embed_text: String::new(),

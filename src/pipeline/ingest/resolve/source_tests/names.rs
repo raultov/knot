@@ -1,0 +1,392 @@
+//! What a name of a file stands for before any other file is looked at: the
+//! names it declares, its type parameters and its aliases, in every language.
+
+use super::super::test_utils::edges_of_tree;
+use crate::models::RelationshipType;
+
+/// The references of `tree`, those of the `<module>` entities aside.
+fn references(tree: &str) -> Vec<String> {
+    let mut edges = edges_of_tree(tree, &RelationshipType::References);
+    edges.retain(|edge| !edge.starts_with("<module>"));
+    edges
+}
+
+/// Names of classes given to something else, by files of each language.
+const DECLARED_NAMES: &[&str] = &[
+    "
+=== qa/Types.kt
+package qa
+class User
+class Page
+class Item
+class Limit
+class Label
+=== qa/A.kt
+package qa.Page
+import qa.*
+enum class Kind { User, Page(1) { val x = 1 }; }
+object Holder { val Item = 1; const val Limit = 2; fun total() = Item + Limit }
+fun Label(Page: Int, b: Int = f(User = 1)) {}
+@Unknown(Label = \"x\") annotation class Note(val Label: String)
+interface Shape { companion object Label { val y = 1 } }
+fun run() {
+    val Page = 1
+    val double = { User: Int -> User * 2 }
+    for (Item in 1..2) print(Item)
+    val (Limit, rest) = pair()
+    list.forEach User@{ return@User }
+    try { } catch (Item: Exception) { print(Item) }
+    a Page b
+    print(Page.dec())
+}
+",
+    "
+=== qa/Types.java
+package qa;
+class User {}
+class Page {}
+class Item {}
+class Limit {}
+=== qa/A.java
+package qa;
+enum Kind { User, Page(1) { int x; }; Kind(int... a) {} }
+class Holder {
+    static final int Item = 1;
+    int Limit;
+    void Page(int User) { int Limit = User; }
+}
+",
+    "
+=== qa/Types.cs
+namespace Qa;
+class User {}
+class Page {}
+class Item {}
+class Limit {}
+class Models {}
+=== qa/A.cs
+using Other.Models;
+namespace Qa.Page
+{
+    enum Kind { User, Page = 1 }
+    class Holder
+    {
+        const int Item = 1;
+        int Limit { get; set; }
+        void Page(int User) { var total = User + Limit; Send(Item, Page: Limit); }
+        int Total() { return Limit; }
+        object Copy() => new { User = Limit, Item };
+        int Size() => Limit.Digits.Count;
+        void Fill(Crate box) { box = new Crate { User = 1, Page = Item }; }
+        bool Has(object x) => x is Limit;
+    }
+}
+",
+    "
+=== src/types.ts
+export class User {}
+export class Page {}
+export class Item {}
+export class Limit {}
+=== src/a.ts
+import { User, Page, Item, Limit } from './types';
+export enum Kind { User, Page = 1 }
+export class Holder {
+  Item = 1;
+  static Limit = 2;
+  Page() {}
+  run(User: number) {
+    const Item = User;
+    for (const Page of pages) { send(Page, Page.size); }
+    return { Page: Item, Limit: 1 };
+  }
+}
+export const each = (Limit: number) => Limit * 2;
+export interface Shape { User: number; Page(Item: number): void }
+",
+    "
+=== qa/types.py
+class User: pass
+class Page: pass
+def limit(): pass
+=== qa/a.py
+from qa.types import User, Page, limit
+class Kind:
+    User = 1
+def run(limit, start=make(Page=1)):
+    User = 2
+    return start(target=limit, other=User)
+",
+    "
+=== qa/Types.groovy
+package qa
+class User {}
+class Page {}
+class Item {}
+class Limit {}
+=== qa/A.groovy
+package qa
+enum Kind { User, Page }
+class Holder {
+    static final int Item = 1
+    int Limit
+    def Page() {}
+    def run(int User) { def Item = User; return Item + Limit }
+}
+",
+];
+
+/// What a file declares, or gives a parameter, a variable, a label or an
+/// argument, is no reference to the class of that name.
+#[test]
+fn a_declared_name_is_no_reference() {
+    for tree in DECLARED_NAMES {
+        assert_eq!(references(tree), Vec::<String>::new(), "{tree}");
+    }
+}
+
+/// Classes with type parameters named after others, and the references their
+/// files make.
+const TYPE_PARAMETERS: &[(&str, &[&str])] = &[
+    (
+        "
+=== qa/Types.java
+package qa;
+class Item {}
+class Shape {}
+=== qa/A.java
+package qa;
+class Box<Item> {
+    Item get() { return null; }
+}
+class Drawer {
+    <Item extends Shape> void open(Item item) {}
+    Item close() { return null; }
+}
+",
+        &[
+            "qa.Drawer -> qa.Item",
+            "qa.Drawer -> qa.Shape",
+            "qa.Drawer.close -> qa.Item",
+            "qa.Drawer.open -> qa.Shape",
+        ],
+    ),
+    (
+        "
+=== qa/Types.kt
+package qa
+class Item
+class Shape
+=== qa/A.kt
+package qa
+class Box<Item> {
+    fun get(): Item = TODO()
+    fun all(): List<Item> = listOf<Item>()
+}
+fun <Item : Shape> open(item: Item) {}
+fun <Item> check(item: Item) where Item : Shape {}
+fun close(): Item = Item()
+",
+        &[
+            "qa.check -> qa.Shape",
+            "qa.close -> qa.Item",
+            "qa.open -> qa.Shape",
+        ],
+    ),
+    (
+        "
+=== qa/Types.cs
+namespace Qa;
+class Item {}
+class Shape {}
+=== qa/A.cs
+namespace Qa;
+class Box<Item>
+{
+    Item Get() => default;
+    Item Make() { return new Item(); }
+}
+class Drawer
+{
+    void Open<Item>(Item item) where Item : Shape {}
+    Item Close() => null;
+}
+",
+        &[
+            "Qa.Drawer -> Qa.Item",
+            "Qa.Drawer -> Qa.Shape",
+            "Qa.Drawer.Close -> Qa.Item",
+            "Qa.Drawer.Open -> Qa.Shape",
+        ],
+    ),
+    (
+        "
+=== src/types.ts
+export class Item {}
+export class Shape {}
+=== src/a.ts
+import { Item, Shape } from './types';
+export class Box<Item> {
+  get(): Item { return null as any; }
+}
+export function open<Item extends Shape>(item: Item): void {}
+export function close(): Item { return null as any; }
+",
+        &["close -> Item", "open -> Shape"],
+    ),
+    (
+        "
+=== qa/Types.groovy
+package qa
+class Item {}
+class Shape {}
+=== qa/A.groovy
+package qa
+class Box<Item> {
+    Item get() { null }
+}
+class Drawer {
+    public <K, Item extends Shape> void open(Item item, Map<K, Item> all) {}
+    Item close() { null }
+}
+",
+        &["qa.Drawer.close -> qa.Item", "qa.Drawer.open -> qa.Shape"],
+    ),
+];
+
+/// A type parameter stands for its bound, if it has one, and hides the class
+/// of its name in what it is a parameter of, and nowhere else.
+#[test]
+fn a_type_parameter_is_no_class() {
+    for (tree, expected) in TYPE_PARAMETERS {
+        assert_eq!(references(tree), *expected, "{tree}");
+    }
+    let calls = |tree: &str| edges_of_tree(tree, &RelationshipType::Calls);
+    let created = "
+=== a.cs
+namespace Qa;
+class Item { public Item() {} }
+class Box<Item> where Item : new()
+{
+    Item Make() { return new Item(); }
+}
+=== b.cpp
+namespace qa {
+struct Thing { Thing(); };
+template <class Thing> void start(Thing thing) { Thing(); }
+}
+";
+    assert_eq!(calls(created), Vec::<String>::new());
+}
+
+/// An alias of the file is the type it stands for.
+#[test]
+fn an_alias_is_the_type_it_stands_for() {
+    let calls = |tree: &str| edges_of_tree(tree, &RelationshipType::Calls);
+    let kotlin = "
+=== qa/a/Repo.kt
+package qa.a
+class Repo(val url: String) { fun find() {} }
+=== qa/A.kt
+package qa
+typealias Store = qa.a.Repo
+typealias Handler = (Int) -> Unit
+class Handler2
+fun read(store: Store): Handler? { store.find(); return null }
+fun make() = Store(\"x\")
+";
+    assert_eq!(
+        references(kotlin),
+        ["qa.make -> qa.a.Repo", "qa.read -> qa.a.Repo"]
+    );
+    assert_eq!(
+        calls(kotlin),
+        ["qa.make -> qa.a.Repo", "qa.read -> qa.a.Repo.find"]
+    );
+    let typescript = "
+=== src/repo.ts
+export class Repo { find() {} }
+export class Color {}
+=== src/a.ts
+import { Repo } from './repo';
+type Store = Repo | null;
+type Color = 'red' | 'blue';
+export const Tone = { Dark: 1 } as const;
+export type Tone = keyof typeof Tone;
+export function read(store: Store, color: Color): void { store.find(); }
+export function shade(tone: Tone) { return Tone.Dark; }
+";
+    assert_eq!(references(typescript), ["read -> Repo", "shade -> Tone"]);
+    assert_eq!(calls(typescript), ["read -> Repo.find"]);
+}
+
+/// A class does not refer to itself, while a function, a method or a property
+/// named after a type refers to it.
+#[test]
+fn a_member_named_after_a_type_refers_to_it() {
+    let kotlin = "
+=== qa/Job.kt
+package qa
+class Job { fun next(): Job? = null }
+fun Job(parent: Job?): Job = Job()
+";
+    assert_eq!(
+        references(kotlin),
+        ["qa.Job -> qa.Job", "qa.Job.next -> qa.Job"]
+    );
+    let csharp = "
+=== Color.cs
+namespace Qa;
+class Color { static Color Red; Color Mix(Color other) => null; }
+=== Shape.cs
+namespace Qa;
+class Shape { public Color Color { get; set; } bool IsRed() => Color.IsRed; }
+";
+    assert_eq!(
+        references(csharp),
+        [
+            "Qa.Color.Mix -> Qa.Color",
+            "Qa.Shape -> Qa.Color",
+            "Qa.Shape.IsRed -> Qa.Color",
+        ]
+    );
+}
+
+/// The base of a Python class is what its module or its import says, even one
+/// of the name of the class, which that name stands for from there on.
+#[test]
+fn a_python_class_may_bear_the_name_of_its_base() {
+    let tree = "
+=== qa/models.py
+class User:
+    def save(self): pass
+class Page:
+    def load(self): pass
+=== qa/admin.py
+from qa import models
+from qa.models import Page
+class User(models.User):
+    def save(self): super().save()
+class Page(Page):
+    def show(self): self.load()
+def run(page):
+    page = Page()
+    page.show()
+=== qa/other.py
+class User:
+    def save(self): pass
+";
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Extends),
+        ["Page -> Page", "User -> User"]
+    );
+    assert_eq!(
+        edges_of_tree(tree, &RelationshipType::Calls),
+        [
+            "Page.show -> Page.load",
+            "User.save -> User.save",
+            "run -> Page",
+            "run -> Page.show",
+        ]
+    );
+}

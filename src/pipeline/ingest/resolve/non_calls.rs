@@ -444,23 +444,23 @@ mod tests {
             "Config",
             "Config",
             None,
-            "src/config.rs",
-            EntityKind::RustStruct,
+            "src/config.cs",
+            EntityKind::CSharpStruct,
         );
         let config_in_file_b = mock_resolution_entity_with_kind(
             "Config",
             "Config",
             None,
-            "src/other/types.rs",
-            EntityKind::RustStruct,
+            "src/other/types.cs",
+            EntityKind::CSharpStruct,
         );
 
         let mut caller = mock_resolution_entity_with_kind(
             "load",
-            "Config::load",
+            "Config.load",
             Some("Config"),
-            "src/config.rs",
-            EntityKind::RustMethod,
+            "src/config.cs",
+            EntityKind::CSharpMethod,
         );
         caller.reference_intents = vec![ReferenceIntent::TypeReference {
             type_name: "Config".to_string(),
@@ -492,23 +492,23 @@ mod tests {
             "Config",
             "Config",
             None,
-            "src/a.rs",
-            EntityKind::RustStruct,
+            "src/a.cs",
+            EntityKind::CSharpStruct,
         );
         let config_file_b = mock_resolution_entity_with_kind(
             "Config",
             "Config",
             None,
-            "src/b.rs",
-            EntityKind::RustStruct,
+            "src/b.cs",
+            EntityKind::CSharpStruct,
         );
 
         let mut caller = mock_resolution_entity_with_kind(
             "do_work",
             "do_work",
             None,
-            "src/c.rs",
-            EntityKind::RustFunction,
+            "src/c.cs",
+            EntityKind::CSharpMethod,
         );
         caller.reference_intents = vec![ReferenceIntent::TypeReference {
             type_name: "Config".to_string(),
@@ -528,23 +528,23 @@ mod tests {
             "Config",
             "Config",
             None,
-            "src/config.rs",
-            EntityKind::RustStruct,
+            "src/config.cs",
+            EntityKind::CSharpStruct,
         );
         let other_config = mock_resolution_entity_with_kind(
             "Config",
             "Config",
             None,
-            "src/other.rs",
-            EntityKind::RustStruct,
+            "src/other.cs",
+            EntityKind::CSharpStruct,
         );
 
         let mut caller = mock_resolution_entity_with_kind(
             "load",
-            "Config::load",
+            "Config.load",
             Some("Config"),
-            "src/other.rs",
-            EntityKind::RustMethod,
+            "src/other.cs",
+            EntityKind::CSharpMethod,
         );
         caller.reference_intents = vec![ReferenceIntent::TypeReference {
             type_name: "Config".to_string(),

@@ -71,25 +71,55 @@
   name: (identifier) @function.name
   parameters: (formal_parameters) @signature)
 
-; --- Arrow function assigned to a variable (const foo = () => ...) ---
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @function.name
-    value: (arrow_function
-      parameters: (formal_parameters) @signature)))
+; --- Functions and classes written as expressions ---
+; Matches: const foo = () => {}; let bar = x => x; var baz = function* () {};
+;          exports.foo = function () {}; export default async () => {}; export default class {}
+; Indexed under the name they are bound to, `default` for a default export without one.
+(variable_declarator
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
-; --- Top-level const declarations (const MY_CONST = ...) ---
-; These become Constant entities
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @constant.name))
+(assignment_expression
+  right: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
-; --- Default export arrow function (export default () => {...}) ---
-; We'll capture the "default" keyword as a synthetic name for the function
 (export_statement
-  "default" @function.name
-  (arrow_function
-    parameters: (formal_parameters) @signature))
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
+
+; One of the values an export is chosen from: module.exports = Object.is || function () {}
+(binary_expression
+  [(arrow_function) (function_expression)] @function.value)
+
+(ternary_expression
+  [(arrow_function) (function_expression)] @function.value)
+
+(parenthesized_expression
+  [(arrow_function) (function_expression)] @function.value)
+
+(variable_declarator value: (class) @class.value)
+(assignment_expression right: (class) @class.value)
+(export_statement value: (class) @class.value)
+
+; --- Top-level constant declarations (const MY_CONST = ..., let, var) ---
+; These become Constant entities, those holding a function too, but not those holding a class
+(variable_declarator
+  name: (identifier) @constant.name)
+
+; const { use: useLanguage, provider: Provider } = createContext(); const [store, setStore] = createStore();
+; Each name is a constant. What a module is destructured into are imports.
+(variable_declarator
+  name: (object_pattern [
+    (shorthand_property_identifier_pattern) @constant.name
+    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @constant.name)
+    (pair_pattern value: (identifier) @constant.name)
+    (pair_pattern value: (assignment_pattern left: (identifier) @constant.name))
+    (rest_pattern (identifier) @constant.name)])
+  value: (_))
+
+(variable_declarator
+  name: (array_pattern [
+    (identifier) @constant.name
+    (assignment_pattern left: (identifier) @constant.name)
+    (rest_pattern (identifier) @constant.name)])
+  value: (_))
 
 ; --- Enum declarations ---
 (enum_declaration

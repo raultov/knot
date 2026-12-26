@@ -1,23 +1,24 @@
-use crate::models::{CallIntent, ReferenceIntent};
+use crate::models::ReferenceIntent;
 use crate::pipeline::parser::utils::{
     extract_identifiers_from_decorator, extract_type_references, find_node_value_recursive,
-    find_parent_by_kind, is_capitalized, node_text,
+    find_parent_by_kind, is_capitalized, node_text, push_calls, qualified_type,
 };
 use tree_sitter::Node;
 
 pub(crate) use super::javascript::extract_enum_usages_javascript as extract_enum_usages_typescript;
 pub(crate) use super::javascript::extract_jsx_component_invocation;
-use super::javascript::extract_member_accesses_javascript;
 pub(crate) use super::javascript::extract_single_call_intent_javascript as extract_single_call_intent_typescript;
-
-// Test-only consumer; cfg(test) keeps the lib profile free of unused-import warnings.
-#[cfg(test)]
-pub(crate) use super::javascript::extract_callback_arguments;
+use super::javascript::{
+    DEFAULT_EXPORT, collect_require_destructure_intents, extract_call_intents_javascript,
+    extract_member_accesses_javascript, parent_types, passed_member,
+};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
 
 /// Recursively extract all call intents from TypeScript/TSX, returning (intent, byte_pos) pairs.
 pub(crate) fn collect_all_reference_intents_typescript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
     let byte_pos = node.start_byte();
@@ -27,7 +28,7 @@ pub(crate) fn collect_all_reference_intents_typescript(
         "call_expression" | "new_expression" => {
             // Use non-recursive extraction to avoid double-processing children
             // (this function already handles recursion via the child loop below)
-            let call_intents = extract_single_call_intent_typescript(node, source);
+            let call_intents = extract_single_call_intent_typescript(node, source, types);
             for call in call_intents {
                 intents.push((
                     ReferenceIntent::Call {
@@ -71,6 +72,12 @@ pub(crate) fn collect_all_reference_intents_typescript(
                 intents.push((ReferenceIntent::TypeReference { type_name, line }, byte_pos));
             }
         }
+        "nested_type_identifier" => {
+            if let Some(type_name) = qualified_type(node, source) {
+                intents.push((ReferenceIntent::TypeReference { type_name, line }, byte_pos));
+            }
+            return;
+        }
         "export_statement" => {
             extract_export_statement_intents(node, source, intents);
         }
@@ -85,30 +92,24 @@ pub(crate) fn collect_all_reference_intents_typescript(
                 is_type_import,
             );
         }
+        "lexical_declaration" | "variable_declaration" => {
+            collect_require_destructure_intents(node, source, intents, byte_pos, line);
+        }
+        "member_expression" => {
+            let passed = passed_member(node, source, types);
+            intents.extend(passed.map(|passed| (passed, byte_pos)));
+        }
         "identifier" => {
-            let name = node_text(node, source);
-            if is_capitalized(&name)
-                && !TS_GLOBALS.contains(&name.as_str())
-                && let Some(parent) = node.parent()
-                && !is_identifier_excluded_from_value_ref(parent, node)
-            {
-                intents.push((
-                    ReferenceIntent::ValueReference {
-                        value_name: name,
-                        line,
-                    },
-                    byte_pos,
-                ));
-            }
+            let reference = value_reference(node, source, types);
+            intents.extend(reference.map(|reference| (reference, byte_pos)));
         }
         _ => {}
     }
 
     // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_all_reference_intents_typescript(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_all_reference_intents_typescript(child, source, types, intents);
     }
 }
 
@@ -146,8 +147,12 @@ fn process_export_clause_specifiers(
         if spec.kind() == "export_specifier"
             && let Some(name_node) = spec.child_by_field_name("name")
         {
-            let name = node_text(name_node, source);
-            if is_capitalized(&name) {
+            let declared = node_text(name_node, source);
+            // The name the file knows it by.
+            let name = spec
+                .child_by_field_name("alias")
+                .map_or_else(|| declared.clone(), |alias| node_text(alias, source));
+            if is_capitalized(&declared) || is_capitalized(&name) {
                 if is_type_export || clause_node.kind() == "export_type_clause" {
                     intents.push((
                         ReferenceIntent::TypeReference {
@@ -168,20 +173,6 @@ fn process_export_clause_specifiers(
             }
         }
         spec_child = spec.next_sibling();
-    }
-}
-
-/// Extract the root type name from a TypeScript type node, stripping generics
-/// and qualified path prefixes. E.g. `Generic<T>` → "Generic", `NS.Parent` → "Parent".
-fn extract_root_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "identifier" | "type_identifier" => Some(node_text(node, source)),
-        "generic_type" => node.child(0).map(|c| node_text(c, source)),
-        "member_expression" | "nested_type_identifier" => node_text(node, source)
-            .split('.')
-            .next_back()
-            .map(|s| s.to_string()),
-        _ => None,
     }
 }
 
@@ -220,26 +211,53 @@ const TS_GLOBALS: &[&str] = &[
     "super",
 ];
 
-/// Returns true if the given identifier node is excluded from value reference extraction.
-/// Excludes identifiers in declarative contexts (class/interface/function names),
-/// import/export specifiers, member expression properties, and pair keys.
-fn is_identifier_excluded_from_value_ref(parent: Node<'_>, node: Node<'_>) -> bool {
-    matches!(
-        parent.kind(),
+/// The reference the capitalized `identifier` makes to a value: none for the
+/// name of what is declared or imported there, which `parent` tells, nor for a
+/// parameter or a variable of the blocks around it.
+fn value_reference(
+    identifier: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<ReferenceIntent> {
+    let value_name = node_text(identifier, source);
+    let is_named = is_capitalized(&value_name)
+        && !TS_GLOBALS.contains(&value_name.as_str())
+        && !names_what_is_declared(identifier.parent()?, identifier)
+        && !types.is_local_value(&value_name, identifier.start_byte());
+    let line = identifier.start_position().row + 1;
+    is_named.then_some(ReferenceIntent::ValueReference { value_name, line })
+}
+
+/// Whether `node` is what `parent` declares, imports or exports by that name,
+/// or the key of a property.
+fn names_what_is_declared(parent: Node<'_>, node: Node<'_>) -> bool {
+    let is_field = |field: &str| parent.child_by_field_name(field).as_ref() == Some(&node);
+    match parent.kind() {
         "class_declaration"
-            | "interface_declaration"
-            | "function_declaration"
-            | "generator_function_declaration"
-            | "method_definition"
-            | "import_specifier"
-            | "export_specifier"
-            | "property_identifier"
-            | "shorthand_property_identifier"
-    ) || (parent.kind() == "member_expression"
-        && parent.child_by_field_name("property").as_ref() == Some(&node))
-        || (parent.kind() == "variable_declarator"
-            && parent.child_by_field_name("name").as_ref() == Some(&node))
-        || (parent.kind() == "pair" && parent.child_by_field_name("key").as_ref() == Some(&node))
+        | "abstract_class_declaration"
+        | "class"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "enum_assignment"
+        | "internal_module"
+        | "module"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "function_expression"
+        | "function_signature"
+        | "variable_declarator" => is_field("name"),
+        "method_definition"
+        | "import_specifier"
+        | "export_specifier"
+        | "import_clause"
+        | "namespace_import"
+        | "import_require_clause"
+        | "property_identifier"
+        | "shorthand_property_identifier" => true,
+        "member_expression" => is_field("property"),
+        "pair" => is_field("key"),
+        _ => false,
+    }
 }
 
 /// Recursively extract capitalized identifiers used as values (not types) from TS/JS AST.
@@ -260,279 +278,97 @@ fn is_identifier_excluded_from_value_ref(parent: Node<'_>, node: Node<'_>) -> bo
 pub(crate) fn extract_value_references_typescript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    let line = node.start_position().row + 1;
-
     if node.kind() == "identifier" {
-        let name = node_text(node, source);
-        if is_capitalized(&name)
-            && !TS_GLOBALS.contains(&name.as_str())
-            && let Some(parent) = node.parent()
-            && !is_identifier_excluded_from_value_ref(parent, node)
-        {
-            intents.push(ReferenceIntent::ValueReference {
-                value_name: name,
-                line,
-            });
-        }
+        intents.extend(value_reference(node, source, types));
         return;
     }
 
-    // Recurse into children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_value_references_typescript(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        extract_value_references_typescript(child, source, types, intents);
     }
 }
 
-/// Extract class inheritance (extends/implements) from TypeScript AST nodes.
-/// Handles both class_declaration and interface_declaration AST nodes.
-#[expect(
-    clippy::excessive_nesting,
-    reason = "function is verbose but correct — extraction deferred"
-)]
+/// Extract class inheritance (extends/implements) from the declaration of a
+/// class, abstract or not, or of an interface.
 pub(crate) fn extract_class_inheritance(
     entity_node: Node<'_>,
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
 ) {
     let line = entity_node.start_position().row + 1;
+    let extends = |parent| ReferenceIntent::Extends { parent, line };
+    let implements = |interface| ReferenceIntent::Implements { interface, line };
 
-    match entity_node.kind() {
-        "class_declaration" => {
-            let mut child = entity_node.child(0);
-            while let Some(c) = child {
-                if c.kind() == "class_heritage" {
-                    let mut hc = c.child(0);
-                    while let Some(heritage) = hc {
-                        match heritage.kind() {
-                            "extends_clause" => {
-                                if let Some(name) = heritage
-                                    .child_by_field_name("value")
-                                    .and_then(|n| extract_root_type_name(n, source))
-                                {
-                                    intents.push(ReferenceIntent::Extends { parent: name, line });
-                                }
-                            }
-                            "implements_clause" => {
-                                let mut tc = heritage.child(0);
-                                while let Some(type_child) = tc {
-                                    if let Some(name) = extract_root_type_name(type_child, source) {
-                                        intents.push(ReferenceIntent::Implements {
-                                            interface: name,
-                                            line,
-                                        });
-                                    }
-                                    tc = type_child.next_sibling();
-                                }
-                            }
-                            _ => {}
-                        }
-                        hc = heritage.next_sibling();
+    let mut cursor = entity_node.walk();
+    for clauses in entity_node.named_children(&mut cursor) {
+        match clauses.kind() {
+            "class_heritage" => {
+                let mut cursor = clauses.walk();
+                for clause in clauses.named_children(&mut cursor) {
+                    let types = types_of_clause(clause, source);
+                    match clause.kind() {
+                        "extends_clause" => intents.extend(types.map(extends)),
+                        "implements_clause" => intents.extend(types.map(implements)),
+                        _ => {}
                     }
                 }
-                child = c.next_sibling();
             }
-        }
-        "interface_declaration" => {
-            let mut child = entity_node.child(0);
-            while let Some(c) = child {
-                if c.kind() == "extends_type_clause" {
-                    let mut tc = c.child_by_field_name("type");
-                    while let Some(type_child) = tc {
-                        if let Some(name) = extract_root_type_name(type_child, source) {
-                            intents.push(ReferenceIntent::Extends { parent: name, line });
-                        }
-                        tc = type_child.next_named_sibling();
-                    }
-                }
-                child = c.next_sibling();
+            "extends_type_clause" => {
+                intents.extend(types_of_clause(clauses, source).map(extends));
             }
+            _ => {}
         }
-        _ => {}
     }
+}
+
+/// The types a heritage clause names, without their type arguments.
+fn types_of_clause(clause: Node<'_>, source: &[u8]) -> impl Iterator<Item = String> {
+    let mut cursor = clause.walk();
+    let types: Vec<String> = clause
+        .named_children(&mut cursor)
+        .flat_map(|named| parent_types(named, source))
+        .collect();
+    types.into_iter()
 }
 
 /// Extract reference intents from a TypeScript function/method body (wrapper for backward compatibility).
 pub(crate) fn extract_reference_intents_typescript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    let mut call_intents = Vec::new();
-    extract_call_intents_typescript(node, source, &mut call_intents);
-    for call in call_intents {
-        intents.push(ReferenceIntent::Call {
-            method: call.method,
-            receiver: call.receiver,
-            line: call.line,
-            arg_count: call.arg_count,
-        });
-    }
+    let mut calls = Vec::new();
+    extract_call_intents_javascript(node, source, types, &mut calls);
+    push_calls(calls, intents);
 
-    extract_member_accesses_javascript(node, source, intents);
-    extract_enum_usages_typescript(node, source, intents);
+    extract_member_accesses_javascript(node, source, types, intents);
+    extract_enum_usages_typescript(node, source, types, intents);
     extract_type_references(node, source, intents);
-    extract_value_references_typescript(node, source, intents);
-}
-
-/// Extract call expression call intents from a TypeScript function/method body.
-///
-/// Handles:
-/// - Direct calls: `method()`, `this.method()`
-/// - Member calls: `obj.method()`, `this.service.method()`
-/// - New expressions: `new MyClass()`
-/// - JSX components: `<ChartToolbar />`, `<Sheet.Content />`
-/// - Callbacks passed as arguments: `app.use(auth.handler)` -> records call to handler
-/// - Bind calls: `this.method.bind(this)` -> records call to method
-///
-/// `this.<member>` reads, writes and arguments are member accesses, not
-/// calls; they are collected by [`extract_reference_intents_typescript`].
-pub(crate) fn extract_call_intents_typescript(
-    node: Node<'_>,
-    source: &[u8],
-    intents: &mut Vec<CallIntent>,
-) {
-    if node.kind() == "new_expression" {
-        // TS-specific: also handles type_identifier (e.g., new MyGeneric<string>())
-        let line = node.start_position().row + 1;
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            if c.kind() == "identifier" || c.kind() == "type_identifier" {
-                intents.push(CallIntent {
-                    method: node_text(c, source),
-                    receiver: None,
-                    line,
-                    arg_count: None,
-                });
-                break;
-            }
-            child = c.next_sibling();
-        }
-    } else {
-        // Delegate call_expression, jsx, member_expression to shared JS implementation
-        intents.extend(extract_single_call_intent_typescript(node, source));
-    }
-
-    // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_call_intents_typescript(c, source, intents);
-        child = c.next_sibling();
-    }
-}
-
-// ── Alias extraction (import / export default) ──────────────────
-
-/// The name a module exports its default export under.
-pub(crate) const DEFAULT_EXPORT: &str = "default";
-
-/// Scan the AST for import statements and return (local_name, module_path, original_export_name, is_renamed).
-/// original_export_name is the imported name for named imports, [`DEFAULT_EXPORT`] for default
-/// ones, which `import { default as X }` spells out, and None for namespaces.
-/// is_renamed is true when `import { X as Y }` creates a new local name.
-pub(crate) fn scan_import_module_aliases(
-    root: Node<'_>,
-    source: &[u8],
-) -> Vec<(String, String, Option<String>, bool)> {
-    let mut aliases = Vec::new();
-
-    #[expect(
-        clippy::excessive_nesting,
-        reason = "function is verbose but correct — extraction deferred"
-    )]
-    fn walk(
-        node: Node<'_>,
-        source: &[u8],
-        aliases: &mut Vec<(String, String, Option<String>, bool)>,
-    ) {
-        if node.kind() == "import_statement" {
-            let source_node = node.child_by_field_name("source");
-            let module_path = source_node.map(|n| {
-                let raw = node_text(n, source);
-                raw.trim_matches(|c| c == '\'' || c == '"' || c == '`')
-                    .to_string()
-            });
-
-            if let Some(module_path) = module_path {
-                let mut child = node.child(0);
-                while let Some(c) = child {
-                    if c.kind() == "import_clause" {
-                        let mut inner = c.child(0);
-                        while let Some(ci) = inner {
-                            match ci.kind() {
-                                "named_imports" => {
-                                    let mut spec_child = ci.child(0);
-                                    while let Some(spec) = spec_child {
-                                        if spec.kind() == "import_specifier" {
-                                            let alias_node = spec.child_by_field_name("alias");
-                                            let original = spec.child_by_field_name("name");
-                                            let local = alias_node.or(original);
-                                            let original_name =
-                                                original.map(|n| node_text(n, source));
-                                            let is_renamed = alias_node.is_some();
-                                            if let Some(name_node) = local {
-                                                let name = node_text(name_node, source);
-                                                aliases.push((
-                                                    name,
-                                                    module_path.clone(),
-                                                    original_name,
-                                                    is_renamed,
-                                                ));
-                                            }
-                                        }
-                                        spec_child = spec.next_sibling();
-                                    }
-                                }
-                                "namespace_import" => {
-                                    if let Some(name_node) = ci.child_by_field_name("name") {
-                                        let name = node_text(name_node, source);
-                                        aliases.push((name, module_path.clone(), None, true));
-                                    }
-                                }
-                                "identifier" => {
-                                    let name = node_text(ci, source);
-                                    let original_name = Some(DEFAULT_EXPORT.to_string());
-                                    aliases.push((name, module_path.clone(), original_name, true));
-                                }
-                                _ => {}
-                            }
-                            inner = ci.next_sibling();
-                        }
-                    }
-                    child = c.next_sibling();
-                }
-            }
-        }
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            walk(c, source, aliases);
-            child = c.next_sibling();
-        }
-    }
-
-    walk(root, source, &mut aliases);
-    aliases
+    extract_value_references_typescript(node, source, types, intents);
 }
 
 /// Scan the AST of a JavaScript or TypeScript module for the name it declares
-/// its default export under: `export default X`, a declaration exported by
-/// default (`export default class X {}`) or `export { X as default }`. None
-/// for an expression, an anonymous declaration or another module's export.
+/// its default export under: `export default X`, `export = X`, a declaration
+/// exported by default (`export default class X {}`) or `export { X as default
+/// }`. None for an expression, an anonymous declaration or another module's
+/// export.
 pub(crate) fn scan_default_export_target(root: Node<'_>, source: &[u8]) -> Option<String> {
     find_node_value_recursive(root, |node| {
+        let has = |kind: &str| {
+            let mut cursor = node.walk();
+            node.children(&mut cursor).any(|child| child.kind() == kind)
+        };
         let exported = match node.kind() {
-            "export_statement"
-                if node
-                    .children(&mut node.walk())
-                    .any(|child| child.kind() == "default") =>
-            {
-                node.child_by_field_name("declaration")
-                    .and_then(|declaration| declaration.child_by_field_name("name"))
-                    .or_else(|| node.child_by_field_name("value"))
-            }
+            "export_statement" if has("default") => node
+                .child_by_field_name("declaration")
+                .and_then(|declaration| declaration.child_by_field_name("name"))
+                .or_else(|| node.child_by_field_name("value")),
+            "export_statement" if has("=") => node.named_child(0),
             "export_specifier" => {
                 let alias = node.child_by_field_name("alias")?;
                 let export = find_parent_by_kind(node, "export_statement")?;
@@ -586,7 +422,11 @@ mod tests {
 
         if let Some(call) = find_call_expression(tree.root_node()) {
             let code_bytes = code.as_bytes();
-            let intents = extract_single_call_intent_typescript(call, code_bytes);
+            let intents = extract_single_call_intent_typescript(
+                call,
+                code_bytes,
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            );
             assert!(!intents.is_empty());
             assert_eq!(intents[0].method, "method");
             assert!(intents[0].receiver.is_none());
@@ -601,10 +441,14 @@ mod tests {
 
         if let Some(call) = find_call_expression(tree.root_node()) {
             let code_bytes = code.as_bytes();
-            let intents = extract_single_call_intent_typescript(call, code_bytes);
+            let intents = extract_single_call_intent_typescript(
+                call,
+                code_bytes,
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            );
             assert!(!intents.is_empty());
             assert_eq!(intents[0].method, "method");
-            assert_eq!(intents[0].receiver, Some("obj".to_string()));
+            assert_eq!(intents[0].receiver, Some("<obj>".to_string()));
         }
     }
 
@@ -616,7 +460,11 @@ mod tests {
 
         if let Some(new_expr) = find_new_expression(tree.root_node()) {
             let code_bytes = code.as_bytes();
-            let intents = extract_single_call_intent_typescript(new_expr, code_bytes);
+            let intents = extract_single_call_intent_typescript(
+                new_expr,
+                code_bytes,
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            );
             assert!(!intents.is_empty());
             assert_eq!(intents[0].method, "MyClass");
             assert!(intents[0].receiver.is_none());
@@ -632,6 +480,79 @@ mod tests {
         let mut intents = Vec::new();
         extract_class_inheritance(node, code.as_bytes(), &mut intents);
         intents
+    }
+
+    /// The types a class, abstract or not, or an interface extends (`+`) and
+    /// implements (`:`), each by the path its file gives it.
+    #[test]
+    fn heritage_clauses_name_the_supertypes() {
+        for (code, expected) in [
+            ("class A extends B {}", vec!["+B"]),
+            (
+                "abstract class A extends B<T> implements I<U>, ns.J<V> {}",
+                vec!["+B", ":I", ":ns.J"],
+            ),
+            ("class A extends ns.deep.B<T> {}", vec!["+ns.deep.B"]),
+            ("interface A extends I<T>, ns.J<U> {}", vec!["+I", "+ns.J"]),
+            ("class A extends Timestamped(B)<T> {}", vec!["+B"]),
+        ] {
+            let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
+                .expect("Failed to parse TypeScript code");
+            let mut intents = Vec::new();
+            let declaration = tree.root_node().named_child(0).expect("the declaration");
+            extract_class_inheritance(declaration, code.as_bytes(), &mut intents);
+            let supertypes: Vec<String> = intents
+                .into_iter()
+                .map(|intent| match intent {
+                    ReferenceIntent::Extends { parent, .. } => format!("+{parent}"),
+                    ReferenceIntent::Implements { interface, .. } => format!(":{interface}"),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(supertypes, expected, "{code}");
+        }
+    }
+
+    /// A type written after its module or its namespace keeps them, and a
+    /// name exported from another module is the one this file gives it.
+    #[test]
+    fn references_name_what_the_file_does() {
+        for (code, expected) in [
+            (
+                "let a: models.User<Item>; let b: ns.deep.Row[]; let c: ns.props;",
+                vec!["ns.deep.Row", "models.User", "Item"],
+            ),
+            ("export { Repo } from './repo';", vec!["Repo"]),
+            ("export { Repo as Store } from './repo';", vec!["Store"]),
+            ("export { default as Repo } from './repo';", vec!["Repo"]),
+            ("export { Repo as default } from './repo';", vec!["default"]),
+            (
+                "export type { Repo as Store } from './repo';",
+                vec!["Store"],
+            ),
+            ("export { open, close as shut } from './repo';", vec![]),
+            ("export { Repo as Store };", vec![]),
+        ] {
+            let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
+                .expect("Failed to parse TypeScript code");
+            let mut intents = Vec::new();
+            collect_all_reference_intents_typescript(
+                tree.root_node(),
+                code.as_bytes(),
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+                &mut intents,
+            );
+            let mut names: Vec<String> = intents
+                .into_iter()
+                .filter_map(|(intent, _)| match intent {
+                    ReferenceIntent::TypeReference { type_name, .. } => Some(type_name),
+                    ReferenceIntent::ValueReference { value_name, .. } => Some(value_name),
+                    _ => None,
+                })
+                .collect();
+            names.sort_by(|a, b| b.cmp(a));
+            assert_eq!(names, expected, "{code}");
+        }
     }
 
     #[test]
@@ -656,12 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_class_inheritance_qualified_extends() {
-        let intents = extract_inheritance_from_code("class Child extends NS.Parent { }");
-        assert_extends(&intents, "Parent");
-    }
-
-    #[test]
     fn test_extract_class_inheritance_generic_extends() {
         let intents = extract_inheritance_from_code("class Child extends Generic<T> { }");
         assert_extends(&intents, "Generic");
@@ -681,21 +596,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_callback_arguments_member_expression() {
-        let code = "function test() { app.use(auth.handler); }";
-        let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
-            .expect("Failed to parse TypeScript code");
-
-        if let Some(call) = find_call_expression(tree.root_node()) {
-            let code_bytes = code.as_bytes();
-            let mut intents: Vec<CallIntent> = Vec::new();
-            extract_callback_arguments(call, code_bytes, &mut intents, 1);
-            // Should find the callback in arguments
-            assert!(intents.iter().any(|i| i.method == "handler"));
-        }
-    }
-
-    #[test]
     fn test_extract_enum_usages_typescript() {
         let code = "const val = Color.RED;";
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
@@ -703,7 +603,12 @@ mod tests {
 
         let code_bytes = code.as_bytes();
         let mut intents: Vec<ReferenceIntent> = Vec::new();
-        extract_enum_usages_typescript(tree.root_node(), code_bytes, &mut intents);
+        extract_enum_usages_typescript(
+            tree.root_node(),
+            code_bytes,
+            &DeclaredTypes::of("typescript", tree.root_node(), code_bytes),
+            &mut intents,
+        );
         // Should find Color enum usage
         assert!(intents.iter().any(|i| {
             if let ReferenceIntent::TypeReference { type_name, .. } = i {
@@ -714,12 +619,18 @@ mod tests {
         }));
     }
 
-    /// `(this.<member> accesses, call names)` of the reference intents of `code`.
+    /// `(member accesses, call names)` of the reference intents of `code`, the
+    /// accesses to a member of `this` by its name alone.
     fn accesses_and_calls(code: &str) -> (Vec<String>, Vec<String>) {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        extract_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let mut accesses = Vec::new();
         let mut calls = Vec::new();
         for intent in intents {
@@ -727,8 +638,10 @@ mod tests {
                 ReferenceIntent::MemberAccess {
                     member, receiver, ..
                 } => {
-                    assert_eq!(receiver, "this");
-                    accesses.push(member);
+                    accesses.push(match receiver.as_str() {
+                        "this" => member,
+                        receiver => format!("{receiver}.{member}"),
+                    });
                 }
                 ReferenceIntent::Call { method, .. } => calls.push(method),
                 _ => {}
@@ -755,9 +668,9 @@ mod tests {
     #[test]
     fn test_this_callee_is_a_call_and_arguments_are_member_accesses() {
         let (accesses, calls) = accesses_and_calls(
-            "class Frame { navigate() { this.refresh(); app.use(this.handler); this.client.send('x'); } }",
+            "class Frame { navigate() { this.refresh(); app.use(this.handler, auth.handler); this.client.send('x'); } }",
         );
-        assert_eq!(accesses, ["handler", "client"]);
+        assert_eq!(accesses, ["handler", "<auth>.handler", "client"]);
         for call in ["refresh", "use", "send"] {
             assert!(
                 calls.iter().any(|c| c == call),
@@ -767,6 +680,15 @@ mod tests {
         for access in ["handler", "client"] {
             assert!(!calls.iter().any(|c| c == access), "{access} in {calls:?}");
         }
+    }
+
+    /// The values `intents` refer to.
+    fn values(intents: &[ReferenceIntent]) -> Vec<&str> {
+        let values = intents.iter().filter_map(|intent| match intent {
+            ReferenceIntent::ValueReference { value_name, .. } => Some(value_name.as_str()),
+            _ => None,
+        });
+        values.collect()
     }
 
     #[test]
@@ -785,16 +707,10 @@ mod tests {
         let mut intents: Vec<ReferenceIntent> = Vec::new();
         extract_decorator_references(tree.root_node(), code_bytes, &mut intents);
 
-        // Should find Component, AppComponent, and UserComponent
-        assert!(intents.iter().any(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "Component")
-        }));
-        assert!(intents.iter().any(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "AppComponent")
-        }));
-        assert!(intents.iter().any(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "UserComponent")
-        }));
+        assert_eq!(
+            values(&intents),
+            ["Component", "AppComponent", "UserComponent"]
+        );
     }
 
     #[test]
@@ -861,16 +777,9 @@ mod tests {
         let mut intents: Vec<ReferenceIntent> = Vec::new();
         extract_decorator_references(tree.root_node(), code_bytes, &mut intents);
 
-        // Should find NgModule and AppComponent (appears twice in the decorator)
-        assert!(intents.iter().any(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "NgModule")
-        }));
-        let app_component_count = intents.iter().filter(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "AppComponent")
-        }).count();
-        assert!(
-            app_component_count >= 2,
-            "AppComponent should appear at least twice"
+        assert_eq!(
+            values(&intents),
+            ["NgModule", "AppComponent", "AppComponent"]
         );
     }
 
@@ -906,7 +815,12 @@ mod tests {
 
         if let Some(func_node) = find_function_decl(tree.root_node()) {
             let mut intents = Vec::new();
-            extract_reference_intents_typescript(func_node, code.as_bytes(), &mut intents);
+            extract_reference_intents_typescript(
+                func_node,
+                code.as_bytes(),
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+                &mut intents,
+            );
             let found = intents.iter().any(|i| {
                 matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "MyContext")
             });
@@ -922,7 +836,12 @@ mod tests {
 
         if let Some(func_node) = find_function_decl(tree.root_node()) {
             let mut intents = Vec::new();
-            extract_reference_intents_typescript(func_node, code.as_bytes(), &mut intents);
+            extract_reference_intents_typescript(
+                func_node,
+                code.as_bytes(),
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+                &mut intents,
+            );
             let found = intents.iter().any(|i| {
                 matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "MyResult")
             });
@@ -942,7 +861,12 @@ mod tests {
 
         if let Some(decl_node) = find_function_decl(tree.root_node()) {
             let mut intents = Vec::new();
-            extract_reference_intents_typescript(decl_node, code.as_bytes(), &mut intents);
+            extract_reference_intents_typescript(
+                decl_node,
+                code.as_bytes(),
+                &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+                &mut intents,
+            );
             let found = intents.iter().any(|i| {
                 matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "MyType")
             });
@@ -956,7 +880,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        extract_value_references_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let found = intents.iter().any(|i| {
             matches!(i, ReferenceIntent::ValueReference { value_name, .. } if value_name == "HomebridgeOzoneServer")
         });
@@ -973,7 +902,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        extract_value_references_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let found = intents.iter().any(|i| {
             matches!(i, ReferenceIntent::ValueReference { value_name, .. } if value_name == "HomebridgeOzoneServer")
         });
@@ -990,7 +924,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        extract_value_references_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_math = intents.iter().any(|i| {
             matches!(i, ReferenceIntent::ValueReference { value_name, .. } if value_name == "Math")
         });
@@ -1007,7 +946,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let found = intents.iter().any(|(i, _)| {
             matches!(i, ReferenceIntent::ValueReference { value_name, .. } if value_name == "HomebridgeOzoneServer")
         });
@@ -1024,7 +968,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let found = intents.iter().any(|(i, _)| {
             matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "HomebridgeOzoneServer")
         });
@@ -1041,7 +990,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_a = intents.iter().any(|(i, _)| {
             matches!(i, ReferenceIntent::ValueReference { value_name, .. } if value_name == "A")
         });
@@ -1056,31 +1010,17 @@ mod tests {
     }
 
     #[test]
-    fn test_print_import_ast() {
-        let code = "import { MyTsTarget as MyTsAlias } from './alias_target_ts';";
-        let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
-            .expect("Failed to parse TypeScript code");
-        println!("AST: {}", tree.root_node().to_sexp());
-        let aliases = scan_import_module_aliases(tree.root_node(), code.as_bytes());
-        println!("Aliases: {:?}", aliases);
-        assert_eq!(
-            aliases,
-            vec![(
-                "MyTsAlias".to_string(),
-                "./alias_target_ts".to_string(),
-                Some("MyTsTarget".to_string()),
-                true
-            )]
-        );
-    }
-
-    #[test]
     fn test_import_named_specifier_emits_ref() {
         let code = "import { Foo } from './types';";
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_foo = intents.iter().any(|(i, _)| match i {
             ReferenceIntent::ValueReference { value_name, .. } => value_name == "Foo",
             _ => false,
@@ -1093,39 +1033,17 @@ mod tests {
     }
 
     #[test]
-    fn test_import_aliased_specifier_uses_original_name() {
-        let code = "import { Foo as Bar } from './types';";
-        let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
-            .expect("Failed to parse TypeScript code");
-        let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
-        let has_foo = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::ValueReference { value_name, .. } => value_name == "Foo",
-            _ => false,
-        });
-        let has_bar = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::ValueReference { value_name, .. } => value_name == "Bar",
-            _ => false,
-        });
-        assert!(
-            has_foo,
-            "Should emit ValueReference for Foo (original name), got: {:?}",
-            intents
-        );
-        assert!(
-            !has_bar,
-            "Should NOT emit ValueReference for Bar (alias), got: {:?}",
-            intents
-        );
-    }
-
-    #[test]
     fn test_import_default_emits_by_case() {
         let code = "import MyComponent from './comp';";
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_component = intents.iter().any(|(i, _)| match i {
             ReferenceIntent::ValueReference { value_name, .. } => value_name == "MyComponent",
             _ => false,
@@ -1143,7 +1061,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_typescript(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_typescript(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("typescript", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let import_refs: Vec<_> = intents
             .iter()
             .filter(|(i, _)| {

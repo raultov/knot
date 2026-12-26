@@ -1,39 +1,42 @@
 //! Rust language support for entity extraction and reference intent collection.
 //!
+//! The parser reads each file by itself: what its names denote is told by its
+//! own items and `use` declarations, as paths starting at the file, at its
+//! crate or at another one. [`fqn`] then anchors them at the crate.
+//!
 //! Submodules group the pipeline by responsibility:
 //!
 //! | Submodule | Responsibility |
 //! |-----------|----------------|
-//! | [`fqn`]   | FQN qualification + inline `mod` context extraction |
-//! | [`facts`] | What a file writes for the calls of others: re-exports, FFI names, trait methods |
 //! | [`capture`] | Tree-sitter capture name → entity mapping |
-//! | [`impls`] | Impl block analysis, method reclassification, trait `IMPLEMENTS` edges |
-//! | [`macros`] | Macro invocation tracking |
+//! | [`items`] | The items of the file, what each one is declared in, what each scope imports |
+//! | [`uses`] | What a `use` declaration binds |
+//! | [`impls`] | The type an `impl` block is of |
+//! | [`names`] | What a name denotes in a scope |
+//! | [`references`] | The calls, types and macros each entity names |
 //! | [`receivers`] | Types variables are declared with, for the calls made on them |
-//! | [`types`] | Type reference collection (signatures, fields, `use` statements, macros) |
-//! | [`calls`] | Function / method call collection (including macro body scans) |
-//! | [`utils`] | Helpers shared across submodules |
+//! | [`calls`] | How a call is written, in the tree and in the body of a macro |
+//! | [`facts`] | What a file writes for the calls of others: re-exports, FFI names, trait methods |
+//! | [`fqn`]   | Paths of the file → FQNs anchored at its crate |
 
 mod calls;
 mod capture;
 mod facts;
 mod fqn;
 mod impls;
-mod macros;
+mod items;
+mod names;
 mod receivers;
-mod types;
+mod references;
 mod uses;
-mod utils;
 
-pub(crate) use calls::{MODULE_PATH_END, collect_rust_call_references};
 pub(crate) use capture::handle_rust_capture;
-pub(crate) use facts::is_private_function;
-pub(crate) use fqn::{QualifiedFile, RustRepo, qualify_rust_fqns};
-pub(crate) use impls::{
-    collect_rust_trait_implementations, extract_impl_self_type, reclassify_methods_in_impl_blocks,
-};
-pub(crate) use macros::collect_rust_macro_references;
-pub use types::collect_rust_type_references;
+pub(crate) use facts::USED_AS;
+pub(crate) use fqn::{RustRepo, UNTOLD, qualify_rust_fqns};
+pub(crate) use items::{Items, Placed};
+pub(crate) use names::OR;
+pub(crate) use references::collect_rust_references;
+pub(crate) use uses::GLOB;
 
 #[cfg(test)]
 mod tests;

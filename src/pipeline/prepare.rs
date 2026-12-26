@@ -10,7 +10,8 @@
 //!   — or, for a doc-less callable with outgoing calls:
 //! <identifier_phrase> — calls <tokenized callee names> (max 6)
 //! [<KIND>] <name>
-//! Identifier: <tokenized name>        ← omitted for single-token names
+//! Identifier: <tokenized name>        ← omitted for single-token names;
+//!                                       followed by `hook` for one of React
 //! FQN: <fully qualified name>         ← omitted when it equals the name
 //! Decorators: <decorators>            ← omitted when none
 //! Signature: <signature>              ← omitted when None
@@ -36,7 +37,7 @@
 //! own body.
 
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
-use crate::utils::identifiers::identifier_token_phrase;
+use crate::utils::identifiers::{entity_token_phrase, identifier_token_phrase};
 
 /// Maximum characters carried from the docstring's first sentence into the
 /// role line. Bounded so the natural-language lead cannot itself push the
@@ -90,7 +91,7 @@ fn build_embed_text(entity: &ParsedEntity) -> String {
 
     // Tokenized identifier: natural-language queries share vocabulary with
     // the identifier's word components, not with its raw spelling.
-    let name_phrase = identifier_token_phrase(&entity.name);
+    let name_phrase = entity_token_phrase(&entity.name, &entity.file_path);
     if name_phrase != entity.name {
         parts.push(format!("Identifier: {name_phrase}"));
     }
@@ -173,11 +174,16 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
         let name = match intent {
             ReferenceIntent::Call { method, .. }
             | ReferenceIntent::RustTypedCall { method, .. } => method.as_str(),
-            ReferenceIntent::RustGenericPathCall { function, .. } => function.as_str(),
+            ReferenceIntent::RustPathCall { path, .. } => path.as_str(),
             ReferenceIntent::TypeReference { type_name, .. } => type_name.as_str(),
             ReferenceIntent::Extends { parent, .. } => parent.as_str(),
             ReferenceIntent::Implements { interface, .. } => interface.as_str(),
             _ => continue,
+        };
+        let name = match entity.language.as_str() {
+            // The last segment of every path it may have.
+            "rust" | "c" | "cpp" => name.rsplit("::").next().unwrap_or(name),
+            _ => without_package(name),
         };
         if name == entity.name || name.trim().is_empty() {
             continue;
@@ -190,6 +196,14 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
         .map(|n| identifier_token_phrase(n))
         .filter(|phrase| !phrase.is_empty())
         .collect()
+}
+
+/// `qa.model.Outer.User` → `Outer.User`: the package a type is written with,
+/// or imported from, tells nothing of what is done with it.
+fn without_package(name: &str) -> &str {
+    let starts = std::iter::once(0).chain(name.match_indices('.').map(|(dot, _)| dot + 1));
+    let mut types = starts.filter(|&start| name[start..].starts_with(char::is_uppercase));
+    types.next().map_or(name, |start| &name[start..])
 }
 
 /// The `Calls:` section body: deduplicated tokenized call names, capped at
@@ -264,7 +278,7 @@ fn first_sentence(doc: &str) -> String {
 /// 3. otherwise the bare identifier phrase alone.
 fn role_sentence(entity: &ParsedEntity) -> String {
     let phrase = {
-        let p = identifier_token_phrase(&entity.name);
+        let p = entity_token_phrase(&entity.name, &entity.file_path);
         if p.is_empty() { entity.name.clone() } else { p }
     };
 
@@ -936,7 +950,7 @@ mod tests {
         );
         let embed_text = build_embed_text(&entity);
         assert!(
-            embed_text.starts_with("use change password\n"),
+            embed_text.starts_with("use change password hook\n"),
             "{embed_text:?}"
         );
         assert!(

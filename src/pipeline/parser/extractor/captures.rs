@@ -1,9 +1,12 @@
 use crate::models::{EntityKind, ReferenceIntent};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::languages::{
     cpp, csharp, css, groovy, html, java, javascript, kotlin, markdown, python, rust, typescript,
 };
 use crate::pipeline::parser::utils::*;
 use tree_sitter::Node;
+
+use super::FileContext;
 
 /// Detect whether a Kotlin `class_declaration` AST node is really a class, interface, or enum.
 ///
@@ -24,8 +27,17 @@ pub(crate) struct CaptureState<'a> {
     pub name: Option<String>,
     pub kind: Option<EntityKind>,
     pub signature: Option<String>,
+    /// C and C++: the namespaces and the classes it is in.
+    pub scope: Option<String>,
     pub start_line: usize,
+    /// Byte of the name.
+    pub start_byte: usize,
     pub entity_node: Option<Node<'a>>,
+    /// The class of a declaration binding one (`const Repo = class {}`).
+    pub class_node: Option<Node<'a>>,
+    /// The node whose calls are among `reference_intents`: none for a class,
+    /// whose fields may make some.
+    pub calls_of: Option<Node<'a>>,
     pub reference_intents: Vec<ReferenceIntent>,
 }
 
@@ -35,6 +47,7 @@ struct CaptureCtx<'a> {
     node: Node<'a>,
     source_bytes: &'a [u8],
     lang_name: &'a str,
+    types: &'a DeclaredTypes,
 }
 
 /// Dispatch call-reference extraction to the language handler shared by the
@@ -42,22 +55,36 @@ struct CaptureCtx<'a> {
 /// The fallback is TypeScript: those captures only occur in TS/JS/Kotlin
 /// grammars (Java uses `method.name`), so anything reaching the fallback is
 /// TypeScript.
-fn extract_call_reference_intents(
-    node: Node<'_>,
-    source_bytes: &[u8],
-    lang_name: &str,
-    reference_intents: &mut Vec<ReferenceIntent>,
+fn extract_call_reference_intents<'a>(
+    node: Node<'a>,
+    ctx: &CaptureCtx<'_>,
+    state: &mut CaptureState<'a>,
 ) {
-    match lang_name {
-        "java" => java::extract_reference_intents_java(node, source_bytes, reference_intents),
+    state.calls_of = Some(node);
+    let reference_intents = &mut state.reference_intents;
+    let (source_bytes, types) = (ctx.source_bytes, ctx.types);
+    match ctx.lang_name {
+        "java" => {
+            java::extract_reference_intents_java(node, source_bytes, types, reference_intents)
+        }
         "javascript" => {
-            javascript::extract_reference_intents_javascript(node, source_bytes, reference_intents);
+            javascript::extract_reference_intents_javascript(
+                node,
+                source_bytes,
+                types,
+                reference_intents,
+            );
         }
         "kotlin" => {
-            kotlin::extract_reference_intents_kotlin(node, source_bytes, reference_intents);
+            kotlin::extract_reference_intents_kotlin(node, source_bytes, types, reference_intents);
         }
         _ => {
-            typescript::extract_reference_intents_typescript(node, source_bytes, reference_intents);
+            typescript::extract_reference_intents_typescript(
+                node,
+                source_bytes,
+                types,
+                reference_intents,
+            );
         }
     }
 }
@@ -66,43 +93,57 @@ fn extract_call_reference_intents(
 /// family. Guard arms are order-sensitive: prefix families (`css.`, `dom.`,
 /// ...) must be tested before the trailing ignore-list, which names captures
 /// that some of those prefixes also match.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "capture processing requires context from tree-sitter, language, and queries"
-)]
 pub(crate) fn process_capture<'a>(
     cap_name: &str,
     text: String,
     node: Node<'a>,
-    source_bytes: &'a [u8],
-    lang_name: &'a str,
+    file: &'a FileContext<'_>,
     state: &mut CaptureState<'a>,
 ) {
     let ctx = CaptureCtx {
         node,
-        source_bytes,
-        lang_name,
+        source_bytes: file.source,
+        lang_name: file.lang_name,
+        types: &file.types,
     };
 
+    let was_named = state.name.is_some();
+    dispatch_capture(cap_name, text, &ctx, state);
+    if !was_named && state.name.is_some() {
+        state.start_byte = node.start_byte();
+    }
+}
+
+fn dispatch_capture<'a>(
+    cap_name: &str,
+    text: String,
+    ctx: &CaptureCtx<'a>,
+    state: &mut CaptureState<'a>,
+) {
+    let (node, source_bytes) = (ctx.node, ctx.source_bytes);
     match cap_name {
         "class.name" | "kotlin_class.name" | "interface.name" | "kotlin_interface.name" => {
-            handle_class_captures(cap_name, &text, &ctx, state);
+            handle_class_captures(cap_name, &text, ctx, state);
         }
         "method.name" | "kotlin_method.name" => {
-            handle_method_captures(cap_name, &text, &ctx, state);
+            handle_method_captures(cap_name, &text, ctx, state);
         }
         "kotlin_object.name" | "kotlin_companion.name" | "kotlin_property.name" => {
-            handle_kotlin_decl_captures(cap_name, &text, &ctx, state);
+            handle_kotlin_decl_captures(cap_name, &text, ctx, state);
         }
-        "kotlin_function.name" => handle_kotlin_function_capture(&text, &ctx, state),
+        "kotlin_function.name" => handle_kotlin_function_capture(&text, ctx, state),
         "function.name" | "constant.name" => {
-            handle_function_captures(cap_name, &text, &ctx, state);
+            handle_function_captures(cap_name, &text, ctx, state);
         }
+        "function.value" | "class.value" => handle_bound_value(cap_name, ctx, state),
         "enum.name" => {
             state.name = Some(text);
             state.kind = Some(EntityKind::Enum);
             state.start_line = node.start_position().row + 1;
             state.entity_node = find_parent_by_kind(node, "enum_declaration");
+        }
+        "signature" if ctx.lang_name == "kotlin" => {
+            state.signature = Some(kotlin::signature_with_extended_type(node, source_bytes));
         }
         "signature" | "python.signature" => {
             state.signature = Some(signature_text(node, source_bytes));
@@ -120,37 +161,37 @@ pub(crate) fn process_capture<'a>(
         name_or_intent
             if name_or_intent.starts_with("css.") || name_or_intent.starts_with("scss.") =>
         {
-            handle_css_scss_capture(name_or_intent, &text, &ctx, state);
+            handle_css_scss_capture(name_or_intent, &text, ctx, state);
         }
         // HTML: Delegate to specialized handler
         name_or_intent if name_or_intent.starts_with("html_") => {
-            handle_html_capture(name_or_intent, &text, &ctx, state);
+            handle_html_capture(name_or_intent, &text, ctx, state);
         }
         // Rust: Handle Rust entity captures
         name_or_intent if name_or_intent.starts_with("rust.") => {
-            handle_rust_capture(name_or_intent, &text, &ctx, state);
+            handle_rust_capture(name_or_intent, &text, ctx, state);
         }
         // Python: Handle Python entity captures
         name_or_intent if name_or_intent.starts_with("python.") => {
-            handle_python_capture(name_or_intent, &text, &ctx, state);
+            handle_python_capture(name_or_intent, &text, ctx, state);
         }
         // Markdown: Handle Markdown entity captures
         name_or_intent if name_or_intent.starts_with("markdown.") => {
-            handle_markdown_capture(name_or_intent, &text, &ctx, state);
+            handle_markdown_capture(name_or_intent, &text, ctx, state);
         }
         // DOM/CSS references: Delegate to JavaScript handler
         name_or_intent
             if name_or_intent.starts_with("dom.") || name_or_intent.starts_with("css.class_") =>
         {
-            handle_dom_css_ref_capture(name_or_intent, &text, &ctx, state);
+            handle_dom_css_ref_capture(name_or_intent, &text, ctx, state);
         }
         // Groovy: Handle Groovy entity captures (JVM-shared grammar with Java)
         name_or_intent if name_or_intent.starts_with("groovy.") => {
-            handle_groovy_capture(name_or_intent, &text, &ctx, state);
+            handle_groovy_capture(name_or_intent, &text, ctx, state);
         }
         // C#: Handle C# entity captures (grammar-gap handling in the module)
         name_or_intent if name_or_intent.starts_with("csharp.") => {
-            handle_csharp_capture(name_or_intent, &ctx, state);
+            handle_csharp_capture(name_or_intent, ctx, state);
         }
         // C/C++ Entities
         name_or_intent
@@ -158,7 +199,7 @@ pub(crate) fn process_capture<'a>(
                 || name_or_intent.starts_with("c_")
                 || name_or_intent.starts_with("preproc.") =>
         {
-            handle_cpp_captures(name_or_intent, &text, &ctx, state);
+            handle_cpp_captures(name_or_intent, &text, ctx, state);
         }
         // Ignore unhandled captures
         "dom.receiver" | "dom.action" | "dom.method" | "css.receiver" | "css.classList"
@@ -241,12 +282,7 @@ fn handle_method_captures<'a>(
                 .or_else(|| find_parent_by_kind(ctx.node, "abstract_method_signature"));
             // For methods, extract reference intents from the method body
             if let Some(method_node) = state.entity_node {
-                extract_call_reference_intents(
-                    method_node,
-                    ctx.source_bytes,
-                    ctx.lang_name,
-                    &mut state.reference_intents,
-                );
+                extract_call_reference_intents(method_node, ctx, state);
 
                 // Extract type references from method signatures (parameters, return types)
                 if ctx.lang_name == "java" {
@@ -277,6 +313,7 @@ fn handle_method_captures<'a>(
                     kotlin::extract_type_references(
                         method_node,
                         ctx.source_bytes,
+                        ctx.types,
                         &mut state.reference_intents,
                     );
                 }
@@ -291,11 +328,7 @@ fn handle_method_captures<'a>(
             if let Some(method_node) = state.entity_node
                 && ctx.lang_name == "kotlin"
             {
-                kotlin::extract_reference_intents_kotlin(
-                    method_node,
-                    ctx.source_bytes,
-                    &mut state.reference_intents,
-                );
+                extract_call_reference_intents(method_node, ctx, state);
             }
         }
         _ => {}
@@ -328,13 +361,15 @@ fn handle_kotlin_decl_captures<'a>(
             state.kind = Some(EntityKind::KotlinProperty);
             state.start_line = ctx.node.start_position().row + 1;
             state.entity_node = find_parent_by_kind(ctx.node, "property_declaration");
-            // For Kotlin properties, extract reference intents from the property
+            // The calls and the types of the property.
             if let Some(prop_node) = state.entity_node
                 && ctx.lang_name == "kotlin"
             {
-                kotlin::extract_reference_intents_kotlin(
+                extract_call_reference_intents(prop_node, ctx, state);
+                kotlin::extract_type_references(
                     prop_node,
                     ctx.source_bytes,
+                    ctx.types,
                     &mut state.reference_intents,
                 );
             }
@@ -382,21 +417,32 @@ fn handle_kotlin_function_capture<'a>(
     if let Some(func_node) = state.entity_node
         && ctx.lang_name == "kotlin"
     {
-        kotlin::extract_reference_intents_kotlin(
+        extract_call_reference_intents(func_node, ctx, state);
+        kotlin::extract_type_references(
             func_node,
             ctx.source_bytes,
+            ctx.types,
             &mut state.reference_intents,
         );
+    }
+}
 
-        // Extract type references from method signatures (parameters, return types)
-        // for functions that are really methods inside a class/object
-        if is_method {
-            kotlin::extract_type_references(
-                func_node,
-                ctx.source_bytes,
-                &mut state.reference_intents,
-            );
-        }
+/// A JavaScript or TypeScript function or class written as an expression,
+/// under the name it is bound to: none otherwise.
+fn handle_bound_value<'a>(cap_name: &str, ctx: &CaptureCtx<'a>, state: &mut CaptureState<'a>) {
+    let Some(binding) = javascript::binding(ctx.node, ctx.source_bytes) else {
+        return;
+    };
+    state.name = Some(binding.name);
+    state.start_line = binding.line;
+    state.entity_node = Some(binding.statement);
+    if cap_name == "class.value" {
+        state.kind = Some(EntityKind::Class);
+        state.class_node = Some(ctx.node);
+    } else {
+        state.kind = Some(EntityKind::Function);
+        state.signature = javascript::signature(ctx.node, ctx.source_bytes);
+        extract_call_reference_intents(binding.statement, ctx, state);
     }
 }
 
@@ -427,22 +473,14 @@ fn handle_function_captures<'a>(
             );
             // For functions, extract reference intents from the function body
             if let Some(func_node) = state.entity_node {
-                extract_call_reference_intents(
-                    func_node,
-                    ctx.source_bytes,
-                    ctx.lang_name,
-                    &mut state.reference_intents,
-                );
+                extract_call_reference_intents(func_node, ctx, state);
             }
         }
         "constant.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::Constant);
-            state.start_line = ctx.node.start_position().row + 1;
             // The nearest declaration, too: a field of `const Store = class
-            // { … }` is not the constant. A `const` or `let` is the whole
-            // statement, which its comments precede.
-            state.entity_node = find_parent_by_kind_any(
+            // { … }` is not the constant. A declarator, since a statement may
+            // have several, each with its own value.
+            let declaration = find_parent_by_kind_any(
                 ctx.node,
                 &[
                     "variable_declarator",
@@ -450,25 +488,42 @@ fn handle_function_captures<'a>(
                     "public_field_definition",
                     "field_definition",
                 ],
-            )
-            .map(|node| {
-                node.parent()
-                    .filter(|parent| parent.kind() == "lexical_declaration")
-                    .unwrap_or(node)
-            });
+            );
+            // A class is indexed as such, and so is a function: a TypeScript
+            // one is a constant too.
+            let is_class_or_function = declaration
+                .filter(|declaration| declaration.kind() == "variable_declarator")
+                .and_then(|declaration| declaration.child_by_field_name("value"))
+                .is_some_and(|value| match ctx.lang_name {
+                    "typescript" => value.kind() == "class",
+                    _ => javascript::is_function_or_class(value),
+                });
+            let destructured = declaration
+                .and_then(|declaration| declaration.child_by_field_name("name"))
+                .filter(|name| matches!(name.kind(), "object_pattern" | "array_pattern"));
+            let is_import = destructured.is_some()
+                && declaration
+                    .and_then(|declaration| declaration.child_by_field_name("value"))
+                    .is_some_and(|value| javascript::is_module(value, ctx.source_bytes));
+            if is_class_or_function || is_import {
+                return;
+            }
+            state.name = Some(text.to_string());
+            state.kind = Some(EntityKind::Constant);
+            state.start_line = ctx.node.start_position().row + 1;
+            state.entity_node = declaration;
 
             // Extract reference intents from constant initializers
             // This captures function calls inside const assignments like:
             //   const formattedItems = formatRegistryItems(registryItems)
             //   const config = await getMcpConfig(process.cwd())
             //   val result = someFunction()
-            if let Some(const_node) = state.entity_node {
-                extract_call_reference_intents(
-                    const_node,
-                    ctx.source_bytes,
-                    ctx.lang_name,
-                    &mut state.reference_intents,
-                );
+            // Those of a value several names are read from are the first's.
+            let is_other = destructured.is_some_and(|names| {
+                javascript::first_name(names).is_none_or(|first| first != ctx.node)
+            });
+            if let Some(const_node) = state.entity_node.filter(|_| !is_other) {
+                extract_call_reference_intents(const_node, ctx, state);
             }
         }
         _ => {}
@@ -570,9 +625,11 @@ fn handle_python_capture<'a>(
         )]
         if is_callable {
             if let Some(entity_n) = state.entity_node {
+                state.calls_of = Some(entity_n);
                 python::extract_reference_intents_python(
                     entity_n,
                     ctx.source_bytes,
+                    ctx.types,
                     &mut state.reference_intents,
                 );
             }
@@ -697,35 +754,37 @@ fn handle_csharp_capture<'a>(
                 | EntityKind::CSharpConstructor
                 | EntityKind::CSharpLocalFunction
         ) {
+            state.calls_of = Some(capture.entity_node);
             csharp::extract_reference_intents_csharp(
                 capture.entity_node,
                 ctx.source_bytes,
+                ctx.types,
                 &mut state.reference_intents,
             );
         }
     }
 }
 
-/// A C++ function or method whose declared name is `name` (text `text`).
-fn record_cpp_method<'a>(
-    name: Node<'a>,
-    text: &str,
-    source_bytes: &[u8],
-    state: &mut CaptureState<'a>,
-) {
-    state.name = Some(text.to_string());
-    state.kind = Some(EntityKind::CppMethod);
-    state.start_line = name.start_position().row + 1;
-    state.entity_node = find_parent_by_kind(name, "function_definition")
-        .or_else(|| find_parent_by_kind(name, "declaration"))
-        .or_else(|| find_parent_by_kind(name, "field_declaration"));
-    if let Some(m_node) = state.entity_node {
-        cpp::extract_reference_intents_cpp(m_node, source_bytes, &mut state.reference_intents);
+/// Records what a C or C++ file declares, as an entity of kind `kind`.
+fn record_cpp<'a>(declared: cpp::Declared<'a>, kind: EntityKind, state: &mut CaptureState<'a>) {
+    state.name = Some(declared.name);
+    state.kind = Some(kind);
+    state.scope = declared.scope;
+    state.signature = declared.signature;
+    state.start_line = declared.row + 1;
+    state.entity_node = Some(declared.node);
+}
+
+/// The kind of a type defined by `specifier`.
+fn cpp_type_kind(specifier: Node<'_>) -> EntityKind {
+    match specifier.kind() {
+        "class_specifier" => EntityKind::CppClass,
+        "enum_specifier" => EntityKind::Enum,
+        _ => EntityKind::CStruct,
     }
 }
 
-/// C/C++ captures: classes, structs, namespaces, methods, functions, macros,
-/// and `#include` directives.
+/// C/C++ captures: types, namespaces, functions and macros.
 fn handle_cpp_captures<'a>(
     name_or_intent: &str,
     text: &str,
@@ -733,42 +792,49 @@ fn handle_cpp_captures<'a>(
     state: &mut CaptureState<'a>,
 ) {
     match name_or_intent {
-        "cpp_class.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::CppClass);
-            state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "class_specifier");
-        }
-        "c_struct.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::CStruct);
-            state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "struct_specifier");
-        }
-        "cpp_namespace.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::CppNamespace);
-            state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "namespace_definition");
-        }
-        "cpp_method.name" => record_cpp_method(ctx.node, text, ctx.source_bytes, state),
-        // A qualified declarator (`Motor::start`, `a::b::C::D::run`,
-        // `Pump::~Pump`) at any depth: the innermost name (issue #157).
-        "cpp_method.qualified" => {
-            if let Some(name) = cpp::qualified_declarator_name(ctx.node) {
-                let text = node_text(name, ctx.source_bytes);
-                record_cpp_method(name, &text, ctx.source_bytes, state);
+        "cpp_type.name" | "cpp_class.name" | "c_struct.name" => {
+            if let Some(declared) = cpp::declared_type(ctx.node, ctx.source_bytes) {
+                let kind = cpp_type_kind(declared.node);
+                record_cpp(declared, kind, state);
             }
         }
-        "c_function.name" => {
-            state.name = Some(text.to_string());
-            state.kind = Some(EntityKind::CFunction);
-            state.start_line = ctx.node.start_position().row + 1;
-            state.entity_node = find_parent_by_kind(ctx.node, "function_definition");
-            if let Some(m_node) = state.entity_node {
+        "cpp_typedef.name" => {
+            if let Some((declared, type_node)) = cpp::typedef_type(ctx.node, ctx.source_bytes) {
+                record_cpp(declared, cpp_type_kind(type_node), state);
+                state.class_node = Some(type_node);
+            }
+        }
+        "cpp_namespace.name" => {
+            if let Some(declared) = cpp::declared_type(ctx.node, ctx.source_bytes) {
+                record_cpp(declared, EntityKind::CppNamespace, state);
+            }
+        }
+        "cpp_namespace_alias.name" => {
+            if let Some(declared) = cpp::namespace_alias(ctx.node, ctx.source_bytes) {
+                record_cpp(declared, EntityKind::CppNamespace, state);
+            }
+        }
+        "cpp_method.name" | "cpp_method.qualified" | "c_function.name" => {
+            let function = cpp::declared_function(ctx.node, ctx.source_bytes);
+            // A prototype of C is none.
+            let is_c = name_or_intent == "c_function.name";
+            let is_recorded = |function: &cpp::Declared<'_>| {
+                !is_c || function.node.kind() == "function_definition"
+            };
+            if let Some(function) = function.filter(is_recorded) {
+                let node = function.node;
+                let kind = if is_c {
+                    EntityKind::CFunction
+                } else {
+                    EntityKind::CppMethod
+                };
+                record_cpp(function, kind, state);
+                state.calls_of = Some(node);
                 cpp::extract_reference_intents_cpp(
-                    m_node,
+                    node,
                     ctx.source_bytes,
+                    ctx.lang_name,
+                    ctx.types,
                     &mut state.reference_intents,
                 );
             }
@@ -781,19 +847,10 @@ fn handle_cpp_captures<'a>(
             // (issue #110).
             state.entity_node =
                 find_parent_by_kind_any(ctx.node, &["preproc_def", "preproc_function_def"]);
-        }
-        "preproc.include" => {
-            // Extract included file path and register it as an intent
-            let mut path_str = text.to_string();
-            if path_str.starts_with('"') || path_str.starts_with('<') {
-                path_str = path_str[1..path_str.len() - 1].to_string();
+            if let Some(definition) = state.entity_node {
+                let references = &mut state.reference_intents;
+                cpp::extract_macro_references_cpp(definition, ctx.source_bytes, references);
             }
-            state.reference_intents.push(ReferenceIntent::Call {
-                method: path_str,
-                receiver: None,
-                line: ctx.node.start_position().row + 1,
-                arg_count: None,
-            });
         }
         _ => {}
     }

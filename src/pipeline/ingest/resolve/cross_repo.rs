@@ -114,6 +114,7 @@ fn identity_candidates(
             fqn: e.fqn.clone(),
             file_path: e.file_path.clone(),
             signature: e.signature.clone(),
+            given_names: e.given_names.clone(),
         })
         .collect();
     candidates.extend(stored);
@@ -575,6 +576,7 @@ mod tests {
             fqn: fqn.to_string(),
             file_path: file_path.to_string(),
             signature: Some(signature.to_string()),
+            given_names: Vec::new(),
         }
     }
 
@@ -591,15 +593,19 @@ mod tests {
             fqn: "maven:qa.ident:qa-ident-core".to_string(),
             file_path: "/repo/core/pom.xml".to_string(),
             start_line: 1,
+            end_line: 1,
+            scope_lines: None,
             kind: EntityKind::ProjectIdentity,
             enclosing_class: None,
             enclosing_class_fqn: None,
+            object_types: Default::default(),
             signature: Some("version: 1.0.1, build_system: maven".to_string()),
             reference_intents: vec![],
             relationships: vec![],
             alias_module_path: None,
             original_export_name: None,
             default_export: None,
+            given_names: Vec::new(),
             is_test_context: false,
             internal_linkage: false,
             included_sources: Vec::new(),

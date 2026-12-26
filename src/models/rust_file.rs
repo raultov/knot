@@ -4,9 +4,17 @@
 /// entity and in other languages. All are sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RustFileFacts {
-    /// The names its `pub use` declarations re-export, as `<path>=<what it
-    /// names>`: `qa::prelude::Store=qa::store::Store`, or
-    /// `qa::prelude::*=qa::store` for a glob. Persisted (issue #219).
+    /// The paths it gives to what is declared elsewhere, as `<path>=<what it
+    /// names>`. Persisted (issue #219):
+    ///
+    /// - `qa::prelude::Store=qa::store::Store` for `pub use`,
+    ///   `qa::prelude::*=qa::store` for a glob one. A private `use` is there
+    ///   too when a file below the module sees it (`use super::*;`);
+    /// - `qa::note=qa::log::note` for a macro with `#[macro_export]`;
+    /// - `qa::sys=qa::unix` for `#[path = "unix.rs"] mod sys;`;
+    /// - `qa::store::Disk::&=qa::store::Tape` for what the values of a type
+    ///   are used as: the type an alias names, the target of its `Deref`, the
+    ///   supertraits of a trait; `*` for any type (`type Target = T`).
     pub reexports: Vec<String>,
     /// The functions Rust and another language call each other by. Persisted
     /// (issue #205):
@@ -15,7 +23,8 @@ pub struct RustFileFacts {
     /// - `<language> <symbol>=<FQN>` for a function the file exports to it
     ///   (`c rs_add=qa::rs_add`), see [`super::LanguageFamily::of_export`].
     pub ffi_names: Vec<String>,
-    /// The methods of traits, by simple names but for their own FQN:
+    /// The methods of traits, those and the types by their paths, as
+    /// [`super::ReferenceIntent::RustPathCall`] writes them:
     ///
     /// - `<FQN>=<trait>` for a default one;
     /// - `<FQN>=<trait> for <type>` for one of an `impl` block, `*` being any

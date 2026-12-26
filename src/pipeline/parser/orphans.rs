@@ -1,85 +1,138 @@
-use super::languages::{csharp, java, javascript, kotlin, python, typescript};
+use super::declared_types::DeclaredTypes;
+use super::extractor::FileContext;
+use super::languages::{cpp, csharp, java, javascript, kotlin, python, typescript};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
+use std::collections::{BTreeSet, HashSet};
 use tree_sitter::Node;
 
-/// Third pass: find call_expression / new_expression / jsx nodes that fall outside
-/// the byte ranges of extracted entities, and assign them to the nearest entity.
-/// If no entities exist, create a synthetic <module> entity.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
+/// The name of the entity standing for a file as a whole.
+const MODULE: &str = "<module>";
+
+/// The bytes of a file whose references its entities already carry.
+#[derive(Debug, Default)]
+pub(crate) struct Covered {
+    /// Those of every entity, which records the types it names.
+    entities: Vec<(usize, usize)>,
+    /// Those of the entities recording the calls they make: not a class,
+    /// whose field initializers and static blocks make some.
+    calls: Vec<(usize, usize)>,
+}
+
+impl Covered {
+    pub(crate) fn add(&mut self, entity: Option<Node<'_>>, calls_of: Option<Node<'_>>) {
+        let range = |node: Node<'_>| (node.start_byte(), node.end_byte());
+        self.entities.extend(entity.map(range));
+        self.calls.extend(calls_of.map(range));
+    }
+}
+
+/// `ranges` joined where they overlap, in order: a file may hold thousands.
+fn merged(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some((_, last)) if start <= *last => *last = end.max(*last),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether byte `at` is in one of the `merged` ranges.
+fn holds(merged: &[(usize, usize)], at: usize) -> bool {
+    let started = merged.partition_point(|(start, _)| *start <= at);
+    started > 0 && at < merged[started - 1].1
+}
+
+/// Third pass: give the references made outside the entities recording their
+/// own to the innermost entity around them: the calls of a field initializer
+/// to the class or the field, those of a statement of the file to a synthetic
+/// `<module>` entity.
 pub(crate) fn collect_orphaned_references(
     root: Node<'_>,
-    source: &[u8],
-    lang_name: &str,
+    file: &FileContext<'_>,
     entities: &mut Vec<ParsedEntity>,
-    covered_ranges: &[(usize, usize)],
-    file_path: &str,
-    repo_name: &str,
+    covered: &Covered,
 ) {
-    // Collect all reference intents from the entire file
-    let mut all_intents: Vec<(ReferenceIntent, usize)> = Vec::new();
-    collect_all_reference_intents_with_byte_pos(root, source, lang_name, &mut all_intents);
+    let FileContext {
+        source,
+        lang_name,
+        file_path,
+        repo_name,
+        types,
+        hidden,
+        ..
+    } = file;
+    let mut intents: Vec<(ReferenceIntent, usize)> = Vec::new();
+    collect_all_reference_intents_with_byte_pos(root, source, lang_name, types, &mut intents);
 
-    // Filter to orphaned intents (not covered by any entity)
-    let orphaned_intents: Vec<ReferenceIntent> = all_intents
-        .into_iter()
-        .filter(|(_, byte_pos)| {
-            !covered_ranges
-                .iter()
-                .any(|(start, end)| byte_pos >= start && byte_pos < end)
-        })
-        .map(|(intent, _)| intent)
-        .collect();
-
-    if orphaned_intents.is_empty() {
-        return;
-    }
-
-    // Fallback for module-level orphans not contained by any real entity.
-    // Always present so find_nearest_entity_by_line containment pass can
-    // match it when needed.
-    let mut module_entity = module_entity(lang_name, file_path, repo_name);
-
-    if entities.is_empty() {
-        module_entity.reference_intents = orphaned_intents;
-        entities.push(module_entity);
-        return;
-    }
-
-    // Push module entity at the end so containment check prefers real entities
-    // (smaller range) over the module (usize::MAX range)
-    entities.push(module_entity);
-
-    // Assign each orphan individually to its nearest entity by line
-    for intent in orphaned_intents {
-        let orphan_line = match &intent {
-            ReferenceIntent::Call { line, .. } => *line,
-            ReferenceIntent::MemberAccess { line, .. } => *line,
-            ReferenceIntent::Extends { line, .. } => *line,
-            ReferenceIntent::Implements { line, .. } => *line,
-            ReferenceIntent::TypeReference { line, .. } => *line,
-            ReferenceIntent::ValueReference { line, .. } => *line,
-            ReferenceIntent::DomElementReference { line, .. } => *line,
-            ReferenceIntent::CssClassUsage { line, .. } => *line,
-            ReferenceIntent::HtmlFileImport { line, .. } => *line,
-            ReferenceIntent::CssFileImport { line, .. } => *line,
-            ReferenceIntent::RustMacroCall { line, .. } => *line,
-            ReferenceIntent::RustGenericPathCall { line, .. } => *line,
-            ReferenceIntent::RustTypedCall { line, .. } => *line,
-            ReferenceIntent::VclSubCall { line, .. } => *line,
-            ReferenceIntent::VclBackendRef { line, .. } => *line,
-            ReferenceIntent::VclProbeRef { line, .. } => *line,
-            ReferenceIntent::VclAclRef { line, .. } => *line,
-            ReferenceIntent::VclInclude { line, .. } => *line,
-            ReferenceIntent::VclVmodImport { line, .. } => *line,
-            ReferenceIntent::VclUnusedRef { line, .. } => *line,
-            ReferenceIntent::RoutesTo { line, .. } => *line,
+    let (of_entities, of_calls) = (merged(&covered.entities), merged(&covered.calls));
+    intents.retain(|(intent, at)| {
+        let covered = match intent {
+            ReferenceIntent::TypeReference { .. } => &of_entities,
+            _ => &of_calls,
         };
-        let target_idx = find_nearest_entity_by_line(entities, orphan_line);
-        entities[target_idx].reference_intents.push(intent);
+        !holds(covered, *at)
+    });
+    // The annotations of an expression, and the macros on no declaration, are
+    // in no tree.
+    if !hidden.is_empty() {
+        let starts: HashSet<usize> = covered.entities.iter().map(|(start, _)| *start).collect();
+        let of_expressions = hidden.iter().filter(|(target, _)| !starts.contains(target));
+        let annotations = of_expressions.flat_map(|(_, annotations)| annotations);
+        intents.extend(annotations.flat_map(|annotation| annotation.references.clone()));
     }
+    if intents.is_empty() {
+        return;
+    }
+
+    // Around every line: the entities of the file are around fewer.
+    entities.push(module_entity(lang_name, file_path, repo_name));
+    let lines: Vec<usize> = intents.iter().map(|(intent, _)| intent.line()).collect();
+    let owners = innermost_entities(entities, &lines);
+    for ((intent, _), owner) in intents.into_iter().zip(owners) {
+        entities[owner].reference_intents.push(intent);
+    }
+    entities.pop_if(|module| module.reference_intents.is_empty());
+}
+
+/// The index of the entity [`find_nearest_entity_by_line`] finds around each
+/// of `lines`, one of `entities` being around all of them. The lines are read
+/// in order, so that neither a file of thousands of entities nor one of
+/// thousands of calls is read once for each.
+fn innermost_entities(entities: &[ParsedEntity], lines: &[usize]) -> Vec<usize> {
+    let mut by_start: Vec<usize> = (0..entities.len()).collect();
+    by_start.sort_by_key(|&index| entities[index].start_line);
+    let mut by_start = by_start.into_iter().peekable();
+    let mut in_order: Vec<usize> = (0..lines.len()).collect();
+    in_order.sort_by_key(|&asked| lines[asked]);
+
+    let mut found = vec![0; lines.len()];
+    // Those started, the one spanning the fewest lines first.
+    let mut started: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for asked in in_order {
+        let line = lines[asked];
+        while let Some(index) = by_start.next_if(|&index| entities[index].start_line <= line) {
+            let entity = &entities[index];
+            let span = entity.end_line.saturating_sub(entity.start_line);
+            started.insert((span, index));
+        }
+        while let Some(&(span, index)) = started.first() {
+            if entities[index].end_line >= line {
+                found[asked] = index;
+                break;
+            }
+            started.remove(&(span, index));
+        }
+    }
+    found
+}
+
+/// Whether `entity` is the synthetic one standing for a file as a whole.
+pub(crate) fn is_module_entity(entity: &ParsedEntity) -> bool {
+    entity.name == MODULE
 }
 
 /// The first of the `entities` of `file_path`, which holds what is recorded
@@ -97,8 +150,30 @@ pub(crate) fn first_entity<'a>(
     &mut entities[0]
 }
 
+/// The synthetic `<module>` entity of a file, added when it has none.
+pub(crate) fn module_of<'a>(
+    entities: &'a mut Vec<ParsedEntity>,
+    lang_name: &str,
+    file_path: &str,
+    repo_name: &str,
+) -> &'a mut ParsedEntity {
+    let known = entities.iter().position(|entity| entity.name == MODULE);
+    let index = known.unwrap_or_else(|| {
+        entities.push(module_entity(lang_name, file_path, repo_name));
+        entities.len() - 1
+    });
+    &mut entities[index]
+}
+
+/// Makes the `<module>` entity of a file of `lines` lines, around every line
+/// while it is parsed, end where the file does.
+pub(crate) fn end_with_file(entities: &mut [ParsedEntity], lines: usize) {
+    let unended = entities.iter_mut().filter(|e| e.end_line == usize::MAX);
+    unended.for_each(|entity| entity.end_line = lines.max(entity.start_line));
+}
+
 /// A synthetic `<module>` entity spanning the whole of `file_path`.
-fn module_entity(lang_name: &str, file_path: &str, repo_name: &str) -> ParsedEntity {
+pub(crate) fn module_entity(lang_name: &str, file_path: &str, repo_name: &str) -> ParsedEntity {
     let module_kind = match lang_name {
         "python" => EntityKind::PythonModule,
         "rust" => EntityKind::RustModule,
@@ -109,9 +184,9 @@ fn module_entity(lang_name: &str, file_path: &str, repo_name: &str) -> ParsedEnt
         _ => EntityKind::Function,
     };
     ParsedEntity::new(
-        "<module>",
+        MODULE,
         module_kind,
-        "<module>",
+        MODULE,
         None,
         None,
         lang_name,
@@ -128,66 +203,29 @@ pub(crate) fn collect_all_reference_intents_with_byte_pos(
     node: Node<'_>,
     source: &[u8],
     lang_name: &str,
+    types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
     if lang_name == "typescript" {
-        typescript::collect_all_reference_intents_typescript(node, source, intents);
+        typescript::collect_all_reference_intents_typescript(node, source, types, intents);
     } else if lang_name == "java" {
-        java::collect_all_reference_intents_java(node, source, intents);
+        java::collect_all_reference_intents_java(node, source, types, intents);
     } else if lang_name == "javascript" {
-        javascript::collect_all_reference_intents_javascript(node, source, intents);
+        javascript::collect_all_reference_intents_javascript(node, source, types, intents);
     } else if lang_name == "python" {
-        let mut python_call_intents = Vec::new();
-        python::extract_call_intents_python(node, source, &mut python_call_intents);
-        for call in python_call_intents {
-            intents.push((
-                ReferenceIntent::Call {
-                    method: call.method,
-                    receiver: call.receiver,
-                    line: call.line,
-                    arg_count: call.arg_count,
-                },
-                0, // Byte pos not strictly needed for Python yet
-            ));
-        }
-        let mut python_import_intents = Vec::new();
-        python::extract_import_intents_python(node, source, &mut python_import_intents);
-        for intent in python_import_intents {
-            intents.push((intent, node.start_byte()));
-        }
-        let mut python_value_intents = Vec::new();
-        python::extract_value_references_python(node, source, &mut python_value_intents);
-        for intent in python_value_intents {
-            intents.push((intent, node.start_byte()));
-        }
+        python::collect_all_reference_intents_python(node, source, types, intents);
     } else if lang_name == "c" || lang_name == "cpp" {
-        let mut cpp_call_intents = Vec::new();
-        crate::pipeline::parser::languages::cpp::extract_call_intents_cpp(
-            node,
-            source,
-            &mut cpp_call_intents,
-        );
-        for call in cpp_call_intents {
-            intents.push((
-                ReferenceIntent::Call {
-                    method: call.method,
-                    receiver: call.receiver,
-                    line: call.line,
-                    arg_count: call.arg_count,
-                },
-                0, // Byte pos not strictly needed for C++ basic resolution
-            ));
-        }
+        cpp::collect_all_references_cpp(node, source, lang_name, types, intents);
     } else if lang_name == "kotlin" {
         // collect_all_reference_intents_kotlin emits each intent with its correct byte_pos,
         // ensuring calls inside method bodies fall within covered ranges and are NOT orphaned.
-        kotlin::collect_all_reference_intents_kotlin(node, source, intents);
+        kotlin::collect_all_reference_intents_kotlin(node, source, types, intents);
     } else if lang_name == "csharp" {
         // collect_all_reference_intents_csharp emits each intent with its
         // correct byte_pos (the Kotlin approach), so calls inside method
         // bodies fall within covered ranges and are NOT orphaned. Top-level
         // statements, usings, and attributes outside entity ranges survive.
-        csharp::collect_all_reference_intents_csharp(node, source, intents);
+        csharp::collect_all_reference_intents_csharp(node, source, types, intents);
     }
 }
 

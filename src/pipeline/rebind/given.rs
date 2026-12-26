@@ -1,0 +1,240 @@
+//! What a file gives the others from what they, or it, declare: a subtype,
+//! another name of a function, everything another module exports. What it is
+//! made of may change while the file itself does not.
+
+use std::collections::BTreeSet;
+
+use super::{Mentioned, names_of_path};
+use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
+use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
+use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
+
+/// The npm packages of a repository.
+#[derive(Debug, Default)]
+pub(super) struct Packages(pub(super) Vec<NpmPackage>);
+
+impl Packages {
+    /// The last segment of each path the module in `file` is imported with:
+    /// the entry of a package is by the name of that too.
+    pub(super) fn segments_of(&self, file: &str) -> BTreeSet<String> {
+        let mut segments = BTreeSet::from([module_segment(file).to_string()]);
+        let around = self.0.iter();
+        let around = around.filter(|package| is_below(&package.directory, file));
+        let Some(package) = around.max_by_key(|package| package.directory.len()) else {
+            return segments;
+        };
+        let mut paths: Vec<String> = package.paths_of(file).collect();
+        if file_stem(file) == "index" {
+            paths.push(String::new());
+        }
+        segments.extend(paths.iter().map(|path| {
+            let path = if path.is_empty() { &package.name } else { path };
+            module_segment(path).to_string()
+        }));
+        segments
+    }
+}
+
+fn file_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name)
+}
+
+/// The last segment of a module path, without its extension: what an import
+/// names it by. A directory stands for the module opening it (`index.js`,
+/// `__init__.py`), and that of the root for itself.
+pub(super) fn module_segment(path: &str) -> &str {
+    let is_python = LanguageFamily::of_file(path) == Some(LanguageFamily::Python);
+    let is_opening = |segment: &&str| match file_stem(segment) {
+        "" => true,
+        "index" => !is_python,
+        "__init__" => is_python,
+        _ => false,
+    };
+    let mut segments = path.rsplit('/');
+    segments
+        .find(|segment| !is_opening(segment))
+        .map_or("index", |segment| {
+            file_stem(segment.trim_start_matches(['@', '~', '#', '$']))
+        })
+}
+
+/// The segment a JavaScript or TypeScript file, `importer`, names a module by
+/// with `specifier`.
+pub(super) fn segment_of_specifier(importer: &str, specifier: &str) -> String {
+    match relative_module(importer, specifier) {
+        Some(path) => module_segment(&path).to_string(),
+        None => module_segment(specifier).to_string(),
+    }
+}
+
+/// What a file gives others, and what that is made of.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Given {
+    pub(super) what: Mentioned,
+    pub(super) of: Mentioned,
+}
+
+impl Given {
+    fn name(name: &str, of: Mentioned) -> Self {
+        let mut what = Mentioned::default();
+        what.names.insert(name.to_string());
+        Self { what, of }
+    }
+
+    fn module(file: &str, packages: &Packages, of: Mentioned) -> Self {
+        let what = Mentioned {
+            modules: packages.segments_of(file),
+            ..Mentioned::default()
+        };
+        Self { what, of }
+    }
+}
+
+/// What `entity` gives, itself or for its file: a type inherits from its
+/// supertypes, a name stands for what another file declares.
+pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Given> {
+    let file = entity.file_path.as_str();
+    let mut given = Vec::new();
+    let supertypes = supertypes_of(entity);
+    if !supertypes.is_empty() {
+        given.push(Given::name(&entity.name, supertypes));
+    }
+    let renamed = entity.rust_file.reexports.iter();
+    given.extend(renamed.filter_map(|fact| names_given(fact)));
+    let names = entity.given_names.iter();
+    let names = names.filter_map(|fact| fact.split_once('='));
+    given.extend(names.map(|(name, path)| taken_from(name, path, file, packages)));
+    if let Some(name) = entity.default_export.as_deref() {
+        let of = Given::name(name, Mentioned::default()).what;
+        given.push(Given::module(file, packages, of));
+    }
+    if let Some(module) = entity.alias_module_path.as_deref() {
+        let mut of = Mentioned::default();
+        of.modules.insert(segment_of_specifier(file, module));
+        let original = entity.original_export_name.as_deref();
+        let original = original.filter(|name| !matches!(*name, DEFAULT_EXPORT | WHOLE_MODULE));
+        of.names.extend(original.map(str::to_string));
+        given.push(if entity.name == DEFAULT_EXPORT {
+            Given::module(file, packages, of)
+        } else {
+            Given::name(&entity.name, of)
+        });
+    }
+    given
+}
+
+/// The name others call what a file gives as `given` by: `stop` for
+/// `api.stop()`.
+pub(super) fn called_as(given: &str) -> &str {
+    let given = given.strip_suffix("()").unwrap_or(given);
+    given.rsplit('.').next().unwrap_or(given)
+}
+
+/// What `file` gives as `name` by the `path` it imports, one of its
+/// [`ResolutionEntity::given_names`].
+fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given {
+    let mut of = Mentioned::default();
+    // `open()=make`, `api.stop()=halt`, `api.find()=./users#findUser`
+    if let Some(function) = name.strip_suffix("()") {
+        let (module, made) = path.rsplit_once('#').unzip();
+        of.modules
+            .extend(module.map(|module| segment_of_specifier(file, module)));
+        let made = made.unwrap_or(path);
+        of.names
+            .extend((made != DEFAULT_EXPORT).then(|| made.to_string()));
+        return Given::name(called_as(function), of);
+    }
+    if LanguageFamily::of_file(file) == Some(LanguageFamily::Python) {
+        let (directory, path) = relative_start(file, path).unwrap_or((String::new(), path));
+        let around = directory.rsplit('/').next();
+        let path = around.into_iter().chain(path.split('.'));
+        let last = path.rev().filter(|segment| !segment.is_empty());
+        let mut last = last.map(str::to_string);
+        if name == WHOLE_MODULE {
+            of.modules.extend(last.next());
+        } else {
+            // What a module has may be a module too.
+            of.names.extend(last.next());
+            of.modules
+                .extend(of.names.iter().cloned().chain(last.next()));
+        }
+    } else {
+        of.modules.insert(segment_of_specifier(file, path));
+    }
+    if matches!(name, WHOLE_MODULE | DEFAULT_EXPORT) {
+        Given::module(file, packages, of)
+    } else {
+        Given::name(name, of)
+    }
+}
+
+/// What a Rust file gives another name to by `fact`, one of its re-exports:
+/// `Shop` with `Store` for `qa::Shop=qa::store::Store`, and `Reel`, whose
+/// values are used as those of `Tape`, for `qa::Reel::&=qa::Tape`.
+fn names_given(fact: &str) -> Option<Given> {
+    let (path, targets) = fact.split_once('=')?;
+    let name = names_of_path(path)
+        .next()
+        .filter(|_| !path.ends_with("::*"))?;
+    let targets = names_of_path(targets).filter(|target| *target != name);
+    let of = Mentioned {
+        names: targets.map(str::to_string).collect(),
+        ..Mentioned::default()
+    };
+    (!of.names.is_empty()).then(|| Given::name(name, of))
+}
+
+/// The simple names of the supertypes `entity` is written with, those they
+/// have where they are declared included, and the modules it has the default
+/// export of as one. None for a Rust type: no call binds through the traits
+/// it implements.
+pub(super) fn supertypes_of(entity: &ResolutionEntity) -> Mentioned {
+    let intents = entity.reference_intents.iter();
+    let written = intents
+        .filter(|_| !entity.file_path.ends_with(".rs"))
+        .filter_map(supertype_name);
+    let mut supertypes = Mentioned::default();
+    for name in written {
+        if let Some(scope) = entity.import_scope.as_deref() {
+            let default = scope.imported_name_of(&name) == Some(DEFAULT_EXPORT);
+            let sources = scope.module_sources_of(&name);
+            for source in sources.filter(|_| default) {
+                let module = segment_of_specifier(&entity.file_path, source);
+                supertypes.modules.insert(module);
+            }
+            supertypes.names.extend(imported_as(scope, &name));
+        }
+        supertypes.names.insert(name);
+    }
+    supertypes
+}
+
+/// The simple name of what a file with the imports `scope` calls `name`, when
+/// they give it another one.
+fn imported_as(scope: &ImportScope, name: &str) -> Option<String> {
+    let path = match scope.imported_name_of(name) {
+        Some(DEFAULT_EXPORT | WHOLE_MODULE) => return None,
+        Some(original) => original,
+        // A specifier of JavaScript is no dotted path.
+        None => scope.imported(name).or_else(|| {
+            let mut paths = scope.module_sources_of(name);
+            paths.find(|path| !path.contains('/'))
+        })?,
+    };
+    let original = path.rsplit('.').next().unwrap_or(path);
+    (original != name && !original.is_empty()).then(|| original.to_string())
+}
+
+/// The simple name of the supertype `intent` names, if it names one.
+fn supertype_name(intent: &ReferenceIntent) -> Option<String> {
+    let (ReferenceIntent::Extends { parent: name, .. }
+    | ReferenceIntent::Implements {
+        interface: name, ..
+    }) = intent
+    else {
+        return None;
+    };
+    let name = name.split(['<', '[', '(']).next()?;
+    name.rsplit(['.', ':']).next().map(str::to_string)
+}

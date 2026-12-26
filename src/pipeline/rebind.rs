@@ -9,10 +9,16 @@
 //! of the unchanged files mentioning a name that was added, removed or
 //! declared otherwise.
 //!
+//! What a file gives others may change without it: a name it takes from a
+//! module, the members its type inherits. The files using that are bound again
+//! too ([`given`]).
+//!
 //! These files are parsed, never embedded nor written: their entities are the
 //! ones the graph already holds, so only the edges that differ are created or
 //! deleted. A run that edits function bodies changes no declaration and reads
 //! no other file.
+
+mod given;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,10 +30,17 @@ use tokio::sync::mpsc;
 use tracing::info;
 use uuid::Uuid;
 
+use given::{Given, Packages, given_by, segment_of_specifier, supertypes_of};
+
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
-use crate::db::graph::{Declaration, DeclarationExt, GraphDb, StoredEdge, Supertypes};
-use crate::models::{ParsedEntity, ReferenceIntent, RelationshipType, ResolutionEntity};
-use crate::pipeline::files::to_repo_relative;
+use crate::db::graph::{
+    Declaration, DeclarationExt, GraphDb, RepoQueryExt, StoredEdge, Supertypes,
+};
+use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
+use crate::pipeline::files::{read_source, to_repo_relative};
+use crate::pipeline::ingest::{NpmPackage, npm_package};
+use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
+use crate::pipeline::parser::languages::rust::{OR, USED_AS};
 use crate::pipeline::parser::{FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream};
 use crate::pipeline::state::{IndexState, ReadHashes};
 
@@ -47,11 +60,13 @@ const UNREFERRING_EXTENSIONS: &[&str] = &[
     "props",
 ];
 
-/// Extensions of the files that import a module by its path.
-const MODULE_EXTENSIONS: &[&str] = &["ts", "tsx", "cts", "js", "mjs", "cjs", "jsx"];
-
 /// Kinds no reference is resolved to by name, documentation aside.
-const UNREFERRED_KINDS: &[&str] = &["http_endpoint", "http_client_call", "project_identity"];
+const UNREFERRED_KINDS: &[&str] = &[
+    "http_endpoint",
+    "http_client_call",
+    "project_identity",
+    "build_dependency",
+];
 
 /// The kind of a VCL file, and of the `include` lines naming one.
 const VCL_FILE_KIND: &str = "vcl_version";
@@ -101,10 +116,18 @@ impl DeclaredBefore {
         unchanged: UnchangedFiles<'_>,
         graph_db: &GraphDb,
     ) -> Result<Vec<ResolutionEntity>> {
-        let changed = self
-            .changed_by(reindexed, &unchanged.parse_cfg.repo_name, graph_db)
-            .await?;
-        referring_to(changed, reindexed, &unchanged).await
+        let repo_name = &unchanged.parse_cfg.repo_name;
+        let changed = self.changed_by(reindexed, repo_name, graph_db).await?;
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let identities = graph_db.find_project_identities(repo_name).await?;
+        let packages = identities.iter();
+        let packages = packages
+            .filter_map(|p| NpmPackage::of(&p.fqn, &p.file_path, &p.given_names))
+            .collect();
+        let packages = Packages(packages);
+        referring_to(changed, reindexed, &packages, &unchanged).await
     }
 
     /// What the run changed, `reindexed` being the entities it indexed: every
@@ -141,6 +164,7 @@ impl DeclaredBefore {
         for (name, edit) in edits {
             if edit.removed || edit.added.iter().any(|name| declared.contains(name)) {
                 changed.rebase(&name);
+                changed.add_overrides(&name, reindexed);
             }
         }
         Ok(changed)
@@ -170,7 +194,7 @@ fn supertype_edits(
         written
             .entry((entity.file_path.clone(), entity.fqn.clone()))
             .or_default()
-            .extend(supertype_names(entity));
+            .extend(supertypes_of(entity).names);
     }
     let none = BTreeSet::new();
     let mut edits: BTreeMap<String, SupertypeEdit> = BTreeMap::new();
@@ -187,75 +211,82 @@ fn supertype_edits(
     edits
 }
 
-/// The simple names of the supertypes `entity` is written with. None for a
-/// Rust type: no call binds through the traits it implements.
-fn supertype_names(entity: &ResolutionEntity) -> BTreeSet<String> {
-    entity
-        .reference_intents
-        .iter()
-        .filter(|_| !is_rust(entity))
-        .filter_map(supertype_name)
-        .collect()
-}
-
 fn is_rust(entity: &ResolutionEntity) -> bool {
     entity.file_path.ends_with(".rs")
 }
 
-/// The simple name of the supertype `intent` names, if it names one.
-fn supertype_name(intent: &ReferenceIntent) -> Option<String> {
-    let (ReferenceIntent::Extends { parent: name, .. }
-    | ReferenceIntent::Implements {
-        interface: name, ..
-    }) = intent
-    else {
-        return None;
-    };
-    let name = name.split(['<', '[', '(']).next()?;
-    name.rsplit(['.', ':']).next().map(str::to_string)
+/// What files refer to each other by: names, and the JavaScript, TypeScript
+/// and Python modules, each by the last segment of the path importing it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Mentioned {
+    names: BTreeSet<String>,
+    modules: BTreeSet<String>,
 }
 
-/// The names of the types of `entities` below those `rebased`, which they
-/// join: a type names its supertypes, so a chain is followed without the
-/// graph, where the edges into a removed type are gone and those into an
-/// added one are yet to be created.
-fn subtypes_of<'a>(
+impl Mentioned {
+    fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.modules.is_empty()
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        !self.names.is_disjoint(&other.names) || !self.modules.is_disjoint(&other.modules)
+    }
+
+    /// Those of `self` that are not in `other`, which they join.
+    fn joining(mut self, other: &mut Self) -> Self {
+        self.names.retain(|name| other.names.insert(name.clone()));
+        let modules = &mut other.modules;
+        self.modules.retain(|name| modules.insert(name.clone()));
+        self
+    }
+}
+
+/// What the files of `entities` give from what is `rebased`, which it joins:
+/// a type names its supertypes, so a chain is followed without the graph,
+/// where the edges into a removed type are gone and those into an added one
+/// are yet to be created. So does a module the names it has from others.
+fn given_from<'a>(
     entities: impl Iterator<Item = &'a ResolutionEntity>,
-    rebased: &mut BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut types: Vec<(&str, BTreeSet<String>)> = entities
-        .map(|entity| (entity.name.as_str(), supertype_names(entity)))
-        .filter(|(_, supertypes)| !supertypes.is_empty())
+    packages: &Packages,
+    rebased: &mut Mentioned,
+) -> Mentioned {
+    let mut given: Vec<Given> = entities
+        .flat_map(|entity| given_by(entity, packages))
         .collect();
-    let mut subtypes = BTreeSet::new();
+    let mut from = Mentioned::default();
     loop {
-        let (below, others): (Vec<_>, Vec<_>) = types
-            .into_iter()
-            .partition(|(_, supertypes)| !supertypes.is_disjoint(rebased));
-        if below.is_empty() {
-            return subtypes;
+        let (made, others): (Vec<Given>, Vec<Given>) =
+            given.into_iter().partition(|given| given.of.meets(rebased));
+        if made.is_empty() {
+            return from;
         }
-        for (name, _) in below {
-            if rebased.insert(name.to_string()) {
-                subtypes.insert(name.to_string());
-            }
+        for made in made {
+            let new = made.what.joining(rebased);
+            from.names.extend(new.names);
+            from.modules.extend(new.modules);
         }
-        types = others;
+        given = others;
     }
 }
 
 /// The declarations a run changed, as the other files refer to them.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChangedDeclarations {
-    /// The names declared by an added, removed or modified declaration.
-    names: BTreeSet<String>,
-    /// The names of the types whose subtypes inherit something else: added,
-    /// removed, with other supertypes, or a Python class with another
-    /// constructor.
-    rebased: BTreeSet<String>,
-    /// The JavaScript and TypeScript modules added, removed or with another
-    /// default export, by the last segment they are imported with.
-    modules: BTreeSet<String>,
+    /// The names declared by an added, removed or modified declaration, and
+    /// the modules added, removed or exporting something else by default or
+    /// from another one.
+    mentioned: Mentioned,
+    /// Those that others give something from: the types added, removed, with
+    /// other supertypes, or a Python class with another constructor; the
+    /// modules, and what a JavaScript, TypeScript, Python or Rust file
+    /// declares, which others may give another name.
+    rebased: Mentioned,
+    /// The npm packages declared, or no longer: a specifier starting with one
+    /// names another module.
+    packages: BTreeSet<String>,
+    /// The files of the modules that are no longer what they were for those
+    /// importing them, until their names are known ([`Packages`]).
+    changed_modules: BTreeSet<String>,
     /// The names of the source files compiled with a file including others
     /// than before, or that were: they can call other `static` functions
     /// (issue #200).
@@ -267,6 +298,12 @@ impl ChangedDeclarations {
     /// `after` it.
     pub(crate) fn between(before: &BTreeSet<Declaration>, after: &BTreeSet<Declaration>) -> Self {
         let mut changed = Self::default();
+        changed.add_modules(before, after);
+        changed.packages = {
+            let (before, after) = (packages_of(before), packages_of(after));
+            let changed = before.symmetric_difference(&after);
+            changed.map(|(name, ..)| name.to_string()).collect()
+        };
         for declaration in before.symmetric_difference(after) {
             changed.add(declaration);
         }
@@ -275,9 +312,73 @@ impl ChangedDeclarations {
             facts.cloned().collect()
         };
         for fact in facts(before).symmetric_difference(&facts(after)) {
-            changed.names.extend(names_of_fact(fact));
+            changed.add_fact(fact);
         }
         changed
+    }
+
+    /// Record that a Rust file no longer says `fact`, or says it now
+    /// ([`crate::models::RustFileFacts::persisted`]).
+    fn add_fact(&mut self, fact: &str) {
+        let (given, _) = fact.split_once('=').unwrap_or((fact, ""));
+        // What the values of a type are used as, or the traits it has.
+        let used = Some(given).filter(|path| path.ends_with(USED_AS));
+        let implementing = fact.split_once(" for ").map(|(_, self_type)| self_type);
+        for name in used.into_iter().chain(implementing).flat_map(names_of_path) {
+            self.rebase(name);
+        }
+        self.mentioned.names.extend(names_of_fact(fact));
+    }
+
+    /// Record the modules that `before` and `after` tell to be no longer what
+    /// they were for those importing them.
+    fn add_modules(&mut self, before: &BTreeSet<Declaration>, after: &BTreeSet<Declaration>) {
+        let changed = before.symmetric_difference(after);
+        let changed: HashSet<(&str, &str)> = changed
+            .map(|declared| (declared.file_path.as_str(), declared.name.as_str()))
+            .collect();
+        let (before, after) = (modules_of(before), modules_of(after));
+        for file in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let none = OfModule::default();
+            let was = before.get(file).unwrap_or(&none);
+            let is = after.get(file).unwrap_or(&none);
+            let mut is_changed = !before.contains_key(file)
+                || !after.contains_key(file)
+                || was.default_exports != is.default_exports;
+            let mut defaults = was.default_exports.iter().chain(&is.default_exports);
+            is_changed |= defaults.any(|name| changed.contains(&(*file, *name)))
+                || changed.contains(&(*file, DEFAULT_EXPORT));
+            for (name, _) in was.given.symmetric_difference(&is.given) {
+                if matches!(*name, WHOLE_MODULE | DEFAULT_EXPORT) {
+                    is_changed = true;
+                } else {
+                    self.rebase(given::called_as(name));
+                }
+            }
+            if is_changed {
+                self.changed_modules.insert(file.to_string());
+            }
+        }
+    }
+
+    /// Record what the changed modules are imported by.
+    fn name_modules(&mut self, packages: &Packages) {
+        for file in std::mem::take(&mut self.changed_modules) {
+            let segments = packages.segments_of(&file);
+            self.rebased.modules.extend(segments.iter().cloned());
+            self.mentioned.modules.extend(segments);
+        }
+    }
+
+    /// Record the methods of `reindexed` that the C++ type `name` declares:
+    /// a call on a value of unknown type binds to the one they all override.
+    fn add_overrides(&mut self, name: &str, reindexed: &[ResolutionEntity]) {
+        let members = reindexed.iter().filter(|entity| {
+            entity.enclosing_class.as_deref() == Some(name)
+                && LanguageFamily::of_file(&entity.file_path) == Some(LanguageFamily::C)
+        });
+        let names = members.map(|member| member.name.clone());
+        self.mentioned.names.extend(names);
     }
 
     /// Complete `compiled` with what includes them or is included by them, at
@@ -331,15 +432,17 @@ impl ChangedDeclarations {
                 .strip_suffix(path)
                 .is_some_and(|scope| scope.ends_with(':'));
             if is_file {
-                self.names
-                    .extend(path.rsplit('/').next().map(str::to_string));
+                let name = path.rsplit('/').next().map(str::to_string);
+                self.mentioned.names.extend(name);
             }
             return;
         }
-        if declaration.name.starts_with('<') {
-            // `<module>`: what a file declares by its default export.
-            self.modules
-                .extend(module_segment(&declaration.file_path).map(str::to_string));
+        let family = LanguageFamily::of_file(&declaration.file_path);
+        // `<module>` stands for the file, and `default` for the export of one
+        // ([`Self::add_modules`]).
+        if declaration.name.starts_with('<')
+            || (declaration.name == DEFAULT_EXPORT && family == Some(LanguageFamily::JavaScript))
+        {
             return;
         }
         if declaration.name == PYTHON_CONSTRUCTOR
@@ -347,47 +450,104 @@ impl ChangedDeclarations {
         {
             self.rebase(class.rsplit('.').next().unwrap_or(class));
         }
-        if TYPE_KINDS.contains(&kind) {
+        // Whatever these files declare may be given another name.
+        let may_be_renamed = matches!(
+            family,
+            Some(LanguageFamily::JavaScript | LanguageFamily::Python | LanguageFamily::Rust)
+        );
+        if TYPE_KINDS.contains(&kind) || may_be_renamed {
             self.rebase(&declaration.name);
         }
-        self.names.insert(declaration.name.clone());
+        self.mentioned.names.insert(declaration.name.clone());
     }
 
     /// Record that what the type `name` inherits changed: the files naming it
     /// are bound again, and those naming a subtype.
     fn rebase(&mut self, name: &str) {
-        self.names.insert(name.to_string());
-        self.rebased.insert(name.to_string());
+        self.mentioned.names.insert(name.to_string());
+        self.rebased.names.insert(name.to_string());
     }
 
     fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.modules.is_empty() && self.compiled.is_empty()
+        self.mentioned.is_empty()
+            && self.changed_modules.is_empty()
+            && self.packages.is_empty()
+            && self.compiled.is_empty()
     }
+}
+
+/// What a JavaScript, TypeScript or Python file is for those importing it.
+#[derive(Debug, Default)]
+struct OfModule<'a> {
+    default_exports: BTreeSet<&'a str>,
+    /// What it gives that others declare, each by a name and a path.
+    given: BTreeSet<(&'a str, &'a str)>,
+}
+
+/// The modules `declarations` tell of, by their files.
+fn modules_of(declarations: &BTreeSet<Declaration>) -> BTreeMap<&str, OfModule<'_>> {
+    let mut modules: BTreeMap<&str, OfModule<'_>> = BTreeMap::new();
+    for declared in declarations {
+        let family = LanguageFamily::of_file(&declared.file_path);
+        if !matches!(
+            family,
+            Some(LanguageFamily::JavaScript | LanguageFamily::Python)
+        ) {
+            continue;
+        }
+        let module = modules.entry(&declared.file_path).or_default();
+        let default = Some(declared.default_export.as_str());
+        module
+            .default_exports
+            .extend(default.filter(|name| !name.is_empty()));
+        let given = declared.given_names.iter();
+        module
+            .given
+            .extend(given.filter_map(|given| given.split_once('=')));
+    }
+    modules
+}
+
+/// The npm packages `declarations` hold, by name: those a manifest is of, with
+/// what it opens them with, and those it depends on.
+fn packages_of(declarations: &BTreeSet<Declaration>) -> BTreeSet<(&str, &str, &[String])> {
+    let packages = declarations.iter().filter_map(|declared| {
+        let name = npm_package(&declared.fqn)?;
+        Some((name, declared.file_path.as_str(), &declared.given_names[..]))
+    });
+    packages.collect()
 }
 
 /// The names a file affected by `fact`, one a Rust file recorded for the
 /// calls of others ([`crate::models::RustFileFacts::persisted`]), may
-/// mention: those its paths end with, or the module a glob brings in the
-/// names of.
+/// mention.
 fn names_of_fact(fact: &str) -> Vec<String> {
     let mut names = Vec::new();
     for path in fact.split('=').flat_map(|side| side.split(" for ")) {
         // `c rs_add=qa::rs_add`: the language it is exported to aside.
         let path = path.rsplit(' ').next().unwrap_or(path);
-        let mut segments = path.rsplit("::");
-        let Some(last) = segments.next().filter(|last| !last.is_empty()) else {
-            continue;
-        };
-        match segments.next().filter(|_| last == "*") {
-            // Within the crate, its root is `crate`.
-            Some(module) if segments.next().is_none() => {
-                names.extend([module.to_string(), "crate".to_string()]);
-            }
-            Some(module) => names.push(module.to_string()),
-            None => names.push(last.to_string()),
-        }
+        names.extend(names_of_path(path).map(str::to_string));
+        let modules = path.split(OR).filter_map(|path| path.strip_suffix("::*"));
+        // Within the crate, its root is `crate`.
+        let has_root = modules.into_iter().any(|module| !module.contains("::"));
+        names.extend(has_root.then(|| "crate".to_string()));
     }
     names
+}
+
+/// The name each alternative of the path of a Rust fact ends with: that of the
+/// module a glob brings in the names of (`qa::prelude::*`) or that of the type
+/// whose values are used as others (`qa::store::Disk::&`), and none for any
+/// type (`*`).
+fn names_of_path(path: &str) -> impl Iterator<Item = &str> {
+    path.split(OR).filter_map(|path| {
+        let mut segments = path.rsplit("::");
+        match segments.next()? {
+            "" => None,
+            "*" | "&" => segments.next(),
+            name => Some(name),
+        }
+    })
 }
 
 fn file_name(path: &str) -> &str {
@@ -399,7 +559,8 @@ struct Mentions<'a> {
     /// The longest identifier of each changed name: a name may hold other
     /// characters (`btn-primary`, `~Pump`).
     words: HashSet<&'a str>,
-    /// The names holding no identifier (puppeteer's `$`).
+    /// The names holding no identifier (puppeteer's `$`), and those of the
+    /// packages.
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
     compiled: &'a BTreeSet<String>,
@@ -408,8 +569,8 @@ struct Mentions<'a> {
 impl<'a> Mentions<'a> {
     fn of(changed: &'a ChangedDeclarations) -> Self {
         let mut words = HashSet::new();
-        let mut symbols = Vec::new();
-        for name in &changed.names {
+        let mut symbols: Vec<&str> = changed.packages.iter().map(String::as_str).collect();
+        for name in &changed.mentioned.names {
             match identifiers(name).max_by_key(|word| word.len()) {
                 Some(word) => {
                     words.insert(word);
@@ -420,23 +581,38 @@ impl<'a> Mentions<'a> {
         Self {
             words,
             symbols,
-            modules: &changed.modules,
+            modules: &changed.mentioned.modules,
             compiled: &changed.compiled,
         }
     }
 
-    /// Whether `text`, the content of `path`, mentions a changed name or
-    /// imports a changed module, or is compiled with other files.
-    fn found_in(&self, text: &str, path: &Path) -> bool {
-        let file_name = path.file_name().and_then(|name| name.to_str());
-        file_name.is_some_and(|name| self.compiled.contains(name))
+    /// Whether `text`, the content of `file` (repo-relative), mentions a
+    /// changed name or imports a changed module, or is compiled with other
+    /// files.
+    fn found_in(&self, text: &str, file: &str) -> bool {
+        self.compiled.contains(file_name(file))
             || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
-            || (!self.modules.is_empty()
-                && has_extension(path, MODULE_EXTENSIONS)
-                && module_specifiers(text)
-                    .filter_map(module_segment)
-                    .any(|segment| self.modules.contains(segment)))
+            || (!self.modules.is_empty() && self.imported_by(text, file))
+    }
+
+    /// Whether `text`, the content of `file`, imports a changed module.
+    fn imported_by(&self, text: &str, file: &str) -> bool {
+        match LanguageFamily::of_file(file) {
+            Some(LanguageFamily::JavaScript) => module_specifiers(text).any(|specifier| {
+                self.modules
+                    .contains(&segment_of_specifier(file, specifier))
+            }),
+            // The packages around it are named by dots (`from . import db`).
+            Some(LanguageFamily::Python) => {
+                identifiers(text).any(|word| self.modules.contains(word))
+                    || (text.contains("from .")
+                        && file
+                            .split('/')
+                            .any(|segment| self.modules.contains(segment)))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -447,26 +623,12 @@ fn identifiers(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
-/// The last segment of a module path, without its extension: what an import
-/// names it by. A directory's `index` is imported by the directory too.
-fn module_segment(path: &str) -> Option<&str> {
-    let stem = |segment: &'_ str| segment.split('.').next().unwrap_or(segment).len();
-    let mut segments = path.rsplit('/');
-    let last = segments.next()?;
-    let last = &last[..stem(last)];
-    let segment = if last == "index" {
-        segments.next().unwrap_or(last)
-    } else {
-        last
-    };
-    (!segment.is_empty()).then_some(segment)
-}
-
-/// The relative module specifiers quoted in `text` (`"./a.js"`, `'../lib'`).
+/// What may be a module specifier among the quoted parts of `text`
+/// (`"./a.js"`, `'@/lib'`).
 fn module_specifiers(text: &str) -> impl Iterator<Item = &str> {
     ['"', '\'', '`'].into_iter().flat_map(move |quote| {
-        text.split(quote)
-            .filter(|quoted| quoted.starts_with('.') && !quoted.contains(['\n', ' ']))
+        let quoted = text.split(quote);
+        quoted.filter(|quoted| !quoted.is_empty() && !quoted.contains(['\n', ' ', '(']))
     })
 }
 
@@ -489,8 +651,10 @@ pub(crate) struct UnchangedFiles<'a> {
 async fn referring_to(
     mut changed: ChangedDeclarations,
     reindexed: &[ResolutionEntity],
+    packages: &Packages,
     unchanged: &UnchangedFiles<'_>,
 ) -> Result<Vec<ResolutionEntity>> {
+    changed.name_modules(packages);
     let mut rebased = std::mem::take(&mut changed.rebased);
     let mut others: Vec<PathBuf> = unchanged
         .paths
@@ -501,16 +665,18 @@ async fn referring_to(
     let mut entities = Vec::new();
     let mut read = 0;
     while !changed.is_empty() && !others.is_empty() {
+        let root = unchanged.parse_cfg.repo_root.clone();
         let (files, rest) =
-            tokio::task::spawn_blocking(move || files_mentioning(others, &changed)).await?;
+            tokio::task::spawn_blocking(move || files_mentioning(others, &changed, &root)).await?;
         others = rest;
         read += files.len();
         if !files.is_empty() {
             entities.extend(parse_unchanged(files, unchanged).await?);
         }
-        // The subtypes these files declare inherit something else too.
+        // What these files give from it is something else too.
+        let entities = reindexed.iter().chain(&entities);
         changed = ChangedDeclarations {
-            names: subtypes_of(reindexed.iter().chain(&entities), &mut rebased),
+            mentioned: given_from(entities, packages, &mut rebased),
             ..ChangedDeclarations::default()
         };
     }
@@ -581,11 +747,12 @@ fn keep_unstored(
 fn files_mentioning(
     candidates: Vec<PathBuf>,
     changed: &ChangedDeclarations,
+    repo_root: &Path,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mentions = Mentions::of(changed);
     candidates.into_par_iter().partition(|path| {
-        std::fs::read(path)
-            .is_ok_and(|bytes| mentions.found_in(&String::from_utf8_lossy(&bytes), path))
+        let file = to_repo_relative(path, repo_root);
+        read_source(path).is_ok_and(|text| mentions.found_in(&text, &file))
     })
 }
 
@@ -634,31 +801,42 @@ async fn parse_unchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{ImportScope, ReferenceIntent};
 
     fn declaration(file: &str, fqn: &str, kind: &str, signature: &str) -> Declaration {
         Declaration {
             file_path: file.to_string(),
             fqn: fqn.to_string(),
-            name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
+            name: fqn.rsplit(['.', ':']).next().unwrap_or(fqn).to_string(),
             kind: kind.to_string(),
             signature: signature.to_string(),
             internal_linkage: false,
+            is_test_context: false,
             included_sources: Vec::new(),
             rust_facts: Vec::new(),
             default_export: String::new(),
             alias_module_path: String::new(),
+            original_export_name: String::new(),
+            given_names: Vec::new(),
+            is_local: false,
         }
     }
 
     fn changed(before: &[Declaration], after: &[Declaration]) -> ChangedDeclarations {
-        ChangedDeclarations::between(
+        let mut changed = ChangedDeclarations::between(
             &before.iter().cloned().collect(),
             &after.iter().cloned().collect(),
-        )
+        );
+        changed.name_modules(&Packages::default());
+        changed
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
     fn mentions(changed: &ChangedDeclarations, file: &str, text: &str) -> bool {
-        Mentions::of(changed).found_in(text, Path::new(file))
+        Mentions::of(changed).found_in(text, file)
     }
 
     /// Issues #192 and #193: a declaration added, removed, moved to another
@@ -686,9 +864,17 @@ mod tests {
         let after = [keep.clone(), route, heading];
         assert!(none(std::slice::from_ref(&keep), &after));
         for after in [vec![], vec![new], vec![moved], vec![made_static]] {
-            assert_eq!(changed(std::slice::from_ref(&old), &after).names, helper);
+            let changed = changed(std::slice::from_ref(&old), &after);
+            assert_eq!(changed.mentioned.names, helper);
         }
-        assert_eq!(changed(&[], &[old]).names, helper);
+        // Handed over by a function alone.
+        let made_local = Declaration {
+            is_local: true,
+            ..old.clone()
+        };
+        let local = changed(std::slice::from_ref(&old), &[made_local]);
+        assert_eq!(local.mentioned.names, helper);
+        assert_eq!(changed(&[], &[old]).mentioned.names, helper);
     }
 
     #[test]
@@ -767,8 +953,14 @@ mod tests {
             ("app.ts", "import f from \"../src/a\";", true, false),
             ("app.js", "const f = require('./lib');", false, true),
             ("app.js", "import f from './lib/index.js';", false, true),
-            ("app.js", "import f from 'a';", false, false),
-            ("app.py", "x = './a.js'", false, false),
+            ("src/lib/open.ts", "import f from '.';", false, true),
+            ("src/lib/open.ts", "import f from './index';", false, true),
+            ("src/b.ts", "import f from '.';", false, false),
+            // An alias, or a path from a source root.
+            ("app.js", "import f from '@/a';", true, false),
+            ("app.js", "import f from 'a';", true, false),
+            ("app.js", "import f from 'b';", false, false),
+            ("app.rb", "x = './a.js'", false, false),
         ] {
             assert_eq!(mentions(&direct, importer, text), of_direct, "{text}");
             assert_eq!(mentions(&index, importer, text), of_index, "{text}");
@@ -776,12 +968,178 @@ mod tests {
         assert!(changed(&[module("a.js", "one")], &[module("a.js", "one")]).is_empty());
     }
 
+    /// The importers of a module are those of a name it takes from another
+    /// one, and of the function it exports by default, whatever they name it.
+    #[test]
+    fn what_a_module_exports_is_compared() {
+        let first = |file: &str, given: &[&str]| Declaration {
+            given_names: given.iter().map(|given| given.to_string()).collect(),
+            ..declaration(file, "<module>", "function", "")
+        };
+        for (file, before, after, expected, modules) in [
+            (
+                "app/cg.py",
+                vec!["add=.gen.add"],
+                vec![],
+                &["add"][..],
+                &[][..],
+            ),
+            ("app/cg.py", vec!["*=.gen"], vec!["*=.db"], &[], &["cg"]),
+            ("app/__init__.py", vec![], vec!["*=.gen"], &[], &["app"]),
+            ("src/lib/index.ts", vec![], vec!["*=./db"], &[], &["lib"]),
+            ("src/a.js", vec!["default=./db"], vec![], &[], &["a"]),
+        ] {
+            let changed = changed(&[first(file, &before)], &[first(file, &after)]);
+            assert_eq!(changed.mentioned.names, names(expected), "{file}");
+            assert_eq!(changed.mentioned.modules, names(modules), "{file}");
+            assert_eq!(changed.rebased, changed.mentioned, "{file}");
+        }
+        let module = Declaration {
+            default_export: "open".to_string(),
+            ..declaration("src/db.ts", "<module>", "function", "")
+        };
+        let open = |signature: &str| declaration("src/db.ts", "open", "function", signature);
+        let edited = changed(&[module.clone(), open("(a)")], &[module, open("(a, b)")]);
+        assert_eq!(edited.mentioned.modules, names(&["db"]));
+        // `export default () => {}` has no name for others to mention.
+        let unnamed = |signature: &str| declaration("src/db.ts", "default", "function", signature);
+        let edited = changed(&[unnamed("(a)")], &[unnamed("(a, b)")]);
+        assert_eq!(edited.mentioned.modules, names(&["db"]));
+        assert!(edited.mentioned.names.is_empty());
+        // A file is a module once it declares something.
+        let added = changed(
+            &[],
+            &[declaration("src/db.py", "open", "python_function", "()")],
+        );
+        assert_eq!(added.mentioned.modules, names(&["db"]));
+        assert!(mentions(&added, "app.py", "import src.db as store"));
+        assert!(!mentions(&added, "app.java", "import src.db;"));
+        let package = changed(&[first("src/app/__init__.py", &["*=.gen"])], &[]);
+        for (file, text, expected) in [
+            ("src/app/api/users.py", "from .. import add", true),
+            ("src/app/api/users.py", "from json import loads", false),
+            ("src/web/users.py", "from . import add", false),
+        ] {
+            assert_eq!(mentions(&package, file, text), expected, "{file} {text}");
+        }
+    }
+
+    /// A specifier starting with the name of a package names another module
+    /// once a manifest declares or depends on it. Its version tells nothing.
+    #[test]
+    fn a_package_is_mentioned_by_its_name() {
+        let entity = |fqn: &str, kind: &str| Declaration {
+            name: fqn.to_string(),
+            ..declaration("web/package.json", fqn, kind, "")
+        };
+        let identity = entity("npm:@qa/web", "project_identity");
+        let old = entity("npm:lodash:^4.0.0", "build_dependency");
+        let new = entity("npm:lodash:^5.0.0", "build_dependency");
+        let declared = changed(&[], &[identity.clone(), old.clone()]);
+        for (text, expected) in [
+            ("import { open } from '@qa/web/db';", true),
+            ("import map from 'lodash/map';", true),
+            ("import { open } from './web';", false),
+        ] {
+            assert_eq!(mentions(&declared, "src/app.ts", text), expected, "{text}");
+        }
+        assert!(changed(&[identity.clone(), old], &[identity, new]).is_empty());
+    }
+
+    /// A function others call by another name, or through a module exporting
+    /// all of another one, changes for them too.
+    #[test]
+    fn the_names_a_module_takes_from_another_are_followed() {
+        let gives = |file: &str, given: &[&str]| ResolutionEntity {
+            given_names: given.iter().map(|given| given.to_string()).collect(),
+            file_path: file.to_string(),
+            ..parsed("<module>", &[])
+        };
+        let alias = |file: &str, name: &str, module: &str, original: &str| ResolutionEntity {
+            alias_module_path: Some(module.to_string()),
+            original_export_name: Some(original.to_string()),
+            file_path: file.to_string(),
+            ..parsed(name, &[])
+        };
+        let default = |file: &str, name: &str| ResolutionEntity {
+            default_export: Some(name.to_string()),
+            file_path: file.to_string(),
+            ..parsed("<module>", &[])
+        };
+        let entities = [
+            gives("app/cg.py", &["assist=app.gen.helper", "views=.api.views"]),
+            gives(
+                "web/api.ts",
+                &["api.stop()=halt", "form().find()=./users#findUser"],
+            ),
+            gives("app/facade.py", &["plus=app.cg.assist"]),
+            gives("app/stars.py", &["*=.gen"]),
+            gives("app/__init__.py", &["*=.stars"]),
+            gives("web/pkg/src/index.ts", &["*=./store"]),
+            gives("web/whole.js", &["*=@qa/web", "default=@qa/web"]),
+            gives("log/lib/logger.js", &["*=./write"]),
+            alias("web/more.ts", "run", "../web/whole", "default"),
+            alias("web/other.ts", "open", "./db", "connect"),
+            alias("web/other.ts", "db", "./db", "*"),
+            alias("web/last.ts", "default", "./other", "open"),
+            default("web/main.ts", "open"),
+        ];
+        let package = |name: &str, manifest: &str, given: &[&str]| {
+            let given: Vec<String> = given.iter().map(|given| given.to_string()).collect();
+            NpmPackage::of(name, manifest, &given).expect("an npm package")
+        };
+        let packages = Packages(vec![
+            package("npm:@qa/web", "web/pkg/package.json", &[]),
+            package(
+                "npm:@qa/log",
+                "log/package.json",
+                &["entry=lib/logger.js", "entry/use/*=lib/log*.js"],
+            ),
+        ]);
+        let known = |names_known: &[&str], modules: &[&str]| Mentioned {
+            names: names(names_known),
+            modules: names(modules),
+        };
+        for (changed, expected) in [
+            (known(&["helper"], &[]), known(&["assist", "plus"], &[])),
+            (known(&[], &["views"]), known(&["views"], &[])),
+            (
+                known(&[], &["gen"]),
+                known(&["assist", "plus"], &["stars", "app"]),
+            ),
+            (
+                known(&[], &["store"]),
+                known(&["run"], &["src", "web", "whole"]),
+            ),
+            (
+                known(&[], &["write"]),
+                known(&[], &["log", "logger", "ger"]),
+            ),
+            (
+                known(&["connect"], &[]),
+                known(&["open"], &["last", "main"]),
+            ),
+            (
+                known(&[], &["db"]),
+                known(&["db", "open"], &["last", "main"]),
+            ),
+            (known(&["halt"], &[]), known(&["stop"], &[])),
+            (known(&["findUser"], &[]), known(&["find"], &[])),
+            (known(&[], &["users"]), known(&["find"], &[])),
+            (known(&["unknown"], &["none"]), known(&[], &[])),
+        ] {
+            let mut rebased = changed.clone();
+            let given = given_from(entities.iter(), &packages, &mut rebased);
+            assert_eq!(given, expected, "{changed:?}");
+        }
+    }
+
     /// A Python class is called by its name, its constructor never named.
     #[test]
     fn a_python_constructor_changes_its_class() {
         let init = declaration("m.py", "Outer.Worker.__init__", "python_method", "(self)");
         let changed = changed(&[], &[init]);
-        assert_eq!(changed.rebased, BTreeSet::from(["Worker".to_string()]));
+        assert!(changed.rebased.names.contains("Worker"));
         assert!(mentions(&changed, "app.py", "w = Outer.Worker()"));
     }
 
@@ -846,6 +1204,52 @@ mod tests {
         assert!(mentions(&changed, "a.py", "class A(Moved): pass"));
     }
 
+    /// A supertype is followed under the name its own file gives it.
+    #[test]
+    fn a_supertype_imported_under_another_name_is_followed() {
+        let scope = |scope: ImportScope| Some(std::sync::Arc::new(scope));
+        let pair = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+        let base = parsed("X", &["B"]);
+        let javascript = |original: &str| ImportScope {
+            module_sources: pair("B", "./lib/base"),
+            imported_names: pair("B", original),
+            ..ImportScope::default()
+        };
+        for (file, imports, names_of_it, modules) in [
+            ("a.ts", javascript("Base"), &["B", "Base"][..], &[][..]),
+            ("a.ts", javascript("default"), &["B"], &["base"]),
+            (
+                "a.kt",
+                ImportScope {
+                    imports: pair("B", "com.qa.Base"),
+                    ..ImportScope::default()
+                },
+                &["B", "Base"],
+                &[],
+            ),
+            (
+                "a.py",
+                ImportScope {
+                    module_sources: pair("B", ".models.Base"),
+                    ..ImportScope::default()
+                },
+                &["B", "Base"],
+                &[],
+            ),
+        ] {
+            let class = ResolutionEntity {
+                file_path: file.to_string(),
+                import_scope: scope(imports),
+                ..base.clone()
+            };
+            let expected = Mentioned {
+                names: names(names_of_it),
+                modules: names(modules),
+            };
+            assert_eq!(supertypes_of(&class), expected, "{file}");
+        }
+    }
+
     /// Issue #198: a Rust type inherits nothing a call binds through, and the
     /// `impl` blocks linking it to its traits may be in any file: editing the
     /// type's file binds no other one again, and binding that file again
@@ -881,14 +1285,18 @@ mod tests {
             parsed("app.Aside", &["Other"]),
             parsed("app.Base", &[]),
         ];
-        let mut rebased = BTreeSet::from(["Base".to_string()]);
-        let below = BTreeSet::from(["Last".to_string(), "Middle".to_string()]);
-        assert_eq!(subtypes_of(entities.iter(), &mut rebased), below);
-        assert!(subtypes_of(entities.iter(), &mut rebased).is_empty());
+        let mut rebased = Mentioned {
+            names: names(&["Base"]),
+            ..Mentioned::default()
+        };
+        let packages = Packages::default();
+        let below = given_from(entities.iter(), &packages, &mut rebased);
+        assert_eq!(below.names, names(&["Last", "Middle"]));
+        assert!(given_from(entities.iter(), &packages, &mut rebased).is_empty());
 
-        let class = declaration("lib.py", "lib.Base", "python_class", "");
+        let class = declaration("lib/Base.java", "lib.Base", "class", "");
         let removed = changed(&[class], &[]);
-        assert_eq!(removed.rebased, BTreeSet::from(["Base".to_string()]));
+        assert_eq!(removed.rebased.names, names(&["Base"]));
     }
 
     /// Only what differs is written: an edge the graph holds is not created
@@ -962,11 +1370,15 @@ mod tests {
             ("qa::*=qa::store", vec!["crate", "qa", "store"]),
             ("c_add", vec!["c_add"]),
             ("c rs_sym=qa::rs_add", vec!["rs_add", "rs_sym"]),
-            ("=Store for Disk", vec!["Disk", "Store"]),
+            ("=qa::Store for qa::Disk", vec!["Disk", "Store"]),
             (
-                "qa::ext::Vec::cry=Shout for Vec",
-                vec!["Shout", "Vec", "cry"],
+                "qa::ext::Vec::cry=ext::*::Shout|qa::?::Shout for qa::?::Vec",
+                vec!["Shout", "Shout", "Vec", "cry"],
             ),
+            // Any type is not a name every file mentions.
+            ("=qa::Store for *", vec!["Store"]),
+            ("qa::Disk::&=*", vec!["Disk"]),
+            ("qa::Disk::&=qa::store::Tape", vec!["Disk", "Tape"]),
         ] {
             let mut names = names_of_fact(fact);
             names.sort();
@@ -977,7 +1389,41 @@ mod tests {
             ..declaration("src/lib.rs", "helper", "rust_function", "()")
         };
         let changed = changed(&[with(&["c_add", "c_sub"])], &[with(&["c_add"])]);
-        assert!(changed.names.contains("c_sub"));
-        assert!(!changed.names.contains("c_add"));
+        assert!(changed.mentioned.names.contains("c_sub"));
+        assert!(!changed.mentioned.names.contains("c_add"));
+    }
+
+    /// What a Rust file declares is followed through the names others give it,
+    /// and to the types whose values are used as its own.
+    #[test]
+    fn the_names_given_to_a_rust_declaration_are_followed() {
+        let gives = |facts: &[&str]| ResolutionEntity {
+            rust_file: crate::models::RustFileFacts {
+                reexports: facts.iter().map(|fact| fact.to_string()).collect(),
+                ..Default::default()
+            },
+            file_path: "src/lib.rs".to_string(),
+            ..parsed("lib", &[])
+        };
+        let entities = [
+            gives(&["qa::open=qa::a::load", "qa::prelude::*=qa::load"]),
+            gives(&["qa::prelude::start=qa::open|qa::?::open"]),
+            gives(&["qa::Reel::&=qa::Tape", "qa::same::load=qa::a::load"]),
+        ];
+        let load = declaration("src/a.rs", "qa::a::load", "rust_function", "()");
+        let mut added = changed(&[], &[load]);
+        let given = |rebased: &mut Mentioned| {
+            given_from(entities.iter(), &Packages::default(), rebased).names
+        };
+        assert_eq!(given(&mut added.rebased), names(&["open", "start"]));
+        let with = |facts: &[&str]| Declaration {
+            rust_facts: facts.iter().map(|fact| fact.to_string()).collect(),
+            ..declaration("src/a.rs", "qa::a::Tape", "rust_struct", "")
+        };
+        for fact in ["qa::a::Tape::&=qa::Film", "=qa::Store for qa::a::Tape"] {
+            let mut said = changed(&[with(&[])], &[with(&[fact])]);
+            said.rebased.names.remove("lib");
+            assert_eq!(given(&mut said.rebased), names(&["Reel"]), "{fact}");
+        }
     }
 }

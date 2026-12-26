@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::{VectorDb, utils};
 use crate::models::EmbeddedEntity;
-use crate::utils::identifiers::identifier_tokens;
+use crate::utils::identifiers::entity_tokens;
 
 /// Extension trait for upsert and write operations.
 #[expect(
@@ -33,7 +33,8 @@ impl VectorUpsertExt for VectorDb {
                 // Lowercase tokens of the identifier so token-level lexical
                 // probes can match entities the query text shares words with
                 // without knowing the identifier's exact spelling.
-                payload.insert("name_tokens", identifier_tokens(&e.entity.name));
+                let name_tokens = entity_tokens(&e.entity.name, &e.entity.file_path);
+                payload.insert("name_tokens", name_tokens);
                 payload.insert("kind", e.entity.kind.to_string());
                 payload.insert("language", e.entity.language.clone());
                 payload.insert("repo_name", e.entity.repo_name.clone());

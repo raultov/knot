@@ -13,7 +13,7 @@ use anyhow::Result;
 use tracing::info;
 use uuid::Uuid;
 
-use super::rust_paths::{Reexports, WrittenPath};
+use super::rust_paths::{Reexports, WrittenPath, simple_name};
 use crate::config::Config;
 use crate::db::graph::{GraphDb, RustTypeRow, StoredEdge, TraitImplExt, TraitImplInputs};
 
@@ -72,30 +72,34 @@ fn implementation(
 }
 
 /// The type or trait `path` names among those `accepts` keeps
-/// ([`WrittenPath::names`]), `None` when several match.
+/// ([`WrittenPath::find`]), or that the alias `path` names is another name of.
 fn declared<'a>(
     path: &str,
     inputs: &'a TraitImplInputs,
     reexports: &Reexports,
     accepts: impl Fn(&RustTypeRow) -> bool,
 ) -> Option<&'a RustTypeRow> {
-    let written = WrittenPath {
-        path,
-        reexports,
-        crates: &inputs.crates,
-    };
-    let candidates = written.names(|name| {
+    let of_name = |name: &str| {
         let named = inputs.types.get(name).into_iter().flatten();
-        named
-            .filter(|found| accepts(found))
-            .map(|found| (found, found.fqn.as_str()))
-            .collect()
-    });
-    let (first, others) = candidates.split_first()?;
-    others
-        .iter()
-        .all(|other| other.fqn == first.fqn)
-        .then_some(*first)
+        named.filter(|found| accepts(found))
+    };
+    let named = |path: &str, exact: &dyn Fn(&str) -> Option<&'a RustTypeRow>| {
+        let written = WrittenPath {
+            path,
+            reexports,
+            crates: &inputs.crates,
+        };
+        written.find(exact, |name| {
+            of_name(name).map(|found| found.fqn.as_str()).collect()
+        })
+    };
+    let exact = |fqn: &str| of_name(simple_name(fqn)).find(|found| found.fqn == fqn);
+    named(path, &|fqn| {
+        exact(fqn).or_else(|| match reexports.used_as(fqn) {
+            [target] => named(target, &exact),
+            _ => None,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -157,17 +161,23 @@ mod tests {
             ("qa::store::Store for qa::model::Disk", Some((DISK, STORE))),
             // Both re-exported at the root of the crate.
             ("qa::Store for qa::Disk", Some((DISK, STORE))),
-            // Brought in by glob imports, or a crate re-exporting another's.
+            // Brought in by glob imports, or nothing tells from where.
             (
                 "qa::store::*::Store for qa::model::*::Disk",
                 Some((DISK, STORE)),
             ),
-            ("qa_util::Error for qa::*::Memory", Some((MEMORY, ERROR))),
+            ("qa::?::Error for qa::?::Memory", Some((MEMORY, ERROR))),
             ("lib::Load for qa::store::Memory", Some((MEMORY, LIB_LOAD))),
             ("lib::Store for qa::model::Disk", Some((DISK, LIB_STORE))),
+            // A crate giving another's as its own, and an alias.
+            ("qa_util::Error for qa::Shared", Some((DISK, ERROR))),
             // A module of a glob import (`use super::*; impl store::Store`).
-            ("store::Memory for qa::model::Disk", None),
-            ("error::Error for tape::Tape", Some((TAPE, ERROR))),
+            (
+                "qa::*::error::Error|error::Error for qa::tape::Tape",
+                Some((TAPE, ERROR)),
+            ),
+            // No trait.
+            ("qa::store::Memory for qa::model::Disk", None),
             // Homonyms: two types, or a trait of a crate outside the index.
             ("qa::store::Store for qa::Tape", None),
             ("std::error::Error for qa::model::Disk", None),
@@ -177,11 +187,12 @@ mod tests {
             ("malformed", None),
         ] {
             let expected = expected.map(|(s, t)| (Uuid::from_u128(s), Uuid::from_u128(t)));
-            assert_eq!(
-                implementation(recorded, &inputs(&[]), &Reexports::default()),
-                expected,
-                "{recorded}"
-            );
+            let reexports = Reexports::new(&[
+                "qa_util::Error=qa::error::Error".to_string(),
+                "qa::Shared::&=qa::model::Disk".to_string(),
+            ]);
+            let found = implementation(recorded, &inputs(&[]), &reexports);
+            assert_eq!(found, expected, "{recorded}");
         }
     }
 

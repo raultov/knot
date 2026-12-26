@@ -1,8 +1,10 @@
 use super::imports::{collect_import_intents_javascript, collect_require_destructure_intents};
 use super::jsx::extract_jsx_component_invocation;
 use crate::models::{CallIntent, ReferenceIntent};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::utils::{
     extract_identifiers_from_decorator, extract_new_expression_name, is_capitalized, node_text,
+    push_calls,
 };
 use tree_sitter::Node;
 
@@ -10,6 +12,7 @@ use tree_sitter::Node;
 pub(crate) fn collect_all_reference_intents_javascript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
     let byte_pos = node.start_byte();
@@ -18,7 +21,7 @@ pub(crate) fn collect_all_reference_intents_javascript(
     match node.kind() {
         "call_expression" | "new_expression" => {
             // Use non-recursive extraction to avoid double-processing children
-            let call_intents = extract_single_call_intent_javascript(node, source);
+            let call_intents = extract_single_call_intent_javascript(node, source, types);
             for call in call_intents {
                 intents.push((
                     ReferenceIntent::Call {
@@ -60,37 +63,34 @@ pub(crate) fn collect_all_reference_intents_javascript(
         "lexical_declaration" | "variable_declaration" => {
             collect_require_destructure_intents(node, source, intents, byte_pos, line);
         }
+        "member_expression" => {
+            let passed = passed_member(node, source, types);
+            intents.extend(passed.map(|passed| (passed, byte_pos)));
+        }
         _ => {}
     }
 
     // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_all_reference_intents_javascript(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_all_reference_intents_javascript(child, source, types, intents);
     }
 }
 
-/// Extract reference intents from a JavaScript function/method body (wrapper for backward compatibility).
+/// Extract reference intents from a JavaScript function/method body.
 pub(crate) fn extract_reference_intents_javascript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    let mut call_intents = Vec::new();
-    extract_call_intents_javascript(node, source, &mut call_intents);
-    for call in call_intents {
-        intents.push(ReferenceIntent::Call {
-            method: call.method,
-            receiver: call.receiver,
-            line: call.line,
-            arg_count: call.arg_count,
-        });
-    }
+    let mut calls = Vec::new();
+    extract_call_intents_javascript(node, source, types, &mut calls);
+    push_calls(calls, intents);
 
-    extract_member_accesses_javascript(node, source, intents);
+    extract_member_accesses_javascript(node, source, types, intents);
     // Also extract enum/static member usages (e.g., ClassName.STATIC, Constants.VALUE)
-    extract_enum_usages_javascript(node, source, intents);
+    extract_enum_usages_javascript(node, source, types, intents);
 }
 
 /// Extract call expression call intents from a JavaScript function/method body.
@@ -100,71 +100,60 @@ pub(crate) fn extract_reference_intents_javascript(
 /// - Member calls: `obj.method()`, `this.service.method()`
 /// - New expressions: `new MyClass()`
 /// - JSX components: `<ChartToolbar />`, `<Sheet.Content />`
-/// - Callbacks passed as arguments: `app.use(auth.handler)` -> records call to handler
+/// - Callbacks passed as arguments: `app.use(handler)` -> records call to handler
 /// - Bind calls: `this.method.bind(this)` -> records call to method
 ///
-/// `this.<member>` reads, writes and arguments are member accesses, not
-/// calls (see [`extract_member_accesses_javascript`]).
-fn extract_call_intents_javascript(node: Node<'_>, source: &[u8], intents: &mut Vec<CallIntent>) {
-    intents.extend(extract_single_call_intent_javascript(node, source));
+/// `this.<member>` reads and writes, and members passed as arguments, are
+/// member accesses, not calls (see [`extract_member_accesses_javascript`]).
+pub(crate) fn extract_call_intents_javascript(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    intents: &mut Vec<CallIntent>,
+) {
+    intents.extend(extract_single_call_intent_javascript(node, source, types));
 
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_call_intents_javascript(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_call_intents_javascript(child, source, types, intents);
     }
 }
 
-/// Extract call intents from a SINGLE node without recursive descent.
-///
-/// This is the non-recursive version of `extract_call_intents_javascript`,
-/// designed to be used in contexts where the caller already handles tree traversal.
-fn scan_callee(node: Node<'_>, source: &[u8]) -> (Option<String>, Option<String>, bool) {
-    let mut method_name: Option<String> = None;
-    let mut receiver: Option<String> = None;
-    let mut is_bind_call = false;
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        if c.kind() == "member_expression" {
-            if let Some(property_node) = c.child_by_field_name("property") {
-                let prop_text = node_text(property_node, source);
-                if prop_text == "bind" {
-                    is_bind_call = true;
-                }
-                method_name = Some(prop_text);
-            }
-
-            if let Some(object_node) = c.child_by_field_name("object") {
-                receiver = Some(node_text(object_node, source));
-            }
-        } else if c.kind() == "identifier" {
-            method_name = Some(node_text(c, source));
+/// The function a `callee` names, and the value it is called on. `m.bind(x)`
+/// names `m`.
+fn called_function(
+    callee: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<(String, Option<String>)> {
+    match callee.kind() {
+        "identifier" => {
+            let name = node_text(callee, source);
+            // `const { copy } = useCopy(); copy()`
+            Some(match types.part_of_result(&name, callee.start_byte()) {
+                Some((part, maker)) => (part.to_string(), Some(format!("={maker}"))),
+                None => (name, None),
+            })
         }
-        child = c.next_sibling();
+        // `this.onChange!()`, `(onChange)()`; `await load<User>(id)` is read as
+        // `(await load)<User>(id)`.
+        "non_null_expression" | "parenthesized_expression" | "await_expression" => {
+            called_function(callee.named_child(0)?, source, types)
+        }
+        "member_expression" => {
+            let object = callee.child_by_field_name("object")?;
+            let name = node_text(callee.child_by_field_name("property")?, source);
+            if name == "bind" {
+                return called_function(object, source, types);
+            }
+            // `const api = { open }; api.open()`
+            if let Some(given) = types.given_in_object(object, &name, source) {
+                return Some((given.to_string(), None));
+            }
+            Some((name, Some(types.receiver(object, source))))
+        }
+        _ => None,
     }
-
-    (method_name, receiver, is_bind_call)
-}
-
-fn split_bind_receiver(receiver: &str) -> Option<(String, Option<String>)> {
-    let last_part = receiver.split('.').next_back()?;
-    let rec_prefix = if receiver.contains('.') {
-        receiver.split('.').next().map(|s| s.to_string())
-    } else {
-        Some("this".to_string())
-    };
-    Some((last_part.to_string(), rec_prefix))
-}
-
-fn bind_call_intent(receiver: &str, line: usize) -> Option<CallIntent> {
-    let (method, rec) = split_bind_receiver(receiver)?;
-    Some(CallIntent {
-        method,
-        receiver: rec,
-        line,
-        arg_count: None,
-    })
 }
 
 /// Number of arguments of a `call_expression`, comments excluded. `None`
@@ -188,28 +177,53 @@ fn argument_count(call: Node<'_>) -> Option<usize> {
     Some(count)
 }
 
-fn call_expression_intents(node: Node<'_>, source: &[u8], intents: &mut Vec<CallIntent>) {
+fn call_expression_intents(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    intents: &mut Vec<CallIntent>,
+) {
     let line = node.start_position().row + 1;
-    let (method_name, receiver, is_bind_call) = scan_callee(node, source);
-
-    if let Some(method) = method_name {
-        if is_bind_call {
-            if let Some(rec) = receiver
-                && let Some(intent) = bind_call_intent(&rec, line)
-            {
-                intents.push(intent);
-            }
-        } else {
-            intents.push(CallIntent {
-                method,
-                receiver,
-                line,
-                arg_count: argument_count(node),
-            });
-        }
+    let callee = node.child_by_field_name("function");
+    if let Some(callee) = callee
+        && let Some((method, receiver)) = called_function(callee, source, types)
+    {
+        // The arguments of `bind` are not those of the function.
+        let is_bind = callee
+            .child_by_field_name("property")
+            .is_some_and(|name| node_text(name, source) == "bind");
+        intents.push(CallIntent {
+            method,
+            receiver,
+            line,
+            arg_count: argument_count(node).filter(|_| !is_bind),
+        });
     }
 
-    extract_callback_arguments(node, source, intents, line);
+    extract_callback_arguments(node, source, types, intents, line);
+}
+
+/// The class a `new_expression` creates an object of: `new Repo()`, `new
+/// models.Repo()`.
+fn created_class(node: Node<'_>, source: &[u8], types: &DeclaredTypes) -> Option<CallIntent> {
+    let class = node.child_by_field_name("constructor")?;
+    let (method, receiver) = match class.kind() {
+        "member_expression" => {
+            let object = class.child_by_field_name("object")?;
+            let name = class.child_by_field_name("property")?;
+            (
+                node_text(name, source),
+                Some(types.receiver(object, source)),
+            )
+        }
+        _ => (extract_new_expression_name(node, source)?, None),
+    };
+    Some(CallIntent {
+        method,
+        receiver,
+        line: node.start_position().row + 1,
+        arg_count: None,
+    })
 }
 
 fn is_this_member(node: Node<'_>, source: &[u8]) -> bool {
@@ -219,39 +233,59 @@ fn is_this_member(node: Node<'_>, source: &[u8]) -> bool {
             .is_some_and(|object| node_text(object, source) == "this")
 }
 
-/// A `this.<member>` read, write or argument that is not called (issue #49).
-/// The callee of a call (`this.m()`) is recorded by the call path instead.
-/// The resolver turns an access to a method or getter into a call, so a
-/// callback argument (`app.use(this.handler)`) still produces a CALLS edge
-/// while a field argument (`log(this.items)`) produces a reference.
-fn this_member_access(node: Node<'_>, source: &[u8]) -> Option<ReferenceIntent> {
-    if !is_this_member(node, source) {
+/// A member that is not called (issue #49): a `this.<member>` read, written or
+/// passed, or the one of another value passed as an argument
+/// (`app.use(auth.handler)`). The callee of a call (`this.m()`) is recorded by
+/// the call path instead. The resolver turns an access to a method or getter
+/// into a call, so a callback argument (`app.use(this.handler)`) still produces
+/// a CALLS edge while a field argument (`log(this.items)`) produces a
+/// reference.
+fn member_access(node: Node<'_>, source: &[u8], types: &DeclaredTypes) -> Option<ReferenceIntent> {
+    if node.kind() != "member_expression" {
         return None;
     }
-    let is_callee = node.parent().is_some_and(|p| {
-        p.kind() == "call_expression" && p.child_by_field_name("function") == Some(node)
-    });
-    if is_callee {
+    let parent = node.parent()?;
+    let is_callee =
+        parent.kind() == "call_expression" && parent.child_by_field_name("function") == Some(node);
+    let receiver = if is_callee {
         return None;
-    }
+    } else if is_this_member(node, source) {
+        "this".to_string()
+    } else if parent.kind() == "arguments" {
+        types.receiver(node.child_by_field_name("object")?, source)
+    } else {
+        return None;
+    };
     let property = node.child_by_field_name("property")?;
     Some(ReferenceIntent::MemberAccess {
         member: node_text(property, source),
-        receiver: "this".to_string(),
+        receiver,
         line: node.start_position().row + 1,
     })
 }
 
-/// Every `this.<member>` read or write in the subtree of `node`.
+/// That of a member passed outside of any function: `app.use(auth.handler)`.
+pub(crate) fn passed_member(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<ReferenceIntent> {
+    let access = Some(node).filter(|node| !is_this_member(*node, source))?;
+    member_access(access, source, types)
+}
+
+/// Every member of `this` read or written in the subtree of `node`, and every
+/// member of another value passed there as an argument.
 pub(crate) fn extract_member_accesses_javascript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    intents.extend(this_member_access(node, source));
+    intents.extend(member_access(node, source, types));
     let mut child = node.child(0);
     while let Some(c) = child {
-        extract_member_accesses_javascript(c, source, intents);
+        extract_member_accesses_javascript(c, source, types, intents);
         child = c.next_sibling();
     }
 }
@@ -259,24 +293,13 @@ pub(crate) fn extract_member_accesses_javascript(
 pub(crate) fn extract_single_call_intent_javascript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
 ) -> Vec<CallIntent> {
     let mut intents = Vec::new();
 
     match node.kind() {
-        "call_expression" => {
-            call_expression_intents(node, source, &mut intents);
-        }
-        "new_expression" => {
-            let line = node.start_position().row + 1;
-            if let Some(name) = extract_new_expression_name(node, source) {
-                intents.push(CallIntent {
-                    method: name,
-                    receiver: None,
-                    line,
-                    arg_count: None,
-                });
-            }
-        }
+        "call_expression" => call_expression_intents(node, source, types, &mut intents),
+        "new_expression" => intents.extend(created_class(node, source, types)),
         "jsx_self_closing_element" | "jsx_opening_element" => {
             extract_jsx_component_invocation(node, source, &mut intents);
         }
@@ -286,103 +309,15 @@ pub(crate) fn extract_single_call_intent_javascript(
     intents
 }
 
-/// `true` when a binding pattern declares `name`. Default values and object
-/// pattern keys are uses, not bindings, so only the left/value side counts.
-fn binding_pattern_contains(node: Node<'_>, name: &str, source: &[u8]) -> bool {
-    match node.kind() {
-        "identifier" | "shorthand_property_identifier_pattern" => node_text(node, source) == name,
-        "pair_pattern" => node
-            .child_by_field_name("value")
-            .is_some_and(|value| binding_pattern_contains(value, name, source)),
-        "assignment_pattern" => node
-            .child_by_field_name("left")
-            .is_some_and(|left| binding_pattern_contains(left, name, source)),
-        _ => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|child| binding_pattern_contains(child, name, source))
-        }
-    }
-}
-
-fn variable_declaration_binds(node: Node<'_>, name: &str, source: &[u8]) -> bool {
-    if !matches!(node.kind(), "lexical_declaration" | "variable_declaration") {
-        return false;
-    }
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| child.kind() == "variable_declarator")
-        .filter_map(|declarator| declarator.child_by_field_name("name"))
-        .any(|pattern| binding_pattern_contains(pattern, name, source))
-}
-
-/// Declarations introduced by one lexical scope enclosing an identifier.
-fn scope_binds(node: Node<'_>, name: &str, source: &[u8]) -> bool {
-    match node.kind() {
-        "statement_block" => {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .any(|statement| variable_declaration_binds(statement, name, source))
-        }
-        "for_statement" => node
-            .child_by_field_name("initializer")
-            .is_some_and(|initializer| variable_declaration_binds(initializer, name, source)),
-        "for_in_statement" => node
-            .child_by_field_name("left")
-            .is_some_and(|left| binding_pattern_contains(left, name, source)),
-        "catch_clause" => node
-            .child_by_field_name("parameter")
-            .is_some_and(|parameter| binding_pattern_contains(parameter, name, source)),
-        _ => false,
-    }
-}
-
-fn is_function_node(node: Node<'_>) -> bool {
-    matches!(
-        node.kind(),
-        "function_declaration"
-            | "function_expression"
-            | "generator_function_declaration"
-            | "generator_function"
-            | "arrow_function"
-            | "method_definition"
-    )
-}
-
-/// `true` when `identifier` is bound by a parameter or local declaration of
-/// an enclosing function. Module-level declarations (`program`) and imports
-/// are excluded: `app.use(authHandler)` must still record a real callback.
-fn is_function_local(identifier: Node<'_>, name: &str, source: &[u8]) -> bool {
-    let mut current = identifier.parent();
-    while let Some(node) = current {
-        if scope_binds(node, name, source) {
-            return true;
-        }
-        if is_function_node(node) {
-            let binds_parameter = node
-                .child_by_field_name("parameters")
-                .or_else(|| node.child_by_field_name("parameter"))
-                .is_some_and(|parameters| binding_pattern_contains(parameters, name, source));
-            if binds_parameter {
-                return true;
-            }
-        }
-        current = node.parent();
-    }
-    false
-}
-
 /// Extract callback arguments from a call expression.
 ///
-/// Detects method references passed as arguments, e.g.:
-/// - `app.use(auth.handler)` -> records call to handler
-/// - `emitter.on('event', onEvent)` -> records call to onEvent
-///
-/// `this.<member>` arguments (`app.use(this.handler)`) are member accesses
-/// instead (see [`this_member_access`]).
-pub(crate) fn extract_callback_arguments(
+/// Detects functions passed by their name: `emitter.on('event', onEvent)`
+/// records a call to `onEvent`. A member (`app.use(auth.handler)`) is a member
+/// access instead (see [`member_access`]).
+fn extract_callback_arguments(
     call_node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<CallIntent>,
     line: usize,
 ) {
@@ -390,28 +325,13 @@ pub(crate) fn extract_callback_arguments(
     if let Some(args_node) = call_node.child_by_field_name("arguments") {
         let mut arg = args_node.child(0);
         while let Some(a) = arg {
-            // Look for member_expression arguments (e.g., obj.method). A
-            // `this.<member>` argument is a member access (issue #49).
-            if a.kind() == "member_expression" && !is_this_member(a, source) {
-                if let Some(property_node) = a.child_by_field_name("property") {
-                    let method_name = node_text(property_node, source);
-                    if let Some(object_node) = a.child_by_field_name("object") {
-                        let receiver = node_text(object_node, source);
-                        intents.push(CallIntent {
-                            method: method_name,
-                            receiver: Some(receiver),
-                            line,
-                            arg_count: None,
-                        });
-                    }
-                }
-            } else if a.kind() == "identifier" {
+            if a.kind() == "identifier" {
                 // Sometimes callbacks are just identifiers: app.use(authHandler)
                 let name = node_text(a, source);
                 // Only treat as callback if it looks like a method name (not a keyword or literal)
                 if !is_reserved_keyword(&name)
                     && name.chars().next().is_some_and(|c| c.is_alphabetic())
-                    && !is_function_local(a, &name, source)
+                    && !types.is_local_value(&name, a.start_byte())
                 {
                     intents.push(CallIntent {
                         method: name,
@@ -484,37 +404,27 @@ pub(crate) fn is_reserved_keyword(word: &str) -> bool {
     )
 }
 
-/// Extract enum and static member usages from a JavaScript node (e.g., ClassName.STATIC).
-///
-/// Recursively searches for member_expression nodes where the object is a capitalized identifier,
-/// which typically represents class static member access patterns.
+/// The classes and enums the members read in `node` are of: `Color` in
+/// `Color.RED`, unless a parameter or a variable bears that name.
 pub(crate) fn extract_enum_usages_javascript(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    if node.kind() == "member_expression" {
-        // member_expression has: object . property
-        // We only want to capture if object is a capitalized identifier (class name)
-        if let Some(object_node) = node.child_by_field_name("object")
-            && object_node.kind() == "identifier"
-        {
-            let obj_text = node_text(object_node, source);
-            // Check if it starts with capital letter (typical of classes)
-            if is_capitalized(&obj_text) {
-                let line = object_node.start_position().row + 1;
-                intents.push(ReferenceIntent::TypeReference {
-                    type_name: obj_text,
-                    line,
-                });
-            }
+    let object = node
+        .child_by_field_name("object")
+        .filter(|object| node.kind() == "member_expression" && object.kind() == "identifier");
+    if let Some(object) = object {
+        let type_name = node_text(object, source);
+        if is_capitalized(&type_name) && !types.is_local_value(&type_name, object.start_byte()) {
+            let line = object.start_position().row + 1;
+            intents.push(ReferenceIntent::TypeReference { type_name, line });
         }
     }
 
-    // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_enum_usages_javascript(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        extract_enum_usages_javascript(child, source, types, intents);
     }
 }

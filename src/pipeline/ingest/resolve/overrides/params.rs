@@ -163,6 +163,8 @@ pub(in crate::pipeline::ingest::resolve) fn declared_arity(
             // C# extension method: the receiver of `x.M(a)`, but an argument
             // of the static form `Ext.M(x, a)`.
             return DeclaredArity::Variable;
+        } else if is_groovy_self(first) {
+            return DeclaredArity::Variable;
         }
     }
     if params.iter().any(|p| accepts_variable_arity(p)) {
@@ -170,6 +172,39 @@ pub(in crate::pipeline::ingest::resolve) fn declared_arity(
     } else {
         DeclaredArity::Fixed(params.len())
     }
+}
+
+/// Whether `param` is the first one of a method Groovy adds to its type, by an
+/// extension module or a category: `static String indent(String self, int n)`,
+/// called as `text.indent(2)`.
+fn is_groovy_self(param: &str) -> bool {
+    param
+        .rsplit_once(char::is_whitespace)
+        .is_some_and(|(ty, name)| name == "self" && !ty.trim_end().ends_with(['*', '&']))
+}
+
+/// The simple name of the type the function of `signature` extends, `None`
+/// for one extending none: `String.(n: Int)` in Kotlin, `(this string text)`
+/// in C#, `(String self)` in Groovy.
+pub(crate) fn extended_type(signature: &str, file_path: &str) -> Option<String> {
+    let is_kotlin = [".kt", ".kts"].iter().any(|ext| file_path.ends_with(ext));
+    let extended = if is_kotlin {
+        let (extended, _) = signature.split_once(".(")?;
+        (!extended.contains('(')).then(|| parse_type(extended, 0))?
+    } else if file_path.ends_with(".cs") {
+        let first = split_top_level(parameter_list_body(signature, "")?, ',')[0];
+        let modifiers = strip_annotations(first).trim_start();
+        modifiers.strip_prefix("this ")?;
+        parse_param(first)?.ty
+    } else if file_path.ends_with(".groovy") {
+        let first = split_top_level(parameter_list_body(signature, "")?, ',')[0];
+        let is_static = signature.split_whitespace().any(|word| word == "static");
+        let is_extension = is_static && is_groovy_self(strip_annotations(first).trim());
+        is_extension.then(|| parse_param(first)?.ty)?
+    } else {
+        None
+    };
+    extended.map(|shape| shape.base)
 }
 
 /// The declared parameter types of `signature` as an overload address,
@@ -745,6 +780,44 @@ mod tests {
         parse(signature, name).params.len()
     }
 
+    #[test]
+    fn extended_types_are_read_from_the_signature() {
+        for (signature, file, expected) in [
+            ("String.(n: Int)", "a.kt", Some("String")),
+            ("com.x.Repo<T>?.()", "a.kt", Some("Repo")),
+            ("(block: String.(Int) -> Unit)", "a.kt", None),
+            ("(n: Int)", "a.kts", None),
+            ("(this string text, int n)", "A.cs", Some("string")),
+            (
+                "([NotNull] this ref Qa.Vector<T> v)",
+                "A.cs",
+                Some("Vector"),
+            ),
+            ("(string text)", "A.cs", None),
+            ("()", "A.cs", None),
+            ("IStore.Save(int x)", "A.cs", None),
+            ("(this string text)", "A.java", None),
+            (
+                "static String indent( String self, int n)",
+                "A.groovy",
+                Some("String"),
+            ),
+            ("String indent(String self)", "A.groovy", None),
+            ("static String indent(String text)", "A.groovy", None),
+            ("static indent(self)", "A.groovy", None),
+        ] {
+            assert_eq!(
+                extended_type(signature, file).as_deref(),
+                expected,
+                "{signature}"
+            );
+        }
+        assert_eq!(
+            declared_arity("String.(n: Int)", "pad"),
+            DeclaredArity::Fixed(1)
+        );
+    }
+
     /// Issue #35: the call-site arity used by call resolution.
     #[test]
     fn declared_arity_counts_fixed_parameters() {
@@ -778,6 +851,7 @@ mod tests {
             "(x?: number)",
             "(...rest: string[])",
             "(self, *args, **kwargs)",
+            "static String m(String self, int n)",
         ] {
             assert_eq!(
                 declared_arity(signature, "m"),

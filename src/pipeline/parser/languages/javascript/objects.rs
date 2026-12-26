@@ -1,0 +1,163 @@
+//! The members the objects of a module have under another name than that of
+//! what they are, or from another module, for the calls other files make on
+//! them: `halt` for `stop` in `export const api = { stop: halt }`.
+
+use tree_sitter::Node;
+
+use super::modules::{ModuleName, WHOLE_MODULE};
+use crate::pipeline::parser::utils::node_text;
+
+/// Those of the objects a module declares, and of those its functions return,
+/// as [`crate::models::ParsedEntity::given_names`]: `api.stop()=halt`,
+/// `useForm().submit()=onSubmit`, `api.find()=./users#findUser` for one
+/// imported from `./users`.
+pub(crate) fn renamed_members(
+    root: Node<'_>,
+    source: &[u8],
+    imported: &[ModuleName],
+) -> Vec<String> {
+    let mut objects = Vec::new();
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = statement.child_by_field_name("declaration");
+        declared_objects(declaration.unwrap_or(statement), source, &mut objects);
+    }
+    let mut renamed: Vec<String> = objects
+        .into_iter()
+        .flat_map(|(owner, object)| members(&owner, object, source, imported))
+        .collect();
+    renamed.sort();
+    renamed.dedup();
+    renamed
+}
+
+/// The objects `declaration` gives a name, each with what it is read from:
+/// `api`, `useForm()`.
+fn declared_objects<'t>(
+    declaration: Node<'t>,
+    source: &[u8],
+    objects: &mut Vec<(String, Node<'t>)>,
+) {
+    let name_of = |node: Node<'_>| {
+        let name = node.child_by_field_name("name");
+        name.filter(|name| name.kind() == "identifier")
+            .map(|name| node_text(name, source))
+    };
+    match declaration.kind() {
+        "function_declaration" => {
+            if let Some(name) = name_of(declaration) {
+                returned_objects(declaration, &format!("{name}()"), source, objects);
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut cursor = declaration.walk();
+            for variable in declaration.named_children(&mut cursor) {
+                let value = variable.child_by_field_name("value");
+                let (Some(name), Some(value)) = (name_of(variable), value) else {
+                    continue;
+                };
+                if is_function(value) {
+                    returned_objects(value, &format!("{name}()"), source, objects);
+                } else if let Some(object) = object_of(value, source) {
+                    objects.push((name, object));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_function(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+    )
+}
+
+/// The objects `function` returns, but for those of the functions in it.
+fn returned_objects<'t>(
+    function: Node<'t>,
+    owner: &str,
+    source: &[u8],
+    objects: &mut Vec<(String, Node<'t>)>,
+) {
+    let Some(body) = function.child_by_field_name("body") else {
+        return;
+    };
+    let mut returned = object_of(body, source).into_iter().collect::<Vec<_>>();
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "return_statement" {
+            let value = node.named_child(0);
+            returned.extend(value.and_then(|value| object_of(value, source)));
+            continue;
+        }
+        let mut cursor = node.walk();
+        let statements = node.named_children(&mut cursor);
+        pending.extend(statements.filter(|child| !is_function(*child)));
+    }
+    objects.extend(
+        returned
+            .into_iter()
+            .map(|object| (owner.to_string(), object)),
+    );
+}
+
+/// The object `value` is written as: `({ … })`, `{ … } as const`,
+/// `Object.freeze({ … })`.
+fn object_of<'t>(value: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let mut value = value;
+    loop {
+        value = match value.kind() {
+            "object" => return Some(value),
+            "parenthesized_expression" | "as_expression" | "satisfies_expression" => {
+                value.named_child(0)?
+            }
+            "call_expression" => {
+                let function = value.child_by_field_name("function")?;
+                let function = node_text(function, source);
+                if !matches!(function.as_str(), "Object.freeze" | "Object.seal") {
+                    return None;
+                }
+                value.child_by_field_name("arguments")?.named_child(0)?
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The [`renamed_members`] of `object`, read from `owner`.
+fn members(owner: &str, object: Node<'_>, source: &[u8], imported: &[ModuleName]) -> Vec<String> {
+    let mut cursor = object.walk();
+    let members = object.named_children(&mut cursor).filter_map(|member| {
+        let (key, value) = match member.kind() {
+            "shorthand_property_identifier" => (member, member),
+            "pair" => (
+                member.child_by_field_name("key")?,
+                member.child_by_field_name("value")?,
+            ),
+            _ => return None,
+        };
+        let is_name = matches!(
+            key.kind(),
+            "property_identifier" | "shorthand_property_identifier"
+        ) && matches!(value.kind(), "identifier" | "shorthand_property_identifier");
+        let (key, value) = is_name.then(|| (node_text(key, source), node_text(value, source)))?;
+        let taken = imported.iter().find(|name| name.local == value);
+        let what = match taken.map(|name| (name, name.original.as_deref())) {
+            Some((name, Some(original))) if original != WHOLE_MODULE => {
+                format!("{}#{original}", name.module)
+            }
+            Some(_) => return None,
+            None if key == value => return None,
+            None => value,
+        };
+        Some(format!("{owner}.{key}()={what}"))
+    });
+    members.collect()
+}

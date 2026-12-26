@@ -1,7 +1,10 @@
 use super::*;
 use crate::models::ReferenceIntent;
+use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::languages::typescript;
 use crate::pipeline::parser::test_utils::{
-    find_call_expression, find_new_expression, find_var_decl,
+    find_call_expression, find_class_declaration, find_new_expression, parse_javascript_snippet,
+    parse_typescript_snippet,
 };
 
 #[test]
@@ -50,7 +53,11 @@ fn test_extract_single_call_intent_javascript_simple() {
 
     let call = find_call_expression(tree.root_node()).expect("Call expression not found");
     let code_bytes = code.as_bytes();
-    let intents = extract_single_call_intent_javascript(call, code_bytes);
+    let intents = extract_single_call_intent_javascript(
+        call,
+        code_bytes,
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+    );
     assert!(!intents.is_empty());
     assert_eq!(intents[0].method, "method");
     assert!(intents[0].receiver.is_none());
@@ -64,10 +71,14 @@ fn test_extract_single_call_intent_javascript_member() {
 
     let call = find_call_expression(tree.root_node()).expect("Call expression not found");
     let code_bytes = code.as_bytes();
-    let intents = extract_single_call_intent_javascript(call, code_bytes);
+    let intents = extract_single_call_intent_javascript(
+        call,
+        code_bytes,
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+    );
     assert!(!intents.is_empty());
     assert_eq!(intents[0].method, "method");
-    assert_eq!(intents[0].receiver, Some("obj".to_string()));
+    assert_eq!(intents[0].receiver, Some("<obj>".to_string()));
 }
 
 #[test]
@@ -78,7 +89,11 @@ fn test_extract_single_call_intent_javascript_new() {
 
     let new_expr = find_new_expression(tree.root_node()).expect("New expression not found");
     let code_bytes = code.as_bytes();
-    let intents = extract_single_call_intent_javascript(new_expr, code_bytes);
+    let intents = extract_single_call_intent_javascript(
+        new_expr,
+        code_bytes,
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+    );
     assert!(!intents.is_empty());
     assert_eq!(intents[0].method, "MyClass");
     assert!(intents[0].receiver.is_none());
@@ -92,7 +107,11 @@ fn test_extract_single_call_intent_javascript_bind() {
 
     let call = find_call_expression(tree.root_node()).expect("Call expression not found");
     let code_bytes = code.as_bytes();
-    let intents = extract_single_call_intent_javascript(call, code_bytes);
+    let intents = extract_single_call_intent_javascript(
+        call,
+        code_bytes,
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+    );
     assert!(!intents.is_empty());
     assert_eq!(intents[0].method, "handleClick");
     assert_eq!(intents[0].receiver, Some("this".to_string()));
@@ -124,10 +143,22 @@ fn test_extract_single_call_intent_javascript_this_prop() {
     // Issue #49: a `this.x` read is a member access, never a call intent.
     let member = find_this_member(tree.root_node()).expect("this member expression not found");
     let code_bytes = code.as_bytes();
-    assert!(extract_single_call_intent_javascript(member, code_bytes).is_empty());
+    assert!(
+        extract_single_call_intent_javascript(
+            member,
+            code_bytes,
+            &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes())
+        )
+        .is_empty()
+    );
 
     let mut intents = Vec::new();
-    extract_reference_intents_javascript(tree.root_node(), code_bytes, &mut intents);
+    extract_reference_intents_javascript(
+        tree.root_node(),
+        code_bytes,
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let accesses: Vec<&str> = intents
         .iter()
         .filter_map(|i| match i {
@@ -145,22 +176,43 @@ fn test_extract_single_call_intent_javascript_this_prop() {
     );
 }
 
+/// What a class extends, by the path its file gives it: a call makes a
+/// subclass of the classes it is given.
 #[test]
-fn test_extract_class_inheritance_js() {
-    crate::pipeline::parser::test_utils::assert_js_class_inheritance(
-        "class Child extends Parent { }",
-        crate::pipeline::parser::test_utils::parse_javascript_snippet,
-        "Parent",
-    );
-}
-
-#[test]
-fn test_extract_class_inheritance_js_qualified() {
-    crate::pipeline::parser::test_utils::assert_js_class_inheritance(
-        "class Child extends NS.Parent { }",
-        crate::pipeline::parser::test_utils::parse_javascript_snippet,
-        "Parent",
-    );
+fn a_class_extends_the_types_its_heritage_names() {
+    for (heritage, expected) in [
+        ("Parent", vec!["Parent"]),
+        ("ns.Parent", vec!["ns.Parent"]),
+        ("ns.models.Parent", vec!["ns.models.Parent"]),
+        ("(Parent)", vec!["Parent"]),
+        ("require('./parent').Parent", vec!["Parent"]),
+        ("Timestamped(Parent)", vec!["Parent"]),
+        (
+            "mixin(Parent, ns.Other, { a: Option }, options)",
+            vec!["Parent", "ns.Other"],
+        ),
+        ("make()", vec![]),
+        ("(class {})", vec![]),
+    ] {
+        let code = format!("class Child extends {heritage} {{ run() {{}} }}");
+        let mut extended = Vec::new();
+        for parse in [parse_javascript_snippet, parse_typescript_snippet] {
+            let tree = parse(&code).expect("the tree");
+            let class = find_class_declaration(tree.root_node()).expect("the class");
+            let mut intents = Vec::new();
+            if extended.is_empty() {
+                extract_class_inheritance_js(class, code.as_bytes(), &mut intents);
+            } else {
+                typescript::extract_class_inheritance(class, code.as_bytes(), &mut intents);
+            }
+            let parents = intents.into_iter().map(|intent| match intent {
+                ReferenceIntent::Extends { parent, .. } => parent,
+                other => format!("{other:?}"),
+            });
+            extended.push(parents.collect::<Vec<_>>());
+        }
+        assert_eq!(extended, [expected.clone(), expected], "{heritage}");
+    }
 }
 
 #[test]
@@ -184,78 +236,56 @@ fn test_extract_jsx_attributes_classname() {
     );
 }
 
+/// A file refers to what it imports by the name it gives it, which the
+/// scope of its imports resolves: `Bar` for `import { Foo as Bar }`.
 #[test]
-fn test_extract_require_module_path() {
-    let code = "var MyJsAlias = require('./alias_target_js');";
-    let tree = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
-        .expect("Failed to parse JavaScript code");
-
-    let var_node = find_var_decl(tree.root_node()).unwrap();
-    let path = extract_require_module_path(var_node, code.as_bytes());
-    assert_eq!(path.as_deref(), Some("./alias_target_js"));
-}
-
-#[test]
-fn test_js_import_named_emits_ref() {
-    let code = "import { Foo } from './types';";
-    let tree = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
-        .expect("Failed to parse JavaScript code");
-    let mut intents = Vec::new();
-    collect_all_reference_intents_javascript(tree.root_node(), code.as_bytes(), &mut intents);
-    let has_foo = intents.iter().any(|(i, _)| match i {
-        ReferenceIntent::ValueReference { value_name, .. } => value_name == "Foo",
-        _ => false,
-    });
-    assert!(
-        has_foo,
-        "Should emit ValueReference for Foo from named import, got: {:?}",
-        intents
-    );
-}
-
-#[test]
-fn test_js_import_aliased_uses_original() {
-    let code = "import { Foo as Bar } from './types';";
-    let tree = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
-        .expect("Failed to parse JavaScript code");
-    let mut intents = Vec::new();
-    collect_all_reference_intents_javascript(tree.root_node(), code.as_bytes(), &mut intents);
-    let has_foo = intents.iter().any(|(i, _)| match i {
-        ReferenceIntent::ValueReference { value_name, .. } => value_name == "Foo",
-        _ => false,
-    });
-    let has_bar = intents.iter().any(|(i, _)| match i {
-        ReferenceIntent::ValueReference { value_name, .. } => value_name == "Bar",
-        _ => false,
-    });
-    assert!(
-        has_foo,
-        "Should emit for Foo (original), got: {:?}",
-        intents
-    );
-    assert!(
-        !has_bar,
-        "Should NOT emit for Bar (alias), got: {:?}",
-        intents
-    );
-}
-
-#[test]
-fn test_js_require_destructure_emits_refs() {
-    let code = "const { Foo, helper } = require('./m');";
-    let tree = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
-        .expect("Failed to parse JavaScript code");
-    let mut intents = Vec::new();
-    collect_all_reference_intents_javascript(tree.root_node(), code.as_bytes(), &mut intents);
-    let has_foo = intents.iter().any(|(i, _)| match i {
-        ReferenceIntent::ValueReference { value_name, .. } => value_name == "Foo",
-        _ => false,
-    });
-    assert!(
-        has_foo,
-        "Should emit ValueReference for Foo from require destructure, got: {:?}",
-        intents
-    );
+fn an_import_refers_to_the_name_its_file_gives() {
+    for (code, expected) in [
+        ("import { Foo, helper } from './types';", vec!["Foo"]),
+        ("import { Foo as Bar } from './types';", vec!["Bar"]),
+        ("import { default as Foo } from './types';", vec!["Foo"]),
+        ("import { Foo as run } from './types';", vec!["run"]),
+        ("import Foo, { Bar } from './types';", vec!["Foo", "Bar"]),
+        ("import run from './types';", vec![]),
+        ("const { Foo, helper } = require('./types');", vec!["Foo"]),
+        ("const { Foo: Bar } = require('./types');", vec!["Bar"]),
+        ("const { Foo: run } = require('./types');", vec!["run"]),
+        (
+            "const a = require('./a'), { Foo } = require('./types');",
+            vec!["Foo"],
+        ),
+        ("const { Foo } = await import('./types');", vec!["Foo"]),
+        ("const { Foo } = options;", vec![]),
+    ] {
+        for (language, parse) in [
+            ("javascript", parse_javascript_snippet as fn(&str) -> _),
+            ("typescript", parse_typescript_snippet),
+        ] {
+            let tree = parse(code).expect("the tree");
+            let (root, source) = (tree.root_node(), code.as_bytes());
+            let types = DeclaredTypes::of(language, root, source);
+            let mut intents = Vec::new();
+            if language == "javascript" {
+                collect_all_reference_intents_javascript(root, source, &types, &mut intents);
+            } else {
+                typescript::collect_all_reference_intents_typescript(
+                    root,
+                    source,
+                    &types,
+                    &mut intents,
+                );
+            }
+            let mut values: Vec<&str> = Vec::new();
+            for (intent, _) in &intents {
+                if let ReferenceIntent::ValueReference { value_name, .. } = intent
+                    && !values.contains(&value_name.as_str())
+                {
+                    values.push(value_name);
+                }
+            }
+            assert_eq!(values, expected, "{language}: {code}");
+        }
+    }
 }
 
 /// `(method, receiver, arg_count)` of every call intent in `code`.
@@ -263,7 +293,12 @@ fn call_arities_from_code(code: &str) -> Vec<(String, Option<String>, Option<usi
     let tree = crate::pipeline::parser::test_utils::parse_javascript_snippet(code)
         .expect("Failed to parse JavaScript code");
     let mut intents = Vec::new();
-    extract_reference_intents_javascript(tree.root_node(), code.as_bytes(), &mut intents);
+    extract_reference_intents_javascript(
+        tree.root_node(),
+        code.as_bytes(),
+        &DeclaredTypes::of("javascript", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     intents
         .into_iter()
         .filter_map(|i| match i {
@@ -288,13 +323,13 @@ fn call_arities(body: &str) -> Vec<(String, Option<String>, Option<usize>)> {
 /// arity, so they carry none.
 #[test]
 fn test_call_carries_arg_count() {
-    let arities = call_arities("foo.bar(1, 2); baz(); qux(a, /* c */ b); app.use(auth.handler);");
+    let arities = call_arities("foo.bar(1, 2); baz(); qux(a, /* c */ b); app.use(handler);");
     for expected in [
-        ("bar", Some("foo"), Some(2)),
+        ("bar", Some("<foo>"), Some(2)),
         ("baz", None, Some(0)),
         ("qux", None, Some(2)),
-        ("use", Some("app"), Some(1)),
-        ("handler", Some("auth"), None),
+        ("use", Some("<app>"), Some(1)),
+        ("handler", None, None),
     ] {
         let expected = (
             expected.0.to_string(),

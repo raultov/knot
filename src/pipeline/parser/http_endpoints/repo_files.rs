@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 
+use crate::pipeline::files::{decode_source, read_source};
 use crate::pipeline::input::list_repo_relative;
 
 /// How much of a file is read to find its `package` declaration.
@@ -117,7 +118,7 @@ impl<'a> RepoFiles<'a> {
 
     /// Whether the text of `file` holds `word` as a whole identifier.
     fn names(&self, file: &str, word: &str) -> bool {
-        std::fs::read_to_string(self.path(file)).is_ok_and(|text| names_word(&text, word))
+        read_source(&self.path(file)).is_ok_and(|text| names_word(&text, word))
     }
 }
 
@@ -148,14 +149,14 @@ pub(crate) fn declared_package(path: &Path) -> Option<String> {
         .take(PACKAGE_HEADER_BYTES)
         .read_to_end(&mut head)
         .ok()?;
-    Some(package_of(&String::from_utf8_lossy(&head)))
+    Some(package_of(&decode_source(&head)))
 }
 
 /// The package `source` declares, `""` for the default package. Only what
 /// may come before the declaration is skipped: a shebang line, comments and
 /// annotations (`@file:JvmName("Routes")`, those of a `package-info.java`).
 fn package_of(source: &str) -> String {
-    let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut rest = source;
     if rest.starts_with("#!") {
         rest = rest.split_once('\n').map_or("", |(_, r)| r);
     }
@@ -245,7 +246,7 @@ mod tests {
                 "com.x",
             ),
             ("@Deprecated\npackage com.x.legacy;", "com.x.legacy"),
-            ("\u{feff}package com.`my`.x", "com.my.x"),
+            ("package com.`my`.x", "com.my.x"),
             ("#!/usr/bin/env kotlin\npackage com.x", "com.x"),
             ("import com.x.A\nclass B", ""),
             ("class packageless", ""),

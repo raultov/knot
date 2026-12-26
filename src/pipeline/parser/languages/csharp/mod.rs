@@ -12,13 +12,15 @@
 //!   (`<namespace>.<Outer>.<Nested>.<member>`, plan §3.2).
 //! - [`refs`] — reference intents: call/collection with receiver-type
 //!   substitution, the `base_list` EXTENDS/IMPLEMENTS heuristic (plan §3.3),
-//!   attribute references, and type references.
+//!   and attribute references.
+//! - [`named`] — which names of a file are those of types.
 //!
 //! FQN shape: `MyApp.Services.UserService.GetUserAsync` — dot-joined,
 //! namespace first, then containing types outermost-first, then the member.
 
 mod capture;
 mod fqn;
+mod named;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +28,8 @@ pub(crate) mod refs;
 
 pub(crate) use capture::{handle_csharp_capture, signature_with_explicit_interface};
 pub(crate) use fqn::{
-    build_csharp_fqn_prefix, extract_file_scoped_namespace, innermost_enclosing_type,
+    build_csharp_fqn_prefix, extract_file_scoped_namespace, extract_import_scope,
+    innermost_enclosing_type,
 };
 pub(crate) use refs::{
     collect_all_reference_intents_csharp, extract_attribute_references,

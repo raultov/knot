@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
 
+use super::modules::ModuleIndex;
 use super::rust_calls::RustIndex;
 use crate::models::{EntityKind, ImportScope, LanguageFamily, RustFileFacts};
 
@@ -49,6 +50,9 @@ pub struct ResolutionContext<'a> {
     pub name_to_uuids: &'a HashMap<String, Vec<Uuid>>,
     pub uuid_to_file: &'a HashMap<Uuid, String>,
     pub extends_map: &'a HashMap<String, Vec<String>>,
+    /// The interfaces each type implements, as `extends_map` holds what it
+    /// extends. Not for Rust.
+    pub implements_map: &'a HashMap<String, Vec<String>>,
     pub uuid_to_arg_count: Option<&'a HashMap<Uuid, usize>>,
     pub uuid_to_fqn: Option<&'a HashMap<Uuid, String>>,
     pub uuid_to_kind: Option<&'a HashMap<Uuid, EntityKind>>,
@@ -71,18 +75,19 @@ pub struct ResolutionContext<'a> {
     pub dependency_uuids: &'a HashSet<Uuid>,
     /// Simple names of the types the local repository declares.
     pub local_type_names: &'a HashSet<String>,
-    /// The Rust crates the loaded repositories declare, named as paths
-    /// name them (`my_crate`).
-    pub rust_crates: &'a HashSet<String>,
     /// File path → package and imports of that file.
     pub import_scopes: &'a HashMap<String, Arc<ImportScope>>,
-    /// JavaScript/TypeScript import alias → resolved target. Alias entities
-    /// remain eligible receiverless-call targets in their declaring file.
-    pub alias_map: &'a HashMap<Uuid, Uuid>,
-    /// Repo-relative path of each file → what that JavaScript/TypeScript
-    /// module exports by default, if known, for a default import under
-    /// another name (issue #230).
-    pub default_exports: &'a HashMap<String, Option<Uuid>>,
+    /// The modules of the JavaScript, TypeScript and Python files, and what
+    /// they declare for each other.
+    pub(crate) modules: &'a ModuleIndex,
+    /// The classes each class of those files extends, with their FQNs: they
+    /// hold no module, and several classes may share one.
+    pub class_parents: &'a HashMap<Uuid, Vec<(Uuid, String)>>,
+    /// The classes of the batch among them that extend one no loaded
+    /// repository declares.
+    pub open_classes: &'a HashSet<Uuid>,
+    /// The type each function extending one is called on, by its simple name.
+    pub extended_types: &'a HashMap<Uuid, String>,
     /// Repo-relative path → the first entity of that file, for the files
     /// the batch's HTML files import scripts and stylesheets from.
     pub file_representatives: &'a HashMap<String, Uuid>,
@@ -98,6 +103,9 @@ pub struct ResolutionContext<'a> {
     /// [`foreign_callers`].
     pub foreign_callers: &'a HashMap<Uuid, Vec<LanguageFamily>>,
     pub(crate) rust: &'a RustIndex,
+    /// FQN of the other name a C++ file gives a namespace → the path of the
+    /// namespace, as the file writes it.
+    pub namespace_aliases: &'a HashMap<String, String>,
 }
 
 /// What each file compiles with it: the names of the source files `included`
@@ -204,6 +212,26 @@ fn is_module_below(declaring: &str, caller: &str) -> bool {
 }
 
 impl ResolutionContext<'_> {
+    pub(crate) fn kind_of(&self, uuid: &Uuid) -> Option<&EntityKind> {
+        self.uuid_to_kind.and_then(|kinds| kinds.get(uuid))
+    }
+
+    /// The kind of the first entity declared as `fqn`.
+    pub(crate) fn kind_of_fqn(&self, fqn: &str) -> Option<&EntityKind> {
+        self.kind_of(self.fqn_to_uuid.get(fqn)?)
+    }
+
+    /// The FQN of a local entity.
+    pub(crate) fn fqn_of(&self, uuid: &Uuid) -> Option<&str> {
+        let fqn = self.uuid_to_fqn.and_then(|fqns| fqns.get(uuid));
+        fqn.map(String::as_str)
+    }
+
+    /// The file of a local entity.
+    pub(crate) fn file_of(&self, uuid: &Uuid) -> Option<&str> {
+        self.uuid_to_file.get(uuid).map(String::as_str)
+    }
+
     /// `true` when `uuid` belongs to a dependency repository while the local
     /// repository declares its own type named like `type_name`. The receiver
     /// is then the local type, so a dependency member is never the target,
@@ -240,6 +268,13 @@ impl ResolutionContext<'_> {
         })
     }
 
+    /// Whether `uuid` is for the code of `caller_file` something of a library:
+    /// a declaration of a dependency repository, or of another language.
+    pub(crate) fn is_of_library(&self, uuid: &Uuid, caller_file: &str) -> bool {
+        self.dependency_uuids.contains(uuid)
+            || self.families.get(uuid).copied() != LanguageFamily::of_file(caller_file)
+    }
+
     /// Whether the language of `caller_file` calls that of `uuid` by name
     /// (issue #205): one of its own family, or a function exported to it. A
     /// file or an entity of an unknown language rules nothing out. No call
@@ -262,7 +297,7 @@ impl ResolutionContext<'_> {
 
     /// Whether `a` and `b` are one file, or one of them includes the other,
     /// or a third file includes both (`#include "rt.c"`).
-    fn are_compiled_together(&self, a: &str, b: &str) -> bool {
+    pub(crate) fn are_compiled_together(&self, a: &str, b: &str) -> bool {
         let compiles = |file: &str, sources: &HashSet<String>, compiled: &str| {
             file == compiled || sources.contains(included_as(compiled))
         };

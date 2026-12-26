@@ -1,5 +1,7 @@
-use crate::models::{CallIntent, EntityKind, ReferenceIntent};
-use crate::pipeline::parser::utils::{is_capitalized, node_text};
+use crate::models::{CallIntent, EntityKind, ImportScope, ReferenceIntent};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::languages::javascript::WHOLE_MODULE;
+use crate::pipeline::parser::utils::{is_capitalized, node_text, push_calls};
 use tree_sitter::Node;
 
 pub(crate) fn handle_python_capture(
@@ -24,13 +26,17 @@ pub(crate) fn handle_python_capture(
     }
 }
 
+/// Whether the function named by `node` is declared in the body of a class,
+/// not in one of its methods.
 pub(crate) fn is_inside_class_body(node: Node<'_>) -> bool {
-    let mut current = node.parent();
+    let declaration = node.parent();
+    let mut current = declaration.and_then(|declaration| declaration.parent());
     while let Some(parent) = current {
-        if parent.kind() == "class_definition" {
-            return true;
+        match parent.kind() {
+            "class_definition" => return true,
+            "function_definition" | "lambda" => return false,
+            _ => current = parent.parent(),
         }
-        current = parent.parent();
     }
     false
 }
@@ -38,18 +44,12 @@ pub(crate) fn is_inside_class_body(node: Node<'_>) -> bool {
 pub(crate) fn extract_reference_intents_python(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    let mut call_intents = Vec::new();
-    extract_call_intents_python(node, source, &mut call_intents);
-    for call in call_intents {
-        intents.push(ReferenceIntent::Call {
-            method: call.method,
-            receiver: call.receiver,
-            line: call.line,
-            arg_count: call.arg_count,
-        });
-    }
+    let mut calls = Vec::new();
+    extract_call_intents_python(node, source, types, &mut calls);
+    push_calls(calls, intents);
 
     let mut import_intents = Vec::new();
     extract_import_intents_python(node, source, &mut import_intents);
@@ -57,71 +57,143 @@ pub(crate) fn extract_reference_intents_python(
         intents.push(import);
     }
 
-    let mut value_ref_intents = Vec::new();
-    extract_value_references_python(node, source, &mut value_ref_intents);
-    for value_ref in value_ref_intents {
-        intents.push(value_ref);
-    }
+    extract_value_references_python(node, source, types, intents);
+}
+
+/// The call a node makes, `None` for any other node and for a call to what an
+/// expression returns (`handlers[0]()`).
+fn single_call_intent_python(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<CallIntent> {
+    let (method, receiver) = match node.kind() {
+        "call" => {
+            let function = node.child_by_field_name("function")?;
+            match function.kind() {
+                "identifier" => (node_text(function, source), None),
+                "attribute" => {
+                    let object = function.child_by_field_name("object")?;
+                    let method = function.child_by_field_name("attribute")?;
+                    let receiver = types.receiver(object, source);
+                    (node_text(method, source), Some(receiver))
+                }
+                _ => return None,
+            }
+        }
+        "print_statement" => ("print".to_string(), None),
+        _ => return None,
+    };
+    Some(CallIntent {
+        method,
+        receiver,
+        line: node.start_position().row + 1,
+        arg_count: None,
+    })
 }
 
 pub(crate) fn extract_call_intents_python(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<CallIntent>,
 ) {
-    if node.kind() == "call" {
-        let line = node.start_position().row + 1;
+    intents.extend(single_call_intent_python(node, source, types));
 
-        let function_node = node.child_by_field_name("function");
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_call_intents_python(child, source, types, intents);
+    }
+}
 
-        if let Some(func) = function_node {
-            match func.kind() {
-                "identifier" => {
-                    let method_name = node_text(func, source);
-                    intents.push(CallIntent {
-                        method: method_name,
-                        receiver: None,
-                        line,
-                        arg_count: None,
-                    });
+/// Every reference of the file, with its position.
+pub(crate) fn collect_all_reference_intents_python(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+    intents: &mut Vec<(ReferenceIntent, usize)>,
+) {
+    let mut made = Vec::new();
+    push_calls(single_call_intent_python(node, source, types), &mut made);
+    made.extend(import_intents(node, source));
+    made.extend(value_reference(node, source, types));
+    intents.extend(made.into_iter().map(|intent| (intent, node.start_byte())));
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_all_reference_intents_python(child, source, types, intents);
+    }
+}
+
+/// The names a file imports, each with the dotted path it stands for
+/// (`.models.Repo` after `from .models import Repo`), and the modules it
+/// imports every name of.
+pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope {
+    let mut scope = ImportScope::default();
+    collect_imports(root, source, &[], &mut scope);
+    for paths in [&mut scope.module_sources, &mut scope.imported_names] {
+        paths.sort();
+        paths.dedup();
+    }
+    scope
+}
+
+/// The names a module has from others ([`crate::models::ParsedEntity::given_names`]):
+/// those it imports outside its functions and its classes.
+pub(crate) fn given_names(root: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut scope = ImportScope::default();
+    let apart = ["function_definition", "class_definition"];
+    collect_imports(root, source, &apart, &mut scope);
+    let named = scope.module_sources.iter();
+    let whole = scope.wildcards.iter();
+    let mut given: Vec<String> = named
+        .map(|(name, path)| format!("{name}={path}"))
+        .chain(whole.map(|module| format!("{WHOLE_MODULE}={module}")))
+        .collect();
+    given.sort();
+    given.dedup();
+    given
+}
+
+/// Adds to `scope` what `node` imports, the nodes of the kinds `apart` aside.
+fn collect_imports(node: Node<'_>, source: &[u8], apart: &[&str], scope: &mut ImportScope) {
+    let path = |node: Node<'_>| -> String { node_text(node, source).split_whitespace().collect() };
+    match node.kind() {
+        "import_statement" | "import_from_statement" => {
+            let module = node.child_by_field_name("module_name").map(path);
+            let mut cursor = node.walk();
+            for name in node.children_by_field_name("name", &mut cursor) {
+                let imported = path(name.child_by_field_name("name").unwrap_or(name));
+                let alias = name.child_by_field_name("alias").map(path);
+                let (local, stands_for) = match (&module, alias) {
+                    (Some(module), alias) => {
+                        let dot = if module.ends_with('.') { "" } else { "." };
+                        let stands_for = format!("{module}{dot}{imported}");
+                        (alias.unwrap_or(imported), stands_for)
+                    }
+                    (None, Some(alias)) => (alias, imported),
+                    // `import a.b` binds `a`.
+                    (None, None) => {
+                        let first = imported.split('.').next().unwrap_or("").to_string();
+                        (first.clone(), first)
+                    }
+                };
+                scope.module_sources.push((local, stands_for));
+            }
+            let mut cursor = node.walk();
+            let imports_all = node
+                .named_children(&mut cursor)
+                .any(|child| child.kind() == "wildcard_import");
+            scope.wildcards.extend(module.filter(|_| imports_all));
+        }
+        _ => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if !apart.contains(&child.kind()) {
+                    collect_imports(child, source, apart, scope);
                 }
-                "attribute" => {
-                    let mut method_name: Option<String> = None;
-                    let mut receiver: Option<String> = None;
-
-                    if let Some(attr_node) = func.child_by_field_name("attribute") {
-                        method_name = Some(node_text(attr_node, source));
-                    }
-                    if let Some(obj_node) = func.child_by_field_name("object") {
-                        receiver = Some(node_text(obj_node, source));
-                    }
-
-                    if let Some(method) = method_name {
-                        intents.push(CallIntent {
-                            method,
-                            receiver,
-                            line,
-                            arg_count: None,
-                        });
-                    }
-                }
-                _ => {}
             }
         }
-    } else if node.kind() == "print_statement" {
-        let line = node.start_position().row + 1;
-        intents.push(CallIntent {
-            method: "print".to_string(),
-            receiver: None,
-            line,
-            arg_count: None,
-        });
-    }
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_call_intents_python(c, source, intents);
-        child = c.next_sibling();
     }
 }
 
@@ -130,80 +202,69 @@ pub(crate) fn extract_import_intents_python(
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
 ) {
+    intents.extend(import_intents(node, source));
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_import_intents_python(child, source, intents);
+    }
+}
+
+/// What an import statement names, by the name it is declared under: the
+/// alias it is given here is a name of this file alone.
+fn import_intents(node: Node<'_>, source: &[u8]) -> Vec<ReferenceIntent> {
+    if !matches!(node.kind(), "import_statement" | "import_from_statement") {
+        return Vec::new();
+    }
     let line = node.start_position().row + 1;
-
-    if node.kind() == "import_statement" {
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            if c.kind() == "dotted_name" || c.kind() == "identifier" {
-                collect_import_names(c, source, intents, line);
-            }
-            child = c.next_sibling();
-        }
-    } else if node.kind() == "import_from_statement" {
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                match child.kind() {
-                    "dotted_name" => {
-                        let name = node_text(child, source);
-                        intents.push(ReferenceIntent::TypeReference {
-                            type_name: name,
-                            line,
-                        });
-                    }
-                    "aliased_import" => {
-                        if let Some(alias_node) = child.child_by_field_name("alias") {
-                            let alias_name = node_text(alias_node, source);
-                            intents.push(ReferenceIntent::TypeReference {
-                                type_name: alias_name,
-                                line,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_import_intents_python(c, source, intents);
-        child = c.next_sibling();
-    }
+    let mut cursor = node.walk();
+    node.children_by_field_name("name", &mut cursor)
+        .filter_map(|name| match name.kind() {
+            "aliased_import" => name.child_by_field_name("name"),
+            _ => Some(name),
+        })
+        .map(|name| ReferenceIntent::TypeReference {
+            type_name: node_text(name, source),
+            line,
+        })
+        .collect()
 }
 
 pub(crate) fn extract_value_references_python(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
+    intents.extend(value_reference(node, source, types));
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_value_references_python(child, source, types, intents);
+    }
+}
+
+/// The value a keyword argument (`target=run`) or an attribute (`jobs.run`)
+/// reads: none for a parameter or a variable of the function.
+fn value_reference(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<ReferenceIntent> {
     let line = node.start_position().row + 1;
-
-    if node.kind() == "keyword_argument"
-        && let Some(value_node) = node.child_by_field_name("value")
-        && value_node.kind() == "identifier"
-    {
-        let value_name = node_text(value_node, source);
-        if !is_python_reserved_value(&value_name) {
-            intents.push(ReferenceIntent::ValueReference { value_name, line });
+    match node.kind() {
+        "keyword_argument" => {
+            let value = node.child_by_field_name("value")?;
+            let value_name = node_text(value, source);
+            let is_named = value.kind() == "identifier"
+                && !types.is_local_value(&value_name, value.start_byte())
+                && !is_python_reserved_value(&value_name);
+            is_named.then_some(ReferenceIntent::ValueReference { value_name, line })
         }
-    }
-
-    if node.kind() == "attribute"
-        && is_attribute_value_context(node)
-        && let Some(attr_node) = node.child_by_field_name("attribute")
-    {
-        let value_name = node_text(attr_node, source);
-        if !is_python_reserved_value(&value_name) {
-            intents.push(ReferenceIntent::ValueReference { value_name, line });
-        }
-    }
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_value_references_python(c, source, intents);
-        child = c.next_sibling();
+        "attribute" if is_attribute_value_context(node) => Some(ReferenceIntent::MemberAccess {
+            member: node_text(node.child_by_field_name("attribute")?, source),
+            receiver: types.receiver(node.child_by_field_name("object")?, source),
+            line,
+        }),
+        _ => None,
     }
 }
 
@@ -264,8 +325,8 @@ pub(crate) fn extract_inheritance_intents_python(
 }
 
 /// The base classes among the arguments of a class definition: the
-/// positional ones, each by the name of its class, without the module it is
-/// written with (`models.Model`). A metaclass (`metaclass=Meta`) and the type
+/// positional ones, each as it is written, with its module (`models.Model`):
+/// another `Model` may be declared here. A metaclass (`metaclass=Meta`) and the type
 /// arguments of a generic base (`Repo[User]`) are not bases: the class only
 /// references them (issue #187). The result of a call is unknown, except
 /// `six.with_metaclass(Meta, Base)`, whose bases follow the metaclass.
@@ -283,9 +344,8 @@ fn extract_superclass_names(
             }
         }
         "attribute" => {
-            if let Some(name) = node.child_by_field_name("attribute") {
-                extract_superclass_names(name, source, intents, line);
-            }
+            let base = dotted_name(node, source);
+            intents.extend(base.map(|parent| ReferenceIntent::Extends { parent, line }));
         }
         "subscript" => {
             if let Some(generic) = node.child_by_field_name("value") {
@@ -327,8 +387,33 @@ fn extract_superclass_names(
     }
 }
 
-/// The capitalized names `node` mentions, as type references; a dotted one
-/// by its last segment.
+/// The path `node` writes with names alone (`models.Model`), else the name it
+/// ends with.
+fn dotted_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let name = node_text(node.child_by_field_name("attribute")?, source);
+    let object = node.child_by_field_name("object")?;
+    let module = match object.kind() {
+        "identifier" => Some(node_text(object, source)),
+        "attribute" => dotted_name(object, source).filter(|_| is_dotted(object)),
+        _ => None,
+    };
+    Some(match module {
+        Some(module) => format!("{module}.{name}"),
+        None => name,
+    })
+}
+
+/// Whether `node` is made of names and dots alone.
+fn is_dotted(node: Node<'_>) -> bool {
+    match node.kind() {
+        "identifier" => true,
+        "attribute" => node.child_by_field_name("object").is_some_and(is_dotted),
+        _ => false,
+    }
+}
+
+/// The capitalized names `node` mentions, as type references, each with the
+/// module it is written after.
 fn extract_class_references(
     node: Node<'_>,
     source: &[u8],
@@ -336,9 +421,9 @@ fn extract_class_references(
     line: usize,
 ) {
     if node.kind() == "attribute" {
-        if let Some(name) = node.child_by_field_name("attribute") {
-            extract_class_references(name, source, intents, line);
-        }
+        let path = dotted_name(node, source);
+        let path = path.filter(|path| path.rsplit('.').next().is_some_and(is_capitalized));
+        intents.extend(path.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
         return;
     }
     if node.kind() == "identifier" {
@@ -418,39 +503,6 @@ fn extract_decorator_name(
                 });
             }
         }
-    }
-}
-
-fn collect_import_names(
-    node: Node<'_>,
-    source: &[u8],
-    intents: &mut Vec<ReferenceIntent>,
-    line: usize,
-) {
-    match node.kind() {
-        "identifier" => {
-            let name = node_text(node, source);
-            intents.push(ReferenceIntent::TypeReference {
-                type_name: name,
-                line,
-            });
-        }
-        "aliased_import" => {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = node_text(name_node, source);
-                intents.push(ReferenceIntent::TypeReference {
-                    type_name: name,
-                    line,
-                });
-            }
-        }
-        _ => {}
-    }
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_import_names(c, source, intents, line);
-        child = c.next_sibling();
     }
 }
 
@@ -616,7 +668,12 @@ mod tests {
         let code = "foo()";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_call_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "foo");
@@ -628,11 +685,16 @@ mod tests {
         let code = "obj.method()";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_call_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "method");
-        assert_eq!(intents[0].receiver, Some("obj".to_string()));
+        assert_eq!(intents[0].receiver, Some("<obj>".to_string()));
     }
 
     #[test]
@@ -640,11 +702,16 @@ mod tests {
         let code = "module.obj.method()";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_call_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "method");
-        assert_eq!(intents[0].receiver, Some("module.obj".to_string()));
+        assert_eq!(intents[0].receiver, Some("<module>.obj".to_string()));
     }
 
     #[test]
@@ -652,7 +719,12 @@ mod tests {
         let code = "foo()\nbar()";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_call_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 2);
         assert_eq!(intents[0].method, "foo");
@@ -664,7 +736,12 @@ mod tests {
         let code = "foo(bar())";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_call_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 2);
         let methods: Vec<&str> = intents.iter().map(|i| i.method.as_str()).collect();
@@ -691,32 +768,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_import_dotted() {
-        let code = "import os.path";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        // Dotted import produces separate references for each segment
-        let has_os = intents.iter().any(
-            |i| matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "os"),
-        );
-        let has_path = intents.iter().any(|i| {
-            matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "path")
-        });
-        assert!(
-            has_os,
-            "Should have TypeReference for os, got: {:?}",
-            intents
-        );
-        assert!(
-            has_path,
-            "Should have TypeReference for path, got: {:?}",
-            intents
-        );
-    }
-
-    #[test]
     fn test_extract_import_from() {
         let code = "from os import path";
         let tree = parse(code);
@@ -735,38 +786,53 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_import_aliased() {
-        let code = "import numpy as np";
+    fn imported_names_keep_the_path_they_stand_for() {
+        let code = "import os, a.b.c\nimport a.b as c\nfrom . import views, forms as f\nfrom .models import Repo as R\n\
+            from ..core import *\nfrom app.util import (helper, other)\nfrom __future__ import annotations\n\
+            def run():\n    try:\n        import json\n    except ImportError:\n        from app import json\n";
         let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        // import_statement with aliased_import: the current implementation only
-        // handles dotted_name/identifier children, not aliased_import directly,
-        // so this produces 0 intents (known limitation).
-        assert!(
-            intents.is_empty(),
-            "import with alias currently produces 0 intents, got: {:?}",
-            intents
+        let scope = extract_import_scope(tree.root_node(), code.as_bytes());
+        let expected = [
+            ("R", ".models.Repo"),
+            ("a", "a"),
+            ("c", "a.b"),
+            ("f", ".forms"),
+            ("helper", "app.util.helper"),
+            ("json", "app.json"),
+            ("json", "json"),
+            ("os", "os"),
+            ("other", "app.util.other"),
+            ("views", ".views"),
+        ];
+        assert_eq!(
+            scope.module_sources,
+            expected.map(|(local, path)| (local.to_string(), path.to_string()))
         );
+        assert_eq!(scope.wildcards, ["..core"]);
     }
 
+    /// An alias is a name of this file alone: what it stands for is declared
+    /// under another one.
     #[test]
-    fn test_extract_import_from_aliased() {
-        let code = "from os import path as p";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        // from-import with aliased_import: extracts the alias name
-        let has_alias = intents.iter().any(
-            |i| matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "p"),
-        );
-        assert!(
-            has_alias,
-            "Should have TypeReference for alias 'p', got: {:?}",
-            intents
-        );
+    fn test_extract_import_aliased() {
+        for (code, expected) in [
+            ("import numpy as np", vec!["numpy"]),
+            ("import os.path, sys", vec!["os.path", "sys"]),
+            ("from os import path as p", vec!["path"]),
+            ("from .models import Repo as R, Item", vec!["Repo", "Item"]),
+        ] {
+            let tree = parse(code);
+            let mut intents = Vec::new();
+            extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+            let names: Vec<&str> = intents
+                .iter()
+                .map(|intent| match intent {
+                    ReferenceIntent::TypeReference { type_name, .. } => type_name.as_str(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(names, expected, "{code}");
+        }
     }
 
     // ── extract_value_references_python ──────────────────────────
@@ -776,7 +842,12 @@ mod tests {
         let code = "foo(bar=baz)";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         match &intents[0] {
@@ -792,7 +863,12 @@ mod tests {
         let code = "foo(self=x)";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         // "self" is a reserved value, should be filtered
         let self_refs: Vec<_> = intents
@@ -805,83 +881,48 @@ mod tests {
         );
     }
 
-    // Regression: chained attribute access used as a VALUE (not a call target)
-    // should emit a ValueReference for the trailing identifier so that
-    // `engine.chatter.loaded` becomes a reference to the property `loaded`.
+    /// What an attribute reads is a member of its object, which the file may
+    /// tell the type of. The function of a call is read by none.
     #[test]
-    fn test_extract_value_reference_chained_attribute_access() {
-        let code = "x = engine.chatter.loaded";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
+    fn an_attribute_reads_a_member_of_its_object() {
+        let host = "
+class Host:
+    def __init__(self):
+        self.chatter = Chat()
 
-        let names = crate::pipeline::parser::test_utils::collect_value_references(&intents);
-
-        assert!(
-            names.contains(&"loaded"),
-            "must emit ValueReference for the trailing identifier `loaded`, got: {:?}",
-            names
-        );
-        assert!(
-            !names.contains(&"chatter"),
-            "must NOT emit duplicate ValueReference for the inner chain segment `chatter`, got: {:?}",
-            names
-        );
-    }
-
-    // Regression: attribute used as a function argument (Gradio callback style)
-    // — `load_btn.click(engine.chatter.load_model, ...)` passes `load_model`
-    // as a value. The outer `click` call is captured separately; the inner
-    // attribute must still emit a ValueReference for `load_model`.
-    #[test]
-    fn test_extract_value_reference_attribute_passed_as_argument() {
-        let code = "load_btn.click(engine.chatter.load_model, foo)";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        let names = crate::pipeline::parser::test_utils::collect_value_references(&intents);
-        assert!(
-            names.contains(&"load_model"),
-            "must emit ValueReference for `load_model` when passed as an arg, got: {:?}",
-            names
-        );
-    }
-
-    // Regression: keyword argument whose value is a chained attribute access
-    // — `gr.Column(visible=engine.chatter.loaded)`. The existing keyword-arg
-    // path only fires for `identifier` values; the new attribute path covers
-    // the `attribute` value.
-    #[test]
-    fn test_extract_value_reference_keyword_arg_with_attribute_value() {
-        let code = "gr.Column(visible=engine.chatter.loaded)";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        let names = crate::pipeline::parser::test_utils::collect_value_references(&intents);
-        assert!(
-            names.contains(&"loaded"),
-            "keyword-arg with chained attribute value must emit ValueReference for `loaded`, got: {:?}",
-            names
-        );
-    }
-
-    // The attribute that is the function field of a call must NOT also emit
-    // a ValueReference — that would double-count the call.
-    #[test]
-    fn test_attribute_call_function_not_emitted_as_value_reference() {
-        let code = "engine.chatter.load_model(arg)";
-        let tree = parse(code);
-        let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
-
-        let names = crate::pipeline::parser::test_utils::collect_value_references(&intents);
-        assert!(
-            !names.contains(&"load_model"),
-            "must NOT emit ValueReference for the trailing identifier of a call's function (already a Call intent), got: {:?}",
-            names
-        );
+    def show(self, run):
+        run(self.chatter.load_model, visible=self.chatter.loaded)
+        self.chatter.start()
+";
+        for (code, expected) in [
+            ("x = engine.chatter.loaded", vec!["<engine>.chatter loaded"]),
+            (
+                "button.click(engine.chatter.load, foo)",
+                vec!["<engine>.chatter load"],
+            ),
+            ("engine.chatter.load(foo)", vec![]),
+            (host, vec!["self chatter", "Chat load_model", "Chat loaded"]),
+        ] {
+            let tree = parse(code);
+            let types = DeclaredTypes::of("python", tree.root_node(), code.as_bytes());
+            let mut intents = Vec::new();
+            extract_value_references_python(
+                tree.root_node(),
+                code.as_bytes(),
+                &types,
+                &mut intents,
+            );
+            let read: Vec<String> = intents
+                .iter()
+                .map(|intent| match intent {
+                    ReferenceIntent::MemberAccess {
+                        member, receiver, ..
+                    } => format!("{receiver} {member}"),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(read, expected, "{code}");
+        }
     }
 
     #[test]
@@ -889,7 +930,12 @@ mod tests {
         let code = "foo(cls=x)";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_value_references_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_value_references_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         let cls_refs: Vec<_> = intents
             .iter()
@@ -943,15 +989,21 @@ mod tests {
     fn test_extract_inheritance_of_keyword_generic_and_dotted_bases() {
         for (bases, extends, references) in [
             ("Base, metaclass=Meta", vec!["Base"], vec!["Meta"]),
-            ("metaclass=abc.ABCMeta", vec![], vec!["ABCMeta"]),
+            ("metaclass=abc.ABCMeta", vec![], vec!["abc.ABCMeta"]),
             ("Repo[User]", vec!["Repo"], vec!["User"]),
             (
                 "Mapping[str, List[User]], Mixin",
                 vec!["Mapping", "Mixin"],
                 vec!["List", "User"],
             ),
-            ("models.Model", vec!["Model"], vec![]),
-            ("generic.Repo[models.User]", vec!["Repo"], vec!["User"]),
+            ("models.Model", vec!["models.Model"], vec![]),
+            ("db.models.Model", vec!["db.models.Model"], vec![]),
+            ("bases()[0].Model", vec!["Model"], vec![]),
+            (
+                "generic.Repo[models.User]",
+                vec!["generic.Repo"],
+                vec!["models.User"],
+            ),
             ("(Base)", vec!["Base"], vec![]),
             ("*bases, **options", vec![], vec![]),
             ("make_base(Other)", vec![], vec![]),
@@ -1211,7 +1263,12 @@ mod tests {
         let code = "import os\n\ndef foo():\n    os.path.join(\"a\", \"b\")";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_reference_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_reference_intents_python(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("python", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         // Should have import reference + call intent
         let has_import = intents.iter().any(

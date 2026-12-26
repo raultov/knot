@@ -6,16 +6,84 @@
 //! `crate_a::config::Config`) so that the same type defined in two
 //! different crates does not collide on the bare name.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
+use toml::de::{DeTable, DeValue};
+
+use crate::pipeline::files::read_source;
 use crate::pipeline::input::list_repo_relative;
 
 /// A single Rust crate discovered in the repository.
 #[derive(Debug, Clone)]
 pub struct CrateRoot {
+    /// What paths call it: the name of its library, that of its package but
+    /// for a `[lib] name` (dashes → underscores).
     pub crate_name: String,
     pub root_dir: PathBuf,
+    /// The file its library is read from, relative to `root_dir`.
+    pub(crate) lib_file: PathBuf,
+    /// The other files its manifest names as the root of a crate, relative
+    /// to `root_dir`: `[[bin]] path = "src/tool.rs"`.
+    pub(crate) root_files: BTreeSet<PathBuf>,
+}
+
+/// Where Cargo looks for a library.
+const LIB_FILE: &str = "src/lib.rs";
+
+impl CrateRoot {
+    /// The crate the manifest at `path` declares, `None` when it declares
+    /// none (that of a workspace alone) or cannot be read.
+    fn declared_by(path: &Path) -> Option<Self> {
+        let content = read_source(path).ok()?;
+        // One being edited is read around its errors.
+        let (manifest, _) = DeTable::parse_recoverable(&content);
+        let manifest = manifest.get_ref();
+        let section = |name: &str| manifest.get(name).map(toml::Spanned::get_ref);
+        let text = |section: &DeValue<'_>, key: &str| {
+            let value = section.get(key)?.get_ref().as_str()?;
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        let package = section("package")?;
+        let package_name = text(package, "name")?;
+        let lib = section("lib");
+        let of_lib = |key: &str| lib.and_then(|lib| text(lib, key));
+
+        let targets = ["bin", "example", "test", "bench"].into_iter();
+        let targets = targets
+            .filter_map(section)
+            .filter_map(DeValue::as_array)
+            .flatten()
+            .filter_map(|target| text(target.get_ref(), "path"));
+        let root_files = targets.chain(text(package, "build"));
+        Some(Self {
+            crate_name: of_lib("name").unwrap_or(package_name).replace('-', "_"),
+            root_dir: path.parent()?.to_path_buf(),
+            lib_file: normalized(of_lib("path").as_deref().unwrap_or(LIB_FILE)),
+            root_files: root_files.map(|path| normalized(&path)).collect(),
+        })
+    }
+
+    /// What the FQNs of its files follow from: its name, then the files that
+    /// are the root of a crate because its manifest says so.
+    pub(crate) fn layout(&self) -> String {
+        let lib_file = Some(&self.lib_file).filter(|file| *file != Path::new(LIB_FILE));
+        let mut layout = self.crate_name.clone();
+        for file in lib_file.into_iter().chain(&self.root_files) {
+            layout.push(' ');
+            // `=` ends the manifest's path where this is recorded.
+            layout.push_str(&file.to_string_lossy().replace('=', "%3D"));
+        }
+        layout
+    }
+}
+
+/// The path `written` in a manifest, `./` aside.
+fn normalized(written: &str) -> PathBuf {
+    let components = Path::new(written).components();
+    components
+        .filter(|component| *component != Component::CurDir)
+        .collect()
 }
 
 /// The crates of a repository, by the directory of their `Cargo.toml`.
@@ -43,70 +111,16 @@ impl CrateDiscovery {
     pub(crate) fn from_listed<'a>(repo_path: &Path, files: impl Iterator<Item = &'a str>) -> Self {
         let crates = files
             .filter(|file| is_crate_manifest(file))
-            .filter_map(|file| Self::parse_cargo_toml(&repo_path.join(file)))
+            .filter_map(|file| CrateRoot::declared_by(&repo_path.join(file)))
             .map(|root| (root.root_dir.clone(), root))
             .collect();
         Self { crates }
     }
 
-    /// The crate name the manifest at `path` declares (dashes → underscores),
+    /// The [`CrateRoot::layout`] of the crate the manifest at `path` declares,
     /// `None` when it declares none or cannot be read.
-    pub(crate) fn crate_name_of(path: &Path) -> Option<String> {
-        Self::parse_cargo_toml(path).map(|root| root.crate_name)
-    }
-
-    fn parse_cargo_toml(path: &Path) -> Option<CrateRoot> {
-        let content = std::fs::read_to_string(path).ok()?;
-        let mut crate_name: Option<String> = None;
-        let mut in_package_section = false;
-
-        for raw_line in content.lines() {
-            let trimmed = raw_line.trim();
-            if let Some(section) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                in_package_section = section.trim() == "package";
-                continue;
-            }
-
-            if !in_package_section {
-                continue;
-            }
-
-            if let Some(rest) = trimmed.strip_prefix("name") {
-                let after_eq = rest.trim_start().strip_prefix('=')?;
-                let value = after_eq.trim();
-                let value = value.split('#').next().unwrap_or(value).trim();
-                let name = value.trim_matches('"').trim_matches('\'');
-                if !name.is_empty() {
-                    crate_name = Some(name.replace('-', "_"));
-                    break;
-                }
-            }
-        }
-
-        if crate_name.is_none() {
-            for raw_line in content.lines() {
-                let trimmed = raw_line.trim();
-                if let Some(rest) = trimmed.strip_prefix("name") {
-                    let Some(after_eq) = rest.trim_start().strip_prefix('=') else {
-                        continue;
-                    };
-                    let value = after_eq.trim();
-                    let value = value.split('#').next().unwrap_or(value).trim();
-                    let name = value.trim_matches('"').trim_matches('\'');
-                    if !name.is_empty() {
-                        crate_name = Some(name.replace('-', "_"));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let crate_name = crate_name?;
-        let root_dir = path.parent()?.to_path_buf();
-        Some(CrateRoot {
-            crate_name,
-            root_dir,
-        })
+    pub(crate) fn layout_of(path: &Path) -> Option<String> {
+        CrateRoot::declared_by(path).map(|root| root.layout())
     }
 
     /// Return the most deeply nested crate that contains `file_path`, if any.
@@ -207,6 +221,45 @@ mod tests {
             .crate_for_file(&root.join("src/lib.rs"))
             .expect("expected to find a crate root");
         assert_eq!(crate_root.crate_name, "my_crate");
+    }
+
+    /// A crate is called as its library, and laid out as its manifest says;
+    /// a manifest with an error is read around it, and one without a package
+    /// declares no crate, whatever else it names.
+    #[test]
+    fn a_manifest_tells_the_name_and_the_roots_of_its_crate() {
+        for (manifest, expected) in [
+            ("[package]\nname = \"qa-one\"\n", Some("qa_one")),
+            (
+                "[package]\nname = \"qa-one\"\n[lib]\nname = \"qa\"\n",
+                Some("qa"),
+            ),
+            (
+                "[package]\nname = \"qa\"\nbuild = \"gen/build.rs\"\n[lib]\npath = \"./src/qa.rs\"\n\
+                 [[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\n[[bin]]\nname = \"other\"\n\
+                 [[test]]\npath = \"it/a=b.rs\"\n",
+                Some("qa src/qa.rs gen/build.rs it/a%3Db.rs src/tool.rs"),
+            ),
+            (
+                "[package]\nnamespaced = true\nedition = \nname = 'qa' # Its name.\n",
+                Some("qa"),
+            ),
+            ("package.name = \"qa\"\n", Some("qa")),
+            (
+                "[workspace]\nmembers = [\"a\"]\n[workspace.metadata.release]\nname = \"qa\"\n",
+                None,
+            ),
+            (
+                "[package]\nversion = \"0.1.0\"\n[[bin]]\nname = \"qa\"\n",
+                None,
+            ),
+        ] {
+            let tmp = tempdir().unwrap();
+            let path = tmp.path().join("Cargo.toml");
+            fs::write(&path, manifest).unwrap();
+            let found = CrateDiscovery::layout_of(&path);
+            assert_eq!(found.as_deref(), expected, "{manifest}");
+        }
     }
 
     #[test]

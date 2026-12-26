@@ -1,125 +1,8 @@
+//! The import aliases followed to the end of their chain.
+
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
 use uuid::Uuid;
-
-use super::module_paths::relative_module_files;
-use crate::db::graph::StoredEntity;
-use crate::models::{EntityKind, ResolutionEntity};
-use crate::pipeline::parser::languages::typescript::DEFAULT_EXPORT;
-
-/// What an alias is followed by: an entity of the batch, or one the graph
-/// holds for a file outside it, so that a file re-indexed alone has its
-/// aliases followed as a `--clean` run follows them (issue #204).
-#[derive(Clone, Copy)]
-struct Exported<'a> {
-    uuid: Uuid,
-    name: &'a str,
-    file_path: &'a str,
-    default_export: Option<&'a str>,
-    alias_module_path: Option<&'a str>,
-    original_export_name: Option<&'a str>,
-    /// Whether it is a member of a class or of an object, which a module does
-    /// not export.
-    is_member: bool,
-}
-
-impl<'a> Exported<'a> {
-    fn of_batch(entity: &'a ResolutionEntity) -> Self {
-        Self {
-            uuid: entity.uuid,
-            name: &entity.name,
-            file_path: &entity.file_path,
-            default_export: entity.default_export.as_deref(),
-            alias_module_path: entity.alias_module_path.as_deref(),
-            original_export_name: entity.original_export_name.as_deref(),
-            is_member: entity.enclosing_class.is_some() || entity.kind == EntityKind::Method,
-        }
-    }
-
-    fn of_graph(uuid: Uuid, entity: &'a StoredEntity) -> Self {
-        Self {
-            uuid,
-            name: &entity.name,
-            file_path: &entity.file_path,
-            default_export: entity.default_export.as_deref(),
-            alias_module_path: entity.alias_module_path.as_deref(),
-            original_export_name: entity.original_export_name.as_deref(),
-            is_member: entity.is_member,
-        }
-    }
-}
-
-/// What each file may export, in declaration order.
-type FileEntities<'a> = HashMap<&'a str, Vec<Exported<'a>>>;
-
-fn index_file_entities<'a>(entities: &[Exported<'a>]) -> FileEntities<'a> {
-    let mut file_entities = FileEntities::new();
-    for entity in entities {
-        let exportable = file_entities.entry(entity.file_path).or_default();
-        if !entity.is_member {
-            exportable.push(*entity);
-        }
-    }
-    file_entities
-}
-
-fn build_file_defaults<'a>(
-    entities: &[Exported<'a>],
-    file_entities: &FileEntities<'a>,
-) -> HashMap<&'a str, Uuid> {
-    let mut file_defaults: HashMap<&'a str, Uuid> = HashMap::new();
-    for e in entities {
-        if let Some(default_name) = e.default_export
-            && let Some(ents) = file_entities.get(e.file_path)
-            && let Some(target) = ents.iter().find(|en| en.name == default_name)
-        {
-            file_defaults.insert(e.file_path, target.uuid);
-        }
-    }
-    file_defaults
-}
-
-fn resolve_entity_aliases<'a>(
-    entities: &[Exported<'a>],
-    file_entities: &FileEntities<'a>,
-    file_defaults: &HashMap<&'a str, Uuid>,
-) -> HashMap<Uuid, Uuid> {
-    let mut alias_map: HashMap<Uuid, Uuid> = HashMap::new();
-    for entity in entities {
-        if let Some(module_path) = entity.alias_module_path
-            && !module_path.is_empty()
-            && let Some(target_file) =
-                resolve_module_path(entity.file_path, module_path, file_entities)
-            && let Some(target_entities) = file_entities.get(target_file.as_str())
-        {
-            let named = |name: &str| target_entities.iter().find(|e| e.name == name);
-            let by_name =
-                || named(entity.name).or_else(|| entity.original_export_name.and_then(named));
-            let by_default = || {
-                let default_uuid = file_defaults.get(target_file.as_str())?;
-                target_entities.iter().find(|e| e.uuid == *default_uuid)
-            };
-            // A default import names what the module exports by default,
-            // whatever else it declares under the local name.
-            let target = if entity.original_export_name == Some(DEFAULT_EXPORT) {
-                by_default().or_else(by_name)
-            } else {
-                by_name().or_else(by_default)
-            };
-            if let Some(t) = target {
-                if entity.uuid == t.uuid {
-                    warn!(
-                        "Skipping self-referential alias for entity {} in {}",
-                        entity.name, entity.file_path
-                    );
-                } else {
-                    alias_map.insert(entity.uuid, t.uuid);
-                }
-            }
-        }
-    }
-    alias_map
-}
 
 fn chain_terminal(
     alias_map: &mut HashMap<Uuid, Uuid>,
@@ -164,7 +47,9 @@ fn chain_terminal(
     alias_map.remove(&terminal);
 }
 
-fn collapse_alias_cycles(alias_map: &mut HashMap<Uuid, Uuid>) {
+/// Makes every alias point at what the last one of its chain stands for, and
+/// those standing for each other at one of them.
+pub(super) fn collapse_alias_cycles(alias_map: &mut HashMap<Uuid, Uuid>) {
     // Keys are deliberately iterated in `HashMap` order rather than sorted:
     // the collapsed map must be independent of iteration order, and
     // `test_alias_map_tail_into_cycle_is_order_independent` relies on
@@ -191,63 +76,11 @@ fn collapse_alias_cycles(alias_map: &mut HashMap<Uuid, Uuid>) {
     }
 }
 
-/// What the JavaScript and TypeScript modules of a repository import and
-/// export under another name than the one declared.
-pub(super) struct ModuleExports {
-    /// The import aliases, each with what it stands for.
-    pub(super) aliases: HashMap<Uuid, Uuid>,
-    /// Each file, with the declaration it exports by default if known.
-    pub(super) defaults: HashMap<String, Option<Uuid>>,
-}
-
-/// The [`ModuleExports`] of the repository. `stored` are its entities outside
-/// the batch, and `order` the place of each in declaration order.
-pub(super) fn module_exports(
-    entities: &[ResolutionEntity],
-    stored: &HashMap<Uuid, StoredEntity>,
-    order: &HashMap<Uuid, usize>,
-) -> ModuleExports {
-    let batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
-    let mut exported: Vec<Exported<'_>> = stored
-        .iter()
-        .filter(|(uuid, _)| !batch.contains(uuid))
-        .map(|(uuid, entity)| Exported::of_graph(*uuid, entity))
-        .chain(entities.iter().map(Exported::of_batch))
-        .collect();
-    exported.sort_by_key(|e| order.get(&e.uuid).copied().unwrap_or(usize::MAX));
-    let file_entities = index_file_entities(&exported);
-    let file_defaults = build_file_defaults(&exported, &file_entities);
-    let mut aliases = resolve_entity_aliases(&exported, &file_entities, &file_defaults);
-    collapse_alias_cycles(&mut aliases);
-    let defaults = file_entities
-        .iter()
-        .map(|(&file, entities)| {
-            // TypeScript's anonymous function is indexed as `default`.
-            let anonymous = || entities.iter().find(|e| e.name == DEFAULT_EXPORT);
-            let default = file_defaults.get(file).copied();
-            (
-                file.to_string(),
-                default.or_else(|| anonymous().map(|e| e.uuid)),
-            )
-        })
-        .collect();
-    ModuleExports { aliases, defaults }
-}
-
-/// The indexed file `module_spec` names from `from_file`, none for a package.
-fn resolve_module_path(
-    from_file: &str,
-    module_spec: &str,
-    file_entities: &FileEntities<'_>,
-) -> Option<String> {
-    relative_module_files(from_file, module_spec)
-        .into_iter()
-        .find(|file| file_entities.contains_key(file.as_str()))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::modules::ModuleIndex;
     use super::*;
+    use crate::db::graph::StoredEntity;
     use crate::models::{EntityKind, ReferenceIntent, ResolutionEntity};
     use crate::pipeline::ingest::resolve::resolve_reference_intents_with_context;
 
@@ -263,15 +96,19 @@ mod tests {
             fqn: name.to_string(),
             file_path: file.to_string(),
             start_line: 1,
+            end_line: 1,
+            scope_lines: None,
             kind: EntityKind::Constant,
             enclosing_class: None,
             enclosing_class_fqn: None,
+            object_types: Default::default(),
             signature: None,
             reference_intents: Vec::new(),
             relationships: Vec::new(),
             alias_module_path: alias_module_path.map(|s| s.to_string()),
             original_export_name: None,
             default_export: default_export.map(|s| s.to_string()),
+            given_names: Vec::new(),
             is_test_context: false,
             internal_linkage: false,
             included_sources: Vec::new(),
@@ -292,9 +129,16 @@ mod tests {
         }
     }
 
-    fn build_alias_map_for_test(entities: &[ResolutionEntity]) -> HashMap<Uuid, Uuid> {
+    fn aliases_of(
+        entities: &[ResolutionEntity],
+        stored: &HashMap<Uuid, StoredEntity>,
+    ) -> HashMap<Uuid, Uuid> {
         let order = entities.iter().enumerate().map(|(i, e)| (e.uuid, i));
-        module_exports(entities, &HashMap::new(), &order.collect()).aliases
+        ModuleIndex::build(entities, stored, &HashMap::new(), &order.collect()).aliases
+    }
+
+    fn build_alias_map_for_test(entities: &[ResolutionEntity]) -> HashMap<Uuid, Uuid> {
+        aliases_of(entities, &HashMap::new())
     }
 
     #[test]
@@ -522,7 +366,7 @@ mod tests {
             ),
         ]);
         let entities = [motor, shop];
-        let map = module_exports(&entities, &outside, &HashMap::new()).aliases;
+        let map = aliases_of(&entities, &outside);
         assert_eq!(map.get(&entities[0].uuid), Some(&engine));
         assert_eq!(map.get(&entities[1].uuid), Some(&engine));
     }

@@ -1,14 +1,17 @@
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::comments::{extract_comments, extract_decorators};
-use crate::pipeline::parser::context::{ClassContext, compute_fqn_and_context};
+use crate::pipeline::parser::context::compute_fqn_and_context;
+use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::languages::{
     cpp, csharp, java, javascript, kotlin, markdown, python, rust, typescript,
 };
+use crate::pipeline::parser::orphans::Covered;
 use crate::pipeline::parser::utils::{
-    extract_decorator_references, extract_type_references, find_parent_by_kind_any,
+    extract_decorator_references, extract_type_references, last_line,
 };
 use tree_sitter::Node;
 
+use super::FileContext;
 use super::captures::CaptureState;
 
 /// `true` for every `CSharp*` entity kind — the gate for the C# FQN prefix
@@ -54,162 +57,228 @@ fn has_supertypes(kind: &EntityKind, lang_name: &str) -> bool {
                 | EntityKind::CSharpStruct
                 | EntityKind::CSharpRecord
                 | EntityKind::CSharpEnum
+                | EntityKind::CppClass
+                | EntityKind::CStruct
         ),
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "entity enrichment requires state, source, language, and callbacks from extraction context"
-)]
-pub(crate) fn enrich_and_create_entity<'a>(
-    state: &mut CaptureState<'a>,
-    source_bytes: &[u8],
-    lang_name: &str,
-    file_path: &str,
-    repo_name: &str,
-    class_contexts: &[ClassContext],
-    package_prefix: &Option<String>,
+/// Makes the entity one match of a query found, `state` being what its
+/// captures gave.
+pub(crate) fn enrich_and_create_entity(
+    state: &mut CaptureState<'_>,
+    file: &FileContext<'_>,
     entities: &mut Vec<ParsedEntity>,
-    covered_ranges: &mut Vec<(usize, usize)>,
+    covered: &mut Covered,
 ) {
-    let name = state.name.take();
-    let kind = state.kind.take();
-    let mut signature = state.signature.take();
-    let start_line = state.start_line;
-    let entity_node = state.entity_node.take();
-    let mut reference_intents = std::mem::take(&mut state.reference_intents);
+    let (Some(name), Some(kind)) = (state.name.take(), state.kind.take()) else {
+        return;
+    };
+    let node = state.entity_node.take();
+    let (source, lang_name) = (file.source, file.lang_name);
+    if is_function_local_variable(file, &kind, node) {
+        return;
+    }
+    let (docstring, inline_comments) = match node {
+        Some(node) => extract_comments(node, source, lang_name, &kind),
+        None => (None, Vec::new()),
+    };
+    let mut decorators = extract_entity_decorators(node, source, lang_name);
+    let mut references = std::mem::take(&mut state.reference_intents);
+    if let Some(hidden) = node.and_then(|node| file.hidden.get(&node.start_byte())) {
+        decorators.splice(..0, hidden.iter().map(|annotation| annotation.text.clone()));
+        let of_hidden = hidden.iter().flat_map(|annotation| &annotation.references);
+        references.extend(of_hidden.map(|(reference, _)| reference.clone()));
+    }
 
-    if let (Some(mut name), Some(kind)) = (name, kind) {
-        if is_function_local_variable(lang_name, &kind, entity_node) {
-            return;
-        }
+    let identity = Identity::of(name, kind, node, state, file);
+    // For classes, also extract extends/implements from AST
+    if has_supertypes(&identity.kind, lang_name)
+        && let Some(class_node) = state.class_node.take().or(node)
+    {
+        extract_class_inheritance(lang_name, class_node, source, &file.types, &mut references);
+    }
 
-        // Extract docstring and inline comments dynamically from the entity node
-        let (docstring, inline_comments) = if let Some(node) = entity_node {
-            extract_comments(node, source_bytes, lang_name, &kind, class_contexts)
-        } else {
-            (None, Vec::new())
-        };
+    let mut entity = ParsedEntity::new(
+        identity.name,
+        identity.kind,
+        identity.fqn,
+        state.signature.take(),
+        docstring,
+        lang_name,
+        file.file_path,
+        state.start_line,
+        node.map_or(state.start_line, last_line),
+        identity.enclosing_class,
+        file.repo_name,
+    );
+    entity.reference_intents = references;
+    entity.inline_comments = inline_comments;
+    entity.decorators = decorators;
+    // C#: persist the FQN of the enclosing scope (namespace + containing
+    // types) so the CONTAINS auto-link in Neo4j can match by FQN instead
+    // of by bare name (mirrors the Rust post-pass).
+    entity.enclosing_class_fqn = identity.enclosing_class_fqn;
+    let bytes = node.map(|node| node.byte_range());
+    entity.object_types = file.types.object_types(state.start_byte, bytes.as_ref());
+    entity.internal_linkage = identity.internal_linkage;
+    entity.is_test_context = identity.is_test_context;
+    entity.scope_lines = identity.scope_lines;
 
-        // Extract decorators/annotations from the entity node
-        let decorators = extract_entity_decorators(entity_node, source_bytes, lang_name);
+    // Extract text below header/document entity for each markdown entity
+    set_markdown_embed_text(&mut entity, lang_name, node, source);
 
-        // Determine FQN and enclosing class based on context, then apply the
-        // language-specific qualifications (Java package, C++ namespace, C# scope).
-        let (base_fqn, base_enclosing_class) =
-            compute_fqn_and_context(&name, &kind, start_line, lang_name, class_contexts);
+    // The types named in a namespace are those of what it holds.
+    let is_namespace = entity.kind == EntityKind::CppNamespace;
+    covered.add(node.filter(|_| !is_namespace), state.calls_of.take());
+    entities.push(entity);
+}
+
+/// What tells an entity from the others, and who can call it.
+struct Identity {
+    name: String,
+    kind: EntityKind,
+    fqn: String,
+    enclosing_class: Option<String>,
+    enclosing_class_fqn: Option<String>,
+    internal_linkage: bool,
+    is_test_context: bool,
+    scope_lines: Option<(usize, usize)>,
+}
+
+impl Identity {
+    /// That of the entity `name` declared by `node`, from the types around it
+    /// and what its language qualifies it with: a package of Java, a namespace
+    /// of C++, a module of Rust.
+    fn of(
+        name: String,
+        kind: EntityKind,
+        node: Option<Node<'_>>,
+        state: &mut CaptureState<'_>,
+        file: &FileContext<'_>,
+    ) -> Self {
+        let scope = node
+            .filter(|_| is_seen_in_its_block(&kind))
+            .and_then(|node| file.types.local_scope(&name, node.start_byte()));
+        // One of a method is no member of its class.
+        let is_variable = scope.is_some() && kind == EntityKind::PythonConstant;
+        let classes = if is_variable { &[] } else { &file.classes[..] };
+        let (fqn, enclosing_class) =
+            compute_fqn_and_context(&name, &kind, state.start_byte, classes);
         let mut fqns = FqnEnrichment {
             name: &name,
             kind: &kind,
-            node: entity_node,
-            source_bytes,
-            lang_name,
-            package_prefix,
-            fqn: base_fqn,
-            enclosing_class: base_enclosing_class,
+            node,
+            source_bytes: file.source,
+            lang_name: file.lang_name,
+            package_prefix: &file.package,
+            fqn,
+            enclosing_class,
             enclosing_class_fqn: None,
         };
         fqns.apply_java_package();
         fqns.apply_kotlin_package();
-        fqns.apply_cpp_namespace();
+        fqns.apply_cpp_scope(state.scope.take());
         fqns.apply_csharp_scope();
-        let markdown_name = fqns.apply_markdown_identity(repo_name, file_path);
+        let markdown_name = fqns.apply_markdown_identity(file.repo_name, file.file_path);
         let FqnEnrichment {
             fqn,
             enclosing_class,
             enclosing_class_fqn,
             ..
         } = fqns;
-        if let Some(display_name) = markdown_name {
-            name = display_name;
-        }
-
-        // For classes, also extract extends/implements from AST
-        if has_supertypes(&kind, lang_name)
-            && let Some(class_node) = entity_node
-        {
-            extract_class_inheritance(lang_name, class_node, source_bytes, &mut reference_intents);
-        }
-
-        // Calculate end_line from entity_node if available
-        let end_line = entity_node.map_or(start_line, |node| node.end_position().row + 1);
-
-        // Extract C++ signature from entity_node if not captured by query
-        let mut internal_linkage = false;
-        if matches!(kind, EntityKind::CppMethod | EntityKind::CFunction)
-            && let Some(node) = entity_node
-        {
-            signature = signature.or_else(|| cpp::extract_cpp_signature(node, source_bytes));
-            internal_linkage = cpp::has_internal_linkage(node, source_bytes, file_path);
-        }
-        if kind == EntityKind::RustFunction
-            && let Some(node) = entity_node
-        {
-            internal_linkage = rust::is_private_function(node);
-        }
-
-        let mut entity = ParsedEntity::new(
-            name,
+        let is_of_c = matches!(kind, EntityKind::CppMethod | EntityKind::CFunction);
+        let identity = Self {
+            internal_linkage: is_of_c
+                && node.is_some_and(|node| {
+                    cpp::has_internal_linkage(node, file.source, file.file_path)
+                }),
+            name: markdown_name.unwrap_or(name),
             kind,
             fqn,
-            signature,
-            docstring,
-            lang_name,
-            file_path,
-            start_line,
-            end_line,
             enclosing_class,
-            repo_name,
-        );
-        entity.reference_intents = reference_intents;
-        // Filter self-references (TypeReference/ValueReference to own name).
-        // A type or value reference whose target is the enclosing entity itself
-        // would produce a self-loop edge in Neo4j; useless visually and semantically.
-        retain_non_self_references(&mut entity.reference_intents, &entity.name, &entity.fqn);
-        entity.inline_comments = inline_comments;
-        entity.decorators = decorators;
-        // C#: persist the FQN of the enclosing scope (namespace + containing
-        // types) so the CONTAINS auto-link in Neo4j can match by FQN instead
-        // of by bare name (mirrors the Rust post-pass).
-        entity.enclosing_class_fqn = enclosing_class_fqn;
-        entity.internal_linkage = internal_linkage;
+            enclosing_class_fqn,
+            is_test_context: false,
+            scope_lines: scope.map(|bytes| file.lines.around(bytes)),
+        };
+        let placed = file
+            .rust_items
+            .as_ref()
+            .and_then(|items| items.placed(state.start_byte));
+        match placed {
+            Some(placed) => identity.of_rust(placed),
+            None => identity,
+        }
+    }
 
-        // Extract text below header/document entity for each markdown entity
-        set_markdown_embed_text(&mut entity, lang_name, entity_node, source_bytes);
-
-        // Extract alias module path for JS require() aliases
-        apply_js_require_alias(&mut entity, lang_name, entity_node, source_bytes);
-
-        // Track byte range of this entity for orphan detection
-        // Must be done for ALL entities to keep indices aligned with the entities vector
-        record_covered_range(covered_ranges, entity_node);
-
-        entities.push(entity);
+    /// The one of an item of Rust, `placed` in the modules of its file.
+    fn of_rust(self, placed: rust::Placed) -> Self {
+        let is_function = self.kind == EntityKind::RustFunction;
+        let identity = Self {
+            fqn: placed.fqn,
+            is_test_context: placed.is_test,
+            internal_linkage: is_function && placed.is_private,
+            ..self
+        };
+        let Some((name, type_fqn)) = placed.enclosing_type else {
+            return identity;
+        };
+        Self {
+            kind: if is_function {
+                EntityKind::RustMethod
+            } else {
+                identity.kind
+            },
+            enclosing_class: Some(name),
+            enclosing_class_fqn: Some(type_fqn),
+            ..identity
+        }
     }
 }
 
-/// JS/TS scopes whose `const` / `let` / `var` declarations are locals.
-const JS_FUNCTION_SCOPE_KINDS: &[&str] = &[
-    "function_declaration",
-    "generator_function_declaration",
-    "function_expression",
-    "function",
-    "generator_function",
-    "arrow_function",
-    "method_definition",
-    "class_static_block",
-];
+/// Whether the name of an entity of this kind is seen in the function that
+/// declares it alone: those of its objects have the kind of a method.
+fn is_seen_in_its_block(kind: &EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::Function
+            | EntityKind::Class
+            | EntityKind::Interface
+            | EntityKind::Enum
+            | EntityKind::PythonFunction
+            | EntityKind::PythonClass
+            | EntityKind::PythonConstant
+            | EntityKind::KotlinFunction
+            | EntityKind::KotlinMethod
+            | EntityKind::CSharpLocalFunction
+    )
+}
 
-/// `true` for a JS/TS variable declared inside a function, method or arrow
-/// body: a local that nothing outside its body can reference. Indexed, it
-/// took the enclosing class's FQN (`CdpPage.url`) and captured
+/// `true` for a JS/TS or Kotlin variable declared inside a function, method
+/// or lambda body: a local that nothing outside its body can reference.
+/// Indexed, it took the enclosing class's FQN (`CdpPage.url`) and captured
 /// `this.url()` calls meant for an inherited method (issue #41). The calls
 /// of its initializer stay on the enclosing entity.
-fn is_function_local_variable(lang_name: &str, kind: &EntityKind, node: Option<Node<'_>>) -> bool {
-    matches!(lang_name, "typescript" | "javascript")
-        && *kind == EntityKind::Constant
-        && node.is_some_and(|n| find_parent_by_kind_any(n, JS_FUNCTION_SCOPE_KINDS).is_some())
+fn is_function_local_variable(
+    file: &FileContext<'_>,
+    kind: &EntityKind,
+    node: Option<Node<'_>>,
+) -> bool {
+    let Some(node) = node else {
+        return false;
+    };
+    match (file.lang_name, kind) {
+        ("typescript" | "javascript", EntityKind::Constant) => {
+            file.types.is_in_function(node.start_byte())
+        }
+        ("kotlin", EntityKind::KotlinProperty) => node.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "block" | "lambda_literal" | "when_entry" | "when_subject"
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// Extracts decorators/annotations from the entity node; Python additionally
@@ -304,28 +373,18 @@ impl FqnEnrichment<'_> {
         }
     }
 
-    /// C/C++: qualify the FQN with the enclosing namespace/class chain.
-    fn apply_cpp_namespace(&mut self) {
-        if !matches!(
-            self.kind,
-            EntityKind::CppMethod
-                | EntityKind::CFunction
-                | EntityKind::CppClass
-                | EntityKind::CStruct
-                | EntityKind::CppNamespace
-                | EntityKind::MacroDefinition
-        ) {
+    /// C and C++: the FQN holds the namespaces and the classes `scope` around
+    /// the entity. A macro is of none.
+    fn apply_cpp_scope(&mut self, scope: Option<String>) {
+        if !matches!(self.lang_name, "c" | "cpp") {
             return;
         }
-        let Some(node) = self.node else {
-            return;
+        self.fqn = match &scope {
+            Some(scope) => format!("{scope}::{}", self.name),
+            None => self.name.to_string(),
         };
-        if let Some(cpp_fqn) = cpp::build_cpp_fqn(node, self.source_bytes)
-            && !cpp_fqn.is_empty()
-        {
-            self.enclosing_class = Some(cpp_fqn.clone());
-            self.fqn = format!("{}::{}", cpp_fqn, self.name);
-        }
+        self.enclosing_class.clone_from(&scope);
+        self.enclosing_class_fqn = scope;
     }
 
     /// C#: namespace-qualified FQN — the file-scoped namespace pre-pass
@@ -378,6 +437,7 @@ fn extract_class_inheritance(
     lang_name: &str,
     class_node: Node<'_>,
     source_bytes: &[u8],
+    types: &DeclaredTypes,
     reference_intents: &mut Vec<ReferenceIntent>,
 ) {
     if lang_name == "javascript" {
@@ -410,10 +470,8 @@ fn extract_class_inheritance(
     } else if lang_name == "kotlin" {
         // Extract extends/implements from Kotlin class/interface declarations
         kotlin::extract_class_inheritance_kotlin(class_node, source_bytes, reference_intents);
-        // Extract annotation references (e.g., @Component, @Composable)
-        kotlin::extract_annotation_references(class_node, source_bytes, reference_intents);
-        // Extract type references (e.g., constructor parameters, property types)
-        kotlin::extract_type_references(class_node, source_bytes, reference_intents);
+        // Extract type references (e.g., constructor parameters, property types, annotations)
+        kotlin::extract_type_references(class_node, source_bytes, types, reference_intents);
     } else if lang_name == "csharp" {
         // Extract extends/implements from the C# base_list using the
         // §3.3 heuristic (first entry extends unless `^I[A-Z]`, …)
@@ -422,27 +480,10 @@ fn extract_class_inheritance(
         // attributes live in attribute_list children, not modifiers.
         csharp::extract_attribute_references(class_node, source_bytes, reference_intents);
         // Extract type references (e.g., property types, generic args)
-        csharp::extract_type_references_csharp(class_node, source_bytes, reference_intents);
+        csharp::extract_type_references_csharp(class_node, source_bytes, types, reference_intents);
+    } else if matches!(lang_name, "c" | "cpp") {
+        cpp::extract_class_references_cpp(class_node, source_bytes, types, reference_intents);
     }
-}
-
-/// Removes TypeReference/ValueReference intents that point at the entity
-/// itself (they would produce self-loop edges), a type written with its outer
-/// types or its package included (`User.Builder` in `Builder`).
-fn retain_non_self_references(intents: &mut Vec<ReferenceIntent>, name: &str, fqn: &str) {
-    let ends_fqn = |path: &str| {
-        path.contains('.')
-            && fqn
-                .strip_suffix(path)
-                .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'))
-    };
-    intents.retain(|intent| match intent {
-        ReferenceIntent::TypeReference { type_name, .. } => {
-            type_name != name && !ends_fqn(type_name)
-        }
-        ReferenceIntent::ValueReference { value_name, .. } => value_name != name,
-        _ => true,
-    });
 }
 
 /// Extract text below header/document entity for each markdown entity and
@@ -468,32 +509,4 @@ fn set_markdown_embed_text(
     let header = format!("[{}] {}", entity.kind, entity.name);
     let location = format!("File: {}:{}", entity.file_path, entity.start_line);
     entity.embed_text = format!("{header}\n{location}\n\n{body}");
-}
-
-/// Extract alias module path for JS require() aliases. A class field holding
-/// a module (`client = require('./client')`) binds no name of the file.
-fn apply_js_require_alias(
-    entity: &mut ParsedEntity,
-    lang_name: &str,
-    entity_node: Option<Node<'_>>,
-    source_bytes: &[u8],
-) {
-    if lang_name == "javascript"
-        && entity.kind == EntityKind::Constant
-        && let Some(node) = entity_node.filter(|node| node.kind() != "field_definition")
-    {
-        entity.alias_module_path = javascript::extract_require_module_path(node, source_bytes);
-    }
-}
-
-/// Track byte range of this entity for orphan detection.
-/// Must be done for ALL entities to keep indices aligned with the entities
-/// vector.
-fn record_covered_range(covered_ranges: &mut Vec<(usize, usize)>, entity_node: Option<Node<'_>>) {
-    if let Some(node) = entity_node {
-        covered_ranges.push((node.start_byte(), node.end_byte()));
-    } else {
-        // If we don't have a node, use a dummy range that won't match any orphans
-        covered_ranges.push((usize::MAX, usize::MAX));
-    }
 }

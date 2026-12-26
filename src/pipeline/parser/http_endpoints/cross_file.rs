@@ -32,6 +32,8 @@ use super::constants::{FileConstants, extract_file_constants};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
+use crate::pipeline::files::read_source;
+use crate::pipeline::parser::languages::kotlin;
 use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 
 /// Constants of the files read so far, by repo-relative path (`None`:
@@ -420,19 +422,22 @@ fn join_relative(dir: &str, name: &str) -> String {
 
 /// String constants of a Java/Kotlin source file.
 fn read_constants(path: &Path) -> Option<FileConstants> {
-    let mut source = std::fs::read_to_string(path).ok()?;
+    let mut source = read_source(path).ok()?;
     let (language, lang_name): (tree_sitter::Language, &str) =
         match path.extension().and_then(|e| e.to_str()) {
             Some("java") => (tree_sitter_java::LANGUAGE.into(), "java"),
             Some("kt") => {
-                source = crate::pipeline::parser::utils::kotlin_source(source);
+                source = kotlin::file_text(source);
                 (tree_sitter_kotlin_ng::LANGUAGE.into(), "kotlin")
             }
             _ => return None,
         };
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&language).ok()?;
-    let tree = crate::pipeline::parser::utils::parse_source(&mut parser, &source).ok()?;
+    let tree = match lang_name {
+        "kotlin" => kotlin::parse(&mut parser, &source).ok()?.tree,
+        _ => crate::pipeline::parser::utils::parse_source(&mut parser, &source).ok()?,
+    };
     // This runs on the caller's thread, not on a parse thread (issue #109).
     if crate::pipeline::parser::utils::exceeds_depth(
         tree.root_node(),

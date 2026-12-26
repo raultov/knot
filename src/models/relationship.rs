@@ -57,7 +57,8 @@ pub enum ReferenceIntent {
     /// A type is referenced in an annotation or signature.
     /// Examples: `prop: SomeType`, `returns: ReturnType`, `param: ArgType`
     TypeReference {
-        /// The referenced type name.
+        /// The referenced type name; in Rust its path, written as that of
+        /// [`ReferenceIntent::RustPathCall`].
         type_name: String,
         /// Line number where the reference appears.
         line: usize,
@@ -107,36 +108,41 @@ pub enum ReferenceIntent {
     /// Rust macro invocation.
     /// Example: `println!("hello")`, `vec![1, 2, 3]`
     RustMacroCall {
-        /// The macro name being invoked (e.g., "println", "vec")
+        /// The path of the macro being invoked, written as that of
+        /// [`ReferenceIntent::RustPathCall`]: `qa::?::println` for one of the
+        /// language or of a crate brought in by `#[macro_use]`.
         macro_name: String,
         /// Line number where this macro invocation occurs.
         line: usize,
     },
-    /// Rust: a function called through a module path, with its generic
-    /// arguments written out.
-    /// Example: `coreb::util::parse::<u8>()`
-    /// It binds as its plain form does, except that a path starting with no
-    /// crate of the index never binds by the function's name alone
-    /// (`serde_yaml::from_str::<T>()`, issue #202).
-    RustGenericPathCall {
-        /// The function name being called.
-        function: String,
-        /// The module path written before it, `::` included (`coreb::util::`).
-        module_path: String,
+    /// Rust: a function called by its name or by a path, whose file tells
+    /// where it comes from.
+    /// Examples: `helper()` with `use crate::util::helper;`,
+    /// `coreb::util::parse::<u8>()`
+    /// A path starting with no crate of the index never binds by the
+    /// function's name alone (`serde_yaml::from_str::<T>()`, issue #202).
+    RustPathCall {
+        /// The FQN of the function, or those it may have separated by `|`,
+        /// the likeliest first. In `qa::prelude::*::helper`, a glob import
+        /// may bring `helper` from `qa::prelude`; in `qa::?::Vec` nothing
+        /// tells where `Vec`, used in the crate `qa`, comes from.
+        path: String,
         /// Line number where this call occurs.
         line: usize,
     },
-    /// Rust: a method called on a variable whose declaration writes its type.
-    /// Example: `pcm.len()` with `pcm: &Pcm`
+    /// Rust: a method called on a value whose type its file tells, or a
+    /// function called on a type.
+    /// Examples: `pcm.len()` with `pcm: &Pcm`, `self.save()`, `Pcm::new()`
     /// The type decides the target, never the method's name alone nor the
     /// name of the variable (issue #206).
     RustTypedCall {
         /// The method name being called.
         method: String,
-        /// The paths of the types its declaration writes, references and
-        /// smart pointers aside: the type itself, the bounds of a type
-        /// parameter, of `impl Trait` or of `dyn Trait`. Empty for a type
-        /// without a name (`(u8, u8)`, `T` without bounds).
+        /// The paths of the types written, references and smart pointers
+        /// aside, each as that of [`ReferenceIntent::RustPathCall`]: the type
+        /// itself, the bounds of a type parameter, of `impl Trait` or of `dyn
+        /// Trait`, the type then the trait of `<Disk as Store>::open()`.
+        /// Empty for a type without a name (`(u8, u8)`, `T` without bounds).
         receiver_types: Vec<String>,
         /// Line number where this call occurs.
         line: usize,
@@ -205,6 +211,35 @@ pub enum ReferenceIntent {
         /// Line number of the handler declaration.
         line: usize,
     },
+}
+
+impl ReferenceIntent {
+    /// The line of the reference.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::Call { line, .. }
+            | Self::MemberAccess { line, .. }
+            | Self::Extends { line, .. }
+            | Self::Implements { line, .. }
+            | Self::TypeReference { line, .. }
+            | Self::ValueReference { line, .. }
+            | Self::DomElementReference { line, .. }
+            | Self::CssClassUsage { line, .. }
+            | Self::HtmlFileImport { line, .. }
+            | Self::CssFileImport { line, .. }
+            | Self::RustMacroCall { line, .. }
+            | Self::RustPathCall { line, .. }
+            | Self::RustTypedCall { line, .. }
+            | Self::VclSubCall { line, .. }
+            | Self::VclBackendRef { line, .. }
+            | Self::VclProbeRef { line, .. }
+            | Self::VclAclRef { line, .. }
+            | Self::VclInclude { line, .. }
+            | Self::VclVmodImport { line, .. }
+            | Self::VclUnusedRef { line, .. }
+            | Self::RoutesTo { line, .. } => *line,
+        }
+    }
 }
 
 /// Represents a typed relationship edge in the dependency graph.
@@ -284,6 +319,39 @@ impl std::fmt::Display for RelationshipType {
     }
 }
 
+/// The receiver of a call on an expression whose type its file does not tell
+/// (`open().close()`).
+pub const UNKNOWN_RECEIVER: &str = "()";
+
+/// The receiver of a call on a value of a type of the language itself
+/// (`"a,b".split(",")`, an array): no source file declares its methods.
+pub const BUILTIN_RECEIVER: &str = "<builtin>";
+
+/// The receiver of the creation of an object (`new Repo()`), followed by what
+/// the name of its type is written after: `new Qa.Data` for
+/// `new Qa.Data.Repo()`.
+pub const CREATION_RECEIVER: &str = "new";
+
+/// The receiver of the use of an attribute (`[Audited]`), followed by what its
+/// name is written after.
+pub const ATTRIBUTE_RECEIVER: &str = "[]";
+
+/// What the receiver of a call made on `this` starts with in the class of an
+/// object that has no name, followed by the types the object is made from:
+/// `this<Thread>` for the `this.start()` of `new Thread() { … }`.
+pub const OBJECT_RECEIVER: &str = "this<";
+
+/// [`OBJECT_RECEIVER`] of a call made on nothing, which may also be one of a
+/// member of a class around the object: `this?<Thread>`.
+pub const IMPLICIT_OBJECT_RECEIVER: &str = "this?<";
+
+/// The receiver of a call to a C++ function of the global scope: `::open()`.
+pub const GLOBAL_RECEIVER: &str = "::";
+
+/// The receiver of a C or C++ name written as that of a macro is (`LIMIT`):
+/// nothing else is meant.
+pub const MACRO_RECEIVER: &str = "#define";
+
 /// Legacy alias for backward compatibility (Call variant only).
 /// New code should use [`ReferenceIntent`] directly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +365,11 @@ pub struct CallIntent {
     /// - `Some("this")` for explicit this calls
     /// - `Some("ClassName")` for static calls like `AlternativeConnectorService.proxyManager()`
     /// - `Some("objectName")` for instance calls like `client.setProxy()`
+    /// - the type of the object, when its file writes it: `Some("Client")`
+    /// - [`UNKNOWN_RECEIVER`], [`BUILTIN_RECEIVER`], [`CREATION_RECEIVER`],
+    ///   [`ATTRIBUTE_RECEIVER`], [`OBJECT_RECEIVER`],
+    ///   [`IMPLICIT_OBJECT_RECEIVER`], [`GLOBAL_RECEIVER`] and
+    ///   [`MACRO_RECEIVER`]
     pub receiver: Option<String>,
 
     /// 1-based line number where this call occurs.

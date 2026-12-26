@@ -1,21 +1,25 @@
-//! The method a Rust call on a variable with a written type binds to (issue
-//! #206): that of the type, whatever the variable is called and whatever
-//! other types declare a method of that name.
+//! What the references of a Rust file name: the functions and methods it
+//! calls, the macros it invokes and the types it uses.
+//!
+//! The parser tells where each name comes from, as far as its file does, by
+//! paths ([`super::rust_paths`]). A method called on a value is that of its
+//! type, whatever the variable is called and whatever other types declare a
+//! method of that name (issue #206).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use uuid::Uuid;
 
 use super::calls::{
-    first_callable, overloads_of, pick_deterministic_candidate, resolve_homonym_fallback,
+    first_callable, is_single_declaration, overloads_of, resolve_homonym_fallback, snake_to_camel,
 };
 use super::context::ResolutionContext;
-use super::rust_paths::{Reexports, WrittenPath, simple_name};
-use crate::db::graph::RustType;
-use crate::models::{EntityKind, ResolutionEntity, RustFileFacts};
-
-/// The type of the `impl` blocks for any type.
-const ANY_TYPE: &str = "*";
+use super::rust_paths::{Reexports, WrittenPath, crate_of, is_untold, simple_name};
+use crate::db::graph::{EntityMappings, RustType};
+use crate::models::{
+    EntityKind, LanguageFamily, ReferenceIntent, RelationshipType, ResolutionEntity, RustFileFacts,
+};
+use crate::pipeline::parser::languages::rust::GLOB;
 
 /// The std types called with the methods of another one.
 const DEREFS: &[(&str, &str)] = &[
@@ -25,27 +29,220 @@ const DEREFS: &[(&str, &str)] = &[
     ("CString", "CStr"),
 ];
 
+/// The types read at most from what a value is used as, two aliases naming
+/// each other.
+const MAX_TYPES: usize = 32;
+
+/// The methods the values of std types are called with most: one of these
+/// names alone says little of the receiver's type.
+const STD_METHODS: &[&str] = &[
+    "all",
+    "and_then",
+    "any",
+    "append",
+    "as_bytes",
+    "as_mut",
+    "as_ref",
+    "as_str",
+    "borrow",
+    "borrow_mut",
+    "bytes",
+    "chain",
+    "chars",
+    "clear",
+    "clone",
+    "cloned",
+    "cmp",
+    "collect",
+    "contains",
+    "contains_key",
+    "copied",
+    "count",
+    "drain",
+    "entry",
+    "enumerate",
+    "eq",
+    "expect",
+    "extend",
+    "filter",
+    "filter_map",
+    "find",
+    "first",
+    "flat_map",
+    "flatten",
+    "flush",
+    "fold",
+    "get",
+    "get_mut",
+    "insert",
+    "into",
+    "into_iter",
+    "is_empty",
+    "is_none",
+    "is_some",
+    "iter",
+    "iter_mut",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "lines",
+    "load",
+    "lock",
+    "map",
+    "max",
+    "min",
+    "next",
+    "ok",
+    "parse",
+    "pop",
+    "position",
+    "push",
+    "push_str",
+    "read",
+    "recv",
+    "remove",
+    "replace",
+    "retain",
+    "rev",
+    "send",
+    "skip",
+    "sort",
+    "spawn",
+    "split",
+    "starts_with",
+    "store",
+    "sum",
+    "swap",
+    "take",
+    "to_string",
+    "to_vec",
+    "trim",
+    "unwrap",
+    "values",
+    "wait",
+    "write",
+    "zip",
+];
+
+/// The macros of the std, which no crate brings in.
+const STD_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "include",
+    "include_bytes",
+    "include_str",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "thread_local",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
 /// A method of a trait: a default one, or that of an `impl` block for
-/// `self_type`, by simple names.
+/// `self_type`. A type or trait outside the index has its simple name in place
+/// of its FQN, and any type [`GLOB`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraitMethod {
     fqn: String,
-    trait_name: String,
+    of_trait: String,
     self_type: Option<String>,
 }
 
-/// What the Rust files say for the calls of others.
+/// What the Rust files say for the references of others.
 #[derive(Debug, Default)]
 pub(crate) struct RustIndex {
     /// The types and traits by simple name, each FQN once.
     types: HashMap<String, Vec<RustType>>,
     reexports: Reexports,
+    /// The crates of the index, named as paths name them.
+    crates: HashSet<String>,
+    /// FQN of a type → the paths of what its values are used as: the type an
+    /// alias names, the target of `Deref`, the supertraits of a trait.
+    used_as: HashMap<String, Vec<String>>,
     /// The methods of traits, by name.
     trait_methods: HashMap<String, Vec<TraitMethod>>,
-    /// The `(trait, type)` pairs implemented, by simple names.
+    /// The `(trait, type)` pairs implemented, named as [`TraitMethod`] does.
     implemented: HashSet<(String, String)>,
     /// The names each file of the batch imports, by its path.
     files: HashMap<String, RustFileFacts>,
+    /// The entities compiled for the tests alone.
+    tests: HashSet<Uuid>,
+    /// The FQNs of the functions and macros of the dependencies.
+    dependency_fqns: HashMap<Uuid, String>,
+}
+
+/// What the entities of an index tell of its Rust code.
+#[derive(Debug, Default)]
+pub(crate) struct RustNames {
+    /// See [`RustIndex::crates`].
+    pub(crate) crates: HashSet<String>,
+    /// See [`RustIndex::tests`].
+    pub(crate) tests: HashSet<Uuid>,
+    /// See [`RustIndex::dependency_fqns`].
+    pub(crate) dependency_fqns: HashMap<Uuid, String>,
+}
+
+impl RustNames {
+    pub(crate) fn of(mappings: &EntityMappings) -> Self {
+        let kind_of = |uuid: &Uuid| mappings.target_kinds.get(uuid);
+        // By their packages, and by what their files declare: a library may
+        // be called otherwise than its package.
+        let is_package = |uuid: &Uuid| kind_of(uuid) == Some(&EntityKind::CargoPackage);
+        let packages = mappings
+            .name_to_uuids
+            .iter()
+            .filter(|(_, uuids)| uuids.iter().any(is_package))
+            .map(|(name, _)| name.replace('-', "_"));
+        let is_rust = |uuid: &Uuid| mappings.families.get(uuid) == Some(&LanguageFamily::Rust);
+        let of_rust = || {
+            let declared = mappings.fqn_to_uuid.iter();
+            declared.filter(|(_, uuid)| is_rust(uuid))
+        };
+        let declaring = of_rust()
+            .filter(|(fqn, _)| fqn.contains("::"))
+            .map(|(fqn, _)| crate_of(fqn).to_string());
+        let is_called = |uuid: &Uuid| {
+            matches!(
+                kind_of(uuid),
+                Some(EntityKind::RustFunction | EntityKind::RustMacroDef)
+            )
+        };
+        let is_foreign = |uuid: &Uuid| mappings.dependency_uuids.contains(uuid);
+        Self {
+            crates: packages.chain(declaring).collect(),
+            tests: mappings.test_entities.clone(),
+            dependency_fqns: of_rust()
+                .filter(|(_, uuid)| is_foreign(uuid) && is_called(uuid))
+                .map(|(fqn, uuid)| (*uuid, fqn.clone()))
+                .collect(),
+        }
+    }
 }
 
 impl RustIndex {
@@ -55,17 +252,21 @@ impl RustIndex {
         mut types: Vec<RustType>,
         facts: &[RustFileFacts],
         batch: &[ResolutionEntity],
+        names: RustNames,
     ) -> Self {
         // A walk of the batch and of the graph gives a type more than once.
         types.sort_by(|a, b| a.fqn.cmp(&b.fqn));
         types.dedup();
         let mut index = Self {
             reexports: Reexports::new(facts.iter().flat_map(|facts| &facts.reexports)),
+            crates: names.crates,
             files: batch
                 .iter()
                 .filter(|entity| !entity.rust_file.imported.is_empty())
                 .map(|entity| (entity.file_path.clone(), entity.rust_file.clone()))
                 .collect(),
+            tests: names.tests,
+            dependency_fqns: names.dependency_fqns,
             ..Self::default()
         };
         for found in types {
@@ -75,6 +276,15 @@ impl RustIndex {
                 .or_default()
                 .push(found);
         }
+        // A block may be written of another path than that of its type.
+        let mut used_as: HashMap<String, Vec<String>> = HashMap::new();
+        for (path, targets) in index.reexports.types_used_as_others() {
+            let types = index.types_named(path);
+            let fqn = types.first().map_or(path, |found| &found.fqn);
+            let known = used_as.entry(fqn.clone()).or_default();
+            known.extend(targets.iter().cloned());
+        }
+        index.used_as = used_as;
         for recorded in facts.iter().flat_map(|facts| &facts.trait_methods) {
             index.add_trait_method(recorded);
         }
@@ -86,18 +296,19 @@ impl RustIndex {
         let Some((fqn, of)) = recorded.split_once('=') else {
             return;
         };
-        let (trait_name, self_type) = match of.split_once(" for ") {
-            Some((trait_name, self_type)) => (trait_name, Some(self_type.to_string())),
+        let (of_trait, self_type) = match of.split_once(" for ") {
+            Some((of_trait, self_type)) => (of_trait, Some(self.name_of(self_type))),
             None => (of, None),
         };
+        let of_trait = self.name_of(of_trait);
         if fqn.is_empty() {
             self.implemented
-                .extend(self_type.map(|of| (trait_name.to_string(), of)));
+                .extend(self_type.map(|self_type| (of_trait, self_type)));
             return;
         }
         let method = TraitMethod {
             fqn: fqn.to_string(),
-            trait_name: trait_name.to_string(),
+            of_trait,
             self_type,
         };
         let methods = self
@@ -109,219 +320,531 @@ impl RustIndex {
         }
     }
 
-    /// The types `written` names.
-    fn types_named(&self, written: WrittenPath<'_>) -> Vec<&RustType> {
-        written.names(|name| {
-            let named = self.types.get(name).into_iter().flatten();
-            named.map(|found| (found, found.fqn.as_str())).collect()
-        })
+    fn written<'a>(&'a self, path: &'a str) -> WrittenPath<'a> {
+        WrittenPath {
+            path,
+            reexports: &self.reexports,
+            crates: &self.crates,
+        }
     }
 
-    /// The type or trait the FQN `path`, which none has, leads to through the
-    /// `pub use` of other modules.
-    pub(super) fn reexported_type(&self, path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
-        let is_type = |uuid: &&Uuid| {
-            let kind = ctx.uuid_to_kind.and_then(|kinds| kinds.get(uuid));
-            kind.is_some_and(EntityKind::is_type_like)
+    /// The types and traits `path` names, one under several `cfg` perhaps.
+    fn types_named(&self, path: &str) -> Vec<&RustType> {
+        let of_name = |name: &str| self.types.get(name).map_or(&[][..], Vec::as_slice);
+        let exact = |fqn: &str| {
+            let named = of_name(simple_name(fqn)).iter();
+            let named: Vec<&RustType> = named.filter(|found| found.fqn == fqn).collect();
+            (!named.is_empty()).then_some(named)
         };
-        self.reexports.follow(path).iter().skip(1).find_map(|fqn| {
-            let uuid = ctx.fqn_to_uuid.get(fqn)?;
-            overloads_of(fqn, uuid, ctx).iter().find(is_type).copied()
-        })
+        self.written(path)
+            .find(exact, |name| {
+                of_name(name)
+                    .iter()
+                    .map(|found| found.fqn.as_str())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// Whether `simple` names a trait of the index.
-    fn declares_trait(&self, simple: &str) -> bool {
-        let mut named = self.types.get(simple).into_iter().flatten();
-        named.any(|found| found.is_trait)
+    /// How [`TraitMethod`] names the type or trait of `path`, an alias being
+    /// that of the type it names.
+    fn name_of(&self, path: &str) -> String {
+        let types = self.types_named(path);
+        let Some(found) = types.first() else {
+            return simple_name(path).to_string();
+        };
+        match self.used_as.get(&found.fqn).map(Vec::as_slice) {
+            Some([target]) if found.is_alias && target != path => {
+                let aliased = self.types_named(target);
+                aliased
+                    .first()
+                    .map_or(&found.fqn, |found| &found.fqn)
+                    .clone()
+            }
+            _ => found.fqn.clone(),
+        }
     }
 
-    /// Whether `trait_name` is implemented for the type `name`, or for any.
-    fn implements(&self, trait_name: &str, names: &[&str]) -> bool {
+    /// Whether a trait is implemented for a type of one of `names`.
+    fn implements(&self, of_trait: &str, names: &[&str]) -> bool {
         names.iter().any(|name| {
             self.implemented
-                .contains(&(trait_name.to_string(), name.to_string()))
+                .contains(&(of_trait.to_string(), name.to_string()))
         })
+    }
+
+    /// The types a value of the types `receiver_types` has the methods of:
+    /// those types, then what each one is used as.
+    fn reached<'a>(&'a self, receiver_types: &'a [String]) -> Vec<Reached<'a>> {
+        let mut pending: VecDeque<&str> = receiver_types.iter().map(String::as_str).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut reached = Vec::new();
+        while let Some(path) = pending.pop_front()
+            && reached.len() < MAX_TYPES
+        {
+            if !seen.insert(path) {
+                continue;
+            }
+            let types = self.types_named(path);
+            if let Some(found) = types.first() {
+                let used_as = self.used_as.get(&found.fqn).into_iter().flatten();
+                pending.extend(used_as.map(String::as_str));
+            } else {
+                reached.push(Reached::Other(path));
+            }
+            reached.extend(types.into_iter().map(Reached::Known));
+        }
+        reached
     }
 }
 
-/// The method a call of `method` on a variable of the types `receiver_types`
-/// (see [`crate::models::ReferenceIntent::RustTypedCall`]) binds to:
+/// What makes a reference.
+#[derive(Debug, Clone, Copy)]
+struct Caller<'a> {
+    fqn: &'a str,
+    file: &'a str,
+    /// Whether it is compiled for the tests alone.
+    is_test: bool,
+}
+
+/// Whether `fqn` is of a file outside of any library, as those of tests and
+/// examples are.
+fn is_of_target(fqn: &str) -> bool {
+    fqn.starts_with("__")
+}
+
+impl Caller<'_> {
+    /// Whether what is declared as `fqn` may be compiled with it: the code of
+    /// a library uses none of its tests.
+    fn may_use(&self, fqn: Option<&str>, is_test: bool) -> bool {
+        (self.is_test || !is_test) && (is_of_target(self.fqn) || !fqn.is_some_and(is_of_target))
+    }
+
+    /// Whether `uuid` may be compiled with it.
+    fn is_compiled_with(&self, uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+        self.may_use(ctx.fqn_of(uuid), ctx.rust.tests.contains(uuid))
+            || ctx
+                .file_of(uuid)
+                .is_some_and(|file| file != self.file && ctx.are_compiled_together(file, self.file))
+    }
+
+    /// Whether it may call `uuid` by a name nothing tells.
+    fn sees(&self, uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+        self.is_compiled_with(uuid, ctx) && ctx.is_callable_from(uuid, self.file)
+    }
+}
+
+/// A type a call is made on.
+#[derive(Debug, Clone, Copy)]
+enum Reached<'a> {
+    Known(&'a RustType),
+    /// The path of one the index does not hold, or that a macro declares.
+    Other(&'a str),
+}
+
+impl<'a> Reached<'a> {
+    fn of_trait(self) -> Option<&'a RustType> {
+        match self {
+            Self::Known(found) if found.is_trait => Some(found),
+            _ => None,
+        }
+    }
+
+    /// How [`TraitMethod`] names it.
+    fn name(self) -> &'a str {
+        match self {
+            Self::Known(found) => &found.fqn,
+            Self::Other(path) => simple_name(path),
+        }
+    }
+}
+
+fn kind_is(uuid: &Uuid, kind: &EntityKind, ctx: &ResolutionContext<'_>) -> bool {
+    ctx.kind_of(uuid) == Some(kind)
+}
+
+/// Whether a path naming `uuid` may be called: a function, a tuple struct, or
+/// a constant holding a function.
+fn is_callee(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+    matches!(
+        ctx.kind_of(uuid),
+        Some(
+            EntityKind::RustFunction
+                | EntityKind::RustMethod
+                | EntityKind::RustStruct
+                | EntityKind::RustConstant
+                | EntityKind::RustStatic
+        )
+    )
+}
+
+/// The first of the entities declared as `fqn` that `accepts` keeps.
+fn declared_as(
+    fqn: &str,
+    accepts: impl Fn(&Uuid) -> bool,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let first = ctx.fqn_to_uuid.get(fqn)?;
+    let mut declared = overloads_of(fqn, first, ctx).iter();
+    declared.find(|uuid| accepts(uuid)).copied()
+}
+
+/// The FQNs of the entities called `name` that `accepts` keeps.
+fn fqns_named<'a>(
+    name: &str,
+    accepts: impl Fn(&Uuid) -> bool,
+    ctx: &'a ResolutionContext<'_>,
+) -> Vec<&'a str> {
+    let named = ctx.name_to_uuids.get(name).into_iter().flatten();
+    let kept = named.filter(|uuid| accepts(uuid));
+    let of_dependency = |uuid| ctx.rust.dependency_fqns.get(uuid).map(String::as_str);
+    kept.filter_map(|uuid| ctx.fqn_of(uuid).or_else(|| of_dependency(uuid)))
+        .collect()
+}
+
+/// What a reference of the Rust `entity` names and the edge it makes, `None`
+/// for one its language does not make.
+pub(super) fn resolve_rust_intent(
+    intent: &ReferenceIntent,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+) -> Option<(Option<Uuid>, RelationshipType)> {
+    let caller = Caller {
+        fqn: &entity.fqn,
+        file: &entity.file_path,
+        is_test: entity.is_test_context,
+    };
+    let (target, rel_type) = match intent {
+        ReferenceIntent::RustPathCall { path, .. } => {
+            (called_by_path(path, &caller, ctx), RelationshipType::Calls)
+        }
+        ReferenceIntent::RustTypedCall {
+            method,
+            receiver_types,
+            ..
+        } => (
+            called_on_types(method, receiver_types, &caller, ctx),
+            RelationshipType::Calls,
+        ),
+        ReferenceIntent::Call {
+            method, receiver, ..
+        } => (
+            match receiver {
+                Some(receiver) => called_on_value(method, receiver, &caller, ctx),
+                None => called_by_name(method, &caller, ctx),
+            },
+            RelationshipType::Calls,
+        ),
+        ReferenceIntent::RustMacroCall { macro_name, .. } => {
+            (invoked(macro_name, ctx), RelationshipType::MacroCalls)
+        }
+        ReferenceIntent::TypeReference { type_name, .. } => {
+            (referred_to(type_name, ctx), RelationshipType::References)
+        }
+        _ => return None,
+    };
+    Some((target, rel_type))
+}
+
+/// What a file refers to by `path`: a type, or whatever a `use` imports.
+fn referred_to(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let is_type = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
+    let is_rust = |uuid: &Uuid| ctx.families.get(uuid) == Some(&LanguageFamily::Rust);
+    let exact =
+        |fqn: &str| declared_as(fqn, is_type, ctx).or_else(|| declared_as(fqn, is_rust, ctx));
+    ctx.rust.written(path).find(exact, |name| {
+        let named = ctx.rust.types.get(name).into_iter().flatten();
+        named.map(|found| found.fqn.as_str()).collect()
+    })
+}
+
+/// The macro invoked as `path`. One the file neither declares nor imports is
+/// declared before its module, wherever that is in the crate, or brought in
+/// by `#[macro_use] extern crate`.
+fn invoked(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let is_macro = |uuid: &Uuid| kind_is(uuid, &EntityKind::RustMacroDef, ctx);
+    let exact = |fqn: &str| declared_as(fqn, is_macro, ctx);
+    let written = ctx.rust.written(path);
+    let told = written.exactly(exact).or_else(|| {
+        let of_name = |name: &str| fqns_named(name, is_macro, ctx);
+        written.last().only_of_crate(exact, of_name)
+    });
+    told.or_else(|| {
+        let name = simple_name(path);
+        if !is_untold(written.last().path) || STD_MACROS.contains(&name) {
+            return None;
+        }
+        // `#[macro_export]` gives a macro a path at the root of its crate.
+        let exported = ctx.rust.crates.iter().filter_map(|crate_name| {
+            let path = format!("{crate_name}::{name}");
+            let is_given = ctx.rust.reexports.gives(&path);
+            is_given.then(|| ctx.rust.written(&path).exactly(exact))?
+        });
+        only_one(exported)
+    })
+}
+
+/// The only one of `found`, given any number of times.
+fn only_one(found: impl Iterator<Item = Uuid>) -> Option<Uuid> {
+    let mut found = found.collect::<HashSet<Uuid>>().into_iter();
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// The function called as `path`, which is proof enough that the caller sees
+/// it.
+fn called_by_path(path: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let is_called = |uuid: &Uuid| is_callee(uuid, ctx);
+    let is_function = |uuid: &Uuid| kind_is(uuid, &EntityKind::RustFunction, ctx);
+    let exact =
+        |fqn: &str| declared_as(fqn, is_function, ctx).or_else(|| declared_as(fqn, is_called, ctx));
+    let written = ctx.rust.written(path);
+    let by_name = || {
+        let is_of_index = written.is_of_index();
+        is_of_index.then(|| called_by_name(simple_name(path), caller, ctx))?
+    };
+    written.exactly(exact).or_else(by_name).or_else(|| {
+        let is_seen = |uuid: &Uuid| is_function(uuid) && caller.sees(uuid, ctx);
+        written.only_of_crate(exact, |name| fqns_named(name, is_seen, ctx))
+    })
+}
+
+/// The function a call of `name` names though no path tells it: one of a file
+/// compiled with the caller's (`include!("x.rs")`), or a C one an `extern`
+/// block declares.
+fn called_by_name(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let named = ctx.name_to_uuids.get(name)?;
+    let is_compiled_with = |uuid: &&Uuid| {
+        kind_is(uuid, &EntityKind::RustFunction, ctx)
+            && ctx.file_of(uuid).is_some_and(|file| {
+                file != caller.file && ctx.are_compiled_together(file, caller.file)
+            })
+    };
+    if let Some(uuid) = named.iter().find(is_compiled_with) {
+        return Some(*uuid);
+    }
+    let foreign: Vec<Uuid> = named
+        .iter()
+        .copied()
+        .filter(|uuid| ctx.families.get(uuid) != Some(&LanguageFamily::Rust))
+        .filter(|uuid| ctx.is_of_callable_language(uuid, caller.file))
+        .collect();
+    resolve_homonym_fallback(&foreign, None, None, caller.file, ctx)
+}
+
+/// The method a call of `method` on the types `receiver_types`
+/// ([`ReferenceIntent::RustTypedCall`]) names:
 ///
-/// 1. the one the type declares, in any of its `impl` blocks;
-/// 2. for a trait (`dyn Store`, `T: Store`), whose methods without a body are
-///    not entities, the only one of that name among those implementing it;
-/// 3. else one its trait gives the type: a default method, or one of an
-///    `impl` block for a type of another crate or for any type.
+/// 1. the one a type declares, in any of its `impl` blocks, a default one for
+///    a trait (`dyn Store`, `T: Store`), or that of what it is used as: the
+///    type an alias names, the target of `Deref`, a supertrait;
+/// 2. for a trait, whose methods without a body are not entities, that of its
+///    `impl` for the type (`<Disk as Store>::open`), else the only one of
+///    those implementing it;
+/// 3. else one a trait in scope gives the type: a default method, or one of
+///    an `impl` block for a type of another crate or for any type.
 ///
 /// `None` for a method of a type outside the index (`Vec::len`), or of a
 /// trait derived or declared outside it.
-pub(super) fn resolve_typed_call(
+fn called_on_types(
     method: &str,
     receiver_types: &[String],
-    caller_file: &str,
+    caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let mut through_traits: Vec<&RustType> = Vec::new();
-    let mut is_opaque = false;
-    for path in receiver_types {
-        let written = WrittenPath {
-            path,
-            reexports: &ctx.rust.reexports,
-            crates: ctx.rust_crates,
-        };
-        let types = ctx.rust.types_named(written);
-        if let Some(uuid) = declared_member(written, &types, method, caller_file, ctx) {
-            return Some(uuid);
-        }
-        through_traits.extend(types.iter().filter(|found| found.is_trait));
-        // `type Shared = Arc<State>;` and `impl Deref for Handler` lead to
-        // the methods of a type not read here.
-        is_opaque |= types.iter().any(|found| {
-            found.is_alias || (!found.is_trait && ctx.rust.implements("Deref", &[&found.name]))
-        });
-    }
-    let methods = ctx
-        .rust
-        .trait_methods
-        .get(method)
-        .map_or(&[][..], Vec::as_slice);
-    if !through_traits.is_empty() {
-        let of_trait = |found: &&TraitMethod| {
-            through_traits
-                .iter()
-                .any(|bound| bound.name == found.trait_name)
-        };
-        let of_bounds: Vec<&TraitMethod> = methods.iter().filter(of_trait).collect();
-        // One of a supertrait otherwise, never of a std one the bounds add
-        // (`T: Store + Clone`).
-        let of_index: Vec<&TraitMethod> = methods
-            .iter()
-            .filter(|found| ctx.rust.declares_trait(&found.trait_name))
-            .collect();
-        return only_method(&of_bounds, caller_file, ctx)
-            .or_else(|| only_method(&of_index, caller_file, ctx));
-    }
-    if is_opaque && let Some(uuids) = ctx.name_to_uuids.get(method) {
-        return resolve_homonym_fallback(uuids, None, None, caller_file, ctx);
+    let reached = ctx.rust.reached(receiver_types);
+    let declared = reached
+        .iter()
+        .find_map(|found| declared_member(*found, method, caller, ctx));
+    if declared.is_some() {
+        return declared;
     }
 
-    let mut names: Vec<&str> = receiver_types
+    let traits: HashSet<&str> = reached
         .iter()
-        .map(|path| simple_name(path))
+        .filter_map(|found| found.of_trait())
+        .map(|found| found.fqn.as_str())
         .collect();
-    names.extend(
-        DEREFS
-            .iter()
-            .filter(|(from, _)| names.contains(from))
-            .map(|(_, to)| *to)
-            .collect::<Vec<_>>(),
-    );
-    names.push(ANY_TYPE);
-    let in_scope = ctx.rust.files.get(caller_file)?;
+    let mut names: Vec<&str> = reached.iter().map(|found| found.name()).collect();
+    let derefs = DEREFS.iter().filter(|(from, _)| names.contains(from));
+    let derefs: Vec<&str> = derefs.map(|(_, to)| *to).collect();
+    names.extend(derefs);
+    let methods = ctx.rust.trait_methods.get(method);
+    let methods = methods.map_or(&[][..], Vec::as_slice);
+    let is_for = |found: &TraitMethod, names: &[&str]| {
+        let self_type = found.self_type.as_deref();
+        self_type.is_some_and(|self_type| names.contains(&self_type))
+    };
+    let of_traits: Vec<&TraitMethod> = methods
+        .iter()
+        .filter(|found| traits.contains(found.of_trait.as_str()))
+        .collect();
+    let of_types: Vec<&TraitMethod> = of_traits
+        .iter()
+        .copied()
+        .filter(|found| is_for(found, &names))
+        .collect();
+    let found =
+        only_method(&of_types, caller, ctx).or_else(|| only_method(&of_traits, caller, ctx));
+    if found.is_some() {
+        return found;
+    }
+
+    names.push(GLOB);
+    let imported = ctx.rust.files.get(caller.file);
     let given: Vec<&TraitMethod> = methods
         .iter()
-        .filter(|found| in_scope.may_import(&found.trait_name))
+        .filter(|found| {
+            imported.is_some_and(|names| names.may_import(simple_name(&found.of_trait)))
+        })
         .filter(|found| match &found.self_type {
-            Some(self_type) => names.contains(&self_type.as_str()),
-            None => ctx.rust.implements(&found.trait_name, &names),
+            Some(_) => is_for(found, &names),
+            None => ctx.rust.implements(&found.of_trait, &names),
         })
         .collect();
-    only_method(&given, caller_file, ctx)
+    only_method(&given, caller, ctx).or_else(|| {
+        // `type Target = T;`
+        let is_opaque = reached.iter().any(|found| found.name() == GLOB);
+        is_opaque.then(|| only_value_method(method, caller, ctx))?
+    })
 }
 
-/// The method the type `written` names declares: by the FQN of one of
-/// `types`, those the index has, or by the path itself, for a type a macro
-/// declares; else in an `impl` block anchored at another path of that type,
-/// which its file imports through a re-export.
+/// The method the type `owner` declares: by its FQN, or by the path itself
+/// for a type a macro declares; else in an `impl` block anchored at another
+/// path of that type, which its file imports through a re-export.
 fn declared_member(
-    written: WrittenPath<'_>,
-    types: &[&RustType],
+    owner: Reached<'_>,
     method: &str,
-    caller_file: &str,
+    caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let callable = |fqn: &str, uuid: &Uuid| first_callable(fqn, uuid, caller_file, ctx);
-    let mut owners: Vec<String> = types.iter().map(|found| found.fqn.clone()).collect();
-    if owners.is_empty() {
-        owners = written.followed();
-    }
-    let members: Vec<(String, Uuid)> = owners
-        .iter()
-        .filter_map(|owner| {
-            let fqn = format!("{owner}::{method}");
-            let uuid = callable(&fqn, ctx.fqn_to_uuid.get(&fqn)?)?;
-            Some((fqn, uuid))
-        })
-        .collect();
-    let nearest = |found: &[(&str, Uuid)]| {
-        pick_deterministic_candidate(found, Some((caller_file, ctx.uuid_to_file)))
+    let member_of = |owner: &str| {
+        let fqn = format!("{owner}::{method}");
+        first_callable(&fqn, ctx.fqn_to_uuid.get(&fqn)?, caller.file, ctx)
     };
-    let members: Vec<(&str, Uuid)> = members.iter().map(|(f, u)| (f.as_str(), *u)).collect();
-    if let Some(uuid) = nearest(&members) {
-        return Some(uuid);
-    }
-
-    let name = types
-        .first()
-        .map_or_else(|| simple_name(written.path), |found| found.name.as_str());
-    let entries = ctx.class_member_index.get(&format!("{name}.{method}"))?;
-    let elsewhere = |name: &str| -> Vec<((&str, Uuid), &str)> {
-        entries
-            .iter()
-            .filter_map(|(fqn, uuid)| {
-                let owner = fqn.strip_suffix(method)?.strip_suffix("::")?;
-                (simple_name(owner) == name).then_some(((fqn.as_str(), *uuid), owner))
-            })
-            .filter_map(|((fqn, uuid), owner)| Some(((fqn, callable(fqn, &uuid)?), owner)))
-            .collect()
-    };
-    let found: Vec<(&str, Uuid)> = if types.is_empty() {
-        written.names(elsewhere)
-    } else {
-        elsewhere(name)
+    // The FQNs of the types of that name whose blocks declare the method.
+    let owners = |name: &str| -> Vec<&str> {
+        let declared = ctx.class_member_index.get(&format!("{name}.{method}"));
+        let mut owners: Vec<&str> = declared
             .into_iter()
-            .filter(|(_, owner)| {
-                let owner = WrittenPath {
-                    path: owner,
-                    ..written
-                };
-                let named = ctx.rust.types_named(owner);
-                named.iter().any(|found| types.contains(found))
-            })
-            .map(|(member, _)| member)
-            .collect()
+            .flatten()
+            .filter_map(|(fqn, _)| fqn.strip_suffix(method)?.strip_suffix("::"))
+            .collect();
+        owners.sort_unstable();
+        owners
     };
-    nearest(&found)
+    match owner {
+        Reached::Known(found) => member_of(&found.fqn).or_else(|| {
+            let mut elsewhere = owners(&found.name).into_iter();
+            elsewhere.find_map(|owner| {
+                let named = ctx.rust.types_named(owner);
+                let is_owner = owner != found.fqn && named.contains(&found);
+                is_owner.then(|| member_of(owner))?
+            })
+        }),
+        Reached::Other(path) => ctx.rust.written(path).find(member_of, owners),
+    }
 }
 
-/// The method `methods` give the caller, when they are a single one of its
-/// file or of the index.
+/// The method `methods` give the caller, when they are a single one.
 fn only_method(
     methods: &[&TraitMethod],
-    caller_file: &str,
+    caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let uuids: Vec<Uuid> = methods
-        .iter()
-        .filter_map(|method| {
-            let uuid = ctx.fqn_to_uuid.get(&method.fqn)?;
-            Some(overloads_of(&method.fqn, uuid, ctx))
-        })
-        .flatten()
-        .copied()
+    only_one(methods.iter().filter_map(|method| {
+        let first = ctx.fqn_to_uuid.get(&method.fqn)?;
+        let mut declared = overloads_of(&method.fqn, first, ctx).iter();
+        declared.find(|uuid| caller.sees(uuid, ctx)).copied()
+    }))
+}
+
+/// The method called as `receiver.method()` in a file that does not tell the
+/// type of `receiver`: that of the type it is named after, else the only one
+/// a value may have.
+fn called_on_value(
+    method: &str,
+    receiver: &str,
+    caller: &Caller<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    // `$log` in the body of a macro.
+    let receiver = receiver.trim_start_matches('$');
+    called_on_namesake(method, receiver, caller, ctx).or_else(|| {
+        // What a chain gives is less known than a variable.
+        let is_variable = receiver.chars().all(|c| c.is_alphanumeric() || c == '_');
+        is_variable.then(|| only_value_method(method, caller, ctx))?
+    })
+}
+
+/// The method of the type the value `receiver` is named after: a variable, a
+/// field or a getter (`index_state`, `self.repo`, `self.price_rules()`) is
+/// often called as its type, `PriceRules`.
+fn called_on_namesake(
+    method: &str,
+    receiver: &str,
+    caller: &Caller<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let value = receiver.rsplit(['.', ':']).next()?;
+    let value = value.trim_end_matches("()").trim_end_matches("[]");
+    let is_name = !value.is_empty() && value.chars().all(|c| c.is_alphanumeric() || c == '_');
+    if !is_name || value == "self" {
+        return None;
+    }
+    let name = snake_to_camel(value);
+    let named = ctx.rust.types.get(&name).into_iter().flatten();
+    let mut named: Vec<&RustType> = named
+        .filter(|found| caller.may_use(Some(&found.fqn), found.is_test))
         .collect();
-    resolve_homonym_fallback(&uuids, None, None, caller_file, ctx)
+    let is_of_crate = |found: &&RustType| crate_of(&found.fqn) == crate_of(caller.fqn);
+    if named.iter().any(is_of_crate) {
+        named.retain(is_of_crate);
+    }
+    if named.is_empty() {
+        // One a macro declares.
+        let declared = ctx.class_member_index.get(&format!("{name}.{method}"))?;
+        return only_one(declared.iter().map(|(_, uuid)| *uuid))
+            .filter(|uuid| caller.sees(uuid, ctx));
+    }
+    only_one(named.iter().filter_map(|found| {
+        let types = std::slice::from_ref(&found.fqn);
+        called_on_types(method, types, caller, ctx)
+    }))
+}
+
+/// The method `name` a value of an unknown type has: the one the file of the
+/// caller declares, else the only one of its name, public or not, but for the
+/// names of the methods of std types. Not the caller itself, which often calls
+/// the one of its name on what it wraps.
+fn only_value_method(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    if STD_METHODS.contains(&name) {
+        return None;
+    }
+    let named = ctx.name_to_uuids.get(name)?.iter().copied();
+    let methods: Vec<Uuid> = named
+        .filter(|uuid| kind_is(uuid, &EntityKind::RustMethod, ctx))
+        .filter(|uuid| !ctx.associated_functions.contains(uuid))
+        .filter(|uuid| caller.is_compiled_with(uuid, ctx))
+        .collect();
+    let mut of_file = methods.clone();
+    of_file.retain(|uuid| ctx.file_of(uuid) == Some(caller.file));
+    [of_file, methods]
+        .iter()
+        .find(|methods| is_single_declaration(methods, ctx))?
+        .first()
+        .filter(|uuid| ctx.is_callable_from(uuid, caller.file))
+        .filter(|uuid| ctx.fqn_of(uuid) != Some(caller.fqn))
+        .copied()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::resolve_reference_intents;
-    use super::super::test_utils::{edges_of_repo, mock_resolution_entity_with_kind};
+    use super::super::test_utils::mock_resolution_entity_with_kind;
     use crate::models::EntityKind::{
         CargoPackage, RustFunction, RustMethod, RustStruct, RustTrait, RustTypeAlias,
     };
-    use crate::models::{EntityKind, ReferenceIntent, RelationshipType, ResolutionEntity};
+    use crate::models::{EntityKind, ReferenceIntent, ResolutionEntity};
 
     /// The entity `fqn` of `src/<module>.rs`.
     fn entity(fqn: &str, kind: EntityKind) -> ResolutionEntity {
@@ -344,26 +867,30 @@ mod tests {
             entity("qa::ring::Ring::only", RustMethod),
             entity("qa::ring::Shared", RustTypeAlias),
             entity("qa::store::Store", RustTrait),
-            entity("qa::store::describe", RustFunction),
+            entity("qa::store::Store::describe", RustMethod),
             entity("qa::ext::Vec::shout", RustMethod),
-            entity("qa::ext::Shout::cry", RustMethod),
+            entity("qa::ext::str::cry", RustMethod),
             // A type no file declares, of a macro or of a build script.
             entity("qa::proto::Message::check", RustMethod),
             // Imported by the block through a re-export.
             entity("qa::prelude::Ring::drain", RustMethod),
         ];
-        entities[0].rust_file.reexports =
-            ["qa::prelude::Ring=qa::ring::Ring", "qa::prelude::*=qa::pcm"]
-                .map(str::to_string)
-                .into();
+        entities[0].rust_file.reexports = [
+            "qa::prelude::Ring=qa::ring::Ring",
+            "qa::prelude::*=qa::pcm",
+            "qa::ring::Shared::&=qa::ring::Ring",
+        ]
+        .map(str::to_string)
+        .into();
+        // The trait `Shout` is declared by no file.
         entities[1].rust_file.trait_methods = [
-            "=Store for Pcm",
-            "qa::pcm::Pcm::load=Store for Pcm",
-            "qa::store::describe=Store",
-            "=Shout for Vec",
-            "qa::ext::Vec::shout=Shout for Vec",
-            "=Shout for str",
-            "qa::ext::Shout::cry=Shout for str",
+            "=qa::prelude::*::Store|qa::store::Store for qa::pcm::Pcm",
+            "qa::pcm::Pcm::load=qa::store::Store for qa::pcm::Pcm",
+            "qa::store::Store::describe=qa::store::Store",
+            "=ext::Shout for qa::?::Vec",
+            "qa::ext::Vec::shout=ext::Shout for std::vec::Vec",
+            "=ext::Shout for str",
+            "qa::ext::str::cry=ext::Shout for str",
         ]
         .map(str::to_string)
         .into();
@@ -401,7 +928,7 @@ mod tests {
             // Through the re-exports of a module, or a glob import of it.
             ("qa::prelude::Ring", "len", Some("qa::ring::Ring::len")),
             ("qa::prelude::*::Pcm", "len", Some("qa::pcm::Pcm::len")),
-            ("qa::*::Pcm", "len", Some("qa::pcm::Pcm::len")),
+            ("qa::?::Pcm", "len", Some("qa::pcm::Pcm::len")),
             // An `impl` block anchored at the re-export.
             ("qa::ring::Ring", "drain", Some("qa::prelude::Ring::drain")),
             (
@@ -413,12 +940,12 @@ mod tests {
             ("qa::pcm::Pcm", "only", None),
             // Types outside the index.
             ("str", "len", None),
-            ("qa::*::Vec", "only", None),
+            ("qa::?::Vec", "only", None),
             ("std::collections::HashMap", "only", None),
             ("serde_json::Pcm", "len", None),
-            // What an alias names is not read.
+            // The type an alias names.
             ("qa::ring::Shared", "only", Some("qa::ring::Ring::only")),
-            ("qa::ring::Shared", "len", None),
+            ("qa::ring::Shared", "len", Some("qa::ring::Ring::len")),
         ] {
             let found = called(&[written], method, &[]);
             assert_eq!(found.as_deref(), expected, "{written}.{method}()");
@@ -431,7 +958,7 @@ mod tests {
     #[test]
     fn a_trait_gives_its_methods() {
         let (pcm, store) = ("qa::pcm::Pcm", "qa::store::Store");
-        let describe = Some("qa::store::describe");
+        let describe = Some("qa::store::Store::describe");
         for (written, method, imported, expected) in [
             (pcm, "describe", "Store", describe),
             (pcm, "describe", "*", describe),
@@ -440,238 +967,16 @@ mod tests {
             (store, "describe", "", describe),
             (store, "load", "", Some("qa::pcm::Pcm::load")),
             (store, "only", "", None),
-            ("qa::*::Vec", "shout", "Shout", Some("qa::ext::Vec::shout")),
-            ("qa::*::Vec", "shout", "", None),
-            ("qa::*::String", "cry", "Shout", Some("qa::ext::Shout::cry")),
-            ("qa::*::Vec", "cry", "Shout", None),
+            ("qa::?::Vec", "shout", "Shout", Some("qa::ext::Vec::shout")),
+            ("qa::?::Vec", "shout", "", None),
+            ("qa::?::String", "cry", "Shout", Some("qa::ext::str::cry")),
+            ("qa::?::Vec", "cry", "Shout", None),
         ] {
             let found = called(&[written], method, &[imported]);
             assert_eq!(found.as_deref(), expected, "{written}.{method}()");
         }
         // `T: Clone + Store`.
-        let bounds = ["qa::*::Clone", store];
+        let bounds = ["qa::?::Clone", store];
         assert_eq!(called(&bounds, "describe", &[]).as_deref(), describe);
-    }
-
-    /// `impl Deref for Handler` leads to the methods of another type.
-    #[test]
-    fn a_type_with_deref_keeps_the_name_lookup() {
-        let mut entities = declared();
-        entities[1]
-            .rust_file
-            .trait_methods
-            .push("=Deref for Pcm".to_string());
-        let mut caller = entity("qa::app::caller", RustFunction);
-        caller
-            .reference_intents
-            .push(ReferenceIntent::RustTypedCall {
-                method: "only".to_string(),
-                receiver_types: vec!["qa::pcm::Pcm".to_string()],
-                line: 1,
-            });
-        entities.push(caller);
-        resolve_reference_intents(&mut entities);
-        let found = entities[entities.len() - 1].relationships[0].0;
-        assert_eq!(found, entities[6].uuid);
-    }
-
-    const MANIFEST: (&str, &str) = (
-        "Cargo.toml",
-        "[package]\nname = \"qa\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    );
-
-    /// The calls of the crate `qa` with `files`.
-    fn calls_of(files: &[(&str, &str)]) -> Vec<String> {
-        edges_of_repo(&[&[MANIFEST], files].concat(), &RelationshipType::Calls)
-    }
-
-    /// The calls `src/app.rs` makes, `src/lib.rs` declaring what it calls.
-    fn calls_of_app(lib: &str, app: &str) -> Vec<String> {
-        calls_of(&[("src/lib.rs", lib), ("src/app.rs", app)])
-    }
-
-    /// Issue #206: a chain is of the type of its last call, a constructor's
-    /// of the type it is called on.
-    #[test]
-    fn a_receiver_is_typed_by_what_it_is() {
-        let types = "pub mod app;\npub struct Settings;\nimpl Settings {\n    \
-                     pub fn from_env() -> Self { Settings }\n    \
-                     pub fn new_builder() -> Builder { Builder }\n}\n\
-                     pub struct Client;\nimpl Client {\n    pub fn send_all(&self) {}\n}\n\
-                     pub struct Builder;\nimpl Builder {\n    pub fn retries(&self) {}\n}\n";
-        for (body, expected) in [
-            (
-                "Settings::from_env().client().send_all();",
-                "run -> qa::Client::send_all",
-            ),
-            (
-                "let b = Settings::new_builder(); b.retries();",
-                "run -> qa::Builder::retries",
-            ),
-            (
-                "info!(retries = b.retries(), \"x\");",
-                "run -> qa::Builder::retries",
-            ),
-        ] {
-            let app = format!("use crate::Settings;\npub fn run() {{\n    {body}\n}}\n");
-            let calls = calls_of_app(types, &app);
-            assert!(calls.contains(&expected.to_string()), "{body}: {calls:?}");
-        }
-    }
-
-    /// A free function or a private one never makes a std method the only one
-    /// of its name.
-    #[test]
-    fn a_function_leaves_a_std_name_ambiguous() {
-        let calls = calls_of(&[
-            (
-                "src/lib.rs",
-                "mod app;\nmod list;\npub struct Pool;\nimpl Pool {\n    \
-                 pub fn collect(self) {}\n    pub fn settle(self) {}\n}\n",
-            ),
-            ("src/list.rs", "fn collect() {}\nfn settle() {}\n"),
-            (
-                "src/app.rs",
-                "pub fn run(v: &[u8]) {\n    let it = v.iter();\n    it.collect();\n}\n\
-                 pub fn other() {\n    let it = make();\n    it.settle();\n}\n",
-            ),
-        ]);
-        assert_eq!(calls, ["other -> qa::Pool::settle"]);
-    }
-
-    /// The metavariable of a macro is a receiver of an unknown type.
-    #[test]
-    fn a_macro_calls_methods_on_its_variables() {
-        let lib = "pub mod app;\npub struct Log;\nimpl Log {\n    pub fn emit(&self) {}\n}\n";
-        let app = "macro_rules! log {\n    ($log:expr) => { $log.emit() };\n}\n";
-        assert_eq!(calls_of_app(lib, app), ["log -> qa::Log::emit"]);
-    }
-
-    /// What a trait gives a type, and what it does not.
-    #[test]
-    fn a_trait_implemented_for_a_pointer_or_a_reference() {
-        let arc = "use std::sync::Arc;\npub mod app;\npub struct State;\n\
-                   pub trait Service {\n    fn run(&self);\n}\n\
-                   impl Service for Arc<State> {\n    fn run(&self) {}\n}\n";
-        let app = "use crate::{Service, State};\nuse std::sync::Arc;\n\
-                   pub fn start(s: Arc<State>) { s.run(); }\n\
-                   pub fn lent(s: &State) { s.run(); }\n";
-        assert_eq!(calls_of_app(arc, app), ["start -> qa::Arc::run"]);
-
-        let sink = "pub mod app;\npub struct Sink;\npub trait Put {\n    fn put(&self);\n}\n\
-                    impl Put for &Sink {\n    fn put(&self) {}\n}\n";
-        let app = "use crate::{Put, Sink};\npub fn sink(s: &Sink) { s.put(); }\n\
-                   pub fn bytes(v: Vec<u8>) { v.put(); }\n";
-        let calls = calls_of_app(sink, app);
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert!(calls[0].starts_with("sink -> "), "{calls:?}");
-
-        // `clone` is of `Clone`, no supertrait of `Store`.
-        let bounds = "pub mod app;\npub trait Base {\n    fn open(&self) {}\n}\n\
-                      pub trait Store: Base {}\npub struct Tape;\n\
-                      impl Clone for Tape {\n    fn clone(&self) -> Self { Tape }\n}\n";
-        let app = "use crate::{Base, Store};\n\
-                   pub fn dup<S: Store + Clone>(s: &S) {\n    s.clone();\n    s.open();\n}\n";
-        assert_eq!(calls_of_app(bounds, app), ["dup -> qa::open"]);
-    }
-
-    /// Issue #205: declaring a C function opens it, not its homonyms.
-    #[test]
-    fn a_foreign_name_opens_no_homonym() {
-        let lib = "pub mod door;\nunsafe extern \"C\" {\n    fn reset();\n    fn close();\n}\n\
-                   pub fn rust_reset() { unsafe { reset() } }\n\
-                   pub fn rust_close(f: Handle) { f.close(); }\n";
-        let door = "pub struct Door;\nimpl Door {\n    fn close(&self) {}\n}\n";
-        let caller = "void b_run(void) {\n    reset();\n}\n";
-        let with = |storage: &str| {
-            let a =
-                format!("{storage}void reset(void) {{}}\nvoid a_run(void) {{\n    reset();\n}}\n");
-            calls_of(&[
-                ("src/lib.rs", lib),
-                ("src/door.rs", door),
-                ("c/a.c", &a),
-                ("c/b.c", caller),
-            ])
-        };
-        assert_eq!(with("static "), ["a_run -> reset"]);
-        assert_eq!(
-            with(""),
-            ["a_run -> reset", "b_run -> reset", "rust_reset -> reset"]
-        );
-    }
-
-    /// The functions Rust exports, by the name each language calls them by.
-    #[test]
-    fn other_languages_call_what_rust_exports() {
-        let lib = "#[unsafe(export_name = \"rs_sym\")]\nextern \"C\" fn renamed() {}\n\
-                   #[pyfunction]\nfn fast_sum() {}\npub fn hidden() {}\n\
-                   #[wasm_bindgen]\npub fn draw() {}\n";
-        let calls = calls_of(&[
-            ("src/lib.rs", lib),
-            (
-                "c/a.c",
-                "void c_run(void) {\n    rs_sym();\n    fast_sum();\n}\n",
-            ),
-            (
-                "py/a.py",
-                "def py_run():\n    fast_sum()\n    hidden()\n    draw()\n",
-            ),
-        ]);
-        assert_eq!(calls, ["c_run -> qa::renamed", "py_run -> qa::fast_sum"]);
-    }
-
-    /// `#[path = "imp/mod.rs"]` compiles that file, no other `mod.rs`.
-    #[test]
-    fn a_path_attribute_names_one_file() {
-        let calls = calls_of(&[
-            (
-                "src/lib.rs",
-                "#[path = \"imp/mod.rs\"]\nmod sys;\nmod other;\nfn settle() {}\n",
-            ),
-            ("src/imp/mod.rs", "pub fn sys_run() { warm(); }\n"),
-            (
-                "src/other/mod.rs",
-                "fn warm() {}\npub fn own() { warm(); }\n",
-            ),
-            ("shared/x.rs", "fn unused() {}\n"),
-        ]);
-        assert_eq!(calls, ["own -> qa::other::warm"]);
-        let calls = calls_of(&[
-            (
-                "src/deep/mod.rs",
-                "#[path = \"../../gen/x.rs\"]\nmod x;\nfn settle() {}\n",
-            ),
-            ("gen/x.rs", "pub fn x_run() { settle(); }\n"),
-            ("other/x.rs", "pub fn y_run() { settle(); }\n"),
-        ]);
-        assert_eq!(calls, ["x_run -> qa::deep::settle"]);
-    }
-
-    /// Issue #219: a type reference follows `pub use` as a trait does.
-    #[test]
-    fn a_type_reference_follows_a_reexport() {
-        let files = [
-            MANIFEST,
-            (
-                "src/lib.rs",
-                "pub mod a;\npub mod app;\npub mod b;\npub mod prelude;\n",
-            ),
-            ("src/a.rs", "pub struct Config;\n"),
-            ("src/b.rs", "pub struct Config;\n"),
-            ("src/prelude.rs", "pub use crate::b::Config;\n"),
-            (
-                "src/app.rs",
-                "use crate::prelude::Config;\npub fn run(_: &Config) {}\n",
-            ),
-        ];
-        let references = edges_of_repo(&files, &RelationshipType::References);
-        let expected = "run -> qa::b::Config".to_string();
-        assert!(references.contains(&expected), "{references:?}");
-        assert!(
-            !references
-                .iter()
-                .any(|edge| edge.starts_with("run") && edge.ends_with("a::Config")),
-            "{references:?}"
-        );
     }
 }

@@ -1,9 +1,118 @@
 use crate::models::{CallIntent, EntityKind, ImportScope, ParsedEntity, ReferenceIntent};
-use crate::pipeline::parser::utils::{node_text, types_of_path};
-use tree_sitter::Node;
+use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::hidden::{HiddenAnnotation, ParsedFile};
+use crate::pipeline::parser::lines::Lines;
+use crate::pipeline::parser::utils::{
+    collect_recursive_call_intents, is_capitalized, node_text, parse_source, push_calls,
+    signature_text, types_of_path,
+};
+use std::ops::Range;
+use tree_sitter::{Node, Parser, Tree};
+
+mod text;
+
+pub(crate) use text::{file_text, text_to_parse};
+
+/// How many times a file is parsed again without the annotations misread.
+const MAX_PARSES_AGAIN: usize = 4;
+
+/// The syntax tree of a Kotlin file and the annotations missing in it
+/// ([`text::hide_annotations`]).
+pub(crate) fn parse(parser: &mut Parser, source: &str) -> anyhow::Result<ParsedFile> {
+    let mut text = text_to_parse(source).into_owned();
+    let mut tree = parse_source(parser, &text)?;
+    let mut misread_ones = Vec::new();
+    for _ in 0..MAX_PARSES_AGAIN {
+        let misread = text::hide_annotations(source, &mut text, &annotated_expressions(&tree));
+        if misread.is_empty() {
+            break;
+        }
+        misread_ones.extend(misread);
+        tree = parse_source(parser, &text)?;
+    }
+    let mut parsed = ParsedFile::from(tree);
+    if misread_ones.is_empty() {
+        return Ok(parsed);
+    }
+    let lines = Lines::of(source.as_bytes());
+    for misread in misread_ones {
+        let on = parsed.hidden.entry(misread.target).or_default();
+        for annotation in misread.annotations {
+            let line = lines.line_of(annotation.start);
+            let text = source
+                .get(annotation.clone())
+                .unwrap_or_default()
+                .to_string();
+            let references = references_of_annotation(&text, annotation.start, line);
+            on.push(HiddenAnnotation { text, references });
+        }
+    }
+    Ok(parsed)
+}
+
+/// The bytes of the annotated expressions of `tree`, in order.
+fn annotated_expressions(tree: &Tree) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "annotated_expression" {
+            found.push(node.byte_range());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+        }
+    }
+}
+
+/// The references the annotation `written` at byte `at` of `line` makes to its
+/// class and to those its arguments name, each with the byte it is at.
+fn references_of_annotation(
+    written: &str,
+    at: usize,
+    line: usize,
+) -> Vec<(ReferenceIntent, usize)> {
+    let paths = text::names(written).into_iter();
+    paths
+        .flat_map(|(start, path)| {
+            let types = types_of_path(&path).into_iter();
+            types.map(move |type_name| {
+                let reference = ReferenceIntent::TypeReference { type_name, line };
+                (reference, at + start)
+            })
+        })
+        .collect()
+}
 
 /// The methods every class has from `Any`, which no interface implements.
 const ANY_METHODS: [&str; 3] = ["equals", "hashCode", "toString"];
+
+/// The signature of the function with the parameters `params`: that of an
+/// extension starts with the type it extends, as Kotlin writes the type of
+/// such a function (`String.(limit: Int)`).
+pub(crate) fn signature_with_extended_type(params: Node<'_>, source: &[u8]) -> String {
+    let extended = params
+        .parent()
+        .filter(|function| function.kind() == "function_declaration")
+        .and_then(|function| {
+            let name = function.child_by_field_name("name")?;
+            let mut cursor = function.walk();
+            function.children(&mut cursor).find(|child| {
+                matches!(child.kind(), "user_type" | "nullable_type")
+                    && child.start_byte() < name.start_byte()
+            })
+        });
+    let params = signature_text(params, source);
+    match extended {
+        Some(extended) => format!("{}.{params}", node_text(extended, source)),
+        None => params,
+    }
+}
 
 /// The file's `package` header (`com.example.app`), if any.
 pub(crate) fn extract_package_name(root: Node<'_>, source: &[u8]) -> Option<String> {
@@ -50,6 +159,7 @@ pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope
 pub(crate) fn collect_all_reference_intents_kotlin(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
     let byte_pos = node.start_byte();
@@ -58,7 +168,7 @@ pub(crate) fn collect_all_reference_intents_kotlin(
     match node.kind() {
         "call_expression" => {
             // Use non-recursive extraction to avoid double-processing children
-            let call_intents = extract_single_call_intent_kotlin(node, source);
+            let call_intents = extract_single_call_intent_kotlin(node, source, types);
             for call in call_intents {
                 intents.push((
                     ReferenceIntent::Call {
@@ -71,50 +181,122 @@ pub(crate) fn collect_all_reference_intents_kotlin(
                 ));
             }
         }
-        "modifiers" => {
-            // Extract annotation references (e.g., @Component, @Autowired, @Composable)
-            let mut annotation_refs = Vec::new();
-            extract_identifiers_from_annotation(node, source, &mut annotation_refs, line);
-            for ref_intent in annotation_refs {
-                intents.push((ref_intent, byte_pos));
-            }
-        }
-        "type_identifier" | "simple_identifier" | "identifier" => {
-            // Extract type references in parameter lists, field types, return types
-            let type_name = node_text(node, source);
-            // Only capture capitalized identifiers (likely classes/interfaces)
-            if type_name.chars().next().is_some_and(|c| c.is_uppercase())
-                && !is_kotlin_import_identifier(node)
-            {
-                intents.push((ReferenceIntent::TypeReference { type_name, line }, byte_pos));
-            }
-        }
         "import" => {
             collect_import_intents_kotlin(node, source, intents, byte_pos, line);
         }
         _ => {}
     }
+    let named = types_named(node, source, types).into_iter();
+    intents.extend(named.map(|type_name| {
+        let reference = ReferenceIntent::TypeReference { type_name, line };
+        (reference, byte_pos)
+    }));
 
     // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_all_reference_intents_kotlin(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in children_naming_types(node, source, &mut cursor) {
+        collect_all_reference_intents_kotlin(child, source, types, intents);
     }
 }
 
-fn is_kotlin_import_identifier(node: Node<'_>) -> bool {
-    if node.parent().is_some_and(|p| p.kind() == "import") {
-        return true;
-    }
-    let mut current = node.parent();
-    while let Some(n) = current {
-        if n.kind() == "import_header" || n.kind() == "import" {
-            return true;
+/// The path a `navigation_expression` of names alone writes:
+/// `qa.model.User`, `Color.RED`.
+fn navigation_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" => Some(node_text(node, source)),
+        "navigation_expression" if child_of_kind(node, &["."]).is_some() => {
+            let name = last_child(node).filter(|name| name.kind() == "identifier")?;
+            let object = navigation_path(node.child(0)?, source)?;
+            Some(format!("{object}.{}", node_text(name, source)))
         }
-        current = n.parent();
+        _ => None,
     }
-    false
+}
+
+fn last_child(node: Node<'_>) -> Option<Node<'_>> {
+    node.child(node.child_count().checked_sub(1)?)
+}
+
+/// The types `node` names by itself, its children aside: one written as such,
+/// those of the path of a `navigation_expression`, the type arguments the
+/// grammar is not given (`decode<User>(text)`, see [`text`]), and a capitalized
+/// name where a value may be, unless a parameter, a variable or a property
+/// around it bears it.
+fn types_named(node: Node<'_>, source: &[u8], types: &DeclaredTypes) -> Vec<String> {
+    let is_value = |name: &str| types.is_local_value(name, node.start_byte());
+    match node.kind() {
+        "user_type" => types_of_path(&user_type_path(node, source)),
+        "identifier" => {
+            let name = node_text(node, source);
+            let is_type = is_capitalized(&name) && !is_value(&name);
+            Vec::from_iter(is_type.then_some(name))
+        }
+        "navigation_expression" => navigation_path(node, source)
+            .filter(|path| !path.split('.').next().is_some_and(is_value))
+            .map(|path| types_of_path(&path))
+            .unwrap_or_default(),
+        "call_expression" => {
+            let arguments = node.child(0).zip(node.child(1)).and_then(|(callee, next)| {
+                let between = source.get(callee.end_byte()..next.start_byte())?;
+                let arguments = std::str::from_utf8(between).ok()?.trim_end();
+                arguments.strip_prefix('<')?.strip_suffix('>')
+            });
+            let named = arguments.into_iter().flat_map(|named| named.split(','));
+            named.flat_map(types_of_path).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The children of `node` that may name types [`types_named`] does not give:
+/// neither what is read from a value nor what `node` declares or labels.
+fn children_naming_types<'t>(
+    node: Node<'t>,
+    source: &[u8],
+    cursor: &mut tree_sitter::TreeCursor<'t>,
+) -> Vec<Node<'t>> {
+    let children = node.children(cursor);
+    match node.kind() {
+        "navigation_expression" => {
+            let object = node.child(0);
+            object
+                .filter(|_| navigation_path(node, source).is_none())
+                .into_iter()
+                .collect()
+        }
+        "package_header" | "import" => Vec::new(),
+        // What these name by an identifier of their own is what they declare,
+        // or a label: a type is a node of another kind.
+        "class_declaration"
+        | "object_declaration"
+        | "companion_object"
+        | "function_declaration"
+        | "enum_entry"
+        | "parameter"
+        | "class_parameter"
+        | "variable_declaration"
+        | "catch_block"
+        | "type_parameter"
+        | "type_constraint"
+        | "type_alias"
+        | "user_type"
+        | "setter"
+        | "labeled_expression" => children
+            .filter(|child| child.kind() != "identifier")
+            .collect(),
+        "return_expression" => {
+            let label = node.child_by_field_name("label");
+            children.filter(|child| Some(*child) != label).collect()
+        }
+        // `f(User = 1)`
+        "value_argument" if child_of_kind(node, &["="]).is_some() => children.skip(1).collect(),
+        // `a Join b`
+        "infix_expression" => {
+            let function = node.named_child(1);
+            children.filter(|child| Some(*child) != function).collect()
+        }
+        _ => children.collect(),
+    }
 }
 
 fn collect_import_intents_kotlin(
@@ -136,16 +318,14 @@ fn collect_import_intents_kotlin(
             break;
         }
         if c.kind() == "qualified_identifier" || c.kind() == "identifier" {
-            let text = node_text(c, source);
-            if let Some(last_segment) = text.split('.').next_back() {
-                imported_name = Some(last_segment.to_string());
-            }
+            // The whole path: the file may give the name to another type.
+            imported_name = Some(node_text(c, source).split_whitespace().collect::<String>());
         }
         child = c.next_sibling();
     }
 
     if let Some(name) = imported_name {
-        if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+        if name.rsplit('.').next().is_some_and(is_capitalized) {
             intents.push((
                 ReferenceIntent::TypeReference {
                     type_name: name,
@@ -165,126 +345,21 @@ fn collect_import_intents_kotlin(
     }
 }
 
-/// Extract annotation references from Kotlin annotations (e.g., @Component, @Composable).
-///
-/// Recursively searches for annotation nodes and extracts capitalized identifiers
-/// (likely class/component names) as TypeReference intents.
-///
-/// Example:
-/// ```kotlin
-/// @Configuration
-/// @ComponentScan
-/// class AppModule {}
-/// ```
-///
-/// This will extract: Configuration, ComponentScan
-pub(crate) fn extract_annotation_references(
-    node: Node<'_>,
-    source: &[u8],
-    intents: &mut Vec<ReferenceIntent>,
-) {
-    let line = node.start_position().row + 1;
-
-    // If this is an annotation node, extract references from it
-    if node.kind() == "annotation" {
-        extract_identifiers_from_annotation(node, source, intents, line);
-    }
-
-    // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_annotation_references(c, source, intents);
-        child = c.next_sibling();
-    }
-}
-
-/// Extract capitalized identifiers from annotation arguments (likely class references).
-fn extract_identifiers_from_annotation(
-    annotation_node: Node<'_>,
-    source: &[u8],
-    intents: &mut Vec<ReferenceIntent>,
-    line: usize,
-) {
-    // Recursively scan all children for identifiers
-    let mut child = annotation_node.child(0);
-    while let Some(c) = child {
-        match c.kind() {
-            "simple_identifier" | "type_identifier" | "identifier" => {
-                let name = node_text(c, source);
-                // Only capture capitalized identifiers (likely classes/components)
-                if name.chars().next().is_some_and(|ch| ch.is_uppercase()) {
-                    intents.push(ReferenceIntent::TypeReference {
-                        type_name: name,
-                        line,
-                    });
-                }
-            }
-            "user_type" if is_type_path(c) => extract_type_references(c, source, intents),
-            _ => {
-                // Recurse into nested structures
-                extract_identifiers_from_annotation(c, source, intents, line);
-            }
-        }
-        child = c.next_sibling();
-    }
-}
-
-/// Extract type references from Kotlin type annotations.
-///
-/// Recursively searches for `type_identifier` nodes in:
-/// - Function parameters
-/// - Property types
-/// - Return types
-/// - Constructor parameters
-///
-/// Example:
-/// ```kotlin
-/// class AppComponent(
-///     val analytics: AnalyticsService,
-///     val seo: SeoService
-/// ) {
-///     fun process(data: DataService): ResultType {
-///         return null
-///     }
-/// }
-/// ```
-///
-/// This will extract: AnalyticsService, SeoService, DataService, ResultType
+/// The types `node` names: those of parameters, properties, results,
+/// annotations and expressions.
 pub(crate) fn extract_type_references(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
     let line = node.start_position().row + 1;
+    let named = types_named(node, source, types).into_iter();
+    intents.extend(named.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
 
-    // `qa.model.User`, `Outer.Inner`: the types as written, then those of
-    // the type arguments.
-    if is_type_path(node) {
-        let types = types_of_path(&user_type_path(node, source)).into_iter();
-        intents.extend(types.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
-        for arguments in node
-            .children(&mut node.walk())
-            .filter(|c| c.kind() == "type_arguments")
-        {
-            extract_type_references(arguments, source, intents);
-        }
-        return;
-    }
-
-    // Capture type_identifier nodes (type annotations)
-    if matches!(node.kind(), "type_identifier" | "user_type" | "identifier") {
-        let type_name = node_text(node, source);
-        // Only capture capitalized identifiers (likely classes/interfaces)
-        if type_name.chars().next().is_some_and(|c| c.is_uppercase()) {
-            intents.push(ReferenceIntent::TypeReference { type_name, line });
-        }
-    }
-
-    // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_type_references(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in children_naming_types(node, source, &mut cursor) {
+        extract_type_references(child, source, types, intents);
     }
 }
 
@@ -299,11 +374,6 @@ fn user_type_segments<'a>(user_type: Node<'a>) -> Vec<Node<'a>> {
             )
         })
         .collect()
-}
-
-/// Whether `node` is a type written with its package or its outer type.
-fn is_type_path(node: Node<'_>) -> bool {
-    node.kind() == "user_type" && user_type_segments(node).len() > 1
 }
 
 /// The type a `user_type` names, without type arguments: `Base`,
@@ -406,9 +476,12 @@ fn extract_single_delegation(
     let type_name = type_name.unwrap();
 
     // Determine if this is a constructor invocation (EXTENDS) or plain user_type (IMPLEMENTS)
-    let has_constructor_invocation = specifier
-        .child(0)
-        .is_some_and(|c| c.kind() == "constructor_invocation");
+    // The argument may stand for a delegate (see [`text`]).
+    let has_constructor_invocation = specifier.child(0).is_some_and(|invocation| {
+        invocation.kind() == "constructor_invocation"
+            && child_of_kind(invocation, &["value_arguments"])
+                .is_none_or(|arguments| source[arguments.start_byte()] == b'(')
+    });
 
     let has_explicit_delegation = specifier
         .children(&mut specifier.walk())
@@ -435,6 +508,19 @@ fn extract_single_delegation(
     }
 }
 
+/// The types a class or an object is declared with, as they are written.
+pub(crate) fn supertypes_of(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
+    let Some(specifiers) = child_of_kind(declaration, &["delegation_specifiers"]) else {
+        return Vec::new();
+    };
+    let mut cursor = specifiers.walk();
+    specifiers
+        .children(&mut cursor)
+        .filter(|specifier| specifier.kind() == "delegation_specifier")
+        .filter_map(|specifier| extract_delegation_type_name(specifier, source))
+        .collect()
+}
+
 /// Walk down from a delegation_specifier to its user_type, and give the type
 /// as it is written, without type arguments.
 fn extract_delegation_type_name(specifier: Node<'_>, source: &[u8]) -> Option<String> {
@@ -459,43 +545,28 @@ fn child_of_kind<'a>(node: Node<'a>, kinds: &[&str]) -> Option<Node<'a>> {
         .find(|child| kinds.contains(&child.kind()))
 }
 
-/// Extract reference intents from a Kotlin method body (wrapper for backward compatibility).
+/// Extract reference intents from a Kotlin method body.
 pub(crate) fn extract_reference_intents_kotlin(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    crate::pipeline::parser::utils::convert_call_intents_to_reference_intents(
-        node,
-        source,
-        intents,
-        extract_call_intents_kotlin,
-    );
+    let mut calls = Vec::new();
+    extract_call_intents_kotlin(node, source, types, &mut calls);
+    push_calls(calls, intents);
 }
 
 /// Extract function/method invocation call intents from a Kotlin method body.
 pub(crate) fn extract_call_intents_kotlin(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<CallIntent>,
 ) {
-    crate::pipeline::parser::utils::collect_recursive_call_intents(
-        node,
-        source,
-        intents,
-        extract_single_call_intent_kotlin,
-    );
-}
-
-/// `x` for the non-null assertion `x!!`, any other expression as it is.
-fn non_null_operand(expression: Node<'_>) -> Node<'_> {
-    if expression.kind() == "unary_expression"
-        && child_of_kind(expression, &["!!"]).is_some()
-        && let Some(operand) = expression.child_by_field_name("argument")
-    {
-        return non_null_operand(operand);
-    }
-    expression
+    collect_recursive_call_intents(node, intents, &|node| {
+        extract_single_call_intent_kotlin(node, source, types)
+    });
 }
 
 /// The declaration `super` belongs to: the innermost class, object or enum
@@ -564,72 +635,6 @@ fn super_receiver(super_expression: Node<'_>, method: &str, source: &[u8]) -> St
     format!("super<{}>", interfaces.join(","))
 }
 
-/// Helper function to extract receiver and method from postfix_expression or navigation_expression.
-fn extract_receiver_and_method(
-    node: Node<'_>,
-    source: &[u8],
-    receiver: &mut Option<String>,
-    method: &mut Option<String>,
-) {
-    // If it's a navigation_expression, it usually has [receiver, ., method]
-    if node.kind() == "navigation_expression" {
-        let count = node.child_count();
-        if count >= 3 {
-            let last_child = node.child(count - 1).unwrap();
-            let first_child = node.child(0).unwrap();
-
-            if matches!(last_child.kind(), "simple_identifier" | "identifier") {
-                *method = Some(node_text(last_child, source));
-            }
-
-            let first_child = non_null_operand(first_child);
-            if first_child.kind() == "navigation_expression" {
-                // Recurse to get the base receiver if needed,
-                // but for now let's just take the whole text of the first part as receiver
-                *receiver = Some(node_text(first_child, source));
-            } else if matches!(
-                first_child.kind(),
-                "simple_identifier" | "identifier" | "this"
-            ) {
-                *receiver = Some(node_text(first_child, source));
-            } else if first_child.kind() == "super_expression" {
-                let method = method.as_deref().unwrap_or_default();
-                *receiver = Some(super_receiver(first_child, method, source));
-            }
-            return;
-        }
-    }
-
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        match c.kind() {
-            "simple_identifier" | "identifier" => {
-                if receiver.is_none() {
-                    *receiver = Some(node_text(c, source));
-                } else {
-                    // Always take the latest identifier as the potential method name
-                    *method = Some(node_text(c, source));
-                }
-            }
-            "this" => {
-                *receiver = Some("this".to_string());
-            }
-            "navigation_suffix" => {
-                if let Some(nav_child) = c.child(0)
-                    && matches!(nav_child.kind(), "simple_identifier" | "identifier")
-                {
-                    *method = Some(node_text(nav_child, source));
-                }
-            }
-            "navigation_expression" | "postfix_expression" => {
-                extract_receiver_and_method(c, source, receiver, method);
-            }
-            _ => {}
-        }
-        child = c.next_sibling();
-    }
-}
-
 /// Number of arguments of a Kotlin `call_expression`: its `value_argument`s
 /// plus a trailing lambda. `None` when a spread argument (`*values`) makes the
 /// count unknown, or when the call has no argument list at all.
@@ -694,48 +699,39 @@ fn count_own_arguments(node: Node<'_>) -> Option<usize> {
 ///
 /// By extracting only the current node's intent, we avoid double-processing children
 /// that would cause duplicate CALLS with incorrect byte_pos/line attribution.
-pub(crate) fn extract_single_call_intent_kotlin(node: Node<'_>, source: &[u8]) -> Vec<CallIntent> {
-    let mut intents = Vec::new();
-
-    if node.kind() == "call_expression" {
-        let mut method_name: Option<String> = None;
-        let mut receiver: Option<String> = None;
-        let line = node.start_position().row + 1;
-
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            let kind = c.kind();
-            match kind {
-                "simple_identifier" | "identifier" => {
-                    method_name = Some(node_text(c, source));
-                }
-                "postfix_expression" | "navigation_expression" => {
-                    extract_receiver_and_method(c, source, &mut receiver, &mut method_name);
-                }
-                "navigation_suffix" => {
-                    if let Some(nav_child) = c.child(0)
-                        && matches!(nav_child.kind(), "simple_identifier" | "identifier")
-                    {
-                        method_name = Some(node_text(nav_child, source));
-                    }
-                }
-                _ => {}
-            }
-            child = c.next_sibling();
-        }
-
-        if let Some(method) = method_name {
-            intents.push(CallIntent {
-                method,
-                receiver,
-                line,
-                arg_count: kotlin_argument_count(node),
-            });
-        }
+pub(crate) fn extract_single_call_intent_kotlin(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Vec<CallIntent> {
+    if node.kind() != "call_expression" {
+        return Vec::new();
     }
-
-    // NO recursive child processing - that's the key difference!
-    intents
+    let callee = node.child(0).and_then(|callee| match callee.kind() {
+        "identifier" => Some((node_text(callee, source), None)),
+        "navigation_expression" => {
+            let name = callee.child(callee.child_count().checked_sub(1)?)?;
+            let object = callee.child(0)?;
+            if name.kind() != "identifier" {
+                return None;
+            }
+            let method = node_text(name, source);
+            let receiver = if object.kind() == "super_expression" {
+                super_receiver(object, &method, source)
+            } else {
+                types.receiver(object, source)
+            };
+            Some((method, Some(receiver)))
+        }
+        _ => None,
+    });
+    let intent = callee.map(|(method, receiver)| CallIntent {
+        receiver: types.of_object(receiver, &method, node.start_byte()),
+        method,
+        line: node.start_position().row + 1,
+        arg_count: kotlin_argument_count(node),
+    });
+    intent.into_iter().collect()
 }
 
 /// Extract anonymous object implementations from Kotlin method bodies.
@@ -895,7 +891,12 @@ mod tests {
         let tree = parser.parse(code, None).unwrap();
 
         let mut intents = Vec::new();
-        extract_call_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         // At least verify parsing doesn't crash and produces a tree
         assert!(!tree.root_node().has_error());
@@ -910,7 +911,12 @@ mod tests {
         let tree = parser.parse(code, None).unwrap();
 
         let mut intents = Vec::new();
-        extract_call_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         // At least verify parsing doesn't crash and produces a tree
         assert!(!tree.root_node().has_error());
@@ -991,7 +997,12 @@ mod tests {
         let tree = parser.parse(code, None).unwrap();
 
         let mut intents = Vec::new();
-        extract_call_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "getUser");
@@ -1007,7 +1018,12 @@ mod tests {
         let tree = parser.parse(code, None).unwrap();
 
         let mut intents = Vec::new();
-        extract_call_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert_eq!(intents.len(), 1);
         assert_eq!(intents[0].method, "getUser");
@@ -1019,7 +1035,12 @@ mod tests {
         let code = format!("fun main() {{ {body} }}");
         let tree = parse_kotlin(&code);
         let mut intents = Vec::new();
-        extract_call_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         intents
             .into_iter()
             .map(|i| (i.method, i.arg_count))
@@ -1254,9 +1275,14 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_kotlin_snippet(code)
             .expect("Failed to parse Kotlin code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_foo = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::TypeReference { type_name, .. } => type_name == "Foo",
+            ReferenceIntent::TypeReference { type_name, .. } => type_name == "com.example.Foo",
             _ => false,
         });
         assert!(
@@ -1272,9 +1298,14 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_kotlin_snippet(code)
             .expect("Failed to parse Kotlin code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_foo = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::TypeReference { type_name, .. } => type_name == "Foo",
+            ReferenceIntent::TypeReference { type_name, .. } => type_name == "com.example.Foo",
             _ => false,
         });
         let has_bar = intents.iter().any(|(i, _)| match i {
@@ -1299,7 +1330,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_kotlin_snippet(code)
             .expect("Failed to parse Kotlin code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_kotlin(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_kotlin(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("kotlin", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let import_type_refs: Vec<_> = intents.iter().filter(|(i, _)| {
             matches!(i, ReferenceIntent::TypeReference { type_name, .. } if type_name == "example")
         }).collect();
@@ -1307,6 +1343,126 @@ mod tests {
             import_type_refs.is_empty(),
             "Wildcard import should not emit type refs for package name, got: {:?}",
             import_type_refs
+        );
+    }
+
+    /// An annotation with one argument may be read as a value, and what it is on
+    /// as an operation on it: it is then read apart.
+    #[test]
+    fn an_annotation_misread_is_read_apart() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
+            .expect("the Kotlin grammar");
+        for (source, hidden, declared) in [
+            (
+                "@A(\"x\")\ndata object B",
+                vec!["@A(\"x\")"],
+                "object_declaration",
+            ),
+            (
+                "fun f() {\n  @A(\"x\")\n  for (b in c) d()\n}",
+                vec!["@A(\"x\")"],
+                "for_statement",
+            ),
+            (
+                "fun f() {\n  return @A(\"x\") g()\n}",
+                vec!["@A(\"x\")"],
+                "return_expression",
+            ),
+            (
+                "fun f() {}\n@A(\"x\")\nfun interface C {\n  fun d()\n}",
+                vec!["@A(\"x\")"],
+                "class_body",
+            ),
+            // Those the grammar reads right stay in the tree.
+            (
+                "@A(\"x\")\nprivate val a = b()",
+                vec![],
+                "property_declaration",
+            ),
+            ("fun f() {\n  @A b()\n}", vec![], "annotated_expression"),
+        ] {
+            let source = format!("{source}\nclass End\n");
+            let ParsedFile {
+                tree,
+                hidden: found,
+                ..
+            } = parse(&mut parser, &source).expect("a tree");
+            let texts: Vec<&str> = found.values().flatten().map(|found| &*found.text).collect();
+            assert_eq!(texts, hidden, "{source}");
+            assert!(!tree.root_node().has_error(), "{source}");
+            assert!(tree.root_node().to_sexp().contains(declared), "{source}");
+        }
+    }
+
+    /// What such an annotation is on keeps it as a decorator, with what it
+    /// refers to, and is declared where it is written.
+    #[test]
+    fn a_declaration_keeps_the_annotations_read_apart() {
+        let source = r#"package qa
+
+fun first() {}
+
+@Marked("x", Kind.OPEN)
+@Deprecated("old")
+fun interface Action {
+    fun run()
+}
+
+@Marked("y") internal class Page(val size: Int) : Closeable by open() {
+    fun next() {}
+}
+
+@Marked("z")
+operator fun Page.plus(other: Page): Page = other
+
+@Marked("o")
+data object Only
+
+fun loops(pages: List<Page>) {
+    @Suppress("x")
+    for (page in pages) page.next()
+}
+"#;
+        let mut entities = crate::pipeline::parser::test_utils::parse_repo(&[("qa/A.kt", source)]);
+        entities.retain(|entity| entity.name != "<module>");
+        entities.sort_by_key(|entity| entity.start_line);
+        let described: Vec<String> = entities
+            .iter()
+            .map(|entity| {
+                let types = entity
+                    .reference_intents
+                    .iter()
+                    .filter_map(|intent| match intent {
+                        ReferenceIntent::TypeReference { type_name, .. } => {
+                            Some(type_name.as_str())
+                        }
+                        _ => None,
+                    });
+                let types: std::collections::BTreeSet<&str> = types.collect();
+                let types = types.into_iter().collect::<Vec<_>>().join(" ");
+                format!(
+                    "{}-{} {} [{}] {types}",
+                    entity.start_line,
+                    entity.end_line,
+                    entity.fqn,
+                    entity.decorators.join(" "),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                "3-3 qa.first [] ",
+                "7-9 qa.Action [@Marked(\"x\", Kind.OPEN) @Deprecated(\"old\")] Deprecated Kind Kind.OPEN Marked",
+                "8-8 qa.Action.run [] ",
+                "11-13 qa.Page [@Marked(\"y\")] Closeable Int Marked",
+                "12-12 qa.Page.next [] ",
+                "16-16 qa.plus [@Marked(\"z\")] Marked Page",
+                "19-19 qa.Only [@Marked(\"o\")] Marked",
+                "21-24 qa.loops [] List Page Suppress",
+            ]
         );
     }
 }

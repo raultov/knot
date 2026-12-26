@@ -1,4 +1,5 @@
 use crate::models::{EntityKind, ParsedEntity};
+use crate::pipeline::ingest::PACKAGE_ENTRY;
 use crate::pipeline::parser::utils::truncate_string;
 
 /// Maximum nesting depth for JSON tree walking.
@@ -61,7 +62,7 @@ fn extract_package_json(
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
 
-    entities.push(ParsedEntity::new(
+    let mut identity = ParsedEntity::new(
         package_name,
         EntityKind::ProjectIdentity,
         format!("npm:{}", package_name),
@@ -73,7 +74,9 @@ fn extract_package_json(
         1,
         None,
         repo_name,
-    ));
+    );
+    identity.given_names = package_entries(obj);
+    entities.push(identity);
 
     // Extract dependencies as BuildDependency
     let dep_sections = [
@@ -150,6 +153,40 @@ fn extract_package_json(
         }
         walk_json(key, val, 0, file_path, repo_name, entities);
     }
+}
+
+/// The modules `manifest`, a `package.json`, gives, each after the path it is
+/// imported with ([`PACKAGE_ENTRY`]), sources first: `main` and `exports` often
+/// name what a build makes of them.
+fn package_entries(manifest: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    use serde_json::Value;
+
+    let field = |name: &&str| Some(("", manifest.get(*name)?));
+    let mut left: Vec<(&str, &Value)> = ["source", "main", "module", "types", "exports"]
+        .iter()
+        .filter_map(field)
+        .rev()
+        .collect();
+    let mut entries = Vec::new();
+    while let Some((path, value)) = left.pop() {
+        match value {
+            Value::String(module) => {
+                let entry = format!("{PACKAGE_ENTRY}{path}={module}");
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+            // By path (`"./db": …`) or by condition (`"import": …`).
+            Value::Object(modules) => {
+                left.extend(modules.iter().rev().map(|(name, module)| {
+                    let path = name.strip_prefix('.').unwrap_or(path);
+                    (path, module)
+                }));
+            }
+            _ => {}
+        }
+    }
+    entries
 }
 
 #[expect(
@@ -239,6 +276,39 @@ mod tests {
         assert!(props.iter().any(|p| p.name == "host"));
         assert!(props.iter().any(|p| p.name == "port"));
         assert!(props.iter().any(|p| p.name == "debug"));
+    }
+
+    #[test]
+    fn a_package_says_the_modules_it_is_imported_as() {
+        for (manifest, expected) in [
+            (r#""version": "1.0.0""#, vec![]),
+            (r#""main": "lib/Logger""#, vec!["entry=lib/Logger"]),
+            (
+                r#""main": "dist/a.js", "source": "src/a.ts", "types": "dist/a.d.ts""#,
+                vec!["entry=src/a.ts", "entry=dist/a.js", "entry=dist/a.d.ts"],
+            ),
+            (
+                r#""exports": "./a.js", "main": "./a.js""#,
+                vec!["entry=./a.js"],
+            ),
+            (
+                r#""exports": { ".": { "import": { "default": "./a.ts" } }, "./b": "./b.ts" }"#,
+                vec!["entry=./a.ts", "entry/b=./b.ts"],
+            ),
+            (
+                r#""exports": { "./v2/*": { "types": "./types/*.d.ts", "default": "./v2/*.ts" } }"#,
+                vec!["entry/v2/*=./v2/*.ts", "entry/v2/*=./types/*.d.ts"],
+            ),
+            (r#""main": 3, "exports": null"#, vec![]),
+        ] {
+            let source = format!("{{ \"name\": \"@qa/log\", {manifest} }}");
+            let entities = extract_entities_json_config(&source, "log/package.json", "qa");
+            let identity = entities
+                .iter()
+                .find(|e| e.kind == EntityKind::ProjectIdentity)
+                .expect("the identity");
+            assert_eq!(identity.given_names, expected, "{manifest}");
+        }
     }
 
     #[test]

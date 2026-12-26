@@ -191,6 +191,33 @@ pub fn to_repo_relative(path: &Path, repo_root: &Path) -> String {
     }
 }
 
+/// The text of the source file at `path` ([`decode_source`]).
+pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
+    Ok(decode_source(&std::fs::read(path)?))
+}
+
+/// The text of a source file. The first bytes of a file written on Windows may
+/// say it is in UTF-16. A NUL is read as a space: the grammars take one, valid
+/// in a string, for the end of the file, and Neo4j stores none.
+pub(crate) fn decode_source(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    if text.contains('\0') {
+        text.replace('\0', " ")
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +493,32 @@ mod tests {
             !result.ends_with('/'),
             "result must not have trailing /: got {result}"
         );
+    }
+
+    /// Files written on Windows may be in UTF-16 or start with a mark, and a
+    /// string may hold a NUL.
+    #[test]
+    fn a_source_file_is_read_in_its_encoding() {
+        let text = "class Año { }\n";
+        let units = |swap: bool| -> Vec<u8> {
+            let bytes = |unit: u16| {
+                if swap {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                }
+            };
+            text.encode_utf16().flat_map(bytes).collect()
+        };
+        for (mark, bytes) in [
+            (&[0xFF, 0xFE][..], units(false)),
+            (&[0xFE, 0xFF], units(true)),
+            (&[0xEF, 0xBB, 0xBF], text.as_bytes().to_vec()),
+            (&[], text.as_bytes().to_vec()),
+        ] {
+            assert_eq!(decode_source(&[mark, bytes.as_slice()].concat()), text);
+        }
+        assert_eq!(decode_source(b"a = \"\0\" \xE9"), "a = \" \" \u{FFFD}");
+        assert_eq!(decode_source(b""), "");
     }
 }

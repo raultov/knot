@@ -191,6 +191,9 @@ impl TraitImplInputs {
             self.crates.insert(name.replace('-', "_"));
             return;
         }
+        // A library may be called otherwise than its package.
+        let crate_name = fqn.split("::").next().filter(|first| *first != fqn);
+        self.crates.extend(crate_name.map(str::to_string));
         self.types.entry(name).or_default().push(RustTypeRow {
             uuid,
             fqn,

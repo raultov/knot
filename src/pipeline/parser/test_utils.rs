@@ -1,6 +1,6 @@
 //! Test utilities for parsing snippets of code in memory.
 
-use crate::models::ReferenceIntent;
+use crate::models::{ParsedEntity, ReferenceIntent};
 use tree_sitter::{Parser, Tree};
 
 /// Parse a Java code snippet and return the syntax tree.
@@ -82,19 +82,6 @@ pub(crate) fn parse_kotlin_snippet(code: &str) -> Result<Tree, String> {
         .ok_or_else(|| "Failed to parse Kotlin code snippet".to_string())
 }
 
-/// Parse a Rust code snippet and return the syntax tree.
-#[cfg(test)]
-pub(crate) fn parse_rust_snippet(code: &str) -> Result<Tree, String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .map_err(|e| format!("Failed to set Rust language: {e}"))?;
-
-    parser
-        .parse(code, None)
-        .ok_or_else(|| "Failed to parse Rust code snippet".to_string())
-}
-
 /// Parse a Markdown snippet and return the syntax tree.
 #[cfg(test)]
 pub(crate) fn parse_markdown_snippet(code: &str) -> Result<Tree, String> {
@@ -157,21 +144,6 @@ pub(crate) fn collect_implements(intents: &[ReferenceIntent]) -> Vec<&str> {
         .filter_map(|r| {
             if let ReferenceIntent::Implements { interface, .. } = r {
                 Some(interface.as_str())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Collect `ValueReference` value names from a slice of reference intents.
-#[cfg(test)]
-pub(crate) fn collect_value_references(intents: &[ReferenceIntent]) -> Vec<&str> {
-    intents
-        .iter()
-        .filter_map(|r| {
-            if let ReferenceIntent::ValueReference { value_name, .. } = r {
-                Some(value_name.as_str())
             } else {
                 None
             }
@@ -242,12 +214,6 @@ pub(crate) fn find_interface_declaration(node: tree_sitter::Node) -> Option<tree
     find_first_node(node, &["interface_declaration"])
 }
 
-/// Find the first `variable_declaration` or `lexical_declaration`.
-#[cfg(test)]
-pub(crate) fn find_var_decl(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
-    find_first_node(node, &["variable_declaration", "lexical_declaration"])
-}
-
 /// Find the first `function_declaration`, `arrow_function`, or `lexical_declaration`.
 #[cfg(test)]
 pub(crate) fn find_function_decl(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
@@ -296,7 +262,6 @@ pub(crate) fn assert_jsx_component_invocation<F>(
 }
 
 /// Assert that a class/interface node has an `Extends` reference to the expected parent.
-/// Works with both JS (`extract_class_inheritance_js`) and TS (`extract_class_inheritance`).
 #[cfg(test)]
 pub(crate) fn assert_extends(intents: &[ReferenceIntent], expected: &str) {
     let found = intents
@@ -320,27 +285,6 @@ pub(crate) fn assert_implements(intents: &[ReferenceIntent], expected: &str) {
         "Expected Implements -> '{}', got {:?}",
         expected, intents
     );
-}
-
-/// Assert that `extract_class_inheritance_js` on the parsed code yields an `Extends` to `expected_parent`.
-#[cfg(test)]
-pub(crate) fn assert_js_class_inheritance<F>(code: &str, parse: F, expected_parent: &str)
-where
-    F: Fn(&str) -> Result<Tree, String>,
-{
-    let tree = parse(code).expect("Failed to parse code");
-    let class_node = find_class_declaration(tree.root_node()).expect("No class_declaration found");
-    let mut intents: Vec<ReferenceIntent> = Vec::new();
-    crate::pipeline::parser::languages::javascript::extract_class_inheritance_js(
-        class_node,
-        code.as_bytes(),
-        &mut intents,
-    );
-    assert!(
-        !intents.is_empty(),
-        "Expected at least one intent for: {code}"
-    );
-    assert_extends(&intents, expected_parent);
 }
 
 /// Assert that a JSX element extracted from parsed code has a single attribute matching `expected_attr` and `expected_value`.
@@ -396,4 +340,32 @@ pub(crate) fn assert_jsx_attributes_multi<F>(
             attrs
         );
     }
+}
+
+/// The entities of a small source tree, given by path, as a run parses them.
+#[cfg(test)]
+pub(crate) fn parse_repo(files: &[(&str, &str)]) -> Vec<ParsedEntity> {
+    use crate::pipeline::parser::{ParseConfig, parse_files_stream};
+
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut paths = Vec::new();
+    for (path, content) in files {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+        std::fs::write(&path, content).expect("the file");
+        paths.push(path);
+    }
+    let config = ParseConfig {
+        repo_root: root.path().to_path_buf(),
+        repo_path: Some(root.path().to_string_lossy().into_owned()),
+        repo_name: "probe".to_string(),
+        ..ParseConfig::default()
+    };
+    let (sender, mut parsed) = tokio::sync::mpsc::channel::<ParsedEntity>(10_000);
+    parse_files_stream(&paths, &config, sender, 1, None);
+    let mut entities = Vec::new();
+    while let Ok(entity) = parsed.try_recv() {
+        entities.push(entity);
+    }
+    entities
 }

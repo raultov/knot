@@ -130,6 +130,8 @@ pub struct ProjectIdentityRow {
     pub fqn: String,
     pub file_path: String,
     pub signature: Option<String>,
+    /// See [`crate::models::ParsedEntity::given_names`].
+    pub given_names: Vec<String>,
 }
 
 impl RepoQueryExt for GraphDb {
@@ -248,7 +250,8 @@ impl RepoQueryExt for GraphDb {
                 query(
                     "MATCH (e:Entity {kind: 'project_identity', repo_name: $repo_name})
                      RETURN e.fqn AS fqn, coalesce(e.file_path, '') AS file_path,
-                            e.signature AS signature",
+                            e.signature AS signature,
+                            coalesce(e.given_names, []) AS given_names",
                 )
                 .param("repo_name", repo_name),
             )
@@ -267,6 +270,7 @@ impl RepoQueryExt for GraphDb {
                 fqn,
                 file_path: row.get("file_path").unwrap_or_default(),
                 signature: row.get::<Option<String>>("signature").ok().flatten(),
+                given_names: row.get("given_names").unwrap_or_default(),
             });
         }
         Ok(identities)

@@ -1,40 +1,39 @@
-/// The package and imports of one source file. JVM call and type resolution
-/// uses them to tell same-named types of different packages apart (issue #45);
-/// JavaScript/TypeScript resolution uses the module bindings to prevent
-/// receiverless calls from crossing module boundaries without an import.
+/// The package and imports of one source file: what tells apart the types of
+/// one name of several packages or namespaces (issue #45), and what a name of
+/// a JavaScript, TypeScript or Python file stands for, whose FQNs hold no
+/// module.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportScope {
-    /// The file's `package`, if any.
+    /// The file's `package`, or its file-scoped namespace, if any.
     pub package: Option<String>,
-    /// Single-type imports: local name (the simple name, or a Kotlin `as`
-    /// alias) → imported FQN.
+    /// Single-type imports: local name (the simple name, or the alias of a
+    /// Kotlin `as` or a C# `using`) → imported FQN.
     pub imports: Vec<(String, String)>,
-    /// Packages imported on demand (`import com.x.*`).
+    /// Packages imported on demand (`import com.x.*`, `using Com.X;`), and
+    /// the modules a Python file imports every name of.
     pub wildcards: Vec<String>,
-    /// Local names imported by a JavaScript/TypeScript module, including
-    /// CommonJS `require` aliases. Empty for JVM files.
-    pub module_bindings: Vec<String>,
-    /// Local name → the specifier of the module it is imported from
-    /// (`./a.js`, `lodash`), for the bindings of `module_bindings` whose
-    /// module is written out. A binding may appear more than once.
+    /// JavaScript and TypeScript: local name → the specifier of the module it
+    /// is imported from (`./a.js`, `lodash`). Python: local name → the dotted
+    /// path it stands for (`app.db`, `.models.Repo`). A name may appear more
+    /// than once.
     pub module_sources: Vec<(String, String)>,
-    /// Local name → the name its module exports it as, for the bindings an
-    /// import renames (`import { helper as h }`,
-    /// `const { helper: h } = require(…)`) and for a default import, exported
-    /// as `default`.
+    /// JavaScript and TypeScript: local name → what its module exports it as,
+    /// for the names an import renames (`import { helper as h }`,
+    /// `const { helper: h } = require(…)`), a default import (`default`) and
+    /// the ones standing for the whole module (`*`).
     pub imported_names: Vec<(String, String)>,
     /// Java single static imports: member name → member FQN
     /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which
     /// name types.
     pub static_imports: Vec<(String, String)>,
-    /// Types whose static members a Java file imports on demand
-    /// (`import static com.x.Paths.*`).
+    /// Types whose static members a Java or C# file imports on demand
+    /// (`import static com.x.Paths.*`, `using static Com.X.Paths;`).
     pub static_wildcards: Vec<String>,
 }
 
 impl ImportScope {
-    /// The specifiers of the modules a JavaScript/TypeScript file imports
-    /// `local_name` from.
+    /// The modules a JavaScript or TypeScript file imports `local_name` from,
+    /// and the paths it stands for in a Python one.
     pub fn module_sources_of<'a>(&'a self, local_name: &str) -> impl Iterator<Item = &'a str> {
         self.module_sources
             .iter()
@@ -42,8 +41,14 @@ impl ImportScope {
             .map(|(_, specifier)| specifier.as_str())
     }
 
-    /// The name the module exports `local_name` as, when an import renames
-    /// it.
+    /// Whether the file imports anything: a name it does not declare is then
+    /// one of the language or of its platform, not one of a script loaded
+    /// beside it.
+    pub fn is_module(&self) -> bool {
+        !self.module_sources.is_empty() || !self.wildcards.is_empty()
+    }
+
+    /// What the module exports `local_name` as, when it is another name.
     pub fn imported_name_of(&self, local_name: &str) -> Option<&str> {
         self.imported_names
             .iter()

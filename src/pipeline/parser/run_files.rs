@@ -96,14 +96,15 @@ impl RunFiles {
 
     /// Record the crate the Rust `file` (repo-relative) is qualified
     /// against, as a [`RUST_CRATE_DEPENDENCY`] entry: a rename of the crate,
-    /// or a manifest taking the file over, re-parses it (issue #147).
+    /// another root file, or a manifest taking the file over, re-parses it
+    /// (issue #147).
     pub(crate) fn record_rust_crate(&self, file: &str) {
         let Some(repo) = self.rust_repo() else {
             return;
         };
         let entry = match repo.crates.crate_for_file(&repo.root.join(file)) {
             Some(root) => match self.relative(&root.root_dir.join("Cargo.toml")) {
-                Some(manifest) => format!("{RUST_CRATE_DEPENDENCY}{manifest}={}", root.crate_name),
+                Some(manifest) => format!("{RUST_CRATE_DEPENDENCY}{manifest}={}", root.layout()),
                 None => return,
             },
             None => RUST_CRATE_DEPENDENCY.to_string(),

@@ -2,10 +2,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 use super::context::{ResolutionContext, simple_type_name};
-use super::{module_paths, rust_paths};
-use crate::models::{CallIntent, EntityKind, ImportScope};
-use crate::pipeline::parser::languages::rust::MODULE_PATH_END;
-use crate::pipeline::parser::languages::typescript::DEFAULT_EXPORT;
+use super::hierarchy::{class_member, inherited_member, own_class, parents_of, type_hierarchy};
+use super::modules::is_of_modules;
+use super::named_types::{NamedType, named_type, type_of_fqn};
+use super::{bare_calls, cpp, receivers};
+use crate::models::{
+    ATTRIBUTE_RECEIVER, CREATION_RECEIVER, CallIntent, EntityKind, IMPLICIT_OBJECT_RECEIVER,
+    LanguageFamily, OBJECT_RECEIVER,
+};
 
 /// Re-pick the overload of an already resolved method when its arity does
 /// not match the call's argument count.
@@ -32,27 +36,39 @@ pub(crate) fn disambiguate_overload(
     let (Some(arg_count), Some(ac_map)) = (intent.arg_count, ctx.uuid_to_arg_count) else {
         return fqn_uuid;
     };
-    if ac_map.get(&fqn_uuid) == Some(&arg_count) {
+    if ac_map.get(&fqn_uuid) == Some(&arg_count) || ctx.modules.locals.has(&fqn_uuid) {
         return fqn_uuid;
     }
     let Some(fqn) = ctx.uuid_to_fqn.and_then(|fqns| fqns.get(&fqn_uuid)) else {
         return fqn_uuid;
     };
     let matches_arity = |uuid: &Uuid| ac_map.get(uuid) == Some(&arg_count);
-    let overloads = overloads_of(fqn, &fqn_uuid, ctx);
+    let file = ctx.file_of(&fqn_uuid);
+    // The same FQN in another file of these languages is another function.
+    let is_of_file = file.is_some_and(is_of_modules);
+    let overloads = || {
+        overloads_of(fqn, &fqn_uuid, ctx)
+            .iter()
+            .copied()
+            .filter(move |uuid| !is_of_file || ctx.file_of(uuid) == file)
+    };
 
-    if let Some(&overload) = overloads.iter().find(|u| matches_arity(u)) {
+    if let Some(overload) = overloads().find(matches_arity) {
         return overload;
     }
+    // `body(1, 2)` calls no property `body` of the class.
+    let is_value = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_value);
+    if is_value(&fqn_uuid)
+        && let Some(function) = overloads().find(|uuid| !is_value(uuid))
+    {
+        return disambiguate_overload(function, intent, ctx);
+    }
     if ac_map.contains_key(&fqn_uuid)
-        && let Some(&variable) = overloads.iter().find(|u| !ac_map.contains_key(u))
+        && let Some(variable) = overloads().find(|u| !ac_map.contains_key(u) && !is_value(u))
     {
         return variable;
     }
-    let overloads_span_hierarchy = ctx
-        .uuid_to_file
-        .get(&fqn_uuid)
-        .is_some_and(|file| super::overrides::overloads_span_hierarchy(file));
+    let overloads_span_hierarchy = file.is_some_and(super::overrides::overloads_span_hierarchy);
     if !overloads_span_hierarchy {
         return fqn_uuid;
     }
@@ -210,11 +226,29 @@ pub(crate) fn disambiguate_by_receiver_chain(
 /// - Python 3: `super().__init__()` → receiver is `"super()"`.
 /// - Python 2 / explicit form: `super(WebChatModel, self).__init__()` →
 ///   receiver is `"super(WebChatModel, self)"`.
+///
+/// What is read from it or returned by it (`super().run()`) is another value.
 pub(crate) fn is_super_receiver(receiver: &str) -> bool {
-    receiver == "super"
-        || ["super(", "super<", "super@"]
-            .iter()
-            .any(|form| receiver.starts_with(form))
+    let Some(form) = receiver.strip_prefix("super") else {
+        return false;
+    };
+    match form.chars().next() {
+        None => true,
+        Some('<' | '@') => !form.contains('('),
+        Some('(') => {
+            let mut depth = 0usize;
+            let end = form.find(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            end == Some(form.len() - 1)
+        }
+        Some(_) => false,
+    }
 }
 
 /// The member `method` of the type `class`, a dependency's never being
@@ -315,6 +349,9 @@ pub(crate) fn pick_deterministic_candidate(
         .map(|(_, uuid)| *uuid)
 }
 
+/// What creating an object of a Python class runs.
+const CONSTRUCTOR: &str = "__init__";
+
 /// Kinds whose call is an instantiation: `Foo()` runs `Foo.__init__`.
 pub(crate) fn is_constructible_kind(kind: &EntityKind) -> bool {
     matches!(
@@ -339,10 +376,9 @@ pub(crate) fn is_constructible_kind(kind: &EntityKind) -> bool {
 /// run): its kind and name are read from the graph, so the redirect is the
 /// one a `--clean` run makes (issue #103).
 ///
-/// The `__init__` is looked up from the class's FQN, so a nested class
-/// (`Outer.Worker`) never takes the `__init__` of a same-named class nested
-/// elsewhere (`Other.Worker`, issue #127). The name is the fallback for a
-/// class whose FQN is unknown.
+/// The `__init__` is that of the class itself: neither the one of a same-named
+/// class nested elsewhere (`Other.Worker`, issue #127) nor that of another
+/// module. A class of a dependency is known by its FQN, or by its name.
 ///
 /// Other intents (`TypeReference`, `ValueReference`, `Extends`, …) are unaffected.
 pub(crate) fn redirect_class_call_to_constructor(
@@ -354,126 +390,19 @@ pub(crate) fn redirect_class_call_to_constructor(
         .uuid_to_kind
         .and_then(|kinds| kinds.get(&uuid))
         .is_some_and(is_constructible_kind);
-    let Some(class) = ctx
-        .uuid_to_fqn
-        .and_then(|fqns| fqns.get(&uuid))
-        .or_else(|| ctx.uuid_to_name.and_then(|names| names.get(&uuid)))
-        .filter(|_| is_class)
-    else {
+    if !is_class {
         return uuid;
-    };
-    lookup_in_type_hierarchy(class, "__init__", caller_file_path, ctx).unwrap_or(uuid)
-}
-
-/// The methods the values of std types are called with most: one of these
-/// names alone says little of the receiver's type.
-const STD_METHODS: &[&str] = &[
-    "all",
-    "and_then",
-    "any",
-    "append",
-    "as_bytes",
-    "as_mut",
-    "as_ref",
-    "as_str",
-    "borrow",
-    "borrow_mut",
-    "bytes",
-    "chain",
-    "chars",
-    "clear",
-    "clone",
-    "cloned",
-    "cmp",
-    "collect",
-    "contains",
-    "contains_key",
-    "copied",
-    "count",
-    "drain",
-    "entry",
-    "enumerate",
-    "eq",
-    "expect",
-    "extend",
-    "filter",
-    "filter_map",
-    "find",
-    "first",
-    "flat_map",
-    "flatten",
-    "flush",
-    "fold",
-    "get",
-    "get_mut",
-    "insert",
-    "into",
-    "into_iter",
-    "is_empty",
-    "is_none",
-    "is_some",
-    "iter",
-    "iter_mut",
-    "join",
-    "keys",
-    "last",
-    "len",
-    "lines",
-    "load",
-    "lock",
-    "map",
-    "max",
-    "min",
-    "next",
-    "ok",
-    "parse",
-    "pop",
-    "position",
-    "push",
-    "push_str",
-    "read",
-    "recv",
-    "remove",
-    "replace",
-    "retain",
-    "rev",
-    "send",
-    "skip",
-    "sort",
-    "spawn",
-    "split",
-    "starts_with",
-    "store",
-    "sum",
-    "swap",
-    "take",
-    "to_string",
-    "to_vec",
-    "trim",
-    "unwrap",
-    "values",
-    "wait",
-    "write",
-    "zip",
-];
-
-/// Whether `uuid` is named like a method of std types.
-fn is_std_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
-    let fqn = ctx.uuid_to_fqn.and_then(|fqns| fqns.get(uuid));
-    fqn.is_some_and(|fqn| STD_METHODS.contains(&rust_paths::simple_name(fqn)))
-}
-
-/// Whether the receiver of a Rust call is a value (`x`, `self.items`,
-/// `Pcm::new()`), not a type (`Pcm`) nor a module path (`util::`).
-fn is_rust_value(receiver: &str) -> bool {
-    let name = receiver.rsplit(['.', ':']).next().unwrap_or(receiver);
-    let is_type = name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase);
-    name.ends_with([')', ']']) || !(name.is_empty() || is_type)
-}
-
-/// Whether `uuid` is a method of an `impl` block, not a function.
-fn is_rust_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
-    ctx.uuid_to_kind.and_then(|kinds| kinds.get(uuid)) == Some(&EntityKind::RustMethod)
+    }
+    let is_python = |file: &str| LanguageFamily::of_file(file) == Some(LanguageFamily::Python);
+    if ctx.file_of(&uuid).is_some_and(is_python) {
+        return class_member(uuid, CONSTRUCTOR, caller_file_path, ctx).unwrap_or(uuid);
+    }
+    let class = ctx
+        .fqn_of(&uuid)
+        .or_else(|| ctx.uuid_to_name?.get(&uuid).map(String::as_str));
+    class
+        .and_then(|class| lookup_in_type_hierarchy(class, CONSTRUCTOR, caller_file_path, ctx))
+        .unwrap_or(uuid)
 }
 
 /// Fallback ladder for homonym candidates that share the callee's method name
@@ -512,28 +441,7 @@ pub(super) fn resolve_homonym_fallback(
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let is_method_call = receiver.is_some() && caller_file_path.ends_with(".rs");
-    let named = uuids;
-    let mut uuids = ctx.callable_from(named, caller_file_path);
-    if is_method_call && receiver.is_some_and(is_rust_value) {
-        uuids
-            .to_mut()
-            .retain(|uuid| !ctx.associated_functions.contains(uuid));
-    }
-    let uuids: &[Uuid] = &uuids;
-    // A private Rust method another module cannot call still tells that the
-    // name is that of several methods: which one `x.collect()` calls, with
-    // `x` of an unknown type, is as unknown as if they were all public. So
-    // does any homonym of a method std types have too.
-    let tells_apart = |uuid: &Uuid| {
-        let is_method = is_rust_method(uuid, ctx) && !ctx.associated_functions.contains(uuid);
-        ctx.is_of_callable_language(uuid, caller_file_path)
-            && (is_method || is_std_method(uuid, ctx))
-    };
-    let hides_methods = is_method_call
-        && named
-            .iter()
-            .any(|uuid| !uuids.contains(uuid) && tells_apart(uuid));
+    let uuids: &[Uuid] = &ctx.callable_from(uuids, caller_file_path);
     let declared_arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|arities| arities.get(uuid));
     let receiver_types = receiver.map(receiver_type_names);
     let unshadowed: Vec<Uuid> = uuids
@@ -546,8 +454,7 @@ pub(super) fn resolve_homonym_fallback(
             })
         })
         .collect();
-    let declared_once =
-        is_single_declaration(uuids, ctx) && unshadowed.len() == uuids.len() && !hides_methods;
+    let declared_once = is_single_declaration(uuids, ctx) && unshadowed.len() == uuids.len();
     let candidates: Vec<Uuid> = unshadowed
         .into_iter()
         .filter(|uuid| match (arg_count, declared_arity(uuid)) {
@@ -580,15 +487,23 @@ pub(super) fn resolve_homonym_fallback(
 /// Whether `uuids`, the entities sharing a callee's name, declare a single
 /// thing: one entity, or several of one FQN — the overloads of a method, or
 /// a C++ member declared in a header and defined in a source file. An FQN
-/// is then as unique a name as a single entity's (issue #112).
-fn is_single_declaration(uuids: &[Uuid], ctx: &ResolutionContext) -> bool {
-    let fqn = |uuid: &Uuid| ctx.uuid_to_fqn.and_then(|fqns| fqns.get(uuid));
+/// is then as unique a name as a single entity's (issue #112), but for those
+/// holding no module: two files declaring `open` declare two things.
+pub(super) fn is_single_declaration(uuids: &[Uuid], ctx: &ResolutionContext) -> bool {
+    let declared = |uuid: &Uuid| {
+        let file = ctx.file_of(uuid).filter(|file| {
+            matches!(
+                LanguageFamily::of_file(file),
+                Some(LanguageFamily::JavaScript | LanguageFamily::Python)
+            )
+        });
+        ctx.fqn_of(uuid).map(|fqn| (fqn, file))
+    };
     match uuids {
         [] => false,
         [_] => true,
-        [first, rest @ ..] => {
-            fqn(first).is_some_and(|declared| rest.iter().all(|u| fqn(u) == Some(declared)))
-        }
+        [first, rest @ ..] => declared(first)
+            .is_some_and(|first| rest.iter().all(|uuid| declared(uuid) == Some(first))),
     }
 }
 
@@ -601,7 +516,11 @@ fn is_single_declaration(uuids: &[Uuid], ctx: &ResolutionContext) -> bool {
 /// method of the repository. Other languages carry no import scope and keep
 /// the name-only fallback, as does a target outside the batch, whose FQN is
 /// unknown.
-fn visible_from_jvm_caller(uuid: &Uuid, caller_file_path: &str, ctx: &ResolutionContext) -> bool {
+pub(super) fn visible_from_jvm_caller(
+    uuid: &Uuid,
+    caller_file_path: &str,
+    ctx: &ResolutionContext,
+) -> bool {
     let is_jvm = std::path::Path::new(caller_file_path)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -651,6 +570,10 @@ fn resolve_super_call(
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let receiver = intent.receiver.as_deref()?;
+    if let Some(class) = own_class(caller, ctx) {
+        return inherited_member(class, &intent.method, caller.file_path, ctx)
+            .map(|uuid| disambiguate_overload(uuid, intent, ctx));
+    }
     let named = receiver
         .strip_prefix("super<")
         .and_then(|types| types.strip_suffix('>'));
@@ -679,39 +602,119 @@ fn resolve_super_call(
         }
         None => innermost?,
     };
-    parents_of(class, ctx)
+    let parents = parents_of(class, ctx);
+    let of_superclass = parents
         .iter()
-        .find_map(|parent| resolve_on_named_type(parent, intent, caller, ctx))
+        .find_map(|parent| resolve_on_named_type(parent, intent, caller, ctx));
+    // Kotlin writes `super` for the only supertype having an `m`, one of its
+    // interfaces perhaps. A superclass outside the index may have it as well.
+    let is_known = |parent: &String| ctx.fqn_to_uuid.contains_key(parent);
+    of_superclass.or_else(|| {
+        let has_interfaces = caller.language == Language::Kotlin && parents.iter().all(is_known);
+        ctx.implements_map
+            .get(class)
+            .filter(|_| has_interfaces)?
+            .iter()
+            .find_map(|interface| resolve_on_named_type(interface, intent, caller, ctx))
+    })
+}
+
+/// The languages whose calls are resolved each in its own way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Language {
+    Java,
+    Kotlin,
+    Groovy,
+    CSharp,
+    /// C included.
+    Cpp,
+    /// TypeScript included.
+    JavaScript,
+    Python,
+    /// Varnish, and the files holding no code. The calls of Rust are not
+    /// resolved here ([`super::rust_calls`]).
+    Other,
+}
+
+impl Language {
+    fn of_file(path: &str) -> Self {
+        let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+        match (LanguageFamily::of_file(path), extension) {
+            (Some(LanguageFamily::Jvm), Some("java")) => Self::Java,
+            (Some(LanguageFamily::Jvm), Some("kt" | "kts")) => Self::Kotlin,
+            (Some(LanguageFamily::Jvm), _) => Self::Groovy,
+            (Some(LanguageFamily::CSharp), _) => Self::CSharp,
+            (Some(LanguageFamily::C), _) => Self::Cpp,
+            (Some(LanguageFamily::JavaScript), _) => Self::JavaScript,
+            (Some(LanguageFamily::Python), _) => Self::Python,
+            _ => Self::Other,
+        }
+    }
+
+    /// Whether a receiverless call inside a type looks the method up in the
+    /// type and its supertypes before anything else, as `this.m()` does
+    /// (issue #101). Elsewhere a bare `m()` is a free-function call: Python,
+    /// JavaScript and TypeScript always spell the receiver.
+    fn has_implicit_this(self) -> bool {
+        matches!(
+            self,
+            Self::Java | Self::Kotlin | Self::Groovy | Self::CSharp | Self::Cpp
+        )
+    }
 }
 
 /// The caller-side context a call intent is resolved from.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct CallerScope<'a> {
     pub file_path: &'a str,
+    pub language: Language,
+    /// The FQN of the caller itself.
+    pub fqn: &'a str,
+    /// The line of the name being resolved, 0 when it is not known.
+    pub line: usize,
     /// Short name of the enclosing type (`PriceAdjuster`).
     pub enclosing_class: Option<&'a str>,
     /// Fully qualified enclosing type when the parser provides it
     /// (`shop::pricing::PriceAdjuster` for Rust methods).
     pub enclosing_class_fqn: Option<&'a str>,
-    /// The caller is Rust code: compound receivers are resolved by
-    /// [`resolve_rust_compound_receiver_call`].
-    pub is_rust: bool,
-    /// The caller is an ES module or CommonJS file: receiverless calls obey
-    /// file/import visibility instead of repository-global name fallback.
-    pub is_javascript: bool,
-    /// A receiverless `m()` inside a type may be a method the type inherits
-    /// (Java, Kotlin, Groovy, C#): see [`has_implicit_this`].
-    pub implicit_this: bool,
+    /// The type the caller extends, when it is a function doing so.
+    pub extended_type: Option<&'a str>,
+    /// The types the objects around the caller without a class of their own
+    /// are made from ([`crate::models::ObjectTypes`]).
+    pub object_types: &'a [String],
+    /// Those of the objects in the caller.
+    pub inner_object_types: &'a [String],
 }
 
-/// Languages where a receiverless call inside a type looks the method up in
-/// the type and its supertypes before anything else, as `this.m()` does
-/// (issue #101). Elsewhere a bare `m()` is a free-function call: Rust,
-/// Python, JavaScript and TypeScript always spell the receiver.
-pub(crate) fn has_implicit_this(file_path: &str) -> bool {
-    std::path::Path::new(file_path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension, "java" | "kt" | "kts" | "groovy" | "cs"))
+impl<'a> CallerScope<'a> {
+    /// The scope of the calls of an entity of the file at `file_path`.
+    pub(crate) fn of_file(file_path: &'a str, fqn: &'a str) -> Self {
+        Self {
+            file_path,
+            language: Language::of_file(file_path),
+            fqn,
+            line: 0,
+            enclosing_class: None,
+            enclosing_class_fqn: None,
+            extended_type: None,
+            object_types: &[],
+            inner_object_types: &[],
+        }
+    }
+
+    /// Whether `receiver` is the object the caller is a method of, or its
+    /// class (`cls`).
+    pub(super) fn is_this(&self, receiver: &str) -> bool {
+        match receiver {
+            "this" => true,
+            "self" => matches!(
+                self.language,
+                Language::Python | Language::JavaScript | Language::Other
+            ),
+            "cls" => self.language == Language::Python,
+            _ => false,
+        }
+    }
 }
 
 /// The key of the caller's enclosing type the hierarchy walk starts from:
@@ -725,96 +728,8 @@ fn hierarchy_root<'a>(caller: &CallerScope<'a>, ctx: &ResolutionContext) -> Opti
         .or(caller.enclosing_class)
 }
 
-/// The `extends` parents of `class`, looked up by the name given and, for a
-/// qualified or generic one the map does not know (`models.Base`,
-/// `Base<T>`), by its simple name. The FQN of an indexed type is exact: one
-/// the map does not know has no parents, whatever a same-named type of
-/// another package extends (issue #118).
-fn parents_of<'a>(class: &str, ctx: &'a ResolutionContext) -> &'a [String] {
-    let simple = simple_type_name(class);
-    ctx.extends_map
-        .get(class)
-        .or_else(|| {
-            let exact = simple != class && ctx.fqn_to_uuid.contains_key(class);
-            (!exact).then(|| ctx.extends_map.get(simple)).flatten()
-        })
-        .map_or(&[], Vec::as_slice)
-}
-
-/// `true` for a receiver the Rust parser renders from a compound expression:
-/// `self`, a field path (`self.repo`) or a call chain (`a.b()`, `(expr)`).
-/// A plain identifier (`sku`) or type (`Repo`) is not compound.
-fn is_rust_compound_receiver(receiver: &str) -> bool {
-    receiver == "self" || receiver.contains(['.', '(', '[', '!'])
-}
-
-/// A Rust call through a module path (`coreb::util::helper()`): the parser
-/// keeps the path as the receiver, `<path>::`, anchored at the crate when
-/// it names a module of the caller's crate (issue #150). When the crate the
-/// path starts with declares no such name (a crate outside the index), the
-/// name lookup runs as for a bare call, unless that crate is the standard
-/// library's: `std::thread::spawn` is no `spawn` of the repository.
-fn resolve_rust_module_path_call(
-    intent: &CallIntent,
-    module_path: &str,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let is_std = matches!(rust_paths::crate_of(module_path), "std" | "core" | "alloc");
-    resolve_rust_path(&intent.method, module_path, !is_std, caller.file_path, ctx)
-}
-
-/// A Rust call through a module path followed by its generic arguments
-/// (`coreb::util::parse::<u8>()`, issue #202): it binds as its plain form,
-/// except that a path starting with no crate of the index binds only to a
-/// function whose FQN ends with it, never by the function's name alone:
-/// `serde_yaml::from_str::<T>()` calls no `from_str` of the repository.
-pub(crate) fn resolve_rust_generic_path_call(
-    function: &str,
-    module_path: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let is_indexed = ctx.rust_crates.contains(rust_paths::crate_of(module_path));
-    resolve_rust_path(function, module_path, is_indexed, caller_file_path, ctx)
-}
-
-/// The function `<module_path><name>`, or the one of that name the path
-/// leads to (see [`rust_paths::candidates`]).
-fn resolve_rust_path(
-    name: &str,
-    module_path: &str,
-    anywhere: bool,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let path = format!("{module_path}{name}");
-    // The path is proof enough that the caller sees the function.
-    let exact = ctx.fqn_to_uuid.get(&path).and_then(|uuid| {
-        overloads_of(&path, uuid, ctx)
-            .iter()
-            .find(|uuid| ctx.is_of_callable_language(uuid, caller_file_path))
-    });
-    if let Some(&uuid) = exact {
-        return Some(uuid);
-    }
-    let fqn_of = |uuid: &Uuid| {
-        ctx.uuid_to_fqn
-            .and_then(|fqns| fqns.get(uuid))
-            .map_or("", String::as_str)
-    };
-    let named: Vec<(Uuid, &str)> = ctx
-        .name_to_uuids
-        .get(name)?
-        .iter()
-        .map(|uuid| (*uuid, fqn_of(uuid)))
-        .collect();
-    let candidates = rust_paths::candidates(&path, &named, anywhere);
-    resolve_homonym_fallback(&candidates, None, None, caller_file_path, ctx)
-}
-
 /// `price_rules` → `PriceRules`.
-fn snake_to_camel(segment: &str) -> String {
+pub(super) fn snake_to_camel(segment: &str) -> String {
     segment
         .split('_')
         .map(|part| {
@@ -826,68 +741,16 @@ fn snake_to_camel(segment: &str) -> String {
         .collect()
 }
 
-/// Resolve a Rust call on a compound receiver from evidence only.
-///
-/// The receiver's type is unknown without type inference, so the name-only
-/// homonym fallback would bind `skus.iter().collect()` or
-/// `self.label.as_str()` to whichever user method shares the std method's
-/// name (issue #36). Instead:
-///
-/// - `self` binds to the enclosing type (or its parents) and is terminal;
-/// - any other compound receiver binds to `<Type>::<method>` where `Type` is
-///   its last path segment in CamelCase — a field or getter named after its
-///   type (`self.repo` → `Repo`, `self.price_rules()` → `PriceRules`).
-fn resolve_rust_compound_receiver_call(
-    intent: &CallIntent,
-    receiver: &str,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    if receiver == "self" {
-        return resolve_implicit_this_call(intent, caller, ctx);
-    }
-    let segment = receiver
-        .rsplit('.')
-        .next()?
-        .trim_end_matches("()")
-        .trim_end_matches("[]")
-        .rsplit("::")
-        .next()?;
-    if segment.is_empty()
-        || segment == "self"
-        || !segment.chars().all(|c| c.is_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let type_name = snake_to_camel(segment);
-    let uuid = lookup_method_by_class_and_name(&type_name, &intent.method, caller.file_path, ctx)?;
-    Some(disambiguate_overload(uuid, intent, ctx))
-}
-
-/// A Rust call on a variable whose type is not written, named after it in
-/// more than one word: `index_state.save()` → `IndexState::save`. A one-word
-/// name is tried with every language's ([`receiver_type_names`]).
-fn resolve_snake_case_receiver_call(
-    intent: &CallIntent,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let receiver = intent.receiver.as_deref()?;
-    if !caller.is_rust || !receiver.contains('_') {
-        return None;
-    }
-    let type_name = snake_to_camel(receiver);
-    lookup_method_by_class_and_name(&type_name, &intent.method, caller.file_path, ctx)
-}
-
-fn resolve_implicit_this_call(
+/// The method of the type around the caller, or of its supertypes, a call on
+/// nothing or on `this` is one of.
+pub(super) fn resolve_implicit_this_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let explicit_receiver = match intent.receiver.as_deref() {
         None => false,
-        Some("this" | "self") => true,
+        Some(receiver) if caller.is_this(receiver) => true,
         Some(_) => return None,
     };
 
@@ -913,7 +776,7 @@ fn resolve_implicit_this_call(
     // (issue #41). A bare `m()` is covered only where the language makes
     // `this` implicit (issue #101): in Rust it is a free-function call,
     // never a method of the enclosing type.
-    if explicit_receiver || caller.implicit_this {
+    if explicit_receiver || caller.language.has_implicit_this() {
         let root = hierarchy_root(caller, ctx).unwrap_or(enclosing_class);
         return resolve_in_type_hierarchy(root, intent, caller.file_path, ctx);
     }
@@ -970,128 +833,25 @@ fn resolve_static_receiver_call(
 }
 
 /// The method called on the type the caller's file names `type_name`, or on
-/// one of its supertypes.
+/// one of its supertypes. The FQN of a type names no other.
 fn resolve_on_named_type(
     type_name: &str,
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    match pinned_type(type_name, caller.file_path, ctx) {
-        Some(TypePin::Indexed(type_fqn)) => {
-            resolve_in_type_hierarchy(&type_fqn, intent, caller.file_path, ctx)
-        }
-        Some(TypePin::External) => None,
-        None => resolve_in_type_hierarchy(type_name, intent, caller.file_path, ctx),
-    }
-}
-
-/// What the caller file's imports and package say about an unqualified,
-/// capitalized type name (issue #45).
-pub(crate) enum TypePin {
-    /// The name denotes this indexed type.
-    Indexed(String),
-    /// A single-type import binds the name to a type no indexed repository
-    /// declares.
-    External,
-}
-
-/// Java/Kotlin precedence: a single-type import (by name or Kotlin alias),
-/// then a type of the caller's own package, then an on-demand import.
-/// Same-package and on-demand candidates only count when indexed, since
-/// the name may equally come from `java.lang` or another implicit scope.
-/// A member type written through its outer type (`Outer.Zeta`) is pinned
-/// through the outer type ([`pinned_member_type`], issue #126).
-/// `None` when the caller's file carries no imports (other languages) or
-/// nothing pins the name, so the name-based lookups apply unchanged.
-pub(crate) fn pinned_type(
-    name: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<TypePin> {
-    if let Some((outer, members)) = name.split_once('.') {
-        return pinned_member_type(outer, members, caller_file_path, ctx);
-    }
-    if !is_type_identifier(name) {
-        return None;
-    }
-    let scope = ctx.import_scopes.get(caller_file_path)?;
-    if let Some(type_fqn) = scope.imported(name) {
-        return Some(if ctx.fqn_to_uuid.contains_key(type_fqn) {
-            TypePin::Indexed(type_fqn.to_string())
-        } else {
-            TypePin::External
-        });
-    }
-    scope
-        .implicit_candidates(name)
-        .find(|type_fqn| ctx.fqn_to_uuid.contains_key(type_fqn))
-        .map(TypePin::Indexed)
-}
-
-/// A capitalized identifier: `Outer`, `Zeta`, `Inner$1`.
-fn is_type_identifier(name: &str) -> bool {
-    name.starts_with(char::is_uppercase)
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-}
-
-/// `Outer.Zeta`: `outer` pinned as a simple name, then `members` looked up
-/// as an indexed type under it, so a same-named member type of another
-/// package's `Outer` is never taken (issue #126). A member of an external
-/// type is external. `None` when a segment is not a type name or the
-/// pinned outer type has no such indexed member type ([`member_type`]).
-fn pinned_member_type(
-    outer: &str,
-    members: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<TypePin> {
-    if !members.split('.').all(is_type_identifier) {
-        return None;
-    }
-    match pinned_type(outer, caller_file_path, ctx)? {
-        TypePin::External => Some(TypePin::External),
-        TypePin::Indexed(outer_fqn) => {
-            member_type(&outer_fqn, members, caller_file_path, ctx).map(TypePin::Indexed)
-        }
-    }
-}
-
-/// The FQN of the type `members` names after the type `outer`, an FQN: one
-/// that `outer` declares, inherits (issue #229) or, in Kotlin, holds in its
-/// companion object, whose members have the FQN of its own
-/// (`Host.Companion.Key` is `qa.Host.Key`).
-fn member_type(
-    outer: &str,
-    members: &str,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<String> {
-    let kind_of = |uuid: &Uuid| ctx.uuid_to_kind.and_then(|kinds| kinds.get(uuid));
-    let is_type = |uuid: &Uuid| kind_of(uuid).is_none_or(EntityKind::is_type_like);
-    let declared = format!("{outer}.{members}");
-    if ctx.fqn_to_uuid.get(&declared).is_some_and(is_type) {
-        return Some(declared);
-    }
-    let is_companion = |name: &str| {
-        let object = ctx.fqn_to_uuid.get(&format!("{outer}.{name}"));
-        name == "Companion" || object.and_then(kind_of) == Some(&EntityKind::KotlinCompanionObject)
-    };
-    let member = match members.split_once('.') {
-        Some((object, member)) if is_companion(object) => member,
+    let is_fqn = type_name.contains('.') && type_of_fqn(type_name, ctx).is_some();
+    let named = named_type(type_name, caller, ctx).filter(|_| !is_fqn);
+    let class = match &named {
+        Some(NamedType::Indexed(fqn)) => fqn,
         Some(_) => return None,
-        None => members,
+        None => type_name,
     };
-    let found = lookup_in_type_hierarchy(outer, member, caller_file_path, ctx).filter(is_type)?;
-    ctx.uuid_to_fqn?.get(&found).cloned()
+    resolve_in_type_hierarchy(class, intent, caller.file_path, ctx)
 }
 
-/// Breadth-first over `class` and its `extends` ancestors, so a method
-/// inherited from a parent type (e.g. a sub-interface field calling a
-/// method declared on its super-interface) still resolves. The nearest
-/// declaring type wins.
+/// The method called of the type `class` or of the nearest of its supertypes
+/// declaring one, the overload taking its arguments.
 fn resolve_in_type_hierarchy(
     class: &str,
     intent: &CallIntent,
@@ -1102,35 +862,23 @@ fn resolve_in_type_hierarchy(
         .map(|uuid| disambiguate_overload(uuid, intent, ctx))
 }
 
-/// [`resolve_in_type_hierarchy`] without the overload pick.
-fn lookup_in_type_hierarchy(
+/// The `method` of the type `class`, or of the nearest of its supertypes
+/// declaring one ([`type_hierarchy`]): a sub-interface has the methods of its
+/// super-interface.
+pub(super) fn lookup_in_type_hierarchy(
     class: &str,
     method: &str,
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let mut visited: HashSet<&str> = HashSet::from([class]);
-    let mut queue: VecDeque<&str> = VecDeque::from([class]);
-    while let Some(class_name) = queue.pop_front() {
-        if let Some(uuid) =
-            lookup_method_by_class_and_name(class_name, method, caller_file_path, ctx)
-        {
-            return Some(uuid);
-        }
-        for parent in parents_of(class_name, ctx) {
-            if visited.insert(parent.as_str()) {
-                queue.push_back(parent.as_str());
-            }
-        }
-    }
-
-    None
+    type_hierarchy(class, ctx)
+        .find_map(|class| lookup_method_by_class_and_name(class, method, caller_file_path, ctx))
 }
 
 /// The type names a receiver expression may denote: its last dotted segment
 /// (`engine.chatter` → `chatter`) and that segment capitalized (`Chatter`),
 /// for receivers named after their type.
-fn receiver_type_names(receiver: &str) -> (&str, String) {
+pub(super) fn receiver_type_names(receiver: &str) -> (&str, String) {
     let receiver_class = receiver.rsplit('.').next().map_or(receiver, str::trim);
     let mut chars = receiver_class.chars();
     let capitalized = chars.next().map_or_else(String::new, |first| {
@@ -1142,7 +890,7 @@ fn receiver_type_names(receiver: &str) -> (&str, String) {
 /// The suffixes of a dotted `receiver` with two segments or more, longest
 /// first: `models.Outer.Mid` → `models.Outer.Mid`, `Outer.Mid`. None for a
 /// receiver that is not a path of identifiers (`a.b()`, `xs[0].y`).
-fn receiver_type_paths(receiver: &str) -> impl Iterator<Item = &str> {
+pub(super) fn receiver_type_paths(receiver: &str) -> impl Iterator<Item = &str> {
     let is_path = receiver.split('.').all(|segment| {
         !segment.is_empty()
             && segment
@@ -1176,26 +924,14 @@ fn is_external_type_receiver(receiver: &str, ctx: &ResolutionContext) -> bool {
             .any(|segment| ctx.name_to_uuids.contains_key(segment.trim()))
 }
 
-fn resolve_receiver_call(
+/// A call on a receiver of a Varnish file, by its name.
+fn resolve_named_receiver_call(
     intent: &CallIntent,
     caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
     let receiver = intent.receiver.as_ref()?;
     let (receiver_class, capitalized) = receiver_type_names(receiver);
-    // A receiver named after a type the caller's file pins (`config` for an
-    // imported `com.b.Config`, a field typed `Outer.Zeta` for an imported
-    // `com.b.Outer`) binds within that type only: the name-based scan below
-    // would mix in same-named types of other packages.
-    match pinned_type(receiver, caller_file_path, ctx)
-        .or_else(|| pinned_type(&capitalized, caller_file_path, ctx))
-    {
-        Some(TypePin::Indexed(type_fqn)) => {
-            return resolve_in_type_hierarchy(&type_fqn, intent, caller_file_path, ctx);
-        }
-        Some(TypePin::External) => return None,
-        None => {}
-    }
     // A dotted receiver names its type by more than its last segment
     // (`models.Outer.Mid`): the longest suffix declaring the method wins,
     // where the last segment alone (`Mid`) also matches a homonym nested in
@@ -1267,215 +1003,95 @@ fn resolve_receiver_call(
     None
 }
 
-/// Whether a JavaScript/TypeScript receiverless call may target `uuid`.
-/// Cross-file targets require an import binding, and fields/constants are
-/// never callable targets. Same-file import aliases stay eligible so the
-/// alias pass can redirect them to their imported function (issue #48).
-/// The kind of a target outside the batch (an unchanged file in an
-/// incremental run) is read from the graph, so the same targets are kept as
-/// in a `--clean` run (issue #96); one of unknown kind is kept on its import
-/// binding.
-fn javascript_bare_call_candidate(
-    uuid: &Uuid,
-    caller_file_path: &str,
-    imported: bool,
-    ctx: &ResolutionContext,
-) -> bool {
-    let same_file = ctx
-        .uuid_to_file
-        .get(uuid)
-        .is_some_and(|file| file == caller_file_path);
-    if !same_file && !imported {
-        return false;
-    }
-    let callable = ctx
-        .uuid_to_kind
-        .and_then(|kinds| kinds.get(uuid))
-        .is_none_or(|kind| {
-            matches!(
-                kind,
-                EntityKind::Function | EntityKind::Method | EntityKind::Class
-            )
-        });
-    callable || (same_file && ctx.alias_map.contains_key(uuid))
-}
-
-/// The `candidates` of a JavaScript/TypeScript bare call to `name` that the
-/// modules `caller_file` imports `name` from may declare (issue #140):
-/// those of the module file a relative specifier names, else, when it
-/// declares none, those under the directory of that name, which the module
-/// may re-export (`./lib` → `lib/index.js` → `lib/impl.js`). The caller's
-/// own declarations stay, so a renamed import's alias keeps its redirect.
-/// With no relative specifier (a package, a path alias) the candidates are
-/// left as they are; a module outside the repository declares none of them.
-fn within_imported_modules(
-    candidates: Vec<Uuid>,
-    name: &str,
-    caller_file: &str,
-    scope: &ImportScope,
-    ctx: &ResolutionContext,
-) -> Vec<Uuid> {
-    let specifiers: Vec<&str> = scope
-        .module_sources_of(name)
-        .filter(|specifier| module_paths::is_relative_specifier(specifier))
-        .collect();
-    if specifiers.is_empty() {
-        return candidates;
-    }
-    let modules: Vec<String> = specifiers
-        .iter()
-        .filter_map(|specifier| module_paths::relative_module_path(caller_file, specifier))
-        .collect();
-    // `None`: the caller's own file; `Some(match)`: a file of a module.
-    let placement = |uuid: &Uuid| -> Option<Option<module_paths::ModuleMatch>> {
-        let file = ctx.uuid_to_file.get(uuid)?;
-        if file == caller_file {
-            return Some(None);
-        }
-        modules
-            .iter()
-            .filter_map(|module| module_paths::module_match(module, file))
-            .min()
-            .map(Some)
-    };
-    let best = candidates.iter().filter_map(|uuid| placement(uuid)?).min();
-    candidates
-        .into_iter()
-        .filter(|uuid| placement(uuid).is_some_and(|p| p.is_none() || p == best))
-        .collect()
-}
-
-/// What the module a file imports `local_name` from exports by default
-/// (`import Power from './engine'`, issue #230). None for a package, and for
-/// a module whose default export is unknown (`export default wrap(Engine)`).
-fn default_import_target(
-    local_name: &str,
-    file_path: &str,
-    scope: &ImportScope,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    scope
-        .module_sources_of(local_name)
-        .flat_map(|specifier| module_paths::relative_module_files(file_path, specifier))
-        .find_map(|file| ctx.default_exports.get(&file).copied())
-        .flatten()
-}
-
-/// A bare call to a name a JavaScript/TypeScript import renames
-/// (`import { helper as h }`, `const { helper: h } = require(…)`) calls what
-/// the module declares under the original name (issue #149), or exports by
-/// default. The caller's own declarations of that name are another binding.
-fn resolve_renamed_import_call(
-    intent: &CallIntent,
-    caller_file_path: &str,
-    scope: &ImportScope,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let exported = scope.imported_name_of(&intent.method)?;
-    if exported == DEFAULT_EXPORT {
-        return default_import_target(&intent.method, caller_file_path, scope, ctx);
-    }
-    let candidates: Vec<Uuid> = ctx
-        .name_to_uuids
-        .get(exported)?
-        .iter()
-        .copied()
-        .filter(|uuid| {
-            ctx.uuid_to_file
-                .get(uuid)
-                .is_some_and(|file| file != caller_file_path)
-                && javascript_bare_call_candidate(uuid, caller_file_path, true, ctx)
-        })
-        .collect();
-    let candidates =
-        within_imported_modules(candidates, &intent.method, caller_file_path, scope, ctx);
-    resolve_homonym_fallback(&candidates, intent.arg_count, None, caller_file_path, ctx)
-}
-
-fn resolve_bare_call(
+/// A call on nothing in a Varnish file.
+fn resolve_function_call(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    if intent.receiver.is_some() {
-        return None;
-    }
-    let caller_file_path = caller.file_path;
-    if caller.is_javascript
-        && let Some(scope) = ctx.import_scopes.get(caller_file_path)
-        && let Some(uuid) = resolve_renamed_import_call(intent, caller_file_path, scope, ctx)
-    {
-        return Some(uuid);
-    }
-    let uuids = ctx.name_to_uuids.get(&intent.method)?;
-    if caller.is_javascript {
-        let scope = ctx.import_scopes.get(caller_file_path);
-        let imported = scope.is_some_and(|scope| {
-            scope
-                .module_bindings
-                .iter()
-                .any(|binding| binding == &intent.method)
-        });
-        let candidates: Vec<Uuid> = uuids
-            .iter()
-            .copied()
-            .filter(|uuid| javascript_bare_call_candidate(uuid, caller_file_path, imported, ctx))
-            .collect();
-        let candidates = match scope {
-            Some(scope) => {
-                within_imported_modules(candidates, &intent.method, caller_file_path, scope, ctx)
-            }
-            None => candidates,
-        };
-        return resolve_homonym_fallback(
-            &candidates,
-            intent.arg_count,
-            None,
-            caller_file_path,
-            ctx,
-        );
-    }
-    if caller_file_path.ends_with(".rs") {
-        // `m()` is a function, never a method.
-        let functions: Vec<Uuid> = uuids
-            .iter()
-            .copied()
-            .filter(|uuid| !is_rust_method(uuid, ctx))
-            .collect();
-        return resolve_homonym_fallback(&functions, None, None, caller_file_path, ctx);
-    }
-    resolve_homonym_fallback(uuids, intent.arg_count, None, caller_file_path, ctx)
+    let named = ctx
+        .name_to_uuids
+        .get(&intent.method)
+        .filter(|_| intent.receiver.is_none())?;
+    resolve_homonym_fallback(named, None, None, caller.file_path, ctx)
 }
 
+/// The call of a Varnish file.
+fn resolve_named_call(
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    resolve_implicit_this_call(intent, caller, ctx)
+        .or_else(|| resolve_static_receiver_call(intent, caller, ctx))
+        .or_else(|| resolve_named_receiver_call(intent, caller.file_path, ctx))
+        .or_else(|| resolve_function_call(intent, caller, ctx))
+}
+
+/// The method called on an object of all of `types`, the first one that has it
+/// being taken.
+fn on_types(
+    types: &str,
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    types.split(',').find_map(|name| {
+        let on_type = CallIntent {
+            receiver: Some(name.to_string()),
+            ..intent.clone()
+        };
+        receivers::resolve_receiver_call(&on_type, caller, ctx)
+    })
+}
+
+/// What the call `intent` made by `caller` calls.
 pub(crate) fn resolve_single_call_intent(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let caller_file_path = caller.file_path;
-    // `super.` calls are terminal: an unresolved super() must never fall
-    // through to the bare-name fallback (it would be misattributed to self).
-    if intent.receiver.as_deref().is_some_and(is_super_receiver) {
+    let receiver = intent.receiver.as_deref();
+    if caller.language == Language::Cpp && cpp::is_named(receiver) {
+        return cpp::resolve_cpp_call(intent, caller, ctx);
+    }
+    // An unresolved `super.m()` is no other call: by its name alone it would
+    // be one of the class around it.
+    if receiver.is_some_and(is_super_receiver) {
         return resolve_super_call(intent, caller, ctx);
     }
-    if let Some(module_path) = intent
-        .receiver
-        .as_deref()
-        .filter(|receiver| receiver.ends_with(MODULE_PATH_END) && caller.file_path.ends_with(".rs"))
-    {
-        return resolve_rust_module_path_call(intent, module_path, caller, ctx);
+    if caller.language == Language::Other {
+        return resolve_named_call(intent, caller, ctx);
     }
-    if caller.is_rust
-        && let Some(receiver) = intent.receiver.as_deref()
-        && is_rust_compound_receiver(receiver)
-    {
-        return resolve_rust_compound_receiver_call(intent, receiver, caller, ctx);
+    let after = |marker: &str| {
+        let qualifier = receiver?.strip_prefix(marker)?;
+        (qualifier.is_empty() || qualifier.starts_with(' ')).then(|| qualifier.trim_start())
+    };
+    if let Some(qualifier) = after(CREATION_RECEIVER) {
+        return bare_calls::resolve_creation(intent, qualifier, caller, ctx);
     }
-    resolve_implicit_this_call(intent, caller, ctx)
-        .or_else(|| resolve_static_receiver_call(intent, caller, ctx))
-        .or_else(|| resolve_snake_case_receiver_call(intent, caller, ctx))
-        .or_else(|| resolve_receiver_call(intent, caller_file_path, ctx))
-        .or_else(|| resolve_bare_call(intent, caller, ctx))
+    if let Some(qualifier) = after(ATTRIBUTE_RECEIVER) {
+        return bare_calls::resolve_attribute(intent, qualifier, caller, ctx);
+    }
+    let object_types = |marker: &str| receiver?.strip_prefix(marker)?.strip_suffix('>');
+    if let Some(types) = object_types(OBJECT_RECEIVER) {
+        return on_types(types, intent, caller, ctx);
+    }
+    if let Some(types) = object_types(IMPLICIT_OBJECT_RECEIVER) {
+        let bare = CallIntent {
+            receiver: None,
+            ..intent.clone()
+        };
+        let member = types
+            .split(',')
+            .find_map(|name| resolve_on_named_type(name, intent, caller, ctx));
+        return member.or_else(|| bare_calls::resolve_bare_call(&bare, caller, ctx));
+    }
+    if receiver.is_some() {
+        receivers::resolve_receiver_call(intent, caller, ctx)
+    } else {
+        bare_calls::resolve_bare_call(intent, caller, ctx)
+    }
 }
 
 #[cfg(test)]
@@ -1539,6 +1155,17 @@ mod tests {
         assert!(entities[0].relationships.is_empty());
     }
 
+    /// The scope of a file importing each `(name, module)`.
+    fn imports(names: &[(&str, &str)]) -> std::sync::Arc<ImportScope> {
+        let sources = names.iter();
+        std::sync::Arc::new(ImportScope {
+            module_sources: sources
+                .map(|(name, module)| (name.to_string(), module.to_string()))
+                .collect(),
+            ..ImportScope::default()
+        })
+    }
+
     /// A cross-file JavaScript function requires an import binding; a
     /// same-file function remains visible without one.
     #[test]
@@ -1588,10 +1215,7 @@ mod tests {
             vec![(local_uuid, RelationshipType::Calls)]
         );
 
-        entities[0].import_scope = Some(std::sync::Arc::new(ImportScope {
-            module_bindings: vec!["applyDiscount".to_string()],
-            ..ImportScope::default()
-        }));
+        entities[0].import_scope = Some(imports(&[("applyDiscount", "./discount")]));
         resolve_reference_intents(&mut entities);
         assert!(
             entities[0]
@@ -1611,26 +1235,28 @@ mod tests {
             "orders.ts",
             EntityKind::Function,
         );
-        caller.import_scope = Some(std::sync::Arc::new(ImportScope {
-            module_bindings: vec!["applyDiscount".to_string()],
-            ..ImportScope::default()
-        }));
+        caller.import_scope = Some(imports(&[("applyDiscount", "./discount")]));
         caller.reference_intents.push(ReferenceIntent::Call {
             method: "applyDiscount".to_string(),
             receiver: None,
             line: 1,
             arg_count: None,
         });
-        let unchanged = Uuid::new_v4();
+        let (mut mappings, uuids) = stored_mappings(&[(
+            "applyDiscount",
+            "applyDiscount",
+            "discount.ts",
+            EntityKind::Function,
+        )]);
+        mappings.target_kinds.clear();
         let mut entities = vec![caller];
-        crate::pipeline::ingest::resolve::resolve_reference_intents_with_context(
+        crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings(
             &mut entities,
-            HashMap::from([("applyDiscount".to_string(), unchanged)]),
-            HashMap::from([("applyDiscount".to_string(), vec![unchanged])]),
+            mappings,
         );
         assert_eq!(
             entities[0].relationships,
-            vec![(unchanged, RelationshipType::Calls)]
+            vec![(uuids[0], RelationshipType::Calls)]
         );
     }
 
@@ -1680,16 +1306,26 @@ mod tests {
         );
     }
 
-    /// Mappings holding the entities `(name, fqn, kind)` read from the
+    /// Mappings holding the entities `(name, fqn, file, kind)` read from the
     /// graph, outside the batch.
     fn stored_mappings(
-        stored: &[(&str, &str, EntityKind)],
+        stored: &[(&str, &str, &str, EntityKind)],
     ) -> (crate::db::graph::EntityMappings, Vec<Uuid>) {
         let mut mappings = crate::db::graph::EntityMappings::default();
         let uuids = stored
             .iter()
-            .map(|(name, fqn, kind)| {
+            .enumerate()
+            .map(|(line, (name, fqn, file, kind))| {
                 let uuid = Uuid::new_v4();
+                let declared = crate::db::graph::StoredEntity {
+                    name: name.to_string(),
+                    fqn: fqn.to_string(),
+                    file_path: file.to_string(),
+                    start_line: line + 1,
+                    in_class: fqn.contains('.'),
+                    ..Default::default()
+                };
+                mappings.local_entities.insert(uuid, declared);
                 mappings.fqn_to_uuid.insert(fqn.to_string(), uuid);
                 mappings
                     .name_to_uuids
@@ -1709,6 +1345,7 @@ mod tests {
     fn test_member_access_to_a_method_outside_the_batch_is_a_call() {
         let mut app =
             mock_resolution_entity_with_kind("App", "App", None, "src/App.ts", EntityKind::Class);
+        app.import_scope = Some(imports(&[("Base", "./Base")]));
         app.reference_intents.push(ReferenceIntent::Extends {
             parent: "Base".to_string(),
             line: 3,
@@ -1721,8 +1358,8 @@ mod tests {
             line: 5,
         }];
         let (mappings, uuids) = stored_mappings(&[
-            ("Base", "Base", EntityKind::Class),
-            ("handler", "Base.handler", EntityKind::Method),
+            ("Base", "Base", "src/Base.ts", EntityKind::Class),
+            ("handler", "Base.handler", "src/Base.ts", EntityKind::Method),
         ]);
 
         let mut entities = vec![register, app];
@@ -1738,10 +1375,10 @@ mod tests {
     }
 
     /// Issue #96: a bare call to imported names read from the graph binds
-    /// as in a `--clean` run: never to a constant, to the function of a
-    /// name declared both ways.
+    /// as in a `--clean` run: to a constant, which is only read when it is an
+    /// argument, and to the function of a name declared both ways.
     #[test]
-    fn test_js_bare_call_skips_constants_outside_the_batch() {
+    fn test_js_bare_call_binds_as_in_the_batch_outside_it() {
         let mut run = mock_resolution_entity_with_kind(
             "run",
             "run",
@@ -1749,23 +1386,31 @@ mod tests {
             "src/app.ts",
             EntityKind::Function,
         );
-        run.import_scope = Some(std::sync::Arc::new(ImportScope {
-            module_bindings: vec!["debounced".to_string(), "arrow".to_string()],
-            ..ImportScope::default()
-        }));
-        run.reference_intents = ["debounced", "arrow"]
+        let modules = [
+            ("debounced", "./util"),
+            ("LIMIT", "./util"),
+            ("arrow", "./util"),
+        ];
+        run.import_scope = Some(imports(&modules));
+        run.reference_intents = [("debounced", Some(1)), ("LIMIT", None), ("arrow", None)]
             .into_iter()
-            .map(|method| ReferenceIntent::Call {
+            .map(|(method, arg_count)| ReferenceIntent::Call {
                 method: method.to_string(),
                 receiver: None,
                 line: 4,
-                arg_count: None,
+                arg_count,
             })
             .collect();
         let (mappings, uuids) = stored_mappings(&[
-            ("debounced", "debounced", EntityKind::Constant),
-            ("arrow", "arrow", EntityKind::Constant),
-            ("arrow", "arrow", EntityKind::Function),
+            (
+                "debounced",
+                "debounced",
+                "src/util.ts",
+                EntityKind::Constant,
+            ),
+            ("LIMIT", "LIMIT", "src/util.ts", EntityKind::Constant),
+            ("arrow", "arrow", "src/util.ts", EntityKind::Constant),
+            ("arrow", "arrow", "src/util.ts", EntityKind::Function),
         ]);
 
         let mut entities = vec![run];
@@ -1776,7 +1421,11 @@ mod tests {
 
         assert_eq!(
             entities[0].relationships,
-            vec![(uuids[2], RelationshipType::Calls)]
+            vec![
+                (uuids[0], RelationshipType::Calls),
+                (uuids[1], RelationshipType::References),
+                (uuids[3], RelationshipType::Calls),
+            ]
         );
     }
 
@@ -1821,53 +1470,6 @@ mod tests {
         assert_eq!(
             entities[0].relationships[0],
             (entities[1].uuid, RelationshipType::Calls)
-        );
-    }
-
-    #[test]
-    fn test_e2e_rust_same_file_function_resolution() {
-        let function = |name: &str, module: &str, file_path: &str| {
-            let fqn = format!("knot::pipeline::parser::{module}::{name}");
-            mock_resolution_entity_with_kind(name, &fqn, None, file_path, EntityKind::Function)
-        };
-        let calling = |line: usize, caller: ResolutionEntity| ResolutionEntity {
-            reference_intents: vec![ReferenceIntent::Call {
-                method: "find_nearest_entity_by_line".to_string(),
-                receiver: None,
-                line,
-                arg_count: None,
-            }],
-            ..caller
-        };
-        let orphans_file = "src/pipeline/parser/orphans.rs";
-        let rust_file = "src/pipeline/parser/languages/rust.rs";
-
-        let orphans_fn = function("find_nearest_entity_by_line", "orphans", orphans_file);
-        let rust_fn = function("find_nearest_entity_by_line", "languages::rust", rust_file);
-        let rust_caller = calling(
-            258,
-            function("collect_rust_type_references", "languages::rust", rust_file),
-        );
-        let orphans_caller = calling(
-            8,
-            function("collect_orphaned_references", "orphans", orphans_file),
-        );
-
-        let orphans_fn_uuid = orphans_fn.uuid;
-        let rust_fn_uuid = rust_fn.uuid;
-
-        let mut entities = vec![orphans_fn, rust_fn, rust_caller, orphans_caller];
-        resolve_reference_intents(&mut entities);
-
-        let rust_caller_rels = &entities[2].relationships;
-        assert_eq!(rust_caller_rels.len(), 1);
-        assert_eq!(rust_caller_rels[0], (rust_fn_uuid, RelationshipType::Calls));
-
-        let orphans_caller_rels = &entities[3].relationships;
-        assert_eq!(orphans_caller_rels.len(), 1);
-        assert_eq!(
-            orphans_caller_rels[0],
-            (orphans_fn_uuid, RelationshipType::Calls)
         );
     }
 
@@ -1925,73 +1527,6 @@ mod tests {
             !caller
                 .relationships
                 .contains(&(module_uuid, RelationshipType::Calls))
-        );
-    }
-
-    #[test]
-    fn test_resolve_rust_qualified_call_with_homonyms() {
-        let widget_a_new =
-            mock_resolution_entity_at("new", "WidgetA::new", Some("WidgetA"), "test/sample.rs");
-        let widget_b_new =
-            mock_resolution_entity_at("new", "WidgetB::new", Some("WidgetB"), "test/sample.rs");
-
-        let mut caller = mock_resolution_entity_with_kind(
-            "exercise_qualified_calls",
-            "exercise_qualified_calls",
-            None,
-            "test/sample.rs",
-            EntityKind::Function,
-        );
-        caller.reference_intents = vec![ReferenceIntent::Call {
-            method: "new".to_string(),
-            receiver: Some("WidgetA".to_string()),
-            line: 50,
-            arg_count: None,
-        }];
-
-        let widget_a_new_uuid = widget_a_new.uuid;
-        let widget_b_new_uuid = widget_b_new.uuid;
-
-        let mut entities = vec![widget_a_new, widget_b_new, caller];
-        resolve_reference_intents(&mut entities);
-
-        let caller_entity = entities.last().unwrap();
-        assert!(
-            caller_entity
-                .relationships
-                .contains(&(widget_a_new_uuid, RelationshipType::Calls))
-        );
-        assert!(
-            !caller_entity
-                .relationships
-                .contains(&(widget_b_new_uuid, RelationshipType::Calls))
-        );
-    }
-
-    #[test]
-    fn test_resolve_rust_self_method_call() {
-        let foo_helper =
-            mock_resolution_entity_at("helper", "Foo::helper", Some("Foo"), "test/sample.rs");
-
-        let mut foo_bar =
-            mock_resolution_entity_at("bar", "Foo::bar", Some("Foo"), "test/sample.rs");
-        foo_bar.reference_intents = vec![ReferenceIntent::Call {
-            method: "helper".to_string(),
-            receiver: Some("Foo".to_string()),
-            line: 30,
-            arg_count: None,
-        }];
-
-        let foo_helper_uuid = foo_helper.uuid;
-
-        let mut entities = vec![foo_helper, foo_bar];
-        resolve_reference_intents(&mut entities);
-
-        let foo_bar_entity = entities.last().unwrap();
-        assert!(
-            foo_bar_entity
-                .relationships
-                .contains(&(foo_helper_uuid, RelationshipType::Calls))
         );
     }
 
@@ -2080,17 +1615,12 @@ mod tests {
             ("a.c", Some("a.c"), 1),
             ("a.c", None, 0),
         ] {
+            let file = stored_file.unwrap_or_default();
             let (mut mappings, uuids) =
-                stored_mappings(&[("scale", "scale", EntityKind::CFunction)]);
+                stored_mappings(&[("scale", "scale", file, EntityKind::CFunction)]);
             mappings.internal_functions.insert(uuids[0]);
-            if let Some(file) = stored_file {
-                let stored = crate::db::graph::StoredEntity {
-                    name: "scale".to_string(),
-                    fqn: "scale".to_string(),
-                    file_path: file.to_string(),
-                    ..Default::default()
-                };
-                mappings.local_entities.insert(uuids[0], stored);
+            if stored_file.is_none() {
+                mappings.local_entities.clear();
             }
             let mut entities = vec![ResolutionEntity {
                 reference_intents: vec![ReferenceIntent::Call {
@@ -2106,85 +1636,6 @@ mod tests {
         }
     }
 
-    /// A crate-anchored Rust method (`<crate>::<module>::<Type>::<method>`)
-    /// as the Rust qualifier emits it, with its `enclosing_class_fqn`.
-    fn rust_method(name: &str, type_fqn: &str, file_path: &str) -> ResolutionEntity {
-        let type_name = type_fqn.rsplit("::").next().unwrap();
-        let mut entity = mock_resolution_entity_with_kind(
-            name,
-            &format!("{type_fqn}::{name}"),
-            Some(type_name),
-            file_path,
-            EntityKind::RustMethod,
-        );
-        entity.enclosing_class_fqn = Some(type_fqn.to_string());
-        entity
-    }
-
-    fn self_call(method: &str) -> ReferenceIntent {
-        ReferenceIntent::Call {
-            method: method.to_string(),
-            receiver: Some("self".to_string()),
-            line: 1,
-            arg_count: None,
-        }
-    }
-
-    /// Issue #36: `self.helper()` must bind to the enclosing type's method
-    /// through its crate-anchored FQN, never to a homonym on another type in
-    /// the same file nor to the same-named type in another module.
-    #[test]
-    fn test_resolve_rust_self_call_with_crate_anchored_fqns() {
-        let own = rust_method("compute_value", "shop::PriceAdjuster", "src/lib.rs");
-        let same_file_homonym =
-            rust_method("compute_value", "shop::DiscountAdjuster", "src/lib.rs");
-        let other_module = rust_method(
-            "compute_value",
-            "shop::other::PriceAdjuster",
-            "src/other.rs",
-        );
-        let mut caller = rust_method("adjust", "shop::PriceAdjuster", "src/lib.rs");
-        caller.reference_intents = vec![self_call("compute_value")];
-        let mut other_caller =
-            rust_method("recompute", "shop::other::PriceAdjuster", "src/other.rs");
-        other_caller.reference_intents = vec![self_call("compute_value")];
-
-        let own_uuid = own.uuid;
-        let other_module_uuid = other_module.uuid;
-
-        let mut entities = vec![same_file_homonym, other_module, own, caller, other_caller];
-        resolve_reference_intents(&mut entities);
-
-        assert_eq!(
-            entities[3].relationships,
-            vec![(own_uuid, RelationshipType::Calls)]
-        );
-        assert_eq!(
-            entities[4].relationships,
-            vec![(other_module_uuid, RelationshipType::Calls)]
-        );
-    }
-
-    /// Without `enclosing_class_fqn` (e.g. fixtures with no crate root), a
-    /// `self` call still resolves through the short type name.
-    #[test]
-    fn test_resolve_rust_self_call_without_enclosing_fqn() {
-        let own = rust_method("helper", "__loose::sample::Foo", "sample.rs");
-        let homonym = rust_method("helper", "__loose::sample::Bar", "sample.rs");
-        let mut caller = rust_method("run", "__loose::sample::Foo", "sample.rs");
-        caller.enclosing_class_fqn = None;
-        caller.reference_intents = vec![self_call("helper")];
-
-        let own_uuid = own.uuid;
-        let mut entities = vec![homonym, own, caller];
-        resolve_reference_intents(&mut entities);
-
-        assert_eq!(
-            entities[2].relationships,
-            vec![(own_uuid, RelationshipType::Calls)]
-        );
-    }
-
     fn receiver_call(method: &str, receiver: &str) -> ReferenceIntent {
         ReferenceIntent::Call {
             method: method.to_string(),
@@ -2192,98 +1643,6 @@ mod tests {
             line: 1,
             arg_count: None,
         }
-    }
-
-    /// Resolve `intents` issued by a Rust method of `shop::PriceAdjuster`
-    /// against `targets` and return the FQNs it ends up calling.
-    fn rust_call_targets(
-        targets: Vec<ResolutionEntity>,
-        intents: Vec<ReferenceIntent>,
-    ) -> Vec<String> {
-        let mut caller = rust_method("caller", "shop::PriceAdjuster", "src/lib.rs");
-        caller.reference_intents = intents;
-        let mut entities = targets;
-        entities.push(caller);
-        resolve_reference_intents(&mut entities);
-
-        let caller = entities.last().unwrap();
-        let mut fqns: Vec<String> = caller
-            .relationships
-            .iter()
-            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
-            .map(|e| e.fqn.clone())
-            .collect();
-        fqns.sort();
-        fqns
-    }
-
-    /// Issue #36: a std method on a receiver of unknown type
-    /// (`skus.iter().collect()`, `self.label.as_str()`) must never bind to
-    /// the only user-defined method that happens to share its name.
-    #[test]
-    fn test_resolve_rust_compound_receiver_skips_name_only_fallback() {
-        let targets = vec![
-            rust_method("collect", "shop::recall::Pool", "src/recall.rs"),
-            rust_method("as_str", "shop::query::Tier", "src/query.rs"),
-            mock_resolution_entity_at(
-                "find",
-                "AlphaSearchService.find",
-                Some("AlphaSearchService"),
-                "web/alpha.ts",
-            ),
-        ];
-        let intents = vec![
-            receiver_call("collect", "skus.iter().map()"),
-            receiver_call("as_str", "self.label"),
-            receiver_call("find", "self.items.iter()"),
-        ];
-        assert!(rust_call_targets(targets, intents).is_empty());
-    }
-
-    /// `self.m()` with no `m` on the enclosing type (e.g. a derived
-    /// `self.clone()`) is terminal: no fallback to a same-named method.
-    #[test]
-    fn test_resolve_rust_self_call_is_terminal() {
-        let targets = vec![rust_method("clone", "shop::Other", "src/lib.rs")];
-        let intents = vec![self_call("clone")];
-        assert!(rust_call_targets(targets, intents).is_empty());
-    }
-
-    /// The last path segment of a compound receiver is evidence of its type:
-    /// `self.repo.save()` → `Repo::save`, `self.price_rules().apply()` →
-    /// `PriceRules::apply` (snake_case getter/field named after its type).
-    #[test]
-    fn test_resolve_rust_compound_receiver_by_last_segment_type() {
-        let targets = vec![
-            rust_method("save", "shop::store::Repo", "src/store.rs"),
-            rust_method("save", "shop::Draft", "src/lib.rs"),
-            rust_method("apply", "shop::rules::PriceRules", "src/rules.rs"),
-        ];
-        let intents = vec![
-            receiver_call("save", "self.repo"),
-            receiver_call("apply", "self.price_rules()"),
-        ];
-        assert_eq!(
-            rust_call_targets(targets, intents),
-            vec!["shop::rules::PriceRules::apply", "shop::store::Repo::save"]
-        );
-    }
-
-    /// A plain identifier receiver keeps the pre-existing resolution ladder
-    /// (including the name-only fallback) — only compound receivers, which
-    /// the Rust parser used to drop entirely, are evidence-only.
-    #[test]
-    fn test_resolve_rust_identifier_receiver_unchanged() {
-        let targets = vec![rust_method(
-            "adjust",
-            "shop::pricing::PriceAdjuster",
-            "src/pricing.rs",
-        )];
-        let intents = vec![receiver_call("adjust", "adjuster")];
-        assert_eq!(
-            rust_call_targets(targets, intents),
-            vec!["shop::pricing::PriceAdjuster::adjust"]
-        );
     }
 
     #[test]
@@ -2432,9 +1791,14 @@ mod tests {
             "src/main.rs",
             EntityKind::RustFunction,
         );
+        let typed_call = |method: &str, path: &str| ReferenceIntent::RustTypedCall {
+            method: method.to_string(),
+            receiver_types: vec![path.to_string()],
+            line: 1,
+        };
         dispatch.reference_intents = vec![
-            receiver_call("handle", "Tool"),
-            receiver_call("ping", "Shared"),
+            typed_call("handle", "lite::tools::Tool"),
+            typed_call("ping", "core::Shared"),
         ];
         let dependencies = [
             ("core::tools::Tool::handle", "handle"),
@@ -2505,10 +1869,9 @@ mod tests {
     }
 
     /// A capitalized receiver naming an indexed entity (a C# property) is
-    /// not known to be external, and a same-file homonym (`Self::build()`)
-    /// still wins: both keep the fallback.
+    /// not known to be external: it keeps the fallback.
     #[test]
-    fn test_indexed_or_same_file_receiver_keeps_homonym_fallback() {
+    fn test_indexed_receiver_keeps_homonym_fallback() {
         let mut place = mock_resolution_entity_with_kind(
             "Place",
             "Shop.OrderService.Place",
@@ -2537,36 +1900,6 @@ mod tests {
         assert_eq!(
             entities[0].relationships,
             vec![(save_uuid, RelationshipType::Calls)]
-        );
-
-        let mut checkout = mock_resolution_entity_with_kind(
-            "checkout",
-            "shop::Cart::checkout",
-            Some("Cart"),
-            "src/cart.rs",
-            EntityKind::RustFunction,
-        );
-        checkout.reference_intents = vec![receiver_call("build", "Self")];
-        let build = mock_resolution_entity_with_kind(
-            "build",
-            "shop::Cart::build",
-            Some("Cart"),
-            "src/cart.rs",
-            EntityKind::RustFunction,
-        );
-        let build_uuid = build.uuid;
-        let other = mock_resolution_entity_with_kind(
-            "build",
-            "shop::Order::build",
-            Some("Order"),
-            "src/order.rs",
-            EntityKind::RustFunction,
-        );
-        let mut entities = vec![checkout, build, other];
-        resolve_reference_intents(&mut entities);
-        assert_eq!(
-            entities[0].relationships,
-            vec![(build_uuid, RelationshipType::Calls)]
         );
     }
 
@@ -2775,7 +2108,8 @@ mod tests {
 
     /// Issue #42: from Java/Kotlin, an untyped receiver binds to the only
     /// same-named method only when its type is visible from the caller's
-    /// file; bare calls and other languages keep the name-only fallback.
+    /// file; other languages keep the name-only fallback. A bare call is one
+    /// of a method of the types around it, never of another type's.
     #[test]
     fn test_untyped_receiver_needs_visible_target_in_jvm_files() {
         let converter = "com.x.other.EventConverter.convertPayload";
@@ -2827,11 +2161,9 @@ mod tests {
             ),
             vec![top_level]
         );
-        // Bare calls (static imports are not in the scope) and languages
-        // without an import scope keep the name-only fallback.
-        assert_eq!(
-            untyped_receiver_targets(java, scope(&[], &[]), None, converter),
-            vec![converter]
+        assert!(
+            untyped_receiver_targets(java, scope(&[], &["com.x.other"]), None, converter)
+                .is_empty()
         );
         assert_eq!(
             untyped_receiver_targets("src/app/resource.py", None, mapper, converter),
@@ -3117,7 +2449,6 @@ mod tests {
     /// and leave the call to the homonym `Frame.url`.
     #[test]
     fn test_this_call_walks_supertypes_outside_the_batch() {
-        use crate::db::graph::EntityMappings;
         use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
 
         let mut cdp_page = mock_resolution_entity_with_kind(
@@ -3134,37 +2465,22 @@ mod tests {
         let mut run =
             mock_resolution_entity_at("run", "CdpPage.run", Some("CdpPage"), "src/CdpPage.ts");
         run.reference_intents = vec![receiver_call("url", "this")];
-        let (mid_page, page, page_url, frame_url) = (
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
-        );
-        let stored = [
-            ("MidPage", "MidPage", mid_page),
-            ("Page", "Page", page),
-            ("url", "Page.url", page_url),
-            ("url", "Frame.url", frame_url),
-        ];
-        let mut mappings = EntityMappings::default();
-        for (name, fqn, uuid) in stored {
-            mappings.fqn_to_uuid.insert(fqn.to_string(), uuid);
-            mappings
-                .name_to_uuids
-                .entry(name.to_string())
-                .or_default()
-                .push(uuid);
-        }
-        mappings
-            .extends_map
-            .insert("MidPage".to_string(), vec!["Page".to_string()]);
+        let (mut mappings, uuids) = stored_mappings(&[
+            ("MidPage", "MidPage", "src/MidPage.ts", EntityKind::Class),
+            ("Page", "Page", "src/Page.ts", EntityKind::Class),
+            ("url", "Page.url", "src/Page.ts", EntityKind::Method),
+            ("url", "Frame.url", "src/Frame.ts", EntityKind::Method),
+        ]);
+        let page = (uuids[1], "Page".to_string());
+        mappings.class_parents.insert(uuids[0], vec![page]);
+        cdp_page.import_scope = Some(imports(&[("MidPage", "./MidPage")]));
 
         let mut entities = vec![run, cdp_page];
         resolve_reference_intents_with_mappings(&mut entities, mappings);
 
         assert_eq!(
             entities[0].relationships,
-            vec![(page_url, RelationshipType::Calls)]
+            vec![(uuids[2], RelationshipType::Calls)]
         );
     }
 
@@ -3237,10 +2553,7 @@ mod tests {
     ) -> Vec<String> {
         let mut caller = mock_resolution_entity_at("main", "app.main", None, caller_file);
         if caller_file != file_path {
-            caller.import_scope = Some(std::sync::Arc::new(ImportScope {
-                module_bindings: vec!["helper".to_string()],
-                ..ImportScope::default()
-            }));
+            caller.import_scope = Some(imports(&[("helper", &format!("./{file_path}"))]));
         }
         caller.reference_intents.push(ReferenceIntent::Call {
             method: "helper".to_string(),
@@ -3248,7 +2561,9 @@ mod tests {
             line: 1,
             arg_count: Some(call_arity),
         });
-        let mut helper = mock_resolution_entity_at("helper", "lib.helper", None, file_path);
+        let kind = EntityKind::Function;
+        let mut helper =
+            mock_resolution_entity_with_kind("helper", "helper", None, file_path, kind);
         helper.signature = Some(params.to_string());
         let mut entities = vec![helper, caller];
         resolve_reference_intents(&mut entities);
@@ -3276,14 +2591,8 @@ mod tests {
             caller_file,
             EntityKind::Function,
         );
-        caller.import_scope = Some(std::sync::Arc::new(ImportScope {
-            module_bindings: vec!["helper".to_string()],
-            module_sources: specifiers
-                .iter()
-                .map(|specifier| ("helper".to_string(), specifier.to_string()))
-                .collect(),
-            ..ImportScope::default()
-        }));
+        let sources: Vec<(&str, &str)> = specifiers.iter().map(|path| ("helper", *path)).collect();
+        caller.import_scope = Some(imports(&sources));
         caller.reference_intents.push(ReferenceIntent::Call {
             method: "helper".to_string(),
             receiver: None,
@@ -3353,147 +2662,6 @@ mod tests {
         assert!(imported_helper_targets("main.js", &["../out.js"], &["local.js"]).is_empty());
     }
 
-    /// The FQNs a Rust call to `helper` through `module_path` (the receiver
-    /// the parser keeps, `<path>::`) binds to, among `declared` functions.
-    fn rust_module_path_call_targets(module_path: &str, declared: &[&str]) -> Vec<String> {
-        rust_path_call_targets(
-            ReferenceIntent::Call {
-                method: "helper".to_string(),
-                receiver: Some(module_path.to_string()),
-                line: 2,
-                arg_count: None,
-            },
-            declared,
-        )
-    }
-
-    /// The FQNs `call`, made by a function of the crate `app`, binds to
-    /// among the `declared` functions `helper`.
-    fn rust_path_call_targets(call: ReferenceIntent, declared: &[&str]) -> Vec<String> {
-        let mut caller = mock_resolution_entity_with_kind(
-            "via_path",
-            "app::via_path",
-            None,
-            "crates/app/src/lib.rs",
-            EntityKind::RustFunction,
-        );
-        caller.reference_intents.push(call);
-        let mut entities = vec![caller];
-        entities.extend(declared.iter().map(|fqn| {
-            let file = format!("crates/{}/src/lib.rs", fqn.split("::").next().unwrap());
-            mock_resolution_entity_with_kind("helper", fqn, None, &file, EntityKind::RustFunction)
-        }));
-        resolve_reference_intents(&mut entities);
-        entities[0]
-            .relationships
-            .iter()
-            .filter_map(|(uuid, _)| entities.iter().find(|e| e.uuid == *uuid))
-            .map(|e| e.fqn.clone())
-            .collect()
-    }
-
-    /// Issue #150: a call through a module path binds to the function of
-    /// that FQN beside a homonym of another crate; a re-export binds within
-    /// the crate the path names; a module outside the index keeps the name
-    /// lookup.
-    #[test]
-    fn test_rust_call_through_a_module_path_binds_its_fqn() {
-        let homonyms = ["corea::util::helper", "coreb::util::helper"];
-        assert_eq!(
-            rust_module_path_call_targets("coreb::util::", &homonyms),
-            ["coreb::util::helper"]
-        );
-        assert_eq!(
-            rust_module_path_call_targets("corea::util::", &homonyms),
-            ["corea::util::helper"]
-        );
-        // `pub use util::helper;` at the root of coreb.
-        assert_eq!(
-            rust_module_path_call_targets("coreb::", &homonyms),
-            ["coreb::util::helper"]
-        );
-        // Neither crate is the module's: the homonyms stay ambiguous; a
-        // single function keeps binding by name.
-        assert!(rust_module_path_call_targets("std::mem::", &homonyms).is_empty());
-        assert_eq!(
-            rust_module_path_call_targets("other::", &["coreb::util::helper"]),
-            ["coreb::util::helper"]
-        );
-    }
-
-    /// Issue #202: a module path followed by generic arguments binds as the
-    /// plain one does, except that a path out of the index binds nothing:
-    /// neither a homonym nor the only function of that name.
-    #[test]
-    fn test_rust_generic_path_call_never_binds_by_name_alone() {
-        let targets = |module_path: &str, declared: &[&str]| {
-            rust_path_call_targets(
-                ReferenceIntent::RustGenericPathCall {
-                    function: "helper".to_string(),
-                    module_path: module_path.to_string(),
-                    line: 2,
-                },
-                declared,
-            )
-        };
-        let homonyms = ["corea::util::helper", "coreb::util::helper"];
-        assert_eq!(targets("coreb::util::", &homonyms), ["coreb::util::helper"]);
-        // `pub use util::helper;` at the root of coreb.
-        assert_eq!(targets("coreb::", &homonyms), ["coreb::util::helper"]);
-        // `util`, brought in by a glob import, unless two modules match.
-        assert_eq!(
-            targets("util::", &["app::util::helper", "app::helper"]),
-            ["app::util::helper"]
-        );
-        assert!(targets("util::", &homonyms).is_empty());
-        // `serde_yaml::helper::<T>()`.
-        assert!(targets("serde_yaml::", &["app::helper"]).is_empty());
-        assert!(targets("yaml::", &["app::serde_yaml::helper"]).is_empty());
-    }
-
-    /// Issue #202: a crate of the index may re-export the function of
-    /// another one (`pub use corea::helper;` in `core-facade`).
-    #[test]
-    fn test_rust_generic_path_call_through_an_indexed_crate() {
-        let call = |module_path: &str| {
-            let mut caller = mock_resolution_entity_with_kind(
-                "via_path",
-                "app::via_path",
-                None,
-                "app/src/lib.rs",
-                EntityKind::RustFunction,
-            );
-            caller
-                .reference_intents
-                .push(ReferenceIntent::RustGenericPathCall {
-                    function: "helper".to_string(),
-                    module_path: module_path.to_string(),
-                    line: 2,
-                });
-            let helper = mock_resolution_entity_with_kind(
-                "helper",
-                "corea::helper",
-                None,
-                "corea/src/lib.rs",
-                EntityKind::RustFunction,
-            );
-            let package = |name: &str, kind: EntityKind| {
-                let fqn = format!("cargo:{name}:1.0");
-                mock_resolution_entity_with_kind(name, &fqn, None, "Cargo.toml", kind)
-            };
-            let mut entities = vec![
-                caller,
-                helper,
-                package("core-facade", EntityKind::CargoPackage),
-                package("serde", EntityKind::BuildDependency),
-            ];
-            resolve_reference_intents(&mut entities);
-            entities[0].relationships == [(entities[1].uuid, RelationshipType::Calls)]
-        };
-        assert!(call("core_facade::"));
-        assert!(!call("serde::"));
-    }
-
     /// The `file:name` of the functions a bare `h()` call of `main.js` binds
     /// to, `main.js` importing `helper` as `h` from `specifier` and each
     /// `(file, name)` of `declared` declaring a function.
@@ -3506,7 +2674,6 @@ mod tests {
             EntityKind::Function,
         );
         caller.import_scope = Some(std::sync::Arc::new(ImportScope {
-            module_bindings: vec!["h".to_string()],
             module_sources: vec![("h".to_string(), specifier.to_string())],
             imported_names: vec![("h".to_string(), "helper".to_string())],
             ..ImportScope::default()
@@ -3566,33 +2733,42 @@ mod tests {
         assert!(renamed_import_targets("./a.js", &[("other.js", "h")]).is_empty());
     }
 
-    /// A package or a path alias names no file: the imported name keeps
-    /// binding by name, as before issue #140.
+    /// The alias of a directory names the module of that path. What a package
+    /// exports is no function of the repository, whatever its name, and an
+    /// alias naming no module leaves the name to tell.
     #[test]
-    fn test_js_bare_call_from_a_package_keeps_the_name_lookup() {
-        for specifier in ["@/lib/a", "lodash"] {
-            assert_eq!(
-                imported_helper_targets("main.js", &[specifier], &["src/lib/a.js"]),
-                vec!["src/lib/a.js"],
-                "{specifier}"
-            );
-        }
+    fn test_js_bare_call_from_a_package_or_an_alias() {
+        let declared = ["src/lib/a.js", "src/lib/b.js"];
+        assert_eq!(
+            imported_helper_targets("main.js", &["@/lib/a"], &declared),
+            ["src/lib/a.js"]
+        );
+        assert!(imported_helper_targets("main.js", &["lodash"], &declared[..1]).is_empty());
+        assert!(imported_helper_targets("main.js", &["@/other"], &declared).is_empty());
+        assert_eq!(
+            imported_helper_targets("main.js", &["@/other"], &declared[..1]),
+            ["src/lib/a.js"]
+        );
     }
 
     /// Issue #38: JavaScript never enforces arity, so neither a JS caller's
     /// argument count nor a JS target's declared parameters rule a candidate
-    /// out. TypeScript does enforce it.
+    /// out. Nor do they in TypeScript for the function a file declares or
+    /// imports by that name: `helper(...pair)`.
     #[test]
     fn test_javascript_arity_is_never_binding() {
         assert_eq!(
             bare_call_targets("src/a.js", "src/a.js", "(a, b)", 1),
-            vec!["lib.helper"]
+            vec!["helper"]
         );
         assert_eq!(
-            bare_call_targets("src/a.ts", "src/b.mjs", "(a, b)", 1),
-            vec!["lib.helper"]
+            bare_call_targets("a.ts", "b.mjs", "(a, b)", 1),
+            vec!["helper"]
         );
-        assert!(bare_call_targets("src/a.ts", "src/a.ts", "(a: number, b: number)", 1).is_empty());
+        assert_eq!(
+            bare_call_targets("src/a.ts", "src/a.ts", "(a: number, b: number)", 1),
+            vec!["helper"]
+        );
     }
 
     /// A trailing array parameter of a Groovy method is a varargs parameter;
@@ -3606,7 +2782,7 @@ mod tests {
                 "void helper(String[] parts)",
                 3
             ),
-            vec!["lib.helper"]
+            vec!["helper"]
         );
         assert!(bare_call_targets("src/A.java", "src/A.java", "(String[] parts)", 3).is_empty());
     }
@@ -3898,6 +3074,7 @@ mod tests {
             "test/app.py",
             EntityKind::Function,
         );
+        via_module.import_scope = Some(imports(&[("models", "models")]));
         via_module.reference_intents.push(ReferenceIntent::Call {
             method: "Leaf".to_string(),
             receiver: Some("models.Outer.Mid".to_string()),
@@ -4645,7 +3822,6 @@ mod tests {
             );
         }
         assert!(called_fqns(hierarchy("ts", EntityKind::Class)).is_empty());
-        assert!(has_implicit_this("src/A.cs") && !has_implicit_this("src/a.rs"));
     }
 
     /// Issue #104: `base.M()` and `this.M()` start at the enclosing type's
@@ -4824,18 +4000,23 @@ mod tests {
                 arg_count: Some(1),
             },
         ];
+        build_engine.import_scope = Some(imports(&[
+            ("Engine", "pkg.models.Engine"),
+            ("Turbo", "pkg.models.Turbo"),
+        ]));
+        let file = "pkg/models.py";
         let (mut mappings, uuids) = stored_mappings(&[
-            ("Engine", "pkg.models.Engine", EntityKind::PythonClass),
+            ("Engine", "Engine", file, EntityKind::PythonClass),
             (
                 "__init__",
-                "pkg.models.Engine.__init__",
+                "Engine.__init__",
+                file,
                 EntityKind::PythonMethod,
             ),
-            ("Turbo", "pkg.models.Turbo", EntityKind::PythonClass),
+            ("Turbo", "Turbo", file, EntityKind::PythonClass),
         ]);
-        mappings
-            .extends_map
-            .insert("Turbo".to_string(), vec!["pkg.models.Engine".to_string()]);
+        let engine = (uuids[0], "Engine".to_string());
+        mappings.class_parents.insert(uuids[2], vec![engine]);
 
         let mut entities = vec![build_engine];
         resolve_reference_intents_with_mappings(&mut entities, mappings);
@@ -4906,26 +4087,16 @@ mod tests {
     /// the batch are.
     #[test]
     fn test_overloads_outside_the_batch_are_told_apart_by_arity() {
-        use crate::db::graph::StoredEntity;
         use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
 
         for arity in [1usize, 2] {
             let (mut mappings, uuids) = stored_mappings(&[
-                ("probe", "Motor::probe", EntityKind::CppMethod),
-                ("probe", "Motor::probe", EntityKind::CppMethod),
+                ("probe", "Motor::probe", "motor.hpp", EntityKind::CppMethod),
+                ("probe", "Motor::probe", "motor.hpp", EntityKind::CppMethod),
             ]);
             for (uuid, params) in uuids.iter().zip(["(int a)", "(int a, int b)"]) {
-                mappings.local_entities.insert(
-                    *uuid,
-                    StoredEntity {
-                        name: "probe".to_string(),
-                        fqn: "Motor::probe".to_string(),
-                        file_path: "motor.hpp".to_string(),
-                        start_line: 1,
-                        signature: Some(format!("probe{params}")),
-                        ..StoredEntity::default()
-                    },
-                );
+                let stored = mappings.local_entities.get_mut(uuid).expect("stored");
+                stored.signature = Some(format!("probe{params}"));
             }
             let mut entities = vec![probe_call(arity)];
             resolve_reference_intents_with_mappings(&mut entities, mappings);
@@ -4959,7 +4130,12 @@ mod tests {
         };
         let declared = |file: &str, fqn: &str| {
             let name = fqn.rsplit(['.', ':']).next().unwrap_or(fqn);
-            mock_resolution_entity_with_kind(name, fqn, None, file, EntityKind::Method)
+            let kind = if file.ends_with(".c") {
+                EntityKind::CFunction
+            } else {
+                EntityKind::Method
+            };
+            mock_resolution_entity_with_kind(name, fqn, None, file, kind)
         };
         let bound = |caller: ResolutionEntity, targets: &[(&str, &str)]| {
             let mut entities = vec![caller];
@@ -4985,9 +4161,11 @@ mod tests {
         assert_eq!(bound(call("a.ts", Some("frame"), "page"), &document), none);
 
         let homonyms = [("lib.rs", "helper"), ("b.py", "helper"), ("b.c", "helper")];
-        for (caller, target) in [("a.py", "b.py"), ("a.rs", "lib.rs"), ("a.cpp", "b.c")] {
+        for (caller, target) in [("a.py", "b.py"), ("a.cpp", "b.c")] {
             assert_eq!(bound(call(caller, None, "helper"), &homonyms), [target]);
         }
+        // A Rust file names what it calls by paths.
+        assert_eq!(bound(call("a.rs", None, "helper"), &homonyms), none);
         let types = [("p.rs", "qa::Pcm::len"), ("P.java", "a.Pcm.len")];
         assert_eq!(bound(call("A.kt", Some("pcm"), "len"), &types), ["P.java"]);
     }
@@ -5038,15 +4216,15 @@ mod tests {
             ("src/other/rebind_tests.rs", false),
             ("src/runner.rs", false),
         ] {
-            let mut is_empty = mock_resolution_entity_with_kind(
-                "is_empty",
-                "qa::rebind::Changed::is_empty",
+            let mut settle = mock_resolution_entity_with_kind(
+                "settle",
+                "qa::rebind::Changed::settle",
                 Some("Changed"),
                 "src/rebind.rs",
                 EntityKind::RustMethod,
             );
-            is_empty.internal_linkage = true;
-            is_empty.included_sources = vec!["src/rebind_tests.rs".to_string()];
+            settle.internal_linkage = true;
+            settle.included_sources = vec!["src/rebind_tests.rs".to_string()];
             let mut caller = mock_resolution_entity_with_kind(
                 "caller",
                 "qa::caller",
@@ -5055,90 +4233,16 @@ mod tests {
                 EntityKind::RustFunction,
             );
             caller.reference_intents.push(ReferenceIntent::Call {
-                method: "is_empty".to_string(),
+                method: "settle".to_string(),
                 receiver: Some("names".to_string()),
                 line: 1,
                 arg_count: None,
             });
-            let expected = is_caller.then_some((is_empty.uuid, RelationshipType::Calls));
-            let mut entities = vec![is_empty, caller];
+            let expected = is_caller.then_some((settle.uuid, RelationshipType::Calls));
+            let mut entities = vec![settle, caller];
             resolve_reference_intents(&mut entities);
             let found = entities[1].relationships.first().copied();
             assert_eq!(found, expected, "{file}");
-        }
-    }
-
-    /// Issue #206: what a Rust call may name by its name alone.
-    #[test]
-    fn a_rust_name_alone_binds_to_what_it_can_call() {
-        let build = ("build", "qa::fqn::Segments::build", EntityKind::RustMethod);
-        let module = ("scope", "qa::java::scope", EntityKind::RustModule);
-        let scope = ("scope", "qa::run::scope", EntityKind::RustFunction);
-        let public = ("collect", "qa::pool::Pool::collect", EntityKind::RustMethod);
-        let private = ("collect", "qa::list::List::collect", EntityKind::RustMethod);
-        let function = ("collect", "qa::list::collect", EntityKind::RustFunction);
-        let open = ("open", "qa::pool::Pool::open", EntityKind::RustMethod);
-        let opens = ("open", "qa::ring::Ring::open", EntityKind::RustMethod);
-        let summary = ("summary", "qa::view::View::summary", EntityKind::RustMethod);
-        let summarize = ("summary", "qa::list::summary", EntityKind::RustFunction);
-        for (receiver, method, targets, expected) in [
-            // `build()` is a function, `x.build()` a method.
-            (None, "build", vec![build.clone()], None),
-            (Some("x"), "build", vec![build], Some(0)),
-            (None, "scope", vec![module.clone()], None),
-            (None, "scope", vec![module, scope.clone()], Some(1)),
-            (Some("std::thread::"), "scope", vec![scope.clone()], None),
-            (Some("qa::"), "scope", vec![scope], Some(0)),
-            // Two types declare it, though one is private.
-            (Some("x"), "collect", vec![public.clone()], Some(0)),
-            (Some("x"), "collect", vec![public.clone(), private], None),
-            // `x.open()` is not `Pool::open(path)`, which it does not hide.
-            (Some("x"), "open", vec![open.clone()], None),
-            (Some("Pool"), "open", vec![open.clone()], Some(0)),
-            (Some("x"), "open", vec![opens, open], Some(0)),
-            // It never is a function.
-            (Some("x"), "summary", vec![summary, summarize], Some(0)),
-            // But `x` may well be an iterator.
-            (Some("x"), "collect", vec![public, function], None),
-        ] {
-            let mut entities: Vec<ResolutionEntity> = targets
-                .into_iter()
-                .map(|(name, fqn, kind)| {
-                    let file = format!("src/{}.rs", fqn.split("::").nth(1).unwrap_or(""));
-                    mock_resolution_entity_with_kind(name, fqn, None, &file, kind)
-                })
-                .collect();
-            for entity in &mut entities {
-                entity.internal_linkage = entity.file_path == "src/list.rs";
-                let takes_no_self = entity.fqn == "qa::pool::Pool::open";
-                let signature = if takes_no_self {
-                    "(path: &Path)"
-                } else {
-                    "(&self)"
-                };
-                entity.signature = Some(signature.to_string());
-            }
-            let mut caller = mock_resolution_entity_with_kind(
-                "caller",
-                "qa::app::caller",
-                None,
-                "src/app.rs",
-                EntityKind::RustFunction,
-            );
-            caller.reference_intents.push(ReferenceIntent::Call {
-                method: method.to_string(),
-                receiver: receiver.map(str::to_string),
-                line: 1,
-                arg_count: None,
-            });
-            let expected: Vec<_> = expected
-                .map(|target: usize| (entities[target].uuid, RelationshipType::Calls))
-                .into_iter()
-                .collect();
-            entities.push(caller);
-            resolve_reference_intents(&mut entities);
-            let found = &entities[entities.len() - 1].relationships;
-            assert_eq!(found, &expected, "{receiver:?} {method}");
         }
     }
 }

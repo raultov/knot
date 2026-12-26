@@ -1,5 +1,5 @@
 use super::extract_entities_groovy;
-use super::utils::{CodeLine, OpenSpan, code_of_line, extract_preceding_docstring};
+use super::utils::extract_preceding_docstring;
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::test_utils::{
     assert_extends, assert_implements, collect_extends, collect_implements,
@@ -390,7 +390,9 @@ fn test_groovy_nested_scope_tracking() {
         .find(|e| e.name == "getValue")
         .expect("getValue method not extracted");
     assert_eq!(method.enclosing_class.as_deref(), Some("Inner"));
-    assert_eq!(method.fqn, "Inner.getValue");
+    assert_eq!(method.fqn, "Outer.Inner.getValue");
+    assert_eq!(inner.fqn, "Outer.Inner");
+    assert_eq!(inner.enclosing_class.as_deref(), Some("Outer"));
 }
 
 #[test]
@@ -416,8 +418,9 @@ fn test_groovy_resilience_empty_file() {
 fn test_groovy_resilience_malformed() {
     let source = "garbage {{{ // not valid groovy\nclass ";
     let entities = extract_entities_groovy(source, "test.groovy", "test-repo");
-    // Should not panic, just return what it can (likely empty)
-    assert!(entities.is_empty() || entities.iter().any(|e| e.name == "class"));
+    // `garbage` is read as a call the script makes, and nothing is declared.
+    let names: Vec<&str> = entities.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["<module>"]);
 }
 
 #[test]
@@ -1111,114 +1114,6 @@ fn unterminated_block_comment_swallows_rest_of_file() {
     );
 }
 
-#[test]
-fn code_of_line_unit() {
-    use OpenSpan::{BlockComment, Nothing, TextBlock};
-    // (line, open before it, its code, braces opened and closed, open after it)
-    let cases = [
-        ("code", Nothing, "code", (0, 0), Nothing),
-        ("code // comment {", Nothing, "code", (0, 0), Nothing),
-        ("/* block { */ code", Nothing, "code", (0, 0), Nothing),
-        ("/* start {", Nothing, "", (0, 0), BlockComment),
-        ("* mid }", BlockComment, "", (0, 0), BlockComment),
-        ("*/ after {", BlockComment, "after {", (1, 0), Nothing),
-        ("*/ a /* b */ c", BlockComment, "a  c", (0, 0), Nothing),
-        ("/** doc */", Nothing, "", (0, 0), Nothing),
-        ("  ", Nothing, "", (0, 0), Nothing),
-        (
-            "def f() { { } }",
-            Nothing,
-            "def f() { { } }",
-            (2, 2),
-            Nothing,
-        ),
-        // Strings: neither comments nor braces.
-        ("x = \"// {\" }", Nothing, "x = \"// {\" }", (0, 1), Nothing),
-        (
-            r#"x = "a\"{" // }"#,
-            Nothing,
-            r#"x = "a\"{""#,
-            (0, 0),
-            Nothing,
-        ),
-        (
-            "x = '{' + \"{\"",
-            Nothing,
-            "x = '{' + \"{\"",
-            (0, 0),
-            Nothing,
-        ),
-        ("x = 'don\"t {'", Nothing, "x = 'don\"t {'", (0, 0), Nothing),
-        // A lone quote is not one: the braces after it count.
-        ("x = 'open {", Nothing, "x = 'open {", (1, 0), Nothing),
-        // Text blocks, which span lines.
-        ("x = '''{''' }", Nothing, "x = '''{''' }", (0, 1), Nothing),
-        ("x = '''{", Nothing, "x = '''{", (0, 0), TextBlock("'''")),
-        (
-            "y = \"\"\"/* {",
-            Nothing,
-            "y = \"\"\"/* {",
-            (0, 0),
-            TextBlock("\"\"\""),
-        ),
-        (
-            "'{' // \"\"\" {",
-            TextBlock("'''"),
-            "",
-            (0, 0),
-            TextBlock("'''"),
-        ),
-        (
-            "}'''.trim() }",
-            TextBlock("'''"),
-            ".trim() }",
-            (0, 1),
-            Nothing,
-        ),
-        // Patterns, told from a division by what precedes them.
-        (
-            r"x =~ /\{ \/* '/ }",
-            Nothing,
-            r"x =~ /\{ \/* '/ }",
-            (0, 1),
-            Nothing,
-        ),
-        ("f(/[{]/, a) {", Nothing, "f(/[{]/, a) {", (1, 0), Nothing),
-        ("return /{/", Nothing, "return /{/", (0, 0), Nothing),
-        (
-            "a / b { c / d }",
-            Nothing,
-            "a / b { c / d }",
-            (1, 1),
-            Nothing,
-        ),
-        ("ab[0] / 2 // {", Nothing, "ab[0] / 2", (0, 0), Nothing),
-        ("{ i++ / 2 } // x", Nothing, "{ i++ / 2 }", (1, 1), Nothing),
-        (
-            "{ x -> /it's {/ }",
-            Nothing,
-            "{ x -> /it's {/ }",
-            (1, 1),
-            Nothing,
-        ),
-        ("a << /{'/ }", Nothing, "a << /{'/ }", (0, 1), Nothing),
-    ];
-    for (line, before, text, (opened, closed), after) in cases {
-        let mut open = before;
-        let text = text.to_string();
-        assert_eq!(
-            code_of_line(line, &mut open),
-            CodeLine {
-                text,
-                opened,
-                closed
-            },
-            "{line:?}"
-        );
-        assert_eq!(open, after, "{line:?}");
-    }
-}
-
 /// The FQNs of the properties of `source`, a script of the package `qa`.
 fn property_fqns(source: &str) -> Vec<String> {
     let source = format!("package qa\n\n{source}\n");
@@ -1870,8 +1765,9 @@ class HttpUtil {
 
 /// `(method, arg_count)` of every call the lexical scanner finds in `source`.
 fn groovy_call_arities(source: &str) -> Vec<(String, Option<usize>)> {
-    super::refs::extract_method_calls(source, &[])
+    extract_entities_groovy(source, "test.groovy", "test-repo")
         .into_iter()
+        .flat_map(|entity| entity.reference_intents)
         .filter_map(|r| match r {
             ReferenceIntent::Call {
                 method, arg_count, ..
@@ -1957,17 +1853,23 @@ fn test_groovy_closure_only_call_has_no_false_positives() {
 }
 
 /// Named arguments are collected into one Map parameter, a spread expands to
-/// an unknown number of arguments, an argument list continuing on the next
-/// line cannot be counted from one line, and a call without parentheses has
-/// no argument list to count: all of them carry no arity.
+/// an unknown number of arguments, and a call without parentheses has no
+/// argument list to count: all of them carry no arity. A list continuing on
+/// the next line does.
 #[test]
 fn test_groovy_uncertain_arg_count_is_none() {
     let source = "configure(name: 'x', size: 2)\nlog(*parts)\nemit(a,\n  b)\nsay 'hello', 2\n";
     let arities = groovy_call_arities(source);
-    for method in ["configure", "log", "emit", "say"] {
+    let expected = [
+        ("configure", None),
+        ("log", None),
+        ("emit", Some(2)),
+        ("say", None),
+    ];
+    for (method, arity) in expected {
         assert!(
-            arities.contains(&(method.to_string(), None)),
-            "expected ({method}, None) in {arities:?}"
+            arities.contains(&(method.to_string(), arity)),
+            "expected ({method}, {arity:?}) in {arities:?}"
         );
     }
     assert!(
@@ -1999,8 +1901,7 @@ fn groovy_method_calls(entities: &[ParsedEntity], name: &str) -> Vec<String> {
 /// Issue #40: calls written on the declaration line of a one-line method
 /// belong to that method — receiver calls, bare calls and calls inside a
 /// one-line closure. The declaration itself (the method's own name, typed
-/// parameters that read like command calls) is never a call. The lexical
-/// scanner reports every `a.b()` as both `a.b` and a bare `b`, on any line.
+/// parameters that read like command calls) is never a call.
 #[test]
 fn test_groovy_one_line_method_calls_are_attached() {
     let source = r#"
@@ -2015,15 +1916,15 @@ class Report {
     let entities = extract_entities_groovy(source, "Report.groovy", "test-repo");
     assert_eq!(
         groovy_method_calls(&entities, "wide"),
-        vec!["formatter.format"]
+        vec!["Formatter.format"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "narrow"),
-        vec!["formatter.format", "pad"]
+        vec!["Formatter.format", "pad"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "joined"),
-        vec!["log.log", "parts.each"]
+        vec!["List.each", "log.log"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "countdown"),
@@ -2034,7 +1935,8 @@ class Report {
 
 /// Issue #43: a receiver call `a.b(...)` is reported once, with its
 /// receiver, never also as a bare call `b(...)` that the resolver would bind
-/// by name alone. The receiver keeps its whole dotted path
+/// by name alone. The receiver is the type written beside the variable, or
+/// keeps its whole dotted path
 /// (`StringUtils.INSTANCE`), which the resolver needs to tell an indexed
 /// Kotlin `object` from an external type. A chained call and a call nested
 /// in the arguments are still reported.
@@ -2062,15 +1964,15 @@ class Report {
     let entities = extract_entities_groovy(source, "Report.groovy", "test-repo");
     assert_eq!(
         groovy_method_calls(&entities, "wide"),
-        vec!["formatter.format"]
+        vec!["Formatter.format"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "chained"),
-        vec!["builder.indent", "render"]
+        vec!["Builder.indent", "Builder.indent().render"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "nested"),
-        vec!["formatter.format", "other.trim", "pad"]
+        vec!["Formatter.format", "other.trim", "pad"]
     );
     assert_eq!(
         groovy_method_calls(&entities, "selfCall"),

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::annotation::unmatched;
+use crate::pipeline::files::read_source;
 use crate::pipeline::input::list_indexable_files;
 use crate::pipeline::parser::languages::yaml::parse_yaml_documents;
 
@@ -49,7 +50,7 @@ impl AppConfig {
         files.sort();
         let mut config = Self::default();
         for (_, relative, path) in files {
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(content) = read_source(&path) {
                 config.add_source(&relative, &content);
             }
         }

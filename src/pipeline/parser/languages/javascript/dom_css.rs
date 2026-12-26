@@ -1,4 +1,4 @@
-//! DOM/CSS reference capture for JavaScript.
+//! DOM/CSS reference capture for JavaScript and TypeScript.
 //!
 //! Two supplies feed this module:
 //!
@@ -11,8 +11,9 @@
 //!    DOM/CSS manipulation call site straight from the AST and attaches the
 //!    intent to the nearest entity, mirroring `collect_orphaned_references`.
 
-use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
-use crate::pipeline::parser::orphans::find_nearest_entity_by_line;
+use crate::models::{ParsedEntity, ReferenceIntent};
+use crate::pipeline::parser::extractor::FileContext;
+use crate::pipeline::parser::orphans::{find_nearest_entity_by_line, module_of};
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
@@ -60,21 +61,14 @@ fn strip_quotes(text: &str) -> String {
 /// `REFERENCES_DOM` / `USES_CSS_CLASS` edge anywhere before this pass.
 ///
 /// Call sites inside an entity's line range attach to that entity; a call
-/// site in no containing entity attaches to the synthetic `<module>` entity,
-/// which is created on the pattern of `collect_orphaned_references`
-/// (spanning the file, pushed last so containment resolution keeps
-/// preferring real entities with smaller ranges).
+/// site in no containing entity attaches to the synthetic `<module>` entity.
 pub(crate) fn collect_dom_css_references(
     root: Node<'_>,
-    source: &[u8],
+    file: &FileContext<'_>,
     entities: &mut Vec<ParsedEntity>,
 ) {
-    if entities.is_empty() {
-        return;
-    }
-
     let mut intents = Vec::new();
-    collect_dom_css_intents(root, source, &mut intents);
+    collect_dom_css_intents(root, file.source, &mut intents);
     if intents.is_empty() {
         return;
     }
@@ -108,42 +102,10 @@ pub(crate) fn collect_dom_css_references(
             let idx = find_nearest_entity_by_line(entities, line);
             entities[idx].reference_intents.push(intent);
         } else {
-            attach_to_module_or_create(entities, intent);
+            let module = module_of(entities, file.lang_name, file.file_path, file.repo_name);
+            module.reference_intents.push(intent);
         }
     }
-}
-
-/// Attach an intent to the existing `<module>` entity, or push one spanning
-/// the whole file at the end.
-fn attach_to_module_or_create(entities: &mut Vec<ParsedEntity>, intent: ReferenceIntent) {
-    if let Some(module) = entities.iter_mut().find(|e| e.name == "<module>") {
-        module.reference_intents.push(intent);
-        return;
-    }
-
-    // Synthetic module mirroring `collect_orphaned_references`: a Function
-    // kind spanning 1..usize::MAX, appended last so containment checks
-    // (first-wins) still prefer real entities.
-    let (lang_name, file_path, repo_name) = entities
-        .first()
-        .map(|e| (e.language.clone(), e.file_path.clone(), e.repo_name.clone()))
-        .unwrap_or_default();
-
-    let mut module_entity = ParsedEntity::new(
-        "<module>",
-        EntityKind::Function,
-        file_path.clone(),
-        None,
-        None,
-        lang_name,
-        file_path,
-        1,
-        usize::MAX,
-        None,
-        repo_name,
-    );
-    module_entity.reference_intents.push(intent);
-    entities.push(module_entity);
 }
 
 /// Recursively detect the DOM/CSS call patterns at `node` and below.
@@ -187,14 +149,13 @@ fn process_dom_css_node(node: Node<'_>, source: &[u8], intents: &mut Vec<Referen
                 _ => {}
             }
         }
-        "assignment_expression" => {
-            // `element.className = 'btn primary'`
+        "assignment_expression" | "augmented_assignment_expression" => {
+            // `element.className = 'btn primary'`, `element.className += ' on'`
             if let Some(left) = node.child_by_field_name("left")
                 && final_property_text(left, source).as_deref() == Some("className")
                 && let Some(right) = node.child_by_field_name("right")
-                && right.kind() == "string"
+                && let Some(value) = string_value(right, source)
             {
-                let value = strip_quotes(&node_text(right, source));
                 for class in value.split_whitespace() {
                     intents.extend(handle_dom_css_capture("css.class_assignment", class, line));
                 }
@@ -221,9 +182,20 @@ fn string_arguments(call: Node<'_>, source: &[u8]) -> Vec<String> {
         .map(children)
         .unwrap_or_default()
         .into_iter()
-        .filter(|arg| arg.kind() == "string")
-        .map(|arg| strip_quotes(&node_text(arg, source)))
+        .filter_map(|arg| string_value(arg, source))
         .collect()
+}
+
+/// The text of a string, or of a template inserting nothing.
+fn string_value(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let is_whole = match node.kind() {
+        "string" => true,
+        "template_string" => children(node)
+            .iter()
+            .all(|part| part.kind() != "template_substitution"),
+        _ => false,
+    };
+    is_whole.then(|| strip_quotes(&node_text(node, source)))
 }
 
 /// Children of `node`, materialised so re-walking does not borrow the cursor.
@@ -328,5 +300,21 @@ mod tests {
             ["btn", "primary"]
         );
         assert!(classes("el.className = '';").is_empty());
+        assert_eq!(classes("el.className += ' on';"), ["on"]);
+        assert_eq!(classes("el.classList.add(`plain`, `${x}-on`);"), ["plain"]);
+    }
+
+    /// A file declaring nothing but naming a class has its usage too.
+    #[test]
+    fn a_file_without_entities_has_its_usages() {
+        let entities = parse_entities("element.className = 'on';\n");
+        let [module] = entities.as_slice() else {
+            panic!("{entities:?}");
+        };
+        assert_eq!(
+            (module.fqn.as_str(), module.file_path.as_str()),
+            ("<module>", "/app.js")
+        );
+        assert_eq!(module.reference_intents.len(), 1);
     }
 }

@@ -9,9 +9,13 @@ mod resolve;
 
 pub use batch::ingest_batch;
 pub(crate) use resolve::cross_repo::{find_declaring_consumers, resolve_declared_dependencies};
-pub(crate) use resolve::overrides::{
-    AddressMatch, overload_params, params_address, same_parameter_types,
+pub(crate) use resolve::module_paths::{
+    NpmPackage, PACKAGE_ENTRY, is_below, npm_package, relative_module,
 };
+pub(crate) use resolve::overrides::{
+    AddressMatch, extended_type, overload_params, params_address, same_parameter_types,
+};
+pub(crate) use resolve::python_modules::relative_start;
 pub use resolve::{
     RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,
     link_trait_impls, print_run_summary, resolve_and_save_relationships,

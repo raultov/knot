@@ -9,6 +9,13 @@ pub(crate) fn node_text(node: Node<'_>, source: &[u8]) -> String {
     node.utf8_text(source).unwrap_or_default().trim().to_owned()
 }
 
+/// The last line of `node`: a macro of C ends with its line break, at the
+/// start of the next one.
+pub(crate) fn last_line(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    end.row + usize::from(end.column > 0 || end.row == node.start_position().row)
+}
+
 /// The text of a parameter list, its comments aside. An apostrophe or a comma
 /// in one (`/* the user's id */ int id`) is no quote nor parameter.
 pub(crate) fn signature_text(params: Node<'_>, source: &[u8]) -> String {
@@ -187,16 +194,14 @@ pub(crate) fn decorator_nodes(entity_node: Node<'_>) -> Vec<Node<'_>> {
 
 /// Extract the references of a decorator: the function it names, whatever
 /// its case (`@logged`, `@cached(...)`, issue #169), and the capitalized
-/// identifiers of its arguments (likely class references).
+/// identifiers of its arguments (likely class references). All of them are
+/// values: a type of TypeScript has no place there.
 pub(crate) fn extract_identifiers_from_decorator(
     decorator_node: Node<'_>,
     source: &[u8],
     intents: &mut Vec<ReferenceIntent>,
     line: usize,
 ) {
-    // A lowercase name is a function, never a type: as a value reference it
-    // reaches the function, which a type reference only does when an import
-    // pins a capitalized name.
     if let Some(value_name) =
         decorator_function_name(decorator_node, source).filter(|name| !is_capitalized(name))
     {
@@ -217,7 +222,7 @@ fn decorator_function_name(decorator_node: Node<'_>, source: &[u8]) -> Option<St
     (function.kind() == "identifier").then(|| node_text(function, source))
 }
 
-/// Capitalized identifiers under `node`, as TypeReference intents.
+/// Capitalized identifiers under `node`, as ValueReference intents.
 fn extract_capitalized_identifiers(
     node: Node<'_>,
     source: &[u8],
@@ -228,12 +233,9 @@ fn extract_capitalized_identifiers(
     while let Some(c) = child {
         match c.kind() {
             "identifier" | "type_identifier" => {
-                let name = node_text(c, source);
-                if is_capitalized(&name) {
-                    intents.push(ReferenceIntent::TypeReference {
-                        type_name: name,
-                        line,
-                    });
+                let value_name = node_text(c, source);
+                if is_capitalized(&value_name) {
+                    intents.push(ReferenceIntent::ValueReference { value_name, line });
                 }
             }
             _ => {
@@ -290,6 +292,36 @@ pub(crate) fn types_of_path(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// The dotted path naming a class or a type in TypeScript or JavaScript:
+/// `models.Repo<T>` → `models.Repo`, `require('./models').Repo` → `Repo`.
+/// `None` for what is no name.
+pub(crate) fn type_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let field = |name| node.child_by_field_name(name);
+    let (scope, name) = match node.kind() {
+        "identifier" | "type_identifier" | "property_identifier" => {
+            return Some(node_text(node, source));
+        }
+        "generic_type" => return type_path(field("name")?, source),
+        "member_expression" => (field("object")?, field("property")?),
+        "nested_type_identifier" => (field("module")?, field("name")?),
+        "nested_identifier" => (field("object")?, field("property")?),
+        _ => return None,
+    };
+    let name = type_path(name, source)?;
+    Some(match type_path(scope, source) {
+        Some(scope) => format!("{scope}.{name}"),
+        None => name,
+    })
+}
+
+/// The path of a type written after the module or the namespace declaring it
+/// (`models.Repo`), `None` for what is not capitalized as a type is.
+pub(crate) fn qualified_type(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let path = type_path(node, source)?;
+    let name = path.rsplit('.').next().unwrap_or(&path);
+    is_capitalized(name).then_some(path)
+}
+
 /// Recursively extracts TypeReference intents from `type_identifier` AST nodes.
 ///
 /// Used by Java, TypeScript, and Kotlin parsers to capture type annotations
@@ -313,6 +345,13 @@ pub(crate) fn extract_type_references(
         }
     }
 
+    // TypeScript: `models.User`.
+    if node.kind() == "nested_type_identifier" {
+        let written = qualified_type(node, source);
+        intents.extend(written.map(|type_name| ReferenceIntent::TypeReference { type_name, line }));
+        return;
+    }
+
     if node.kind() == "type_identifier" {
         let type_name = node_text(node, source);
         if is_capitalized(&type_name) {
@@ -320,10 +359,9 @@ pub(crate) fn extract_type_references(
         }
     }
 
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_type_references(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_type_references(child, source, intents);
     }
 }
 
@@ -338,16 +376,6 @@ pub(crate) fn extract_new_expression_name(node: Node<'_>, source: &[u8]) -> Opti
         child = c.next_sibling();
     }
     None
-}
-
-/// The text of the Kotlin file `source`, its last line ended: the scanner of
-/// the grammar (tree-sitter-kotlin-ng 1.1.0) looks for the white space after
-/// an annotation beyond the end of a file that has none, and never returns.
-pub(crate) fn kotlin_source(mut source: String) -> String {
-    if !source.ends_with('\n') {
-        source.push('\n');
-    }
-    source
 }
 
 /// Truncate a string to `max_len` characters, appending "..." if truncated.
@@ -382,42 +410,32 @@ pub(crate) fn find_parent_by_kind_any<'a>(node: Node<'a>, kinds: &[&str]) -> Opt
     None
 }
 
-/// Convert extracted `CallIntent`s into `ReferenceIntent::Call` items.
-pub(crate) fn convert_call_intents_to_reference_intents<F>(
-    node: Node<'_>,
-    source: &[u8],
+/// The calls `call_intents` as reference intents.
+pub(crate) fn push_calls(
+    call_intents: impl IntoIterator<Item = crate::models::CallIntent>,
     intents: &mut Vec<ReferenceIntent>,
-    extractor: F,
-) where
-    F: FnOnce(Node<'_>, &[u8], &mut Vec<crate::models::CallIntent>),
-{
-    let mut call_intents = Vec::new();
-    extractor(node, source, &mut call_intents);
-    for call in call_intents {
-        intents.push(ReferenceIntent::Call {
-            method: call.method,
-            receiver: call.receiver,
-            line: call.line,
-            arg_count: call.arg_count,
-        });
-    }
+) {
+    intents.extend(call_intents.into_iter().map(|call| ReferenceIntent::Call {
+        method: call.method,
+        receiver: call.receiver,
+        line: call.line,
+        arg_count: call.arg_count,
+    }));
 }
 
-/// Recursively collect `CallIntent` items from a tree node using a single-node extractor.
+/// The calls `calls_of` finds in `node` and in every node below it.
 pub(crate) fn collect_recursive_call_intents<F>(
     node: Node<'_>,
-    source: &[u8],
     intents: &mut Vec<crate::models::CallIntent>,
-    single_node_extractor: F,
+    calls_of: &F,
 ) where
-    F: Fn(Node<'_>, &[u8]) -> Vec<crate::models::CallIntent> + Copy,
+    F: Fn(Node<'_>) -> Vec<crate::models::CallIntent>,
 {
-    intents.extend(single_node_extractor(node, source));
+    intents.extend(calls_of(node));
 
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_recursive_call_intents(c, source, intents, single_node_extractor);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_recursive_call_intents(child, intents, calls_of);
     }
 }
 
@@ -543,22 +561,12 @@ mod tests {
             intents
                 .into_iter()
                 .filter_map(|intent| match intent {
-                    ReferenceIntent::TypeReference { type_name, .. } => Some(type_name),
-                    ReferenceIntent::ValueReference { value_name, .. } => {
-                        Some(format!("value:{value_name}"))
-                    }
+                    ReferenceIntent::ValueReference { value_name, .. } => Some(value_name),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
-        let expected = [
-            "value:logged",
-            "Logged",
-            "value:cached",
-            "Store",
-            "Inject",
-            "Token",
-        ];
+        let expected = ["logged", "Logged", "cached", "Store", "Inject", "Token"];
         let typescript = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
             .expect("Failed to parse TypeScript code");
         assert_eq!(names(typescript), expected);

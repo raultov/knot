@@ -10,12 +10,19 @@ pub(crate) fn kind_to_label(kind: &EntityKind) -> String {
     format!("{kind:?}")
 }
 
-/// The `start_line` column of `row`, 0 when it holds none.
-pub(super) fn start_line(row: &Row) -> usize {
-    row.get::<i64>("start_line")
+/// The line `column` of `row` holds, 0 when it holds none.
+pub(super) fn line(row: &Row, column: &str) -> usize {
+    row.get::<i64>(column)
         .ok()
         .and_then(|line| usize::try_from(line).ok())
         .unwrap_or_default()
+}
+
+/// The `scope_lines` column of `row`, if it holds any.
+pub(super) fn scope_lines(row: &Row) -> Option<(usize, usize)> {
+    let lines: Vec<i64> = row.get("scope_lines").ok()?;
+    let line = |index: usize| usize::try_from(*lines.get(index)?).ok();
+    Some((line(0)?, line(1)?))
 }
 
 #[cfg(test)]

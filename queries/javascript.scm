@@ -41,119 +41,57 @@
   name: (identifier) @function.name
   parameters: (formal_parameters) @signature)
 
-; --- Arrow functions and function expressions assigned to variables (const/let) ---
-; Matches: const foo = () => {}; let bar = function() {}; const baz = function* () {};
-; Uses lexical_declaration for const/let declarations
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @function.name
-    value: (arrow_function
-      parameters: (formal_parameters) @signature)))
+; --- Functions and classes written as expressions ---
+; Matches: const foo = () => {}; let bar = x => x; var baz = function* () {};
+;          exports.foo = function () {}; module.exports = class {}; export default () => {}
+; Indexed under the name they are bound to, `default` for a default export without one.
+(variable_declarator
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @function.name
-    value: [
-      (function_expression
-        parameters: (formal_parameters) @signature)
-      (generator_function
-        parameters: (formal_parameters) @signature)
-    ]))
+(assignment_expression
+  right: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
-; --- Arrow functions and function expressions assigned to variables (var) ---
-; Matches: var foo = () => {}; var bar = function() {};
-; Uses variable_declaration for var declarations
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @function.name
-    value: (arrow_function
-      parameters: (formal_parameters) @signature)))
-
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @function.name
-    value: [
-      (function_expression
-        parameters: (formal_parameters) @signature)
-      (generator_function
-        parameters: (formal_parameters) @signature)
-    ]))
-
-; --- Top-level constant declarations (non-function values, const/let) ---
-; Matches: const FOO = 42; let CONFIG = {}; const NAME = "value";
-; IMPORTANT: Explicitly lists value types to exclude arrow_function/function_expression
-; This prevents duplication with the function patterns above
-; Uses lexical_declaration for const/let
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @constant.name
-    value: [
-      (number)
-      (string)
-      (template_string)
-      (true)
-      (false)
-      (null)
-      (undefined)
-      (object)
-      (array)
-      (identifier)
-      (member_expression)
-      (call_expression)
-      (await_expression)
-      (binary_expression)
-      (unary_expression)
-      (ternary_expression)
-      (new_expression)
-      (class)
-      (regex)
-    ]))
-
-; --- Top-level constant declarations (non-function values, var) ---
-; Matches: var FOO = 42; var CONFIG = {}; var NAME = "value";
-; IMPORTANT: Explicitly lists value types to exclude arrow_function/function_expression
-; Uses variable_declaration for var
-(variable_declaration
-  (variable_declarator
-    name: (identifier) @constant.name
-    value: [
-      (number)
-      (string)
-      (template_string)
-      (true)
-      (false)
-      (null)
-      (undefined)
-      (object)
-      (array)
-      (identifier)
-      (member_expression)
-      (call_expression)
-      (await_expression)
-      (binary_expression)
-      (unary_expression)
-      (ternary_expression)
-      (new_expression)
-      (class)
-      (regex)
-    ]))
-
-; --- Default export function declaration (export default function() {...}) ---
 (export_statement
-  (function_declaration
-    name: (identifier) @function.name
-    parameters: (formal_parameters) @signature))
+  value: [(arrow_function) (function_expression) (generator_function)] @function.value)
 
-; --- Default export arrow function (export default () => {...}) ---
-(export_statement
-  (arrow_function
-    parameters: (formal_parameters) @signature))
+; One of the values an export is chosen from: module.exports = Object.is || function () {}
+(binary_expression
+  [(arrow_function) (function_expression)] @function.value)
 
-; --- Named export function declaration (export function foo() {...}) ---
-(export_statement
-  (function_declaration
-    name: (identifier) @function.name
-    parameters: (formal_parameters) @signature))
+(ternary_expression
+  [(arrow_function) (function_expression)] @function.value)
+
+(parenthesized_expression
+  [(arrow_function) (function_expression)] @function.value)
+
+(variable_declarator value: (class) @class.value)
+(assignment_expression right: (class) @class.value)
+(export_statement value: (class) @class.value)
+
+; --- Top-level constant declarations (const, let, var) ---
+; Matches: const FOO = 42; let CONFIG = {}; var NAME = "value";
+; A declaration whose value is a function or a class is indexed as one, above.
+(variable_declarator
+  name: (identifier) @constant.name
+  value: (_))
+
+; const { use: useLanguage, provider: Provider } = createContext(); const [store, setStore] = createStore();
+; Each name is a constant. What a module is destructured into are imports.
+(variable_declarator
+  name: (object_pattern [
+    (shorthand_property_identifier_pattern) @constant.name
+    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @constant.name)
+    (pair_pattern value: (identifier) @constant.name)
+    (pair_pattern value: (assignment_pattern left: (identifier) @constant.name))
+    (rest_pattern (identifier) @constant.name)])
+  value: (_))
+
+(variable_declarator
+  name: (array_pattern [
+    (identifier) @constant.name
+    (assignment_pattern left: (identifier) @constant.name)
+    (rest_pattern (identifier) @constant.name)])
+  value: (_))
 
 ; --- Class fields ---
 ; Matches: count = 0; static limit = 10; onTick = () => 1; #hidden = 1

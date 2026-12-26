@@ -1,4 +1,4 @@
-use super::languages::rust;
+use super::languages::javascript;
 use super::utils::*;
 use crate::models::EntityKind;
 use tree_sitter::Node;
@@ -7,13 +7,15 @@ use tree_sitter::Node;
 #[derive(Debug, Clone)]
 pub(crate) struct ClassContext {
     pub(crate) name: String,
-    /// Line of the declared name (Rust `impl` blocks: the `impl` keyword).
-    /// Entities strictly after it and before `end_line` are members.
-    pub(crate) start_line: usize,
-    pub(crate) end_line: usize,
+    /// Byte of the declared name. The entities named after it and before `end` are members, those of a
+    /// class written on one line included.
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// A TypeScript namespace: it names what it contains, and is no class.
+    pub(crate) is_namespace: bool,
 }
 
-/// Extract all class/interface/object declarations and their line ranges.
+/// Extract all class/interface/object declarations and their byte ranges.
 pub(crate) fn extract_class_contexts(
     node: Node<'_>,
     source: &[u8],
@@ -32,47 +34,52 @@ pub(crate) fn extract_class_contexts(
             | "enum_declaration" // C#
     ) {
         // Find the name child
-        let mut child = node.child(0);
-        let mut class_name: Option<(String, usize)> = None;
-        while let Some(c) = child {
-            if c.kind() == "identifier" || c.kind() == "type_identifier" {
-                class_name = Some((node_text(c, source), c.start_position().row + 1));
-                break;
-            }
-            child = c.next_sibling();
-        }
+        let mut cursor = node.walk();
+        let class_name = node
+            .children(&mut cursor)
+            .find(|child| matches!(child.kind(), "identifier" | "type_identifier"));
 
-        // The context opens at the line of the declared name, not at the
-        // declaration node: Java/Kotlin annotations (`@Service`) are children
+        // The context opens at the declared name, not at the declaration
+        // node: Java/Kotlin annotations (`@Service`) are children
         // of the declaration, so a node-based start would place the type's own
         // entity strictly inside its context and double its FQN
         // (`DefaultLookupService.DefaultLookupService`).
-        if let Some((name, name_line)) = class_name {
+        if let Some(name) = class_name {
             contexts.push(ClassContext {
-                name,
-                start_line: name_line,
-                end_line: node.end_position().row + 1,
+                name: node_text(name, source),
+                start: name.start_byte(),
+                end: node.end_byte(),
+                is_namespace: false,
             });
         }
-    } else if node.kind() == "impl_item"
-        && let Some(self_type) = rust::extract_impl_self_type(node, source)
+    } else if node.kind() == "class"
+        // The keyword has this kind too.
+        && node.is_named()
+        && let Some(binding) = javascript::binding(node, source)
     {
-        // Rust `impl Foo` and `impl Trait for Foo` establish a class context
-        // for the self-type. The trait name (e.g. `LogSink`) is ignored — we
-        // only want the type being implemented, so methods inside get the
-        // FQN `Foo::method` rather than `LogSink::method`.
         contexts.push(ClassContext {
-            name: self_type,
-            start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
+            name: binding.name,
+            start: node.start_byte(),
+            end: node.end_byte(),
+            is_namespace: false,
+        });
+    } else if matches!(node.kind(), "internal_module" | "module")
+        && let Some(name) = node.child_by_field_name("name")
+        // `declare module 'vue' {}` names a package.
+        && name.kind() != "string"
+    {
+        contexts.push(ClassContext {
+            name: node_text(name, source),
+            start: name.start_byte(),
+            end: node.end_byte(),
+            is_namespace: true,
         });
     }
 
     // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        extract_class_contexts(c, source, contexts);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_class_contexts(child, source, contexts);
     }
 }
 
@@ -80,8 +87,6 @@ pub(crate) fn extract_class_contexts(
 enum FqnShape {
     /// Dot-qualified with the enclosing class (JVM/C++/C# convention).
     DotQualified,
-    /// Path-qualified with `::` (Rust methods).
-    PathQualified,
     /// FQN = prefix + name (CSS/SCSS selectors and variables).
     Prefixed(&'static str),
     /// `name!` (Rust macro invocations).
@@ -91,9 +96,9 @@ enum FqnShape {
 }
 
 /// Classifies the qualification shape of an entity kind's FQN: dot-joined
-/// with the enclosing class for JVM/C++/C#-style nesting, `::`-joined for
-/// Rust methods, prefixed for CSS/SCSS selectors, and bare for everything
-/// else.
+/// with the enclosing class for JVM/C++/C#-style nesting, prefixed for
+/// CSS/SCSS selectors, and bare for everything else, Rust included, whose
+/// parser gives the FQNs.
 fn fqn_shape(kind: &EntityKind) -> FqnShape {
     match kind {
         // Dot-qualified with the enclosing class for nested declarations.
@@ -139,8 +144,8 @@ fn fqn_shape(kind: &EntityKind) -> FqnShape {
         | EntityKind::KotlinCompanionObject
         | EntityKind::PythonClass
         | EntityKind::PythonMethod
+        | EntityKind::PythonConstant
         | EntityKind::GroovyMethod => FqnShape::DotQualified,
-        EntityKind::RustMethod => FqnShape::PathQualified,
         EntityKind::RustMacroInvoke => FqnShape::MacroInvoke,
         // CSS entities: FQN is the selector/variable name
         EntityKind::CssClass => FqnShape::Prefixed("."),
@@ -167,25 +172,14 @@ fn dot_qualified(enclosing: &[&ClassContext], name: &str) -> String {
         .join(".")
 }
 
-/// Double-colon-joins the enclosing class (if any) with the entity name —
-/// the Rust method convention.
-fn path_qualified(enclosing_class: &Option<String>, name: &str) -> String {
-    if let Some(class_name) = enclosing_class {
-        format!("{}::{}", class_name, name)
-    } else {
-        name.to_string()
-    }
-}
-
-/// Compute FQN and enclosing_class based on entity context.
+/// Compute FQN and enclosing_class of the entity named at byte `at`.
 ///
 /// Kinds are classified by qualification shape ([`fqn_shape`]); the CSS/SCSS
 /// selector forms and Rust macro invocations keep their dedicated prefixes.
 pub(crate) fn compute_fqn_and_context(
     name: &str,
     kind: &EntityKind,
-    start_line: usize,
-    _lang_name: &str,
+    at: usize,
     class_contexts: &[ClassContext],
 ) -> (String, Option<String>) {
     // The classes containing this entity, outermost first: the contexts are
@@ -193,292 +187,21 @@ pub(crate) fn compute_fqn_and_context(
     // innermost one encloses the entity (issue #115).
     let enclosing: Vec<&ClassContext> = class_contexts
         .iter()
-        .filter(|ctx| start_line > ctx.start_line && start_line < ctx.end_line)
+        .filter(|ctx| at > ctx.start && at < ctx.end)
         .collect();
-    let enclosing_class = enclosing.last().map(|ctx| ctx.name.clone());
+    let (namespaces, classes): (Vec<&ClassContext>, Vec<&ClassContext>) =
+        enclosing.iter().partition(|ctx| ctx.is_namespace);
+    let enclosing_class = classes.last().map(|ctx| ctx.name.clone());
 
     let fqn = match fqn_shape(kind) {
         FqnShape::DotQualified => dot_qualified(&enclosing, name),
-        FqnShape::PathQualified => path_qualified(&enclosing_class, name),
         FqnShape::Prefixed(prefix) => format!("{}{}", prefix, name),
         FqnShape::MacroInvoke => format!("{}!", name),
-        FqnShape::BareName => name.to_string(),
+        // A TypeScript function is named after its namespace alone.
+        FqnShape::BareName => dot_qualified(&namespaces, name),
     };
 
     (fqn, enclosing_class)
-}
-
-/// Classification of a Rust file based on its location relative to the crate root.
-///
-/// Determines the FQN prefix strategy:
-/// - `CrateSrc`: files inside `<crate_root>/src/` → FQN: `<crate>::<module>::<Entity>`
-/// - `Fixture`: files inside a crate root but outside `src/` (tests, benches, examples)
-///   → FQN: `__fixture::<segments>::<Entity>`
-/// - `Loose`: files without any `Cargo.toml` ancestor
-///   → FQN: `__loose::<file_stem>::<Entity>`
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RustFileKind {
-    CrateSrc { module_path: String },
-    Fixture { synthetic_path: String },
-    Loose { synthetic_path: String },
-}
-
-/// Classify a Rust file into a [`RustFileKind`] based on its location relative
-/// to the nearest `Cargo.toml` ancestor (if any).
-///
-/// - `file_path`: absolute or repo-relative path to the `.rs` file.
-/// - `crate_root`: the directory containing the nearest `Cargo.toml` (if discovered).
-/// - `repo_root`: the repository root directory.
-pub(crate) fn compute_rust_file_kind(
-    file_path: &str,
-    crate_root: Option<&std::path::Path>,
-    repo_root: &std::path::Path,
-) -> RustFileKind {
-    let file = std::path::Path::new(file_path);
-
-    if let Some(root) = crate_root {
-        // Try to strip the crate_root/src prefix — if it works, it's a normal crate source file.
-        if let Ok(rel) = file.strip_prefix(root.join("src")) {
-            let module_path = compute_module_path_from_relative(rel);
-            return RustFileKind::CrateSrc { module_path };
-        }
-
-        // File is inside the crate root but outside src/ — it's a fixture.
-        if let Ok(rel) = file.strip_prefix(root) {
-            let synthetic = path_to_synthetic_segments(rel);
-            return RustFileKind::Fixture {
-                synthetic_path: synthetic,
-            };
-        }
-    }
-
-    // No crate root or file is outside it — it's a loose file.
-    let synthetic = if let Ok(rel) = file.strip_prefix(repo_root) {
-        path_to_synthetic_segments(rel)
-    } else {
-        // Fallback: use the file stem only.
-        file.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string()
-    };
-
-    RustFileKind::Loose {
-        synthetic_path: synthetic,
-    }
-}
-
-/// Convert a file path into `::`-separated segments for use as a synthetic FQN prefix.
-/// Strips the `.rs` extension and converts path separators to `::`.
-fn path_to_synthetic_segments(path: &std::path::Path) -> String {
-    let components: Vec<String> = path
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
-        .collect();
-
-    if components.is_empty() {
-        return "unknown".to_string();
-    }
-
-    let last = components.last().unwrap();
-    let stem = last.strip_suffix(".rs").unwrap_or(last);
-
-    let mut parts: Vec<&str> = components[..components.len() - 1]
-        .iter()
-        .map(|s| s.as_str())
-        .collect();
-    if !stem.is_empty() {
-        parts.push(stem);
-    }
-
-    parts.join("::")
-}
-
-/// Extract the module path from a relative path (relative to crate_root/src).
-/// Shared logic between `compute_rust_module_path` and `compute_rust_file_kind`.
-fn compute_module_path_from_relative(relative: &std::path::Path) -> String {
-    let components: Vec<&str> = relative
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect();
-
-    if components.is_empty() {
-        return String::new();
-    }
-
-    let last = components.last().unwrap();
-    let file_stem = last.strip_suffix(".rs").unwrap_or(last);
-
-    let mut module_parts: Vec<&str> = components[..components.len() - 1].to_vec();
-
-    match file_stem {
-        "lib" | "main" => {}
-        "mod" => {}
-        other => module_parts.push(other),
-    }
-
-    module_parts.join("::")
-}
-
-/// Compute the Rust module path that owns `file_path`, relative to a crate
-/// root (the directory that contains `Cargo.toml`).
-///
-/// Returns an empty string for the crate root files (`src/lib.rs`,
-/// `src/main.rs`), the parent module for `mod.rs`, and the dotted module
-/// path otherwise (e.g. `src/db/graph.rs` → `db::graph`).
-///
-/// **Note:** prefer [`compute_rust_file_kind`] for new code; this function
-/// is retained for backward compatibility and tests.
-#[cfg(test)]
-pub(crate) fn compute_rust_module_path(file_path: &str, crate_root: &std::path::Path) -> String {
-    let file = std::path::Path::new(file_path);
-    let relative = match file.strip_prefix(crate_root.join("src")) {
-        Ok(rel) => rel,
-        Err(_) => return String::new(),
-    };
-
-    compute_module_path_from_relative(relative)
-}
-
-/// Build a fully-qualified Rust name from its crate, module path, optional
-/// enclosing impl type, and entity name.
-///
-/// The returned string is always anchored at the crate name so two files
-/// that declare a `Config` struct in different crates produce distinct FQNs
-/// (`crate_a::config::Config` vs. `crate_b::config::Config`).
-pub(crate) fn compute_rust_qualified_fqn(
-    name: &str,
-    kind: &EntityKind,
-    crate_name: &str,
-    module_path: &str,
-    enclosing_class: Option<&str>,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    parts.push(crate_name.to_string());
-    if !module_path.is_empty() {
-        parts.push(module_path.to_string());
-    }
-
-    let is_method = matches!(kind, EntityKind::RustMethod);
-
-    if let Some(class_name) = enclosing_class {
-        if is_method {
-            let base = if parts.is_empty() {
-                class_name.to_string()
-            } else {
-                format!("{}::{}", parts.join("::"), class_name)
-            };
-            return format!("{}::{}", base, name);
-        }
-        parts.push(class_name.to_string());
-    }
-
-    if parts.is_empty() {
-        name.to_string()
-    } else {
-        format!("{}::{}", parts.join("::"), name)
-    }
-}
-
-/// Build a fully-qualified Rust name using a [`RustFileKind`] to determine
-/// the prefix strategy.
-///
-/// - `CrateSrc`: standard `<crate>::<module>::<Entity>` format.
-/// - `Fixture`: `__fixture::<segments>::<Entity>` format.
-/// - `Loose`: `__loose::<file_stem>::<Entity>` format.
-#[cfg(test)]
-pub(crate) fn compute_rust_qualified_fqn_from_kind(
-    name: &str,
-    kind: &EntityKind,
-    file_kind: &RustFileKind,
-    crate_name: &str,
-    enclosing_class: Option<&str>,
-) -> String {
-    compute_rust_qualified_fqn_with_inline_modules(
-        name,
-        kind,
-        file_kind,
-        crate_name,
-        "",
-        enclosing_class,
-    )
-}
-
-/// Same as [`compute_rust_qualified_fqn_from_kind`] but also splices in any
-/// **inline** `mod foo { ... }` blocks that contain the entity.
-///
-/// `inline_module_path` is a `::`-separated chain such as `"tests"` or
-/// `"outer::inner"`. An empty string means the entity sits at the file's
-/// top level. The inline path is inserted *between* the per-file module
-/// path and the entity name (and, for methods, before the enclosing class):
-///
-/// ```text
-/// crate::config::tests::test_foo                   // function in #[cfg(test)] mod tests
-/// crate::config::outer::inner::Bar                  // struct in nested inline mods
-/// crate::config::tests::Cache::new                  // method on Cache inside mod tests
-/// ```
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function is verbose but correct — extraction deferred"
-)]
-pub(crate) fn compute_rust_qualified_fqn_with_inline_modules(
-    name: &str,
-    kind: &EntityKind,
-    file_kind: &RustFileKind,
-    crate_name: &str,
-    inline_module_path: &str,
-    enclosing_class: Option<&str>,
-) -> String {
-    match file_kind {
-        RustFileKind::CrateSrc { module_path } => {
-            let combined = combine_module_paths(module_path, inline_module_path);
-            compute_rust_qualified_fqn(name, kind, crate_name, &combined, enclosing_class)
-        }
-        RustFileKind::Fixture { synthetic_path } => {
-            let combined = combine_module_paths(synthetic_path, inline_module_path);
-            build_synthetic_fqn("__fixture", &combined, name, kind, enclosing_class)
-        }
-        RustFileKind::Loose { synthetic_path } => {
-            let combined = combine_module_paths(synthetic_path, inline_module_path);
-            build_synthetic_fqn("__loose", &combined, name, kind, enclosing_class)
-        }
-    }
-}
-
-/// Join two `::`-separated module paths, ignoring empty segments.
-fn combine_module_paths(file_module_path: &str, inline_module_path: &str) -> String {
-    match (file_module_path.is_empty(), inline_module_path.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => file_module_path.to_string(),
-        (true, false) => inline_module_path.to_string(),
-        (false, false) => format!("{}::{}", file_module_path, inline_module_path),
-    }
-}
-
-/// Build an FQN with a synthetic prefix (`__fixture` or `__loose`).
-fn build_synthetic_fqn(
-    prefix: &str,
-    synthetic_path: &str,
-    name: &str,
-    kind: &EntityKind,
-    enclosing_class: Option<&str>,
-) -> String {
-    let is_method = matches!(kind, EntityKind::RustMethod);
-
-    if is_method && let Some(class_name) = enclosing_class {
-        let base = if synthetic_path.is_empty() {
-            format!("{}::{}", prefix, class_name)
-        } else {
-            format!("{}::{}::{}", prefix, synthetic_path, class_name)
-        };
-        return format!("{}::{}", base, name);
-    }
-
-    if synthetic_path.is_empty() {
-        format!("{}::{}", prefix, name)
-    } else {
-        format!("{}::{}::{}", prefix, synthetic_path, name)
-    }
 }
 
 #[cfg(test)]
@@ -489,7 +212,7 @@ mod tests {
     fn test_compute_fqn_and_context_class() {
         let contexts = vec![];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("MyClass", &EntityKind::Class, 10, "java", &contexts);
+            compute_fqn_and_context("MyClass", &EntityKind::Class, 10, &contexts);
         assert_eq!(fqn, "MyClass");
         assert!(enclosing_class.is_none());
     }
@@ -498,11 +221,12 @@ mod tests {
     fn test_compute_fqn_and_context_method_with_class() {
         let contexts = vec![ClassContext {
             name: "MyClass".to_string(),
-            start_line: 5,
-            end_line: 20,
+            start: 5,
+            end: 20,
+            is_namespace: false,
         }];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("myMethod", &EntityKind::Method, 10, "java", &contexts);
+            compute_fqn_and_context("myMethod", &EntityKind::Method, 10, &contexts);
         assert_eq!(fqn, "MyClass.myMethod");
         assert_eq!(enclosing_class, Some("MyClass".to_string()));
     }
@@ -511,7 +235,7 @@ mod tests {
     fn test_compute_fqn_and_context_method_without_class() {
         let contexts = vec![];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("myFunction", &EntityKind::Method, 10, "java", &contexts);
+            compute_fqn_and_context("myFunction", &EntityKind::Method, 10, &contexts);
         assert_eq!(fqn, "myFunction");
         assert!(enclosing_class.is_none());
     }
@@ -519,13 +243,8 @@ mod tests {
     #[test]
     fn test_compute_fqn_and_context_function() {
         let contexts = vec![];
-        let (fqn, enclosing_class) = compute_fqn_and_context(
-            "topLevelFunction",
-            &EntityKind::Function,
-            10,
-            "typescript",
-            &contexts,
-        );
+        let (fqn, enclosing_class) =
+            compute_fqn_and_context("topLevelFunction", &EntityKind::Function, 10, &contexts);
         assert_eq!(fqn, "topLevelFunction");
         assert!(enclosing_class.is_none());
     }
@@ -534,11 +253,12 @@ mod tests {
     fn test_compute_fqn_and_context_constant_with_class() {
         let contexts = vec![ClassContext {
             name: "Constants".to_string(),
-            start_line: 1,
-            end_line: 50,
+            start: 1,
+            end: 50,
+            is_namespace: false,
         }];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("CONST_VALUE", &EntityKind::Constant, 25, "java", &contexts);
+            compute_fqn_and_context("CONST_VALUE", &EntityKind::Constant, 25, &contexts);
         assert_eq!(fqn, "Constants.CONST_VALUE");
         assert_eq!(enclosing_class, Some("Constants".to_string()));
     }
@@ -547,7 +267,7 @@ mod tests {
     fn test_compute_fqn_and_context_enum() {
         let contexts = vec![];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("Color", &EntityKind::Enum, 1, "java", &contexts);
+            compute_fqn_and_context("Color", &EntityKind::Enum, 1, &contexts);
         assert_eq!(fqn, "Color");
         assert!(enclosing_class.is_none());
     }
@@ -620,11 +340,12 @@ mod tests {
     fn test_compute_fqn_and_context_kotlin_method_in_object() {
         let contexts = vec![ClassContext {
             name: "NodeUtils".to_string(),
-            start_line: 1,
-            end_line: 3,
+            start: 1,
+            end: 3,
+            is_namespace: false,
         }];
         let (fqn, enclosing_class) =
-            compute_fqn_and_context("stream", &EntityKind::KotlinMethod, 2, "kotlin", &contexts);
+            compute_fqn_and_context("stream", &EntityKind::KotlinMethod, 2, &contexts);
         assert_eq!(fqn, "NodeUtils.stream");
         assert_eq!(enclosing_class, Some("NodeUtils".to_string()));
     }
@@ -633,37 +354,33 @@ mod tests {
     fn test_compute_fqn_and_context_kotlin_object_nested() {
         let contexts = vec![ClassContext {
             name: "OuterClass".to_string(),
-            start_line: 1,
-            end_line: 50,
+            start: 1,
+            end: 50,
+            is_namespace: false,
         }];
-        let (fqn, enclosing_class) = compute_fqn_and_context(
-            "InnerObject",
-            &EntityKind::KotlinObject,
-            25,
-            "kotlin",
-            &contexts,
-        );
+        let (fqn, enclosing_class) =
+            compute_fqn_and_context("InnerObject", &EntityKind::KotlinObject, 25, &contexts);
         assert_eq!(fqn, "OuterClass.InnerObject");
         assert_eq!(enclosing_class, Some("OuterClass".to_string()));
     }
 
     /// Issue #115: the innermost class encloses a member, and a
-    /// dot-qualified FQN carries every class around it. A Rust method keeps
-    /// the innermost impl's type alone.
+    /// dot-qualified FQN carries every class around it.
     #[test]
     fn test_compute_fqn_and_context_nested_classes() {
-        let context = |name: &str, start_line: usize, end_line: usize| ClassContext {
+        let context = |name: &str, start: usize, end: usize| ClassContext {
             name: name.to_string(),
-            start_line,
-            end_line,
+            start,
+            end,
+            is_namespace: false,
         };
         let contexts = vec![
             context("Outer", 1, 30),
             context("Worker", 5, 20),
             context("Deep", 10, 15),
         ];
-        let at = |name: &str, kind: EntityKind, line: usize| {
-            compute_fqn_and_context(name, &kind, line, "java", &contexts)
+        let at = |name: &str, kind: EntityKind, position: usize| {
+            compute_fqn_and_context(name, &kind, position, &contexts)
         };
         let shape = |fqn: &str, enclosing: &str| (fqn.to_string(), Some(enclosing.to_string()));
         assert_eq!(
@@ -686,333 +403,43 @@ mod tests {
             at("Deep", EntityKind::PythonClass, 10),
             shape("Outer.Worker.Deep", "Worker")
         );
-        assert_eq!(
-            at("g", EntityKind::RustMethod, 12),
-            shape("Deep::g", "Deep")
-        );
+    }
+
+    /// The FQN of what a TypeScript namespace declares, its functions
+    /// included, holds its path: two of them may declare one name in a file.
+    #[test]
+    fn a_namespace_names_what_it_contains() {
+        let code = "namespace A { namespace B.C { class D { m() {} } } }
+            declare module 'vue' { interface V {} }
+            declare global { interface W {} }";
+        let tree = crate::pipeline::parser::test_utils::parse_typescript_snippet(code)
+            .expect("Failed to parse TypeScript code");
+        let mut contexts: Vec<ClassContext> = Vec::new();
+        extract_class_contexts(tree.root_node(), code.as_bytes(), &mut contexts);
+        for (name, kind, fqn, class) in [
+            ("A", EntityKind::Interface, "A", None),
+            ("D", EntityKind::Class, "A.B.C.D", None),
+            ("D", EntityKind::Function, "A.B.C.D", None),
+            ("m", EntityKind::Method, "A.B.C.D.m", Some("D")),
+            ("m", EntityKind::Function, "A.B.C.m", Some("D")),
+            ("V", EntityKind::Interface, "V", None),
+            ("W", EntityKind::Interface, "W", None),
+        ] {
+            let at = code.find(&format!(" {name}")).map(|space| space + 1);
+            let computed = compute_fqn_and_context(name, &kind, at.expect("the name"), &contexts);
+            assert_eq!(computed, (fqn.to_string(), class.map(str::to_string)));
+        }
     }
 
     #[test]
     fn test_compute_fqn_and_context_kotlin_function_top_level() {
         let contexts = vec![];
-        let (fqn, enclosing_class) = compute_fqn_and_context(
-            "greetUser",
-            &EntityKind::KotlinFunction,
-            5,
-            "kotlin",
-            &contexts,
-        );
+        let (fqn, enclosing_class) =
+            compute_fqn_and_context("greetUser", &EntityKind::KotlinFunction, 5, &contexts);
         assert_eq!(fqn, "greetUser");
         assert!(
             enclosing_class.is_none(),
             "Top-level functions should have no enclosing class"
-        );
-    }
-
-    #[test]
-    fn test_extract_class_contexts_includes_rust_impl_item() {
-        // `impl Foo { ... }` should register Foo as a class context, so
-        // methods inside get the qualified FQN `Foo::method`.
-        let code = r#"
-struct Foo;
-impl Foo {
-    pub fn new() -> Self { Foo }
-}
-"#;
-        let tree = crate::pipeline::parser::test_utils::parse_rust_snippet(code)
-            .expect("Failed to parse Rust code");
-
-        let source = code.as_bytes();
-        let mut contexts: Vec<ClassContext> = Vec::new();
-        extract_class_contexts(tree.root_node(), source, &mut contexts);
-
-        let foo_ctx = contexts
-            .iter()
-            .find(|c| c.name == "Foo")
-            .expect("Expected ClassContext for Foo from impl_item");
-        // The context must encompass the inner fn (line 4 in the snippet).
-        assert!(foo_ctx.start_line <= 4 && foo_ctx.end_line >= 4);
-    }
-
-    #[test]
-    fn test_extract_class_contexts_rust_impl_trait_for_uses_self_type() {
-        // `impl Bar for Foo` should use `Foo` (self-type), NOT `Bar` (trait).
-        let code = r#"
-trait Bar { fn new() -> Self; }
-struct Foo;
-impl Bar for Foo {
-    fn new() -> Self { Foo }
-}
-"#;
-        let tree = crate::pipeline::parser::test_utils::parse_rust_snippet(code)
-            .expect("Failed to parse Rust code");
-
-        let source = code.as_bytes();
-        let mut contexts: Vec<ClassContext> = Vec::new();
-        extract_class_contexts(tree.root_node(), source, &mut contexts);
-
-        // Must include Foo (self-type) …
-        assert!(
-            contexts.iter().any(|c| c.name == "Foo"),
-            "Expected self-type Foo to appear as a context, got: {:?}",
-            contexts.iter().map(|c| &c.name).collect::<Vec<_>>()
-        );
-        // … and must NOT include Bar (trait) as a class context, otherwise
-        // methods inside would incorrectly get FQN `Bar::new`.
-        assert!(
-            !contexts.iter().any(|c| c.name == "Bar"),
-            "Trait name Bar should NOT appear as a class context, got: {:?}",
-            contexts.iter().map(|c| &c.name).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn test_rust_module_path_from_lib_rs() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/repo/my_crate/src/lib.rs";
-        assert_eq!(compute_rust_module_path(path, &crate_root), "");
-    }
-
-    #[test]
-    fn test_rust_module_path_from_nested_file() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/repo/my_crate/src/db/graph.rs";
-        assert_eq!(compute_rust_module_path(path, &crate_root), "db::graph");
-    }
-
-    #[test]
-    fn test_rust_module_path_from_mod_rs() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/repo/my_crate/src/db/mod.rs";
-        assert_eq!(compute_rust_module_path(path, &crate_root), "db");
-    }
-
-    #[test]
-    fn test_rust_module_path_strips_main() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/repo/my_crate/src/main.rs";
-        assert_eq!(compute_rust_module_path(path, &crate_root), "");
-    }
-
-    #[test]
-    fn test_rust_module_path_outside_crate_returns_empty() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/other_repo/src/lib.rs";
-        assert_eq!(compute_rust_module_path(path, &crate_root), "");
-    }
-
-    #[test]
-    fn test_rust_module_path_deeply_nested() {
-        let crate_root = std::path::PathBuf::from("/repo/my_crate");
-        let path = "/repo/my_crate/src/pipeline/parser/languages/rust.rs";
-        assert_eq!(
-            compute_rust_module_path(path, &crate_root),
-            "pipeline::parser::languages::rust"
-        );
-    }
-
-    #[test]
-    fn test_rust_fqn_struct_uses_module_path() {
-        let fqn = compute_rust_qualified_fqn(
-            "Config",
-            &EntityKind::RustStruct,
-            "crate_a",
-            "config",
-            None,
-        );
-        assert_eq!(fqn, "crate_a::config::Config");
-    }
-
-    #[test]
-    fn test_rust_fqn_method_includes_module() {
-        let fqn = compute_rust_qualified_fqn(
-            "load",
-            &EntityKind::RustMethod,
-            "crate_a",
-            "config",
-            Some("Config"),
-        );
-        assert_eq!(fqn, "crate_a::config::Config::load");
-    }
-
-    #[test]
-    fn test_rust_fqn_function_no_enclosing() {
-        let fqn = compute_rust_qualified_fqn(
-            "helper",
-            &EntityKind::RustFunction,
-            "crate_a",
-            "utils",
-            None,
-        );
-        assert_eq!(fqn, "crate_a::utils::helper");
-    }
-
-    #[test]
-    fn test_rust_fqn_struct_at_crate_root_no_module() {
-        let fqn =
-            compute_rust_qualified_fqn("Config", &EntityKind::RustStruct, "crate_a", "", None);
-        assert_eq!(fqn, "crate_a::Config");
-    }
-
-    #[test]
-    fn test_rust_fqn_method_at_crate_root() {
-        let fqn = compute_rust_qualified_fqn(
-            "load",
-            &EntityKind::RustMethod,
-            "crate_a",
-            "",
-            Some("Config"),
-        );
-        assert_eq!(fqn, "crate_a::Config::load");
-    }
-
-    #[test]
-    fn test_rust_fqn_nested_struct_uses_enclosing_segment() {
-        let fqn = compute_rust_qualified_fqn(
-            "Inner",
-            &EntityKind::RustStruct,
-            "crate_a",
-            "outer",
-            Some("Outer"),
-        );
-        assert_eq!(fqn, "crate_a::outer::Outer::Inner");
-    }
-
-    // --- PR2: RustFileKind tests ---
-
-    #[test]
-    fn test_rust_file_kind_crate_src() {
-        let tmp = tempfile::tempdir().unwrap();
-        let crate_root = tmp.path();
-        let file = crate_root.join("src/config.rs");
-
-        let kind = compute_rust_file_kind(&file.to_string_lossy(), Some(crate_root), crate_root);
-        assert_eq!(
-            kind,
-            RustFileKind::CrateSrc {
-                module_path: "config".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_rust_file_kind_fixture_in_tests() {
-        let tmp = tempfile::tempdir().unwrap();
-        let crate_root = tmp.path();
-        let file = crate_root.join("tests/testing_files/sample.rs");
-
-        let kind = compute_rust_file_kind(&file.to_string_lossy(), Some(crate_root), crate_root);
-        match &kind {
-            RustFileKind::Fixture { synthetic_path } => {
-                assert_eq!(
-                    synthetic_path, "tests::testing_files::sample",
-                    "fixture path should use :: separators"
-                );
-            }
-            _ => panic!("expected Fixture kind, got {:?}", kind),
-        }
-    }
-
-    #[test]
-    fn test_rust_file_kind_fixture_in_benches() {
-        let tmp = tempfile::tempdir().unwrap();
-        let crate_root = tmp.path();
-        let file = crate_root.join("benches/pipeline_bench.rs");
-
-        let kind = compute_rust_file_kind(&file.to_string_lossy(), Some(crate_root), crate_root);
-        match &kind {
-            RustFileKind::Fixture { synthetic_path } => {
-                assert_eq!(synthetic_path, "benches::pipeline_bench");
-            }
-            _ => panic!("expected Fixture kind, got {:?}", kind),
-        }
-    }
-
-    #[test]
-    fn test_rust_file_kind_loose_no_cargo_ancestor() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = tmp.path();
-        let file = repo_root.join("scripts/helper.rs");
-
-        // No crate_root (None) — should be Loose
-        let kind = compute_rust_file_kind(&file.to_string_lossy(), None, repo_root);
-        match &kind {
-            RustFileKind::Loose { synthetic_path } => {
-                assert_eq!(synthetic_path, "scripts::helper");
-            }
-            _ => panic!("expected Loose kind, got {:?}", kind),
-        }
-    }
-
-    #[test]
-    fn test_rust_fqn_fixture_entity() {
-        let kind = RustFileKind::Fixture {
-            synthetic_path: "tests::testing_files::sample".to_string(),
-        };
-        let fqn = compute_rust_qualified_fqn_from_kind(
-            "Config",
-            &EntityKind::RustStruct,
-            &kind,
-            "knot",
-            None,
-        );
-        assert_eq!(
-            fqn, "__fixture::tests::testing_files::sample::Config",
-            "fixture FQN should use __fixture:: prefix"
-        );
-    }
-
-    #[test]
-    fn test_rust_fqn_fixture_method() {
-        let kind = RustFileKind::Fixture {
-            synthetic_path: "tests::testing_files::sample".to_string(),
-        };
-        let fqn = compute_rust_qualified_fqn_from_kind(
-            "load_mcp",
-            &EntityKind::RustMethod,
-            &kind,
-            "knot",
-            Some("Config"),
-        );
-        assert_eq!(
-            fqn, "__fixture::tests::testing_files::sample::Config::load_mcp",
-            "fixture method FQN should include enclosing class"
-        );
-    }
-
-    #[test]
-    fn test_rust_fqn_loose_entity() {
-        let kind = RustFileKind::Loose {
-            synthetic_path: "scripts::helper".to_string(),
-        };
-        let fqn = compute_rust_qualified_fqn_from_kind(
-            "my_func",
-            &EntityKind::RustFunction,
-            &kind,
-            "__loose",
-            None,
-        );
-        assert_eq!(
-            fqn, "__loose::scripts::helper::my_func",
-            "loose FQN should use __loose:: prefix"
-        );
-    }
-
-    #[test]
-    fn test_rust_fqn_crate_src_unchanged() {
-        let kind = RustFileKind::CrateSrc {
-            module_path: "config".to_string(),
-        };
-        let fqn = compute_rust_qualified_fqn_from_kind(
-            "Config",
-            &EntityKind::RustStruct,
-            &kind,
-            "knot",
-            None,
-        );
-        assert_eq!(
-            fqn, "knot::config::Config",
-            "crate src FQN should be unchanged from original behavior"
         );
     }
 }

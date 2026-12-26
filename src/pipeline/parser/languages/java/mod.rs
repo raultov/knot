@@ -1,14 +1,16 @@
-mod scope;
-
-use crate::models::{CallIntent, ImportScope, ReferenceIntent};
-use crate::pipeline::parser::utils::{extract_new_expression_name, node_text, types_of_path};
-use scope::{call_receiver_of_new, resolve_receiver_type_if_declared};
+use crate::models::{CREATION_RECEIVER, CallIntent, ImportScope, ReferenceIntent};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
+use crate::pipeline::parser::declared_types::java::{inner_creation, type_path};
+use crate::pipeline::parser::utils::{
+    collect_recursive_call_intents, is_capitalized, node_text, push_calls, types_of_path,
+};
 use tree_sitter::Node;
 
 /// Recursively extract all call intents from Java.
 pub(crate) fn collect_all_reference_intents_java(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<(ReferenceIntent, usize)>,
 ) {
     let byte_pos = node.start_byte();
@@ -18,7 +20,7 @@ pub(crate) fn collect_all_reference_intents_java(
         "method_invocation" | "object_creation_expression" | "method_reference" => {
             // Use non-recursive extraction to avoid double-processing children
             // (this function already handles recursion via the child loop below)
-            let call_intents = extract_single_call_intent_java(node, source);
+            let call_intents = extract_single_call_intent_java(node, source, types);
             for call in call_intents {
                 intents.push((
                     ReferenceIntent::Call {
@@ -54,10 +56,9 @@ pub(crate) fn collect_all_reference_intents_java(
     }
 
     // Recursively process children
-    let mut child = node.child(0);
-    while let Some(c) = child {
-        collect_all_reference_intents_java(c, source, intents);
-        child = c.next_sibling();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_all_reference_intents_java(child, source, types, intents);
     }
 }
 
@@ -105,35 +106,25 @@ fn collect_import_intents_java(
         return;
     }
 
-    if is_static && idents.len() >= 2 {
-        let class_name = idents[idents.len() - 2].clone();
-        let member_name = idents.last().unwrap().clone();
-        if class_name.chars().next().is_some_and(|c| c.is_uppercase()) {
-            intents.push((
-                ReferenceIntent::TypeReference {
-                    type_name: class_name,
-                    line,
-                },
-                byte_pos,
-            ));
+    // The whole path: the file may give the name to another type.
+    let path = idents.join(".");
+    let imported_type = |path: &str| {
+        let name = path.rsplit('.').next().unwrap_or(path);
+        is_capitalized(name).then(|| ReferenceIntent::TypeReference {
+            type_name: path.to_string(),
+            line,
+        })
+    };
+    match path.rsplit_once('.').filter(|_| is_static) {
+        Some((class, _)) => {
+            intents.extend(imported_type(class).map(|class| (class, byte_pos)));
+            let member = ReferenceIntent::ValueReference {
+                value_name: path,
+                line,
+            };
+            intents.push((member, byte_pos));
         }
-        intents.push((
-            ReferenceIntent::ValueReference {
-                value_name: member_name,
-                line,
-            },
-            byte_pos,
-        ));
-    } else if let Some(name) = idents.last()
-        && name.chars().next().is_some_and(|c| c.is_uppercase())
-    {
-        intents.push((
-            ReferenceIntent::TypeReference {
-                type_name: name.clone(),
-                line,
-            },
-            byte_pos,
-        ));
+        None => intents.extend(imported_type(&path).map(|imported| (imported, byte_pos))),
     }
 }
 
@@ -208,32 +199,28 @@ fn extract_identifiers_from_annotation(
     }
 }
 
-/// Extract reference intents from a Java method body (wrapper for backward compatibility).
+/// Extract reference intents from a Java method body.
 pub(crate) fn extract_reference_intents_java(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    crate::pipeline::parser::utils::convert_call_intents_to_reference_intents(
-        node,
-        source,
-        intents,
-        extract_call_intents_java,
-    );
+    let mut calls = Vec::new();
+    extract_call_intents_java(node, source, types, &mut calls);
+    push_calls(calls, intents);
 }
 
 /// Extract method invocation call intents from a Java method body.
 pub(crate) fn extract_call_intents_java(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<CallIntent>,
 ) {
-    crate::pipeline::parser::utils::collect_recursive_call_intents(
-        node,
-        source,
-        intents,
-        extract_single_call_intent_java,
-    );
+    collect_recursive_call_intents(node, intents, &|node| {
+        extract_single_call_intent_java(node, source, types)
+    });
 }
 
 /// Number of arguments of a `method_invocation` (comments excluded).
@@ -247,84 +234,108 @@ fn argument_count(invocation: Node<'_>) -> Option<usize> {
     Some(count)
 }
 
+/// The receiver of a call on `super`, naming the type it starts from
+/// (`resolve_super_call`, issue #221): the type `qualifier` names
+/// (`Left.super.save()`), or the one an anonymous class is created from
+/// (`new Thread() { … }`).
+fn super_receiver(super_node: Node<'_>, qualifier: Option<Node<'_>>, source: &[u8]) -> String {
+    if let Some(qualifier) = qualifier {
+        return format!("super@{}", node_text(qualifier, source));
+    }
+    let class_body = std::iter::successors(super_node.parent(), Node::parent).find(|node| {
+        matches!(
+            node.kind(),
+            "class_body" | "interface_body" | "enum_body_declarations"
+        )
+    });
+    let created = class_body
+        .and_then(|body| body.parent())
+        .filter(|owner| owner.kind() == "object_creation_expression")
+        .and_then(|creation| creation.child_by_field_name("type"))
+        .and_then(|created| type_path(created, source));
+    match created {
+        Some(name) => format!("super<{name}>"),
+        None => "super".to_string(),
+    }
+}
+
+/// The creation of an object of the type `path` names, at `node`.
+fn creation_intent(node: Node<'_>, path: String, types: &DeclaredTypes) -> Option<CallIntent> {
+    let (receiver, method) = match path.rsplit_once('.') {
+        Some((outer, name)) => (
+            Some(format!("{CREATION_RECEIVER} {outer}")),
+            name.to_string(),
+        ),
+        None => (types.of_object(None, &path, node.start_byte()), path),
+    };
+    Some(CallIntent {
+        method,
+        receiver,
+        line: node.start_position().row + 1,
+        arg_count: None,
+    })
+}
+
 /// The call intent of a `method_invocation`.
-fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent> {
-    let mut method_name: Option<String> = None;
-    let mut receiver: Option<String> = None;
-    let line = node.start_position().row + 1;
-    let arg_count = argument_count(node);
-
-    // Parse method_invocation structure:
-    // - Has optional receiver (identifier, "this" or "super", after a type
-    //   or not: `Left.super.save()`)
-    // - Has "." separator if receiver exists
-    // - Has identifier for method name
-    let mut child = node.child(0);
-    let mut found_dot = false;
-    while let Some(c) = child {
-        let kind = c.kind();
-        match kind {
-            "identifier" | "field_access" => {
-                if found_dot {
-                    // After a dot, this is the method name
-                    method_name = Some(node_text(c, source));
-                } else if receiver.is_none() {
-                    // Before a dot (or if no dot), could be receiver or method name
-                    receiver = Some(node_text(c, source));
-                }
-            }
-            "this" => {
-                receiver = Some("this".to_string());
-            }
-            "super" => {
-                receiver = Some(receiver.map_or_else(
-                    || "super".to_string(),
-                    |qualifier| format!("{qualifier}.super"),
-                ));
-            }
-            "." => {
-                found_dot = true;
-            }
-            _ => {}
+fn method_invocation_intent(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<CallIntent> {
+    let object = node.child_by_field_name("object");
+    let mut cursor = node.walk();
+    let super_node = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "super");
+    let receiver = match (super_node, object) {
+        // `Left.super.save()` or `super.save()`
+        (Some(super_node), object) => {
+            let qualifier = object.filter(|object| object.kind() != "super");
+            Some(super_receiver(super_node, qualifier, source))
         }
-        child = c.next_sibling();
-    }
+        (None, object) => object.map(|object| types.receiver(object, source)),
+    };
+    let method = node_text(node.child_by_field_name("name")?, source);
+    let receiver = types.of_object(receiver, &method, node.start_byte());
+    Some(CallIntent {
+        method,
+        receiver,
+        line: node.start_position().row + 1,
+        arg_count: argument_count(node),
+    })
+}
 
-    // If we found a dot, we know the last identifier is the method
-    if found_dot {
-        if let Some(method) = method_name {
-            // `new Outer.Zeta().ping()` is typed like `var z = new
-            // Outer.Zeta(); z.ping()`: by the type it creates.
-            let created = node
-                .child_by_field_name("object")
-                .and_then(|object| call_receiver_of_new(object, source));
-            let resolved_receiver = created
-                .or_else(|| receiver.map(|r| resolve_receiver_type_if_declared(node, &r, source)));
-            return Some(CallIntent {
-                method,
-                receiver: resolved_receiver,
-                line,
-                arg_count,
-            });
-        }
-        None
-    } else if let Some(method) = method_name {
-        // No dot found, so receiver is actually a method name (local call)
-        Some(CallIntent {
-            method,
-            receiver: None,
-            line,
-            arg_count,
-        })
-    } else {
-        // Single identifier - treat as local call
-        receiver.map(|receiver_val| CallIntent {
-            method: receiver_val,
-            receiver: None,
-            line,
-            arg_count,
-        })
+/// The call intent of a `method_reference`: `this::save`, `Item::name`,
+/// `Item::new`.
+fn method_reference_intent(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<CallIntent> {
+    let mut cursor = node.walk();
+    let parts: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+    let is_constructor = node
+        .children(&mut node.walk())
+        .any(|child| child.kind() == "new");
+    if is_constructor {
+        return creation_intent(node, type_path(*parts.first()?, source)?, types);
     }
+    let method = parts.last().filter(|name| name.kind() == "identifier")?;
+    let receiver = match parts.as_slice() {
+        [object, _] if object.kind() == "super" => super_receiver(*object, None, source),
+        [qualifier, object, _] if object.kind() == "super" => {
+            super_receiver(*object, Some(*qualifier), source)
+        }
+        [object, ..] => types.receiver(*object, source),
+        [] => return None,
+    };
+    let method = node_text(*method, source);
+    Some(CallIntent {
+        receiver: types.of_object(Some(receiver), &method, node.start_byte()),
+        method,
+        line: node.start_position().row + 1,
+        arg_count: None,
+    })
 }
 
 /// Extract call intents from a SINGLE Java node without recursive descent.
@@ -335,59 +346,27 @@ fn method_invocation_intent(node: Node<'_>, source: &[u8]) -> Option<CallIntent>
 ///
 /// By extracting only the current node's intent, we avoid double-processing children
 /// that would cause duplicate CALLS with incorrect byte_pos/line attribution.
-pub(crate) fn extract_single_call_intent_java(node: Node<'_>, source: &[u8]) -> Vec<CallIntent> {
-    let mut intents = Vec::new();
-
-    if node.kind() == "method_invocation" {
-        intents.extend(method_invocation_intent(node, source));
-    } else if node.kind() == "method_reference" {
-        let line = node.start_position().row + 1;
-        let mut receiver_text: Option<String> = None;
-        let mut method_name: Option<String> = None;
-        let mut found_colons = false;
-
-        let mut child = node.child(0);
-        while let Some(c) = child {
-            if c.kind() == "::" {
-                found_colons = true;
-            } else if !found_colons {
-                if receiver_text.is_none() && c.is_named() {
-                    receiver_text = Some(node_text(c, source));
-                }
-            } else {
-                if c.kind() == "identifier" {
-                    method_name = Some(node_text(c, source));
-                } else if c.kind() == "new" {
-                    return intents;
-                }
-            }
-            child = c.next_sibling();
+pub(crate) fn extract_single_call_intent_java(
+    node: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Vec<CallIntent> {
+    let intent = match node.kind() {
+        "method_invocation" => method_invocation_intent(node, source, types),
+        "method_reference" => method_reference_intent(node, source, types),
+        "object_creation_expression" => match inner_creation(node) {
+            // `outer.new Inner()`
+            Some((outer, inner)) => types
+                .inner_type(outer, inner, source)
+                .map(|path| path.trim_matches(['<', '>']).to_string()),
+            None => node
+                .child_by_field_name("type")
+                .and_then(|created| type_path(created, source)),
         }
-
-        if let Some(method) = method_name {
-            let resolved_receiver =
-                receiver_text.map(|r| resolve_receiver_type_if_declared(node, &r, source));
-            intents.push(CallIntent {
-                method,
-                receiver: resolved_receiver,
-                line,
-                arg_count: None,
-            });
-        }
-    } else if node.kind() == "object_creation_expression" {
-        let line = node.start_position().row + 1;
-        if let Some(name) = extract_new_expression_name(node, source) {
-            intents.push(CallIntent {
-                method: name,
-                receiver: None,
-                line,
-                arg_count: None,
-            });
-        }
-    }
-
-    // NO recursive child processing - that's the key difference!
-    intents
+        .and_then(|path| creation_intent(node, path, types)),
+        _ => None,
+    };
+    intent.into_iter().collect()
 }
 
 pub(crate) fn extract_package_name(root: Node<'_>, source: &[u8]) -> Option<String> {
@@ -516,6 +495,7 @@ fn find_child_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::BUILTIN_RECEIVER;
 
     /// `(method, arg_count)` of every call intent in `body`.
     fn call_arities(body: &str) -> Vec<(String, Option<usize>)> {
@@ -523,7 +503,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(&code)
             .expect("Failed to parse Java code");
         let mut intents: Vec<CallIntent> = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         intents
             .into_iter()
             .map(|i| (i.method, i.arg_count))
@@ -558,7 +543,11 @@ mod tests {
 
         if let Some(invocation) = find_node_in_tree(tree.root_node(), "method_invocation") {
             let code_bytes = code.as_bytes();
-            let intents = extract_single_call_intent_java(invocation, code_bytes);
+            let intents = extract_single_call_intent_java(
+                invocation,
+                code_bytes,
+                &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            );
             assert!(!intents.is_empty());
             assert_eq!(intents[0].method, "method");
             assert_eq!(intents[0].receiver, Some("obj".to_string()));
@@ -573,7 +562,11 @@ mod tests {
 
         if let Some(invocation) = find_node_in_tree(tree.root_node(), "method_invocation") {
             let code_bytes = code.as_bytes();
-            let intents = extract_single_call_intent_java(invocation, code_bytes);
+            let intents = extract_single_call_intent_java(
+                invocation,
+                code_bytes,
+                &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            );
             assert!(!intents.is_empty());
             assert_eq!(intents[0].method, "method");
             assert_eq!(intents[0].receiver, Some("this".to_string()));
@@ -588,7 +581,12 @@ mod tests {
 
         let code_bytes = code.as_bytes();
         let mut intents: Vec<CallIntent> = Vec::new();
-        extract_call_intents_java(tree.root_node(), code_bytes, &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code_bytes,
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         // Should find both method and call
         assert!(intents.len() >= 2);
@@ -604,7 +602,12 @@ mod tests {
 
         let code_bytes = code.as_bytes();
         let mut intents: Vec<CallIntent> = Vec::new();
-        extract_call_intents_java(tree.root_node(), code_bytes, &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code_bytes,
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
 
         assert!(!intents.is_empty());
         assert_eq!(intents[0].method, "add");
@@ -735,9 +738,14 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code)
             .expect("Failed to parse Java code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_foo = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::TypeReference { type_name, .. } => type_name == "Foo",
+            ReferenceIntent::TypeReference { type_name, .. } => type_name == "com.example.Foo",
             _ => false,
         });
         assert!(
@@ -753,13 +761,20 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code)
             .expect("Failed to parse Java code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_util = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::TypeReference { type_name, .. } => type_name == "Util",
+            ReferenceIntent::TypeReference { type_name, .. } => type_name == "com.example.Util",
             _ => false,
         });
         let has_helper = intents.iter().any(|(i, _)| match i {
-            ReferenceIntent::ValueReference { value_name, .. } => value_name == "helper",
+            ReferenceIntent::ValueReference { value_name, .. } => {
+                value_name == "com.example.Util.helper"
+            }
             _ => false,
         });
         assert!(
@@ -780,7 +795,12 @@ mod tests {
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code)
             .expect("Failed to parse Java code");
         let mut intents = Vec::new();
-        collect_all_reference_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let import_refs: Vec<_> = intents
             .iter()
             .filter(|(i, _)| matches!(i, ReferenceIntent::TypeReference { .. }))
@@ -804,7 +824,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "fetchItems")
@@ -824,7 +849,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "fetchItems")
@@ -844,7 +874,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "size")
@@ -853,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scoped_field_type_uses_simple_name() {
+    fn test_scoped_field_type_keeps_its_package() {
         let code = r#"
             class ReportService {
                 private com.example.DataProvider source;
@@ -864,12 +899,20 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "fetch")
             .expect("call intent not found");
-        assert_eq!(call.receiver, Some("DataProvider".to_string()));
+        assert_eq!(
+            call.receiver,
+            Some("<com.example.DataProvider>".to_string())
+        );
     }
 
     #[test]
@@ -884,7 +927,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "run")
@@ -905,7 +953,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "run")
@@ -927,7 +980,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "run")
@@ -947,7 +1005,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "fetchGroups")
@@ -966,7 +1029,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "toUpperCase")
@@ -985,7 +1053,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let call = intents
             .iter()
             .find(|i| i.method == "process")
@@ -1004,7 +1077,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let has_new = intents.iter().any(|i| i.method == "new");
         assert!(
             !has_new,
@@ -1025,7 +1103,12 @@ mod tests {
         "#;
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        collect_all_reference_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        collect_all_reference_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         let fetch_items = intents.iter().find(
             |(i, _)| matches!(i, ReferenceIntent::Call { method, .. } if method == "fetchItems"),
         );
@@ -1052,7 +1135,12 @@ mod tests {
     fn receiver_of(code: &str, method: &str) -> Option<String> {
         let tree = crate::pipeline::parser::test_utils::parse_java_snippet(code).unwrap();
         let mut intents = Vec::new();
-        extract_call_intents_java(tree.root_node(), code.as_bytes(), &mut intents);
+        extract_call_intents_java(
+            tree.root_node(),
+            code.as_bytes(),
+            &DeclaredTypes::of("java", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         intents
             .into_iter()
             .find(|i| i.method == method)
@@ -1065,7 +1153,10 @@ mod tests {
     #[test]
     fn test_var_receiver_typed_only_by_new() {
         let code = "class A { private Bar r; void m() { var r = new java.util.TreeMap<String, Integer>(); r.put(1); } }";
-        assert_eq!(receiver_of(code, "put"), Some("TreeMap".to_string()));
+        assert_eq!(
+            receiver_of(code, "put"),
+            Some("<java.util.TreeMap>".to_string())
+        );
         let code = "class A { private Bar r; void m() { var r = Factory.create(); r.put(1); } }";
         assert_eq!(receiver_of(code, "put"), Some("r".to_string()));
         let code = "class A { void m() { var r = new Foo() { }; r.run(); } }";
@@ -1073,18 +1164,25 @@ mod tests {
     }
 
     /// Issue #126: a member type keeps its outer type, so the resolver can
-    /// pin `Outer` through the caller's imports; the package is dropped.
+    /// pin `Outer` through the caller's imports, and the package written with
+    /// it.
     #[test]
     fn test_member_type_receiver_keeps_its_outer_type() {
         let outer_zeta = Some("Outer.Zeta".to_string());
         let code = "class A { private Outer.Zeta zeta; void m() { zeta.execute(); } }";
         assert_eq!(receiver_of(code, "execute"), outer_zeta);
         let code = "class A { private qa.zed.Outer.Zeta zeta; void m() { this.zeta.execute(); } }";
-        assert_eq!(receiver_of(code, "execute"), outer_zeta);
+        assert_eq!(
+            receiver_of(code, "execute"),
+            Some("<qa.zed.Outer.Zeta>".to_string())
+        );
         let code = "class A { void m() { var z = new Outer.Zeta(); z.execute(); } }";
         assert_eq!(receiver_of(code, "execute"), outer_zeta);
         let code = "class A { void m(java.util.Map.Entry<String, Integer> e) { e.getKey(); } }";
-        assert_eq!(receiver_of(code, "getKey"), Some("Map.Entry".to_string()));
+        assert_eq!(
+            receiver_of(code, "getKey"),
+            Some("<java.util.Map.Entry>".to_string())
+        );
         let code = "class A { void m(Outer.inner x) { x.run(); } }";
         assert_eq!(receiver_of(code, "run"), Some("x".to_string()));
     }
@@ -1122,14 +1220,21 @@ mod tests {
         }
         let code = "class A { int m() { return new Foo().make().ping(); } }";
         assert_eq!(receiver_of(code, "make"), Some("Foo".to_string()));
-        assert_eq!(receiver_of(code, "ping"), None);
+        assert_eq!(receiver_of(code, "ping"), Some("Foo.make()".to_string()));
         // A package written out may name another Outer than the imported
-        // one: the call keeps no receiver, as before.
-        for code in [
-            "class A { int m() { return new qa.alpha.Outer.Zeta().ping(); } }",
-            "class A { int m() { return new java.util.TreeMap<String, Integer>().ping(); } }",
+        // one (knot-server#55).
+        for (code, created) in [
+            (
+                "class A { int m() { return new qa.alpha.Outer.Zeta().ping(); } }",
+                "<qa.alpha.Outer.Zeta>",
+            ),
+            (
+                "class A { int m() { return new java.util.TreeMap<String, Integer>().ping(); } }",
+                "<java.util.TreeMap>",
+            ),
         ] {
-            assert_eq!(receiver_of(code, "ping"), None, "{code}");
+            let created = Some(created.to_string());
+            assert_eq!(receiver_of(code, "ping"), created, "{code}");
         }
     }
 
@@ -1219,7 +1324,7 @@ mod tests {
     #[test]
     fn test_spread_parameter_shadows_field_untyped() {
         let code = "class A { private Foo xs; void m(Bar... xs) { xs.run(); } }";
-        assert_eq!(receiver_of(code, "run"), Some("xs".to_string()));
+        assert_eq!(receiver_of(code, "run"), Some(BUILTIN_RECEIVER.to_string()));
     }
 
     #[test]
@@ -1255,6 +1360,9 @@ mod tests {
     #[test]
     fn test_array_field_binds_no_type() {
         let code = "class A { private Foo[] xs; void m() { xs.clone(); } }";
-        assert_eq!(receiver_of(code, "clone"), Some("xs".to_string()));
+        assert_eq!(
+            receiver_of(code, "clone"),
+            Some(BUILTIN_RECEIVER.to_string())
+        );
     }
 }

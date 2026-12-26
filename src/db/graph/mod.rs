@@ -172,6 +172,7 @@ pub(crate) mod test_utils {
             file_path: "/test/path/Test.java".to_string(),
             start_line: 10,
             end_line: 20,
+            scope_lines: None,
             enclosing_class: Some("TestClass".to_string()),
             repo_name: "test-repo".to_string(),
             reference_intents: vec![],
@@ -190,7 +191,9 @@ pub(crate) mod test_utils {
             alias_module_path: None,
             original_export_name: None,
             enclosing_class_fqn: None,
+            object_types: Default::default(),
             default_export: None,
+            given_names: vec![],
             is_test_context: false,
             import_scope: None,
         }

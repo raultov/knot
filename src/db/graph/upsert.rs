@@ -2,6 +2,7 @@ use super::{GraphDb, utils};
 use crate::models::{
     EmbeddedEntity, EntityKind, LanguageFamily, RelationshipType, ResolutionEntity, RustFileFacts,
 };
+use crate::pipeline::ingest::extended_type;
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,14 @@ pub struct EntityMappings {
     /// name and FQN as the batch's own are: a call walking a hierarchy
     /// reaches the ancestors of a type outside the batch (issue #89).
     pub extends_map: HashMap<String, Vec<String>>,
+    /// The interfaces of the types read, keyed as `extends_map` is. Not for
+    /// Rust, whose traits are linked apart.
+    pub implements_map: HashMap<String, Vec<String>>,
+    /// The classes each JavaScript, TypeScript or Python class read extends,
+    /// with their FQNs: those of these languages hold no module.
+    pub class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
+    /// The type each function read extends, if any, by its simple name.
+    pub extended_types: HashMap<Uuid, String>,
     /// What the batch's entities carry, for the local repository's entities
     /// read: FQN, file and signature. An overload outside the batch is then
     /// told apart by arity as one of the batch is (issue #112).
@@ -46,6 +55,8 @@ pub struct EntityMappings {
     /// and traits they declare (issues #205, #206, #219).
     pub rust_files: Vec<RustFileFacts>,
     pub rust_types: Vec<RustType>,
+    /// The entities read that are compiled for the tests alone.
+    pub test_entities: HashSet<Uuid>,
     /// The first entity of each file the batch's HTML files import a script
     /// or a stylesheet from (`UpsertExt::first_entities_of_files`), keyed by
     /// repo-relative path (issue #142).
@@ -71,6 +82,13 @@ impl EntityMappings {
     fn add(&mut self, row: MappingRow, is_local: bool) {
         let family = LanguageFamily::of_file(&row.file_path);
         let kind = EntityKind::from_wire(&row.kind);
+        // The graph holds an empty one for an entity without signature.
+        let signature = row.signature.filter(|signature| !signature.is_empty());
+        let extended = signature
+            .as_deref()
+            .and_then(|signature| extended_type(signature, &row.file_path));
+        self.extended_types
+            .extend(extended.map(|extended| (row.uuid, extended)));
         if !is_local {
             self.dependency_uuids.insert(row.uuid);
         } else {
@@ -88,11 +106,14 @@ impl EntityMappings {
                     fqn: row.fqn.clone(),
                     file_path: row.file_path,
                     start_line: row.start_line,
-                    signature: row.signature,
+                    end_line: row.end_line,
+                    scope_lines: row.scope_lines,
+                    signature,
                     default_export: row.default_export,
+                    given_names: row.given_names,
                     alias_module_path: row.alias_module_path,
                     original_export_name: row.original_export_name,
-                    is_member: row.in_class || kind == Some(EntityKind::Method),
+                    in_class: row.in_class,
                 },
             );
         }
@@ -100,8 +121,8 @@ impl EntityMappings {
             self.families.insert(row.uuid, family);
         }
         if let Some(kind) = kind {
-            self.rust_types
-                .extend(RustType::declared(&row.name, &row.fqn, &kind));
+            let declared = RustType::declared(&row.name, &row.fqn, &kind, row.is_test_context);
+            self.rust_types.extend(declared);
             self.target_kinds.insert(row.uuid, kind);
         }
         if row.rust_file != RustFileFacts::default() {
@@ -109,6 +130,13 @@ impl EntityMappings {
         }
         if row.internal_linkage {
             self.internal_functions.insert(row.uuid);
+        }
+        if row.is_test_context {
+            self.test_entities.insert(row.uuid);
+        }
+        // What a function declares has no name outside it.
+        if row.scope_lines.is_some() {
+            return;
         }
         self.fqn_to_uuid.entry(row.fqn).or_insert(row.uuid);
         // Multiple entities can have the same name.
@@ -129,14 +157,29 @@ struct MappingRow {
     repo_name: String,
     file_path: String,
     start_line: usize,
+    end_line: usize,
+    scope_lines: Option<(usize, usize)>,
     signature: Option<String>,
     internal_linkage: bool,
+    is_test_context: bool,
     included_sources: Vec<String>,
     rust_file: RustFileFacts,
     default_export: Option<String>,
+    given_names: Vec<String>,
     alias_module_path: Option<String>,
     original_export_name: Option<String>,
     in_class: bool,
+}
+
+/// An `EXTENDS` or `IMPLEMENTS` edge between two types.
+#[derive(Debug, Clone)]
+struct SupertypeRow {
+    is_interface: bool,
+    uuid: Uuid,
+    name: String,
+    fqn: String,
+    parent_uuid: Uuid,
+    parent: String,
 }
 
 impl MappingRow {
@@ -159,14 +202,16 @@ pub struct StoredEntity {
     pub fqn: String,
     pub file_path: String,
     pub start_line: usize,
+    pub end_line: usize,
+    pub scope_lines: Option<(usize, usize)>,
     pub signature: Option<String>,
     /// What a JavaScript or TypeScript import alias is followed by, as the
     /// batch's are (issue #204).
     pub default_export: Option<String>,
+    pub given_names: Vec<String>,
     pub alias_module_path: Option<String>,
     pub original_export_name: Option<String>,
-    /// Whether it is a member of a class or of an object.
-    pub is_member: bool,
+    pub in_class: bool,
 }
 
 /// A type or trait a Rust file declares.
@@ -177,11 +222,18 @@ pub struct RustType {
     pub is_trait: bool,
     /// Whether it is another name of a type (`type Shared = Arc<State>;`).
     pub is_alias: bool,
+    /// Whether it is compiled for the tests alone.
+    pub is_test: bool,
 }
 
 impl RustType {
     /// The type an entity declares, `None` for one that declares none.
-    pub(crate) fn declared(name: &str, fqn: &str, kind: &EntityKind) -> Option<Self> {
+    pub(crate) fn declared(
+        name: &str,
+        fqn: &str,
+        kind: &EntityKind,
+        is_test: bool,
+    ) -> Option<Self> {
         matches!(
             kind,
             EntityKind::RustStruct
@@ -195,6 +247,7 @@ impl RustType {
             fqn: fqn.to_string(),
             is_trait: *kind == EntityKind::RustTrait,
             is_alias: *kind == EntityKind::RustTypeAlias,
+            is_test,
         })
     }
 }
@@ -206,19 +259,25 @@ const MAPPINGS_QUERY: &str = "MATCH (e:Entity)
             COALESCE(e.fqn, e.name) AS fqn,
             e.repo_name AS repo_name, COALESCE(e.kind, '') AS kind,
             COALESCE(e.file_path, '') AS file_path, e.start_line AS start_line,
+            e.end_line AS end_line, e.scope_lines AS scope_lines,
             e.signature AS signature, e.internal_linkage AS internal_linkage,
+            COALESCE(e.is_test_context, false) AS is_test_context,
             e.included_sources AS included_sources, e.reexports AS reexports,
             e.ffi_names AS ffi_names, e.trait_methods AS trait_methods,
-            e.default_export AS default_export,
+            e.default_export AS default_export, e.given_names AS given_names,
             e.alias_module_path AS alias_module_path,
             e.original_export_name AS original_export_name,
             COALESCE(e.enclosing_class, '') <> '' AS in_class";
 
-/// Every `EXTENDS` edge leaving an entity of `$repo_names`.
-const EXTENDS_QUERY: &str = "MATCH (c:Entity)-[:EXTENDS]->(p:Entity)
+/// The supertypes of the types of `$repo_names`, as [`SupertypeRow`]s in an
+/// order of their own: the edges of a node have none.
+const SUPERTYPES_QUERY: &str = "MATCH (c:Entity)-[r:EXTENDS|IMPLEMENTS]->(p:Entity)
      WHERE c.repo_name IN $repo_names
-     RETURN c.name AS name, COALESCE(c.fqn, c.name) AS fqn,
-            COALESCE(p.fqn, p.name) AS parent";
+       AND (type(r) = 'EXTENDS' OR NOT c.file_path ENDS WITH '.rs')
+     RETURN type(r) AS relation, c.uuid AS uuid, c.name AS name,
+            COALESCE(c.fqn, c.name) AS fqn, p.uuid AS parent_uuid,
+            COALESCE(p.fqn, p.name) AS parent
+     ORDER BY parent, p.file_path, p.start_line";
 
 /// The first entity of each file of `$file_paths` in `$repo_name`, by start
 /// line; at a tie the `<module>` entity, which spans the file, then by name.
@@ -229,22 +288,29 @@ const FIRST_ENTITIES_QUERY: &str = "MATCH (e:Entity {repo_name: $repo_name})
      WITH e.file_path AS file_path, collect(e.uuid)[0] AS uuid
      RETURN file_path, uuid";
 
-/// Record that the type `name` / `fqn` extends `parent`.
-fn add_extends_edge(
-    extends_map: &mut HashMap<String, Vec<String>>,
-    name: String,
-    fqn: String,
-    parent: &str,
-) {
-    let keys = if fqn == name {
-        vec![name]
-    } else {
-        vec![name, fqn]
-    };
-    for key in keys {
-        let parents = extends_map.entry(key).or_default();
-        if !parents.iter().any(|p| p == parent) {
-            parents.push(parent.to_string());
+impl EntityMappings {
+    /// Records a supertype of a type read.
+    fn add_supertype(&mut self, row: SupertypeRow) {
+        let is_of_module = matches!(
+            self.families.get(&row.uuid),
+            Some(LanguageFamily::JavaScript | LanguageFamily::Python)
+        );
+        if is_of_module && !row.is_interface {
+            let parents = self.class_parents.entry(row.uuid).or_default();
+            parents.push((row.parent_uuid, row.parent.clone()));
+        }
+        let supertypes = if row.is_interface {
+            &mut self.implements_map
+        } else {
+            &mut self.extends_map
+        };
+        let mut keys = vec![row.name];
+        keys.extend(Some(row.fqn).filter(|fqn| *fqn != keys[0]));
+        for key in keys {
+            let parents = supertypes.entry(key).or_default();
+            if !parents.contains(&row.parent) {
+                parents.push(row.parent.clone());
+            }
         }
     }
 }
@@ -479,9 +545,12 @@ impl UpsertExt for GraphDb {
                 kind: row.get("kind").context("Missing 'kind' field")?,
                 repo_name: row.get("repo_name").context("Missing 'repo_name' field")?,
                 file_path: row.get("file_path").unwrap_or_default(),
-                start_line: utils::start_line(&row),
+                start_line: utils::line(&row, "start_line"),
+                end_line: utils::line(&row, "end_line"),
+                scope_lines: utils::scope_lines(&row),
                 signature: row.get::<Option<String>>("signature").ok().flatten(),
                 internal_linkage: row.get("internal_linkage").unwrap_or_default(),
+                is_test_context: row.get("is_test_context").unwrap_or_default(),
                 included_sources: row.get("included_sources").unwrap_or_default(),
                 rust_file: RustFileFacts {
                     reexports: row.get("reexports").unwrap_or_default(),
@@ -490,6 +559,7 @@ impl UpsertExt for GraphDb {
                     imported: Vec::new(),
                 },
                 default_export: written("default_export"),
+                given_names: row.get("given_names").unwrap_or_default(),
                 alias_module_path: written("alias_module_path"),
                 original_export_name: written("original_export_name"),
                 in_class: row.get("in_class").unwrap_or_default(),
@@ -498,18 +568,30 @@ impl UpsertExt for GraphDb {
         let mut mappings = EntityMappings::from_rows(rows, local_repo);
         let mut stream = self
             .graph
-            .execute(query(EXTENDS_QUERY).param("repo_names", repo_names.to_vec()))
+            .execute(query(SUPERTYPES_QUERY).param("repo_names", repo_names.to_vec()))
             .await
-            .context("Failed to query EXTENDS edges from Neo4j")?;
+            .context("Failed to query the supertypes from Neo4j")?;
         while let Some(row) = stream
             .next()
             .await
             .context("Failed to fetch row from Neo4j")?
         {
-            let name: String = row.get("name").context("Missing 'name' field")?;
-            let fqn: String = row.get("fqn").context("Missing 'fqn' field")?;
-            let parent: String = row.get("parent").context("Missing 'parent' field")?;
-            add_extends_edge(&mut mappings.extends_map, name, fqn, &parent);
+            let column = |name: &str| {
+                let value = row.get::<String>(name).ok();
+                value.with_context(|| format!("Missing '{name}' field"))
+            };
+            let uuid = |name: &str| {
+                let uuid = column(name)?;
+                Uuid::parse_str(&uuid).with_context(|| format!("Invalid UUID string: {uuid}"))
+            };
+            mappings.add_supertype(SupertypeRow {
+                is_interface: column("relation")? == "IMPLEMENTS",
+                uuid: uuid("uuid")?,
+                name: column("name")?,
+                fqn: column("fqn")?,
+                parent_uuid: uuid("parent_uuid")?,
+                parent: column("parent")?,
+            });
         }
         info!(
             "Loaded {} FQN mappings and {} name mappings from {} repo(s)",
@@ -576,9 +658,11 @@ impl UpsertExt for GraphDb {
                      n.enclosing_class_fqn = e.enclosing_class_fqn,
                       n.alias_module_path = e.alias_module_path,
                      n.default_export = e.default_export,
+                     n.given_names = e.given_names,
                      n.is_test_context = e.is_test_context,
                      n.trait_impls = e.trait_impls,
                      n.internal_linkage = e.internal_linkage,
+                     n.scope_lines = e.scope_lines,
                      n.included_sources = e.included_sources,
                      n.original_export_name = e.original_export_name,
                      n.reexports = e.reexports, n.ffi_names = e.ffi_names,
@@ -838,6 +922,10 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
             if e.entity.internal_linkage {
                 map.insert("internal_linkage".to_string(), true.into());
             }
+            if let Some((first, last)) = e.entity.scope_lines {
+                let lines = vec![first as i64, last as i64];
+                map.insert("scope_lines".to_string(), lines.into());
+            }
             if let Some(original) = &e.entity.original_export_name {
                 map.insert("original_export_name".to_string(), original.clone().into());
             }
@@ -846,6 +934,7 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
                 ("reexports", &e.entity.rust_file.reexports),
                 ("ffi_names", &e.entity.rust_file.ffi_names),
                 ("trait_methods", &e.entity.rust_file.trait_methods),
+                ("given_names", &e.entity.given_names),
             ] {
                 if !values.is_empty() {
                     map.insert(property.to_string(), values.clone().into());
@@ -867,11 +956,15 @@ mod tests {
             repo_name: repo.to_string(),
             file_path: file.to_string(),
             start_line: line,
+            end_line: 0,
+            scope_lines: None,
             signature: None,
             internal_linkage: false,
+            is_test_context: false,
             included_sources: Vec::new(),
             rust_file: super::RustFileFacts::default(),
             default_export: None,
+            given_names: Vec::new(),
             alias_module_path: None,
             original_export_name: None,
             in_class: false,
@@ -904,21 +997,60 @@ mod tests {
         }
     }
 
-    /// Issue #89: an edge is keyed by the child's name and FQN, each parent
-    /// listed once.
+    /// The graph holds `""` as the signature of an entity that has none: a C++
+    /// namespace with one is another name of what it holds.
     #[test]
-    fn test_add_extends_edge() {
-        let mut map = HashMap::new();
-        super::add_extends_edge(&mut map, "MidPage".into(), "MidPage".into(), "Page");
-        super::add_extends_edge(&mut map, "Base".into(), "com.x.Base".into(), "com.y.Root");
-        super::add_extends_edge(&mut map, "Base".into(), "com.x.Base".into(), "com.y.Root");
-        super::add_extends_edge(&mut map, "Base".into(), "com.z.Base".into(), "com.z.Other");
-        assert_eq!(map["MidPage"], vec!["Page"]);
-        assert_eq!(map["com.x.Base"], vec!["com.y.Root"]);
-        assert_eq!(map["com.z.Base"], vec!["com.z.Other"]);
-        assert_eq!(map["Base"], vec!["com.y.Root", "com.z.Other"]);
-        assert!(super::EXTENDS_QUERY.contains("-[:EXTENDS]->"));
-        assert!(super::EXTENDS_QUERY.contains("c.repo_name IN $repo_names"));
+    fn an_entity_without_signature_is_read_with_none() {
+        let mut rows = ["", "esp::tracker"].map(|signature| super::MappingRow {
+            signature: Some(signature.to_string()),
+            ..mapping_row("app", "a.hpp", 1, "ble")
+        });
+        rows[1].start_line = 2;
+        let uuids = rows.clone().map(|row| row.uuid);
+        let mappings = super::EntityMappings::from_rows(rows.to_vec(), "app");
+        let signatures = uuids.map(|uuid| mappings.local_entities[&uuid].signature.as_deref());
+        assert_eq!(signatures, [None, Some("esp::tracker")]);
+    }
+
+    /// Issue #89: a supertype is keyed by the name and the FQN of its type,
+    /// each listed once. The classes of a language whose FQNs hold no module
+    /// are told apart by UUID.
+    #[test]
+    fn supertypes_are_known_by_the_names_of_their_types() {
+        use super::{EntityMappings, SUPERTYPES_QUERY, SupertypeRow};
+        use crate::models::LanguageFamily;
+        let mut mappings = EntityMappings::default();
+        let (python, java) = (Uuid::new_v4(), Uuid::new_v4());
+        mappings.families = HashMap::from([
+            (python, LanguageFamily::Python),
+            (java, LanguageFamily::Jvm),
+        ]);
+        let root = Uuid::new_v4();
+        for (uuid, fqn, parent, is_interface) in [
+            (python, "MidPage", "Page", false),
+            (java, "com.x.Base", "com.y.Root", false),
+            (java, "com.x.Base", "com.y.Root", false),
+            (java, "com.x.Base", "com.y.Named", true),
+            (java, "com.z.Base", "com.z.Other", false),
+        ] {
+            mappings.add_supertype(SupertypeRow {
+                is_interface,
+                uuid,
+                name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
+                fqn: fqn.to_string(),
+                parent_uuid: root,
+                parent: parent.to_string(),
+            });
+        }
+        let extended = &mappings.extends_map;
+        assert_eq!(extended["MidPage"], ["Page"]);
+        assert_eq!(extended["com.x.Base"], ["com.y.Root"]);
+        assert_eq!(extended["com.z.Base"], ["com.z.Other"]);
+        assert_eq!(extended["Base"], ["com.y.Root", "com.z.Other"]);
+        assert_eq!(mappings.implements_map["com.x.Base"], ["com.y.Named"]);
+        let parents = HashMap::from([(python, vec![(root, "Page".to_string())])]);
+        assert_eq!(mappings.class_parents, parents);
+        assert!(SUPERTYPES_QUERY.contains("c.repo_name IN $repo_names"));
     }
 
     #[test]

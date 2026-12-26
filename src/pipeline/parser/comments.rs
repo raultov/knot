@@ -1,108 +1,191 @@
-use super::context::ClassContext;
 use super::utils::*;
 use crate::models::EntityKind;
 use tree_sitter::Node;
 
+/// What may stand between a declaration and the comments written before it:
+/// its keywords, attributes, annotations, decorators and template parameters.
+const BEFORE_DECLARATION: &[&str] = &[
+    // JavaScript and TypeScript
+    "export",
+    "default",
+    "declare",
+    "const",
+    "let",
+    "var",
+    "decorator",
+    // Rust
+    "attribute_item",
+    // C++
+    "template",
+    "template_parameter_list",
+    "requires_clause",
+];
+
+/// The nodes whose first part may be a declaration, the comments of which are
+/// then written before them. A Python block starts with no brace.
+const AROUND_DECLARATION: &[&str] = &[
+    "export_statement",
+    "ambient_declaration",
+    "lexical_declaration",
+    "variable_declaration",
+    "template_declaration",
+    "decorated_definition",
+    "block",
+];
+
+fn is_comment(node: Node<'_>) -> bool {
+    matches!(node.kind(), "comment" | "line_comment" | "block_comment")
+}
+
+/// The last line of `node`, which may hold its line break: a preprocessor
+/// directive and a doc comment of Rust do.
+fn last_line(node: Node<'_>) -> usize {
+    let end = node.end_position();
+    end.row.saturating_sub(usize::from(end.column == 0))
+}
+
+/// Whether `comment` ends the line of what is written before it, and says
+/// nothing of the `declaration` on a line below.
+fn is_trailing(comment: Node<'_>, declaration: Node<'_>) -> bool {
+    let line = comment.start_position().row;
+    let before = comment.prev_sibling().filter(|before| !is_comment(*before));
+    line < declaration.start_position().row
+        && before.is_some_and(|before| last_line(before) == line)
+}
+
+/// Whether a comment is one of the file, and not of what follows it: the line
+/// a script starts with, that of a Rust module, or the license, which an
+/// empty line parts from the code.
+fn is_of_file(text: &str, is_apart: bool) -> bool {
+    let is_license = || {
+        let text = text.to_lowercase();
+        ["copyright", "licensed under", "spdx-license-identifier"]
+            .iter()
+            .any(|words| text.contains(words))
+    };
+    ["//!", "/*!", "#!"]
+        .iter()
+        .any(|start| text.starts_with(start))
+        || is_apart && is_license()
+}
+
+/// The comments written before `declaration`, in source order: at most one
+/// empty line parts them from it, and none parts one from the next.
+fn preceding_comments<'a>(declaration: Node<'a>, source: &[u8]) -> Vec<Node<'a>> {
+    let mut comments = Vec::new();
+    let mut part = declaration;
+    // The line what was read last starts at.
+    let mut below = declaration.start_position().row;
+    'before: loop {
+        let mut previous = part.prev_sibling();
+        while let Some(node) = previous {
+            previous = node.prev_sibling();
+            let text = node.utf8_text(source).unwrap_or_default();
+            if is_comment(node) {
+                let empty_lines = below.saturating_sub(last_line(node) + 1);
+                if empty_lines > usize::from(comments.is_empty())
+                    || is_of_file(text, empty_lines > 0)
+                {
+                    break 'before;
+                }
+                if !is_trailing(node, declaration) {
+                    comments.push(node);
+                }
+            } else if text.trim().is_empty() {
+                continue;
+            } else if !BEFORE_DECLARATION.contains(&node.kind()) {
+                break 'before;
+            }
+            below = node.start_position().row;
+        }
+        match part.parent() {
+            Some(around) if AROUND_DECLARATION.contains(&around.kind()) => part = around,
+            _ => break,
+        }
+    }
+    comments.reverse();
+    comments
+}
+
+/// The prose of `comment`.
+fn comment_text(comment: Node<'_>, source: &[u8], lang_name: &str) -> String {
+    match lang_name {
+        // The text of a doc comment is in a child of its node.
+        "rust" => {
+            let mut cursor = comment.walk();
+            let doc = comment
+                .children(&mut cursor)
+                .find(|child| child.kind() == "doc_comment");
+            strip_comment_markers(&node_text(doc.unwrap_or(comment), source))
+        }
+        // C# XML doc comments wrap prose in tags (`<summary>`, `</summary>`,
+        // …). Stripping the known doc tags keeps the actual prose (which is
+        // what gets displayed and embedded) instead of a leading `<summary>`
+        // line.
+        "csharp" => strip_xml_doc_tags(&strip_comment_markers(&node_text(comment, source))),
+        "python" => node_text(comment, source)
+            .trim_start_matches('#')
+            .trim()
+            .to_string(),
+        _ => strip_comment_markers(&node_text(comment, source)),
+    }
+}
+
+/// The docstring of a Python function or class: the string its body starts
+/// with.
+fn python_docstring(definition: Node<'_>, source: &[u8]) -> Option<String> {
+    let body = definition.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    let first = body
+        .named_children(&mut cursor)
+        .find(|statement| !is_comment(*statement))?;
+    let string = first
+        .named_child(0)
+        .filter(|string| first.kind() == "expression_statement" && string.kind() == "string")?;
+    let mut cursor = string.walk();
+    let text: String = string
+        .named_children(&mut cursor)
+        .filter(|part| part.kind() == "string_content")
+        .map(|part| node_text(part, source))
+        .collect();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    Some(lines.join("\n"))
+}
+
 /// Extract docstring (preceding comments) and inline_comments from an entity node.
 ///
-/// **Docstring extraction (upward pass):**
-/// - Walks backward from the node using `prev_sibling()` to find comment nodes
-/// - Groups consecutive comment lines together (tolerates single blank lines)
-/// - Stops when hitting non-comment, non-whitespace nodes
-/// - Handles both `/* */` block comments and `//` line comments
+/// **Docstring extraction (upward pass):** the comments written before the
+/// declaration ([`preceding_comments`]), after the docstring a Python
+/// definition starts with.
 ///
 /// **Inline comments extraction (downward pass):**
 /// - Walks the entity's body looking for comment nodes
 /// - For classes: captures comments in the class body but NOT inside nested methods
 /// - For methods/functions: captures comments in the method/function body
 /// - Aggregates all found comments into a list
-#[expect(
-    clippy::excessive_nesting,
-    reason = "function is verbose but correct — extraction deferred"
-)]
 pub(crate) fn extract_comments(
     entity_node: Node<'_>,
     source: &[u8],
     lang_name: &str,
     kind: &EntityKind,
-    _class_contexts: &[ClassContext],
 ) -> (Option<String>, Vec<String>) {
-    let mut docstring: Option<String> = None;
-    let mut inline_comments: Vec<String> = Vec::new();
-
-    // **Upward pass (Docstring):** Find preceding comments
-    if let Some(_parent) = entity_node.parent() {
-        let mut current = entity_node.prev_sibling();
-        let mut comment_buffer: Vec<String> = Vec::new();
-
-        while let Some(node) = current {
-            match node.kind() {
-                "line_comment" => {
-                    // For Rust, the actual doc text is in a child `doc_comment` node
-                    let text = if lang_name == "rust" {
-                        // Try to find the doc_comment child node by iterating through children
-                        let mut doc_text = None;
-                        for i in 0..node.child_count() {
-                            if let Some(child) = node.child(i)
-                                && child.kind() == "doc_comment"
-                            {
-                                doc_text = Some(node_text(child, source));
-                                break;
-                            }
-                        }
-                        // If found, use the doc_comment text; otherwise fallback to full node
-                        doc_text.unwrap_or_else(|| node_text(node, source))
-                    } else {
-                        node_text(node, source)
-                    };
-                    comment_buffer.insert(0, strip_comment_markers(&text));
-                    current = node.prev_sibling();
-                }
-                "comment" | "block_comment" => {
-                    let text = node_text(node, source);
-                    let stripped = strip_comment_markers(&text);
-                    // C# XML doc comments wrap prose in tags (`<summary>`,
-                    // `</summary>`, …). Stripping the known doc tags keeps
-                    // the actual prose (which is what gets displayed and
-                    // embedded) instead of a leading `<summary>` line.
-                    let stripped = if lang_name == "csharp" {
-                        strip_xml_doc_tags(&stripped)
-                    } else {
-                        stripped
-                    };
-                    comment_buffer.insert(0, stripped);
-                    current = node.prev_sibling();
-                }
-                // Allow single blank lines between comments
-                _ if node.utf8_text(source).unwrap_or("").trim().is_empty() => {
-                    // Check if there's a comment further back
-                    if let Some(next) = node.prev_sibling()
-                        && matches!(next.kind(), "comment" | "line_comment" | "block_comment")
-                    {
-                        current = Some(next);
-                        continue;
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-
-        if !comment_buffer.is_empty() {
-            let combined = comment_buffer
-                .iter()
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !combined.trim().is_empty() {
-                docstring = Some(combined);
-            }
-        }
-    }
+    let own = (lang_name == "python")
+        .then(|| python_docstring(entity_node, source))
+        .flatten();
+    let before = preceding_comments(entity_node, source)
+        .into_iter()
+        .map(|comment| comment_text(comment, source, lang_name));
+    let docstring = own
+        .into_iter()
+        .chain(before)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let docstring = (!docstring.is_empty()).then_some(docstring);
 
     // **Downward pass (Inline Comments):** Find comments within the entity body
     // Build a set of extracted entity nodes to avoid capturing their comments
+    let mut inline_comments: Vec<String> = Vec::new();
     let extracted_child_entities = extract_child_entity_nodes(entity_node, lang_name);
 
     extract_inline_comments_recursive(
@@ -144,47 +227,6 @@ fn collect_nested_child_text(
     results
 }
 
-/// Kotlin annotations of a declaration. tree-sitter-kotlin-ng sometimes
-/// parses the annotations of a top-level declaration as an
-/// `annotated_expression` right before it (`@RequestMapping` and its
-/// `("/api")` arguments as an annotation plus a parenthesized expression),
-/// leaving the declaration without modifiers; those are recovered.
-fn kotlin_annotations(entity_node: Node<'_>, source: &[u8]) -> Vec<String> {
-    let own = collect_nested_child_text(entity_node, source, "modifiers", &["annotation"]);
-    if !own.is_empty() {
-        return own;
-    }
-    let Some(prev) = entity_node.prev_named_sibling() else {
-        return own;
-    };
-    if prev.kind() != "annotated_expression"
-        || prev.end_position().row + 1 < entity_node.start_position().row
-    {
-        return own;
-    }
-    let mut annotations = Vec::new();
-    let mut current = Some(prev);
-    while let Some(expr) = current.take() {
-        let mut cursor = expr.walk();
-        let children: Vec<Node<'_>> = expr.named_children(&mut cursor).collect();
-        let annotation_count = children.iter().filter(|c| c.kind() == "annotation").count();
-        for child in &children {
-            match child.kind() {
-                "annotation" => annotations.push(node_text(*child, source)),
-                "annotated_expression" => current = Some(*child),
-                _ if annotation_count > 0 => {
-                    // The annotation's arguments, split off by the parser.
-                    if let Some(last) = annotations.last_mut() {
-                        last.push_str(node_text(*child, source).trim());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    annotations
-}
-
 fn typescript_decorators(entity_node: Node<'_>, source: &[u8]) -> Vec<String> {
     decorator_nodes(entity_node)
         .into_iter()
@@ -213,7 +255,7 @@ pub(crate) fn extract_decorators(
             "modifiers",
             &["annotation", "marker_annotation"],
         ),
-        "kotlin" => kotlin_annotations(entity_node, source),
+        "kotlin" => collect_nested_child_text(entity_node, source, "modifiers", &["annotation"]),
         "csharp" => {
             collect_nested_child_text(entity_node, source, "attribute_list", &["attribute"])
         }

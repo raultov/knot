@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::{EntityKind, ReferenceIntent};
+use crate::pipeline::parser::test_utils::parse_repo;
 
 /// Collect the method names of every `Call` intent on an entity.
 fn call_method_names(entity: &ParsedEntity) -> Vec<&str> {
@@ -700,7 +701,7 @@ fn test_extract_entities_angular_decorator_references() {
     let decorator_refs: Vec<_> = app_component
         .reference_intents
         .iter()
-        .filter(|r| matches!(r, ReferenceIntent::TypeReference { type_name, .. } if type_name == "Component"))
+        .filter(|r| matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "Component"))
         .collect();
     assert!(
         !decorator_refs.is_empty(),
@@ -769,7 +770,7 @@ fn test_extract_entities_angular_ngmodule_references() {
     let ngmodule_refs: Vec<_> = app_module
         .reference_intents
         .iter()
-        .filter(|r| matches!(r, ReferenceIntent::TypeReference { type_name, .. } if type_name == "NgModule"))
+        .filter(|r| matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "NgModule"))
         .collect();
     assert!(
         !ngmodule_refs.is_empty(),
@@ -780,7 +781,7 @@ fn test_extract_entities_angular_ngmodule_references() {
     let app_component_refs: Vec<_> = app_module
         .reference_intents
         .iter()
-        .filter(|r| matches!(r, ReferenceIntent::TypeReference { type_name, .. } if type_name == "AppComponent"))
+        .filter(|r| matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "AppComponent"))
         .collect();
     assert!(
         app_component_refs.len() >= 2,
@@ -791,7 +792,7 @@ fn test_extract_entities_angular_ngmodule_references() {
     let user_component_refs: Vec<_> = app_module
         .reference_intents
         .iter()
-        .filter(|r| matches!(r, ReferenceIntent::TypeReference { type_name, .. } if type_name == "UserComponent"))
+        .filter(|r| matches!(r, ReferenceIntent::ValueReference { value_name, .. } if value_name == "UserComponent"))
         .collect();
     assert!(
         !user_component_refs.is_empty(),
@@ -1380,7 +1381,7 @@ fn test_extract_python_method_call() {
             arg_count: _,
         } => {
             assert_eq!(method, "get_email");
-            assert_eq!(receiver.as_deref(), Some("user"));
+            assert_eq!(receiver.as_deref(), Some("<user>"));
             assert_eq!(*line, 2);
         }
         _ => panic!("Expected Call intent, got {:?}", call),
@@ -1532,10 +1533,6 @@ fn test_extract_python_import_from_statement() {
     let func = entities.iter().find(|e| e.name == "<module>").unwrap();
     let type_refs = type_reference_names(func);
     assert!(
-        type_refs.contains(&"django.db"),
-        "Should have django.db module reference"
-    );
-    assert!(
         type_refs.contains(&"models"),
         "Should have models import reference"
     );
@@ -1564,8 +1561,8 @@ fn test_extract_python_import_with_alias() {
     let func = entities.iter().find(|e| e.name == "<module>").unwrap();
     let type_refs = type_reference_names(func);
     assert!(
-        type_refs.contains(&"db_models"),
-        "Should have aliased import name"
+        type_refs.contains(&"models"),
+        "Should have the name imported, not its alias"
     );
 }
 
@@ -2853,10 +2850,6 @@ fn test_extract_entities_typescript_module_import_scope() {
         .find(|entity| entity.name == "invoke")
         .and_then(|entity| entity.import_scope.clone())
         .expect("TypeScript module import scope");
-    assert_eq!(
-        scope.module_bindings,
-        vec!["DefaultTool".to_string(), "run".to_string()]
-    );
     assert!(scope.imports.is_empty());
     assert!(scope.wildcards.is_empty());
     assert_eq!(
@@ -2892,16 +2885,13 @@ fn test_extract_entities_javascript_module_sources() {
     assert_eq!(sources("other"), ["./b"]);
     assert_eq!(sources("alias"), ["./b"]);
     assert_eq!(sources("whole"), ["../c.js"]);
-    assert_eq!(
-        scope.module_bindings,
-        ["alias", "helper", "other", "whole"].map(String::from)
-    );
+    assert_eq!(scope.module_sources.len(), 4);
 }
 
 /// A renaming import records the name its module exports the binding as:
 /// ES `as`, a CommonJS destructuring pair, with a default value or a quoted
-/// key (issue #149), and `default` for a default import (issue #230). A
-/// plain, namespace, whole-module or nested binding renames nothing.
+/// key (issue #149), `default` for a default import (issue #230) and `*` for
+/// a name of the module itself. A plain or nested binding renames nothing.
 #[test]
 fn test_extract_entities_javascript_renamed_imports() {
     let entities = extract_entities(
@@ -2924,12 +2914,14 @@ fn test_extract_entities_javascript_renamed_imports() {
             ("def", "default"),
             ("h", "helper"),
             ("hh", "helper"),
+            ("ns", "*"),
             ("q", "quoted"),
-            ("wd", "withDefault")
+            ("wd", "withDefault"),
+            ("whole", "*")
         ]
         .map(|(local, original)| (local.to_string(), original.to_string()))
     );
-    for local in ["plain", "same", "ns", "inner", "whole"] {
+    for local in ["plain", "same", "inner"] {
         assert_eq!(scope.imported_name_of(local), None, "{local}");
     }
     assert_eq!(scope.module_sources_of("hh").collect::<Vec<_>>(), ["./a"]);
@@ -2955,4 +2947,362 @@ fn test_extract_entities_kotlin_class_annotations_before_declaration() {
         class.decorators,
         vec!["@RestController", "@RequestMapping(\"/api/article\")"]
     );
+}
+
+/// `kind fqn signature` of the entities of one file, but for those of its
+/// module, in source order.
+fn declared(path: &str, source: &str) -> Vec<String> {
+    let mut entities = parse_repo(&[(path, source)]);
+    entities.retain(|entity| entity.name != "<module>");
+    entities.sort_by_key(|entity| (entity.start_line, entity.kind.to_string()));
+    entities
+        .iter()
+        .map(|entity| {
+            let signature = entity.signature.as_deref().unwrap_or_default();
+            format!("{} {}{signature}", entity.kind, entity.fqn)
+        })
+        .collect()
+}
+
+/// A function or a class written as an expression is indexed under the name
+/// it is bound to, whatever its form, `default` for a default export without
+/// one. A TypeScript function bound to a variable is a constant too.
+#[test]
+fn functions_and_classes_bound_to_a_name_are_indexed() {
+    let source = "const twice = x => x * 2;
+const thrice = (x) => x * 3;
+let quad = function (x) { return x * 4; };
+var walk = function* (x) { yield x; };
+const Repo = class { find() {} };
+exports.run = function (x) { return x; };
+exports.stop = async x => x;
+module.exports.Store = class extends Repo { save() {} };
+const first = list[0], second = (1, 2);
+let unset;
+list.each(x => x);
+app.handler = () => 1;
+";
+    let functions = [
+        "function twice(x)",
+        "function thrice(x)",
+        "function quad(x)",
+        "function walk(x)",
+        "class Repo",
+        "method Repo.find()",
+        "function run(x)",
+        "function stop(x)",
+        "class Store",
+        "method Store.save()",
+        "constant first",
+        "constant second",
+    ];
+    assert_eq!(declared("app.js", source), functions);
+
+    let mut with_constants = Vec::new();
+    for entity in functions {
+        let bound = ["twice", "thrice", "quad", "walk"]
+            .into_iter()
+            .find(|name| entity == format!("function {name}(x)"));
+        with_constants.extend(bound.map(|name| format!("constant {name}")));
+        with_constants.push(entity.to_string());
+    }
+    with_constants.push("constant unset".to_string());
+    assert_eq!(declared("app.ts", source), with_constants);
+
+    for (source, expected) in [
+        (
+            "export default (a, b) => a;",
+            vec!["function default(a, b)"],
+        ),
+        ("export default a => a;", vec!["function default(a)"]),
+        (
+            "export default async function (a) {}",
+            vec!["function default(a)"],
+        ),
+        ("export default function run(a) {}", vec!["function run(a)"]),
+        (
+            "export default class extends Base { run() {} }",
+            vec!["class default", "method default.run()"],
+        ),
+        ("module.exports = () => 1;", vec!["function default()"]),
+        (
+            "module.exports = function run() {};",
+            vec!["function run()"],
+        ),
+        (
+            "module.exports = class Repo { run() {} };",
+            vec!["class Repo", "method Repo.run()"],
+        ),
+    ] {
+        for file in ["app.js", "app.ts"] {
+            assert_eq!(declared(file, source), expected, "{file}: {source}");
+        }
+    }
+}
+
+/// Each variable of a declaration makes the calls of its own value.
+#[test]
+fn a_declaration_of_several_variables_gives_each_its_calls() {
+    let source = "const a = open(1), b = () => close(2), c = 3;\n";
+    for file in ["app.js", "app.ts"] {
+        let entities = parse_repo(&[(file, source)]);
+        for (name, expected) in [("a", vec!["open"]), ("b", vec!["close"]), ("c", vec![])] {
+            for entity in entities.iter().filter(|entity| entity.name == name) {
+                let calls: Vec<&str> = entity
+                    .reference_intents
+                    .iter()
+                    .filter_map(|intent| match intent {
+                        ReferenceIntent::Call { method, .. } => Some(method.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(calls, expected, "{file}: {} {name}", entity.kind);
+            }
+        }
+    }
+}
+
+/// The entities of `source` that have documentation, with it: `run: Doc.`.
+fn documented(file: &str, source: &str) -> Vec<String> {
+    let mut entities = parse_repo(&[(file, source)]);
+    entities.sort_by_key(|entity| entity.start_line);
+    entities
+        .iter()
+        .filter_map(|entity| {
+            let doc = entity.docstring.as_deref()?.replace('\n', "|");
+            Some(format!("{}: {}", entity.name, doc.trim_matches('|')))
+        })
+        .collect()
+}
+
+/// The documentation of a declaration is what is written before all of it:
+/// its keywords and its decorators.
+#[test]
+fn documentation_is_found_before_the_whole_declaration() {
+    for (file, source, expected) in [
+        (
+            "a.ts",
+            "// License.
+import { x } from './x';
+/** Doc of open. */
+export function open() {}
+/** Doc of close. */
+export const close = () => 1;
+/** Doc of Repo. */
+@Injectable()
+export class Repo {
+  /** Doc of find. */
+  @Memo()
+  find() {} // Trails find.
+  save() {}
+}
+@Injectable()
+/** Doc of Store. */
+export default abstract class Store {}
+const a = 1; // Trails a.
+const b = 2;
+/** Doc of c. */ const c = 3;
+",
+            vec![
+                "open: Doc of open.",
+                "close: Doc of close.",
+                "close: Doc of close.",
+                "Repo: Doc of Repo.",
+                "find: Doc of find.",
+                "Store: Doc of Store.",
+                "c: Doc of c.",
+            ],
+        ),
+        (
+            "a.js",
+            "/** Doc of run. */
+exports.run = function () {};
+/** Doc of the module. */
+module.exports = () => 1;
+/** Doc of open. */
+export async function open() {}
+",
+            vec![
+                "run: Doc of run.",
+                "default: Doc of the module.",
+                "open: Doc of open.",
+            ],
+        ),
+    ] {
+        assert_eq!(documented(file, source), expected, "{file}");
+    }
+}
+
+/// So is it before its attributes, its annotations and its template
+/// parameters, or in the body of a Python one.
+#[test]
+fn documentation_is_found_before_attributes_and_in_bodies() {
+    for (file, source, expected) in [
+        (
+            "src/lib.rs",
+            "//! Doc of the crate.
+/// Doc of Item.
+/// Second line.
+#[derive(Debug, Clone)]
+pub struct Item;
+impl Item {
+    /// Doc of run.
+    #[inline] // why
+    #[must_use]
+    pub fn run(&self) {}
+}
+/// Doc of LIMIT.
+#[allow(dead_code)]
+/// Third line.
+const LIMIT: u8 = 1; // Trails LIMIT.
+const OTHER: u8 = 2;
+",
+            vec![
+                "Item: Doc of Item.|Second line.",
+                "run: Doc of run.",
+                "LIMIT: Doc of LIMIT.|Third line.",
+            ],
+        ),
+        (
+            "a.hpp",
+            "/// Doc of Stack.
+template <typename T>
+class Stack {
+public:
+  /// Doc of push.
+  template <typename U>
+  void push(U value) {}
+};
+#define LIMIT 3
+/// Doc of size.
+int size() { return LIMIT; }
+",
+            vec![
+                "Stack: Doc of Stack.",
+                "push: Doc of push.",
+                "size: Doc of size.",
+            ],
+        ),
+        (
+            "a.kt",
+            "package qa
+
+/** Doc of top. */
+@JvmName(\"x\")
+fun top() {}
+",
+            vec!["top: Doc of top."],
+        ),
+        (
+            "a.py",
+            "# Comment of run.
+@decorated
+def run():
+    # Not the docstring.
+    \"\"\"Doc of run.
+
+    Second line.
+    \"\"\"
+
+class Repo:
+    # Comment of find.
+    def find(self):
+        'Doc of find.'
+
+    def save(self):
+        print('No doc.')
+",
+            vec![
+                "run: Doc of run.||Second line.|Comment of run.",
+                "find: Doc of find.|Comment of find.",
+            ],
+        ),
+    ] {
+        assert_eq!(documented(file, source), expected, "{file}");
+    }
+}
+
+/// The comments of a file, of a section or of what is above are none of a
+/// declaration: an empty line parts them from its own.
+#[test]
+fn a_comment_apart_is_no_documentation() {
+    for (file, source, expected) in [
+        (
+            "a.js",
+            "/** About the file. */
+
+/** Doc of open. */
+function open() {}
+
+// ---- Section ----
+
+// Doc of close,
+// on two lines.
+function close() {}
+
+/** Doc of stop. */
+
+function stop() {}
+
+/** Of nothing. */
+
+
+function run() {}
+",
+            vec![
+                "open: Doc of open.",
+                "close: Doc of close,|on two lines.",
+                "stop: Doc of stop.",
+            ],
+        ),
+        (
+            "a.ts",
+            "/*
+ * Copyright 2026 The Authors. Licensed under the MIT license.
+ */
+
+export class Repo {}
+",
+            vec![],
+        ),
+        (
+            "a.py",
+            "#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+
+def run():
+    pass
+
+# Copies the copyright line.
+def copy():
+    pass
+",
+            vec!["copy: Copies the copyright line."],
+        ),
+        (
+            "src/lib.rs",
+            "// Copyright 2026 The Authors.
+
+/// Doc of run.
+pub fn run() {}
+",
+            vec!["run: Doc of run."],
+        ),
+    ] {
+        assert_eq!(documented(file, source), expected, "{file}");
+    }
+}
+
+/// A macro of C ends with its line break, on the line it is written on.
+#[test]
+fn an_entity_ends_on_its_last_line() {
+    let source =
+        "#define MAX 3\n#define ADD(a, b) \\\n  ((a) + (b))\nint run() {\n  return MAX;\n}\n";
+    let mut entities = parse_repo(&[("a.c", source)]);
+    entities.sort_by_key(|entity| entity.start_line);
+    let lines: Vec<(&str, usize, usize)> = entities
+        .iter()
+        .map(|entity| (entity.name.as_str(), entity.start_line, entity.end_line))
+        .collect();
+    assert_eq!(lines, [("MAX", 1, 1), ("ADD", 2, 3), ("run", 4, 6)]);
 }

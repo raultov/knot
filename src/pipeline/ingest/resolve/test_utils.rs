@@ -5,8 +5,8 @@
 //! every file.
 
 use super::resolve_reference_intents;
-use crate::models::{EntityKind, ParsedEntity, RelationshipType, ResolutionEntity};
-use crate::pipeline::parser::{ParseConfig, parse_files_stream};
+use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
+use crate::pipeline::parser::test_utils::parse_repo;
 use uuid::Uuid;
 
 pub(crate) fn mock_resolution_entity_with_kind(
@@ -22,15 +22,19 @@ pub(crate) fn mock_resolution_entity_with_kind(
         fqn: fqn.to_string(),
         file_path: file_path.to_string(),
         start_line: 1,
+        end_line: 1,
+        scope_lines: None,
         kind,
         enclosing_class: enclosing.map(|s| s.to_string()),
         enclosing_class_fqn: None,
+        object_types: Default::default(),
         signature: None,
         reference_intents: Vec::new(),
         relationships: Vec::new(),
         alias_module_path: None,
         original_export_name: None,
         default_export: None,
+        given_names: Vec::new(),
         is_test_context: false,
         internal_linkage: false,
         included_sources: Vec::new(),
@@ -60,26 +64,54 @@ pub(crate) fn mock_resolution_entity(
 /// `files` (path, content) makes, sorted, as `<caller> -> <target FQN>`: what
 /// the parser reads and the resolver binds, without a database.
 pub(crate) fn edges_of_repo(files: &[(&str, &str)], rel_type: &RelationshipType) -> Vec<String> {
-    let root = tempfile::tempdir().expect("a temporary directory");
-    let mut paths = Vec::new();
-    for (path, content) in files {
-        let path = root.path().join(path);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
-        std::fs::write(&path, content).expect("the file");
-        paths.push(path);
-    }
-    let config = ParseConfig {
-        repo_root: root.path().to_path_buf(),
-        repo_path: Some(root.path().to_string_lossy().into_owned()),
-        repo_name: "probe".to_string(),
-        ..ParseConfig::default()
-    };
-    let (sender, mut parsed) = tokio::sync::mpsc::channel::<ParsedEntity>(10_000);
-    parse_files_stream(&paths, &config, sender, 1, None);
-    let mut entities: Vec<ResolutionEntity> = Vec::new();
-    while let Ok(entity) = parsed.try_recv() {
-        entities.push(ResolutionEntity::from(&entity));
-    }
+    edges_named(files, rel_type, |caller, target| {
+        format!("{} -> {}", caller.name, target.fqn)
+    })
+}
+
+/// The edges [`edges_of_repo`] gives, as `<caller FQN> -> <target FQN>`, of
+/// the files written in `tree`, each one after a line `=== <path>`.
+pub(crate) fn edges_of_tree(tree: &str, rel_type: &RelationshipType) -> Vec<String> {
+    edges_named(&files_of_tree(tree), rel_type, |caller, target| {
+        format!("{} -> {}", caller.fqn, target.fqn)
+    })
+}
+
+/// [`edges_of_tree`] with the line of each entity, for the trees declaring
+/// several of one FQN: `<caller FQN>:<line> -> <target FQN>:<line>`.
+pub(crate) fn placed_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> Vec<String> {
+    let place = |entity: &ResolutionEntity| format!("{}:{}", entity.fqn, entity.start_line);
+    edges_named(&files_of_tree(tree), rel_type, |caller, target| {
+        format!("{} -> {}", place(caller), place(target))
+    })
+}
+
+/// [`edges_of_tree`] with the file of each entity, for the languages whose
+/// FQNs hold no module: `<file>#<caller FQN> -> <file>#<target FQN>`.
+pub(crate) fn located_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> Vec<String> {
+    let place = |entity: &ResolutionEntity| format!("{}#{}", entity.file_path, entity.fqn);
+    edges_named(&files_of_tree(tree), rel_type, |caller, target| {
+        format!("{} -> {}", place(caller), place(target))
+    })
+}
+
+/// The files (path, content) written in `tree`.
+fn files_of_tree(tree: &str) -> Vec<(&str, &str)> {
+    let files = tree
+        .split("\n=== ")
+        .filter_map(|file| file.split_once('\n'));
+    let files: Vec<(&str, &str)> = files.filter(|(path, _)| !path.is_empty()).collect();
+    assert!(!files.is_empty(), "no file in {tree}");
+    files
+}
+
+fn edges_named(
+    files: &[(&str, &str)],
+    rel_type: &RelationshipType,
+    named: impl Fn(&ResolutionEntity, &ResolutionEntity) -> String,
+) -> Vec<String> {
+    let parsed = parse_repo(files);
+    let mut entities: Vec<ResolutionEntity> = parsed.iter().map(ResolutionEntity::from).collect();
     resolve_reference_intents(&mut entities);
     let mut edges: Vec<String> = entities
         .iter()
@@ -87,7 +119,7 @@ pub(crate) fn edges_of_repo(files: &[(&str, &str)], rel_type: &RelationshipType)
         .filter(|(_, (_, rel))| rel == rel_type)
         .filter_map(|(caller, (target, _))| {
             let target = entities.iter().find(|entity| entity.uuid == *target)?;
-            Some(format!("{} -> {}", caller.name, target.fqn))
+            Some(named(caller, target))
         })
         .collect();
     edges.sort();

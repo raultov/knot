@@ -19,23 +19,28 @@ use std::{
 use tracing::{debug, warn};
 
 use crate::models::ParsedEntity;
+use crate::pipeline::files::{decode_source, read_source};
 use tokio::sync::mpsc;
 
 mod comments;
 mod context;
+mod declared_types;
 pub(crate) mod extractor;
+mod hidden;
 pub(crate) mod http_endpoints;
 pub(crate) use http_endpoints::declared_package as declared_jvm_package;
 pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;
+mod lines;
 mod orphans;
 mod run_files;
+mod settle;
 mod utils;
 
 use run_files::RunFiles;
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 // Built-in query files compiled into the binary.
 const DEFAULT_JAVA_QUERY: &str = include_str!("../../../queries/java.scm");
@@ -302,30 +307,6 @@ pub fn parse_files(files: &[PathBuf], parse_cfg: &ParseConfig) -> Vec<ParsedEnti
     entities
 }
 
-/// Parse a single source file and return its extracted entities.
-/// Heuristic: detect whether a `.h` header contains C++ syntax.
-/// Scans for keywords exclusive to C++ that do not appear in valid C.
-fn is_cpp_header(source: &str) -> bool {
-    let cpp_indicators = [
-        "class ",
-        "namespace ",
-        "template<",
-        "template <",
-        "virtual ",
-        "public:",
-        "private:",
-        "protected:",
-        "using namespace",
-        "constexpr ",
-        "noexcept",
-        "nullptr",
-        "override",
-        " final",
-        "::", // qualified calls like Print::write(...)
-    ];
-    cpp_indicators.iter().any(|kw| source.contains(kw))
-}
-
 /// Per-file inputs shared by the language dispatch helpers below.
 struct FileCtx<'a> {
     source: String,
@@ -349,13 +330,13 @@ impl<'a> FileCtx<'a> {
         if let Some(on_read) = on_read {
             on_read(path, crate::pipeline::state::IndexState::hash_bytes(&bytes));
         }
-        let source = String::from_utf8_lossy(&bytes).into_owned();
+        let source = decode_source(&bytes);
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default();
         let source = match ext {
-            "kt" | "kts" => utils::kotlin_source(source),
+            "kt" | "kts" => languages::kotlin::file_text(source),
             _ => source,
         };
         // Handle files identified by name (no extension), e.g. Jenkinsfile
@@ -409,6 +390,7 @@ fn parse_single_file(
         dispatch_by_extension(&ctx)?
     };
 
+    orphans::end_with_file(&mut entities, ctx.source.lines().count());
     disambiguate_entity_uuids(&mut entities);
 
     debug!(
@@ -583,33 +565,18 @@ fn dispatch_rust(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
         tree_sitter_rust::LANGUAGE.into(),
         "rust",
     )?;
-    let qualified = languages::rust::qualify_rust_fqns(
+    languages::rust::qualify_rust_fqns(
         &mut rust_entities,
         &ctx.file_path,
         ctx.run_files.rust_repo().as_ref(),
-        Some(&ctx.source),
     );
-    if let Some(qualified) = qualified
-        && !(rust_entities.is_empty() && qualified.is_empty())
-    {
-        let repo_name = &ctx.parse_cfg.repo_name;
-        let first = orphans::first_entity(&mut rust_entities, "rust", &ctx.file_path, repo_name);
-        let languages::rust::QualifiedFile {
-            trait_impls,
-            facts,
-            included_sources,
-        } = qualified;
-        first.trait_impls = Some(trait_impls);
-        first.rust_file = facts;
-        first.included_sources = included_sources;
-    }
     ctx.run_files.record_rust_crate(&ctx.file_path);
     Ok(rust_entities)
 }
 
 /// C headers: sniff the content to decide between the C++ and C grammars.
 fn dispatch_c_header(ctx: &FileCtx<'_>) -> Result<Vec<ParsedEntity>> {
-    if is_cpp_header(&ctx.source) {
+    if languages::cpp::is_cpp_header(&ctx.source) {
         return ctx.extract_with_query(
             "cpp.scm",
             DEFAULT_CPP_QUERY,
@@ -755,7 +722,7 @@ fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
         settings
             .iter()
             .filter(|path| ctx.run_files.is_listed(path))
-            .filter_map(|path| fs::read_to_string(path).ok())
+            .filter_map(|path| read_source(path).ok())
             .find_map(|settings| languages::gradle::root_project_name(&settings))
             .or_else(|| Some(repo_root.file_name()?.to_str()?.to_string()))
     });
@@ -1080,53 +1047,6 @@ mod tests {
         parsed.sort();
         parsed.dedup();
         assert_eq!(parsed.len(), 2, "{parsed:?}");
-    }
-
-    #[test]
-    fn test_is_cpp_header_detects_class() {
-        assert!(is_cpp_header(
-            "class Print {\npublic:\n    void write();\n};"
-        ));
-    }
-
-    #[test]
-    fn test_is_cpp_header_detects_namespace() {
-        assert!(is_cpp_header("namespace Engine {\n    class Foo {};\n}"));
-    }
-
-    #[test]
-    fn test_is_cpp_header_detects_virtual() {
-        assert!(is_cpp_header("virtual size_t write(uint8_t) = 0;"));
-    }
-
-    #[test]
-    fn test_is_cpp_header_detects_template() {
-        assert!(is_cpp_header("template <typename T>\nclass Container {};"));
-    }
-
-    #[test]
-    fn test_is_cpp_header_pure_c_returns_false() {
-        let c_header = r#"
-#ifndef FOO_H
-#define FOO_H
-typedef struct { int x; int y; } Point;
-void foo(int n);
-int bar(const char *s);
-#endif
-"#;
-        assert!(!is_cpp_header(c_header));
-    }
-
-    #[test]
-    fn test_is_cpp_header_empty_returns_false() {
-        assert!(!is_cpp_header(""));
-    }
-
-    #[test]
-    fn test_is_cpp_header_detects_qualified_call() {
-        assert!(is_cpp_header(
-            "size_t Print::write(const uint8_t *buf, size_t s) { return 0; }"
-        ));
     }
 
     #[test]

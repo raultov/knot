@@ -1,13 +1,23 @@
 pub mod aliases;
+mod bare_calls;
 pub mod calls;
+mod chains;
 pub mod context;
+mod cpp;
 pub mod cross_repo;
+mod hierarchy;
 pub mod http_calls;
-mod module_paths;
+mod locals;
+pub(crate) mod module_paths;
+mod modules;
+mod named_types;
 pub mod non_calls;
 pub mod overrides;
+pub(crate) mod python_modules;
+mod receivers;
 mod rust_calls;
 mod rust_paths;
+mod standard_methods;
 pub mod trait_impls;
 
 #[cfg(test)]
@@ -25,11 +35,11 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::graph::{
     DEPENDENCY_DEPTH, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt, RustType,
-    SupertypeContextExt, UpsertExt,
+    StoredEntity, SupertypeContextExt, UpsertExt,
 };
 use crate::models::{
-    EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType, ResolutionEntity,
-    RustFileFacts,
+    CallIntent, EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType,
+    ResolutionEntity, RustFileFacts,
 };
 use crate::pipeline::parser::K8S_FQN_PREFIX;
 use crate::pipeline::parser::languages::html::import_target_candidates;
@@ -234,39 +244,20 @@ fn resolve_vcl_include(
     calls::pick_deterministic_candidate(&candidates, None)
 }
 
-/// `extends` parents of every type, keyed by its simple name and, for
-/// package-qualified types, by its FQN too: a type pinned by the caller's
-/// imports walks its own supertypes even when another package declares a
-/// type with the same name (issue #45). Each parent is the name `qualify`
-/// gives the written one.
-fn build_extends_map(
-    entities: &[ResolutionEntity],
-    qualify: impl Fn(&str, &ResolutionEntity) -> String,
-) -> HashMap<String, Vec<String>> {
-    entities
-        .iter()
-        .flat_map(|e| {
-            let parents: Vec<String> = e
-                .reference_intents
-                .iter()
-                .filter_map(|i| {
-                    if let ReferenceIntent::Extends { parent, .. } = i {
-                        Some(qualify(parent, e))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if parents.is_empty() {
-                return Vec::new();
-            }
-            let mut keys = vec![e.name.clone()];
-            if e.fqn != e.name {
-                keys.push(e.fqn.clone());
-            }
-            keys.into_iter().map(|key| (key, parents.clone())).collect()
-        })
-        .collect()
+/// How many times the supertypes of a batch are looked up again with those
+/// found: an outer type may name its own by what another one inherits.
+const MAX_INHERITED_SCOPES: usize = 4;
+
+/// The supertypes the batch writes, each as the type its edge leads to.
+#[derive(Default)]
+struct BatchSupertypes {
+    /// What each type extends and implements, by its FQN.
+    extends: HashMap<String, Vec<String>>,
+    implements: HashMap<String, Vec<String>>,
+    /// The classes extended by those of a language whose FQNs hold no module,
+    /// and the classes extending one no loaded repository declares.
+    class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
+    open_classes: HashSet<Uuid>,
 }
 
 /// An entity resolution knows the declaration of: one of the batch, or a
@@ -277,6 +268,7 @@ struct Known<'a> {
     fqn: &'a str,
     file_path: &'a str,
     start_line: usize,
+    is_local: bool,
     signature: Option<&'a str>,
 }
 
@@ -290,7 +282,8 @@ struct DeclarationMaps {
     /// The Rust functions of an `impl` block without `self`.
     associated_functions: HashSet<Uuid>,
     uuid_to_fqn: HashMap<Uuid, String>,
-    /// The entities declaring each FQN, in declaration order.
+    /// The entities declaring each FQN, in declaration order, but for those of
+    /// a function: it alone sees them.
     declared: HashMap<String, Vec<Uuid>>,
     /// The place of each entity in declaration order: by file, then line. The
     /// first of several entities sharing an FQN or a name is then the same
@@ -316,6 +309,7 @@ impl DeclarationMaps {
                 fqn: &e.fqn,
                 file_path: &e.file_path,
                 start_line: e.start_line,
+                is_local: e.scope_lines.is_some(),
                 signature: e.signature.as_deref(),
             })
             .chain(entities.iter().map(|e| Known {
@@ -324,6 +318,7 @@ impl DeclarationMaps {
                 fqn: &e.fqn,
                 file_path: &e.file_path,
                 start_line: e.start_line,
+                is_local: e.scope_lines.is_some(),
                 signature: e.signature.as_deref(),
             }))
             .collect();
@@ -356,7 +351,7 @@ impl DeclarationMaps {
         let associated_functions = known.iter().filter(takes_no_self).map(|e| e.uuid).collect();
 
         let mut declared: HashMap<String, Vec<Uuid>> = HashMap::new();
-        for e in &known {
+        for e in known.iter().filter(|e| !e.is_local) {
             declared.entry(e.fqn.to_string()).or_default().push(e.uuid);
         }
 
@@ -386,14 +381,16 @@ struct LookupMaps {
     uuid_to_kind: HashMap<Uuid, EntityKind>,
     uuid_to_name: HashMap<Uuid, String>,
     extends_map: HashMap<String, Vec<String>>,
-    alias_map: HashMap<Uuid, Uuid>,
-    default_exports: HashMap<String, Option<Uuid>>,
+    implements_map: HashMap<String, Vec<String>>,
+    class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
+    open_classes: HashSet<Uuid>,
+    extended_types: HashMap<Uuid, String>,
+    modules: modules::ModuleIndex,
     class_member_index: HashMap<String, Vec<(String, Uuid)>>,
     fqn_segments: context::FqnSegments,
     fqn_overloads: HashMap<String, Vec<Uuid>>,
     dependency_uuids: HashSet<Uuid>,
     local_type_names: HashSet<String>,
-    rust_crates: HashSet<String>,
     import_scopes: HashMap<String, Arc<ImportScope>>,
     file_representatives: HashMap<String, Uuid>,
     internal_functions: HashSet<Uuid>,
@@ -401,6 +398,7 @@ struct LookupMaps {
     families: HashMap<Uuid, LanguageFamily>,
     foreign_callers: HashMap<Uuid, Vec<LanguageFamily>>,
     rust: rust_calls::RustIndex,
+    namespace_aliases: HashMap<String, String>,
 }
 
 /// Add to `mappings`, read from the graph, what the entities of the batch,
@@ -420,12 +418,25 @@ fn add_batch(
         mappings
             .families
             .extend(family.map(|family| (e.uuid, family)));
-        mappings
-            .rust_types
-            .extend(RustType::declared(&e.name, &e.fqn, &e.kind));
+        mappings.rust_types.extend(RustType::declared(
+            &e.name,
+            &e.fqn,
+            &e.kind,
+            e.is_test_context,
+        ));
+        if e.is_test_context {
+            mappings.test_entities.insert(e.uuid);
+        }
         if e.rust_file != RustFileFacts::default() {
             mappings.rust_files.push(e.rust_file.clone());
         }
+        let extended = e
+            .signature
+            .as_deref()
+            .and_then(|signature| overrides::extended_type(signature, &e.file_path));
+        mappings
+            .extended_types
+            .extend(extended.map(|extended| (e.uuid, extended)));
         if e.internal_linkage {
             mappings.internal_functions.insert(e.uuid);
         }
@@ -433,6 +444,9 @@ fn add_batch(
             mappings
                 .included_sources
                 .insert(e.file_path.clone(), e.included_sources.clone());
+        }
+        if e.scope_lines.is_some() {
+            continue;
         }
         if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
             mappings.fqn_to_uuid.insert(e.fqn.clone(), *first);
@@ -443,6 +457,41 @@ fn add_batch(
             .or_default()
             .push(e.uuid);
     }
+}
+
+/// The names of the classes read from the graph, then those of the batch:
+/// instantiating a class outside the batch is redirected to its `__init__` as
+/// on a `--clean` run (issue #103).
+fn constructible_names(
+    entities: &[ResolutionEntity],
+    name_to_uuids: &HashMap<String, Vec<Uuid>>,
+    kinds: &HashMap<Uuid, EntityKind>,
+) -> HashMap<Uuid, String> {
+    let is_constructible = |uuid: &Uuid| kinds.get(uuid).is_some_and(calls::is_constructible_kind);
+    let mut names: HashMap<Uuid, String> = name_to_uuids
+        .iter()
+        .flat_map(|(name, uuids)| uuids.iter().map(move |uuid| (uuid, name)))
+        .filter(|(uuid, _)| is_constructible(uuid))
+        .map(|(uuid, name)| (*uuid, name.clone()))
+        .collect();
+    names.extend(entities.iter().map(|e| (e.uuid, e.name.clone())));
+    names
+}
+
+/// The paths of the C++ namespaces the other names given to them stand for:
+/// a namespace has a signature when it is one of those.
+fn namespace_aliases(
+    entities: &[ResolutionEntity],
+    stored: &HashMap<Uuid, StoredEntity>,
+    kinds: &HashMap<Uuid, EntityKind>,
+) -> HashMap<String, String> {
+    let stored = stored.iter().map(|(uuid, e)| (*uuid, &e.fqn, &e.signature));
+    let of_batch = entities.iter().map(|e| (e.uuid, &e.fqn, &e.signature));
+    stored
+        .chain(of_batch)
+        .filter(|(uuid, ..)| kinds.get(uuid) == Some(&EntityKind::CppNamespace))
+        .filter_map(|(_, fqn, signature)| Some((fqn.clone(), signature.clone()?)))
+        .collect()
 }
 
 impl LookupMaps {
@@ -462,6 +511,7 @@ impl LookupMaps {
             order,
         } = DeclarationMaps::build(entities, &mappings.local_entities, &mappings.target_kinds);
         add_batch(&mut mappings, entities, &declared);
+        let rust_names = rust_calls::RustNames::of(&mappings);
         let EntityMappings {
             fqn_to_uuid,
             mut name_to_uuids,
@@ -469,9 +519,12 @@ impl LookupMaps {
             local_type_names,
             target_kinds: uuid_to_kind,
             // The supertypes stored in the graph; the batch's replace those of
-            // a type it re-parsed (`qualify_batch_parents`): a hierarchy walk
-            // goes on past a type outside the batch (issue #89).
+            // a type it re-parsed (`add_supertypes`): a hierarchy walk goes on
+            // past a type outside the batch (issue #89).
             extends_map,
+            implements_map,
+            class_parents,
+            extended_types,
             local_entities,
             file_representatives,
             internal_functions,
@@ -479,6 +532,7 @@ impl LookupMaps {
             families,
             rust_files,
             rust_types,
+            ..
         } = mappings;
 
         let import_scopes: HashMap<String, Arc<ImportScope>> = entities
@@ -504,35 +558,11 @@ impl LookupMaps {
             uuids.dedup();
         }
 
-        // The names of the classes read from the graph, then the batch's:
-        // instantiating a class outside the batch is redirected to its
-        // `__init__` as on a `--clean` run (issue #103).
-        let mut uuid_to_name: HashMap<Uuid, String> = name_to_uuids
-            .iter()
-            .flat_map(|(name, uuids)| uuids.iter().map(move |uuid| (uuid, name)))
-            .filter(|(uuid, _)| {
-                uuid_to_kind
-                    .get(*uuid)
-                    .is_some_and(calls::is_constructible_kind)
-            })
-            .map(|(uuid, name)| (*uuid, name.clone()))
-            .collect();
-        uuid_to_name.extend(entities.iter().map(|e| (e.uuid, e.name.clone())));
-
-        let is_package = |uuid: &Uuid| uuid_to_kind.get(uuid) == Some(&EntityKind::CargoPackage);
-        let rust_crates: HashSet<String> = name_to_uuids
-            .iter()
-            .filter(|(_, uuids)| uuids.iter().any(is_package))
-            .map(|(name, _)| name.replace('-', "_"))
-            .collect();
-
-        let rust = rust_calls::RustIndex::new(rust_types, &rust_files, entities);
+        let uuid_to_name = constructible_names(entities, &name_to_uuids, &uuid_to_kind);
+        let rust = rust_calls::RustIndex::new(rust_types, &rust_files, entities, rust_names);
         let included_sources = context::compiled_sources(&included_sources);
-
-        let aliases::ModuleExports {
-            aliases: alias_map,
-            defaults: default_exports,
-        } = aliases::module_exports(entities, &local_entities, &order);
+        let namespace_aliases = namespace_aliases(entities, &local_entities, &uuid_to_kind);
+        let modules = modules::ModuleIndex::build(entities, &local_entities, &uuid_to_kind, &order);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
         let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
 
@@ -546,14 +576,16 @@ impl LookupMaps {
             uuid_to_kind,
             uuid_to_name,
             extends_map,
-            alias_map,
-            default_exports,
+            implements_map,
+            class_parents,
+            open_classes: HashSet::new(),
+            extended_types,
+            modules,
             class_member_index,
             fqn_segments,
             fqn_overloads,
             dependency_uuids,
             local_type_names,
-            rust_crates,
             import_scopes,
             file_representatives,
             internal_functions,
@@ -561,24 +593,126 @@ impl LookupMaps {
             families,
             foreign_callers,
             rust,
+            namespace_aliases,
         };
-        let batch_extends = maps.qualify_batch_parents(entities);
-        maps.extends_map.extend(batch_extends);
+        maps.add_supertypes(entities);
         maps
     }
 
-    /// The batch's `extends` parents, each replaced by the FQN of the local
-    /// type its `EXTENDS` edge resolves to: a hierarchy walk then follows the
-    /// edges, never a same-named type of another package (issue #118). A
-    /// parent resolving to no local type keeps its written name.
-    fn qualify_batch_parents(&self, entities: &[ResolutionEntity]) -> HashMap<String, Vec<String>> {
+    /// Adds the supertypes the types of the batch write, in the place of
+    /// those the graph holds for them.
+    fn add_supertypes(&mut self, entities: &[ResolutionEntity]) {
+        let mut declaring: Vec<&ResolutionEntity> = entities
+            .iter()
+            .filter(|e| e.reference_intents.iter().any(is_supertype))
+            .collect();
+        // The first type of a name is then the same in every run.
+        declaring.sort_by_key(|e| (&e.file_path, e.start_line));
+
+        let batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+        // A part of a C# class may be outside the batch, with its supertypes.
+        let is_whole = |fqn: &str| {
+            let parts = self.fqn_overloads.get(fqn).into_iter().flatten();
+            parts.copied().all(|part| batch.contains(&part))
+        };
+        let of_other_parts = |known: &HashMap<String, Vec<String>>| {
+            let parted = declaring.iter().filter(|e| !is_whole(&e.fqn));
+            let stored = parted.filter_map(|e| Some((e.fqn.clone(), known.get(&e.fqn)?.clone())));
+            stored.collect::<HashMap<String, Vec<String>>>()
+        };
+        let stored = [
+            of_other_parts(&self.extends_map),
+            of_other_parts(&self.implements_map),
+        ];
+
+        // A nested type names those its outer type inherits, which are known
+        // once the supertypes of that one are: `class Builder extends
+        // AbstractBuilder` in a class extending the one declaring it.
+        let mut found = self.supertypes_of(&declaring);
+        for _ in 0..MAX_INHERITED_SCOPES {
+            self.know_supertypes(&declaring, &found, &stored);
+            let again = self.supertypes_of(&declaring);
+            let is_settled = again.extends == found.extends && again.implements == found.implements;
+            found = again;
+            if is_settled {
+                break;
+            }
+        }
+        self.class_parents.extend(found.class_parents);
+        self.open_classes = found.open_classes;
+    }
+
+    /// Makes the supertypes `found` those of the types `declaring` them, with
+    /// the ones `stored` has for the parts of these outside the batch.
+    fn know_supertypes(
+        &mut self,
+        declaring: &[&ResolutionEntity],
+        found: &BatchSupertypes,
+        stored: &[HashMap<String, Vec<String>>; 2],
+    ) {
+        for ((known, of_batch), stored) in [
+            (&mut self.extends_map, &found.extends),
+            (&mut self.implements_map, &found.implements),
+        ]
+        .into_iter()
+        .zip(stored)
+        {
+            let mut named: HashSet<&str> = HashSet::new();
+            for e in declaring {
+                let Some(supertypes) = of_batch.get(&e.fqn) else {
+                    continue;
+                };
+                if named.insert(&e.name) && e.name != e.fqn {
+                    known.insert(e.name.clone(), supertypes.clone());
+                }
+                let mut supertypes = supertypes.clone();
+                supertypes.extend(stored.get(&e.fqn).into_iter().flatten().cloned());
+                known.insert(e.fqn.clone(), supertypes);
+            }
+        }
+    }
+
+    /// The supertypes `declaring` write. Each is the FQN of the type its edge
+    /// leads to: a hierarchy walk then follows the edges, never a same-named
+    /// type of another package (issue #118). One resolving to no type keeps
+    /// its written name.
+    fn supertypes_of(&self, declaring: &[&ResolutionEntity]) -> BatchSupertypes {
         let ctx = self.context();
         let scratch = RunMetrics::new(0);
-        build_extends_map(entities, |parent, entity| {
-            resolve_typed(parent, entity, &ctx, &scratch)
-                .and_then(|uuid| self.uuid_to_fqn.get(&uuid).cloned())
-                .unwrap_or_else(|| parent.to_string())
-        })
+        let mut of_batch = BatchSupertypes::default();
+        for e in declaring {
+            for intent in &e.reference_intents {
+                let (written, supertypes) = match intent {
+                    ReferenceIntent::Extends { parent, .. } => (parent, &mut of_batch.extends),
+                    ReferenceIntent::Implements { interface, .. }
+                        if !e.file_path.ends_with(".rs") =>
+                    {
+                        (interface, &mut of_batch.implements)
+                    }
+                    _ => continue,
+                };
+                let is_extended = matches!(intent, ReferenceIntent::Extends { .. });
+                let around = outer_scope(e, intent.line(), &ctx);
+                let target = resolve_type_name(written, e, &around, &ctx, &scratch);
+                let fqn = target.and_then(|uuid| ctx.fqn_of(&uuid));
+                let named = fqn.unwrap_or(written).to_string();
+                let of_type = supertypes.entry(e.fqn.clone()).or_default();
+                if !of_type.contains(&named) {
+                    of_type.push(named.clone());
+                }
+                match target {
+                    _ if !is_extended => {}
+                    Some(parent) => {
+                        let parents = of_batch.class_parents.entry(e.uuid).or_default();
+                        parents.push((parent, named));
+                    }
+                    None => {
+                        of_batch.open_classes.insert(e.uuid);
+                    }
+                }
+            }
+        }
+        of_batch
     }
 
     fn context(&self) -> ResolutionContext<'_> {
@@ -587,6 +721,10 @@ impl LookupMaps {
             name_to_uuids: &self.name_to_uuids,
             uuid_to_file: &self.uuid_to_file,
             extends_map: &self.extends_map,
+            implements_map: &self.implements_map,
+            class_parents: &self.class_parents,
+            open_classes: &self.open_classes,
+            extended_types: &self.extended_types,
             uuid_to_arg_count: Some(&self.uuid_to_arg_count),
             associated_functions: &self.associated_functions,
             uuid_to_fqn: Some(&self.uuid_to_fqn),
@@ -597,16 +735,15 @@ impl LookupMaps {
             fqn_overloads: &self.fqn_overloads,
             dependency_uuids: &self.dependency_uuids,
             local_type_names: &self.local_type_names,
-            rust_crates: &self.rust_crates,
             import_scopes: &self.import_scopes,
-            alias_map: &self.alias_map,
-            default_exports: &self.default_exports,
+            modules: &self.modules,
             file_representatives: &self.file_representatives,
             internal_functions: &self.internal_functions,
             included_sources: &self.included_sources,
             families: &self.families,
             foreign_callers: &self.foreign_callers,
             rust: &self.rust,
+            namespace_aliases: &self.namespace_aliases,
         }
     }
 }
@@ -656,7 +793,8 @@ fn resolve_intents(entities: &mut [ResolutionEntity], mappings: EntityMappings) 
 
         for intent in &reference_intents {
             let (uuid, rel_type) = resolve_intent(intent, entity, &ctx, &metrics);
-            let Some(uuid) = uuid.map(|u| maps.alias_map.get(&u).copied().unwrap_or(u)) else {
+            let aliases = &maps.modules.aliases;
+            let Some(uuid) = uuid.map(|u| aliases.get(&u).copied().unwrap_or(u)) else {
                 continue;
             };
             push_relationship(uuid, rel_type, entity, &ctx, &mut seen);
@@ -666,8 +804,8 @@ fn resolve_intents(entities: &mut [ResolutionEntity], mappings: EntityMappings) 
     metrics
 }
 
-/// Pushes a resolved relationship onto the entity, applying the
-/// nested-declaration self-reference filter and deduplication. The alias
+/// Pushes a resolved relationship onto the entity, but for one with itself
+/// other than a call and one with what it declares, once each. The alias
 /// redirection is applied by the caller before this point.
 fn push_relationship(
     uuid: Uuid,
@@ -676,6 +814,13 @@ fn push_relationship(
     ctx: &ResolutionContext<'_>,
     seen: &mut HashSet<(Uuid, RelationshipType)>,
 ) {
+    let is_call = matches!(
+        rel_type,
+        RelationshipType::Calls | RelationshipType::MacroCalls
+    );
+    if uuid == entity.uuid && !is_call {
+        return;
+    }
     if rel_type == RelationshipType::References
         && let Some(uuid_to_fqn) = ctx.uuid_to_fqn
         && let Some(target_fqn) = uuid_to_fqn.get(&uuid)
@@ -709,34 +854,69 @@ fn enclosing_type_fqn(entity: &ResolutionEntity) -> Option<&str> {
         .strip_suffix('.')?;
     owner
         .strip_suffix(class)
-        .is_some_and(|package| package.ends_with('.'))
+        .is_some_and(|package| package.is_empty() || package.ends_with('.'))
         .then_some(owner)
 }
 
-/// The caller-side context call intents of `entity` are resolved from.
-fn caller_scope(entity: &ResolutionEntity) -> calls::CallerScope<'_> {
-    calls::CallerScope {
-        file_path: &entity.file_path,
-        enclosing_class: entity.enclosing_class.as_deref(),
-        enclosing_class_fqn: enclosing_type_fqn(entity),
-        is_rust: matches!(
-            entity.kind,
-            EntityKind::RustFunction
-                | EntityKind::RustMethod
-                | EntityKind::RustConstant
-                | EntityKind::RustStatic
-                | EntityKind::RustMacroDef
+/// Whether `intent` names a supertype.
+fn is_supertype(intent: &ReferenceIntent) -> bool {
+    matches!(
+        intent,
+        ReferenceIntent::Extends { .. } | ReferenceIntent::Implements { .. }
+    )
+}
+
+/// The context a name written around `entity` on the line `line`, as those of
+/// its supertypes are, is resolved from.
+fn outer_scope<'a>(
+    entity: &'a ResolutionEntity,
+    line: usize,
+    ctx: &'a ResolutionContext<'_>,
+) -> calls::CallerScope<'a> {
+    let of_file = calls::CallerScope::of_file(&entity.file_path, &entity.fqn);
+    let extended_type = ctx.extended_types.get(&entity.uuid);
+    // The methods of a class a function declares are in the function too.
+    let of_class = (!entity.kind.is_type_like())
+        .then(|| ctx.modules.locals.type_in(entity, line))
+        .flatten();
+    let (enclosing_class, enclosing_class_fqn) = match of_class {
+        Some((name, fqn)) => (Some(name), Some(fqn)),
+        None => (
+            entity.enclosing_class.as_deref(),
+            enclosing_type_fqn(entity),
         ),
-        is_javascript: std::path::Path::new(&entity.file_path)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                matches!(
-                    extension,
-                    "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"
-                )
-            }),
-        implicit_this: calls::has_implicit_this(&entity.file_path),
+    };
+    calls::CallerScope {
+        enclosing_class,
+        enclosing_class_fqn,
+        // In C# and Groovy it is a parameter like any other, not `this`.
+        extended_type: extended_type
+            .filter(|_| of_file.language == calls::Language::Kotlin)
+            .map(String::as_str),
+        object_types: &entity.object_types.around,
+        inner_object_types: &entity.object_types.within,
+        line,
+        ..of_file
+    }
+}
+
+/// The caller-side context an intent of `entity` on the line `line` is
+/// resolved from. The calls of a type itself are those of its fields and of
+/// its initializers, made in it.
+fn caller_scope<'a>(
+    entity: &'a ResolutionEntity,
+    line: usize,
+    ctx: &'a ResolutionContext<'_>,
+) -> calls::CallerScope<'a> {
+    let outer = outer_scope(entity, line, ctx);
+    if entity.kind.is_type_like() && !entity.file_path.ends_with(".rs") {
+        calls::CallerScope {
+            enclosing_class: Some(&entity.name),
+            enclosing_class_fqn: Some(&entity.fqn),
+            ..outer
+        }
+    } else {
+        outer
     }
 }
 
@@ -748,25 +928,57 @@ fn resolve_intent(
     ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> (Option<Uuid>, RelationshipType) {
+    if entity.file_path.ends_with(".rs")
+        && let Some((target, rel_type)) = rust_calls::resolve_rust_intent(intent, entity, ctx)
+    {
+        let is_call = rel_type == RelationshipType::Calls;
+        let target = if is_call {
+            target
+        } else {
+            counted(target, metrics)
+        };
+        return (target, rel_type);
+    }
+    let line = intent.line();
     match intent {
         ReferenceIntent::Call {
             method,
             receiver,
             arg_count,
             ..
-        } => (
-            resolve_call(method, receiver.as_deref(), *arg_count, entity, ctx),
-            RelationshipType::Calls,
-        ),
-        ReferenceIntent::RustGenericPathCall { .. } | ReferenceIntent::RustTypedCall { .. } => (
-            resolve_rust_call(intent, &entity.file_path, ctx),
-            RelationshipType::Calls,
-        ),
+        } => {
+            let call = CallIntent {
+                method: method.clone(),
+                receiver: receiver.clone(),
+                line,
+                arg_count: *arg_count,
+            };
+            resolve_call(call, entity, ctx)
+        }
+        // Those only the files of that language make.
+        ReferenceIntent::RustPathCall { .. } | ReferenceIntent::RustTypedCall { .. } => {
+            (None, RelationshipType::Calls)
+        }
+        ReferenceIntent::RustMacroCall { .. } => (None, RelationshipType::MacroCalls),
         ReferenceIntent::MemberAccess {
             member, receiver, ..
-        } => resolve_member_access(member, receiver, entity, ctx),
+        } => {
+            let access = CallIntent {
+                method: member.clone(),
+                receiver: Some(receiver.clone()),
+                line,
+                arg_count: None,
+            };
+            resolve_member_access(&access, entity, ctx)
+        }
         ReferenceIntent::Extends { parent, .. } => (
-            resolve_typed(parent, entity, ctx, metrics),
+            resolve_type_name(
+                parent,
+                entity,
+                &outer_scope(entity, line, ctx),
+                ctx,
+                metrics,
+            ),
             RelationshipType::Extends,
         ),
         // A Rust type is linked to its traits from the `impl` blocks of every
@@ -775,11 +987,23 @@ fn resolve_intent(
             (None, RelationshipType::Implements)
         }
         ReferenceIntent::Implements { interface, .. } => (
-            resolve_typed(interface, entity, ctx, metrics),
+            resolve_type_name(
+                interface,
+                entity,
+                &outer_scope(entity, line, ctx),
+                ctx,
+                metrics,
+            ),
             RelationshipType::Implements,
         ),
         ReferenceIntent::TypeReference { type_name, .. } => (
-            resolve_type_reference(type_name, entity, ctx, metrics),
+            resolve_type_name(
+                type_name,
+                entity,
+                &caller_scope(entity, line, ctx),
+                ctx,
+                metrics,
+            ),
             RelationshipType::References,
         ),
         // A Kubernetes resource is named by its FQN (issue #113).
@@ -792,9 +1016,29 @@ fn resolve_intent(
             )
         }
         ReferenceIntent::ValueReference { value_name, .. } => (
-            resolve_plain(value_name, entity, ctx, metrics),
+            resolve_value(
+                value_name,
+                entity,
+                &caller_scope(entity, line, ctx),
+                ctx,
+                metrics,
+            ),
             RelationshipType::References,
         ),
+        ReferenceIntent::RoutesTo { handler, .. } => (Some(*handler), RelationshipType::RoutesTo),
+        _ => resolve_page_or_vcl_intent(intent, entity, ctx, metrics),
+    }
+}
+
+/// [`resolve_intent`] of what a page, or the code handling one, refers to, and
+/// of what a VCL file does.
+fn resolve_page_or_vcl_intent(
+    intent: &ReferenceIntent,
+    entity: &ResolutionEntity,
+    ctx: &ResolutionContext<'_>,
+    metrics: &RunMetrics,
+) -> (Option<Uuid>, RelationshipType) {
+    match intent {
         ReferenceIntent::DomElementReference { element_id, .. } => (
             resolve_web_reference(element_id, EntityKind::HtmlId, entity, ctx, metrics),
             RelationshipType::ReferencesDOM,
@@ -811,14 +1055,15 @@ fn resolve_intent(
             resolve_file_import(file_path, entity, ctx),
             RelationshipType::ImportsStylesheet,
         ),
-        ReferenceIntent::RustMacroCall { macro_name, .. } => (
-            resolve_plain(macro_name, entity, ctx, metrics),
-            RelationshipType::MacroCalls,
-        ),
-        ReferenceIntent::VclSubCall { sub_name, .. } => (
-            resolve_call(sub_name, None, None, entity, ctx),
-            RelationshipType::Calls,
-        ),
+        ReferenceIntent::VclSubCall { sub_name, .. } => {
+            let call = CallIntent {
+                method: sub_name.clone(),
+                receiver: None,
+                line: intent.line(),
+                arg_count: None,
+            };
+            resolve_call(call, entity, ctx)
+        }
         ReferenceIntent::VclBackendRef { backend_name, .. } => (
             resolve_plain(backend_name, entity, ctx, metrics),
             RelationshipType::UsesBackend,
@@ -843,28 +1088,8 @@ fn resolve_intent(
             resolve_plain(name, entity, ctx, metrics),
             RelationshipType::DeclaredUnused,
         ),
-        ReferenceIntent::RoutesTo { handler, .. } => (Some(*handler), RelationshipType::RoutesTo),
-    }
-}
-
-/// The target of a call only the Rust parser makes.
-fn resolve_rust_call(
-    intent: &ReferenceIntent,
-    caller_file: &str,
-    ctx: &ResolutionContext<'_>,
-) -> Option<Uuid> {
-    match intent {
-        ReferenceIntent::RustGenericPathCall {
-            function,
-            module_path,
-            ..
-        } => calls::resolve_rust_generic_path_call(function, module_path, caller_file, ctx),
-        ReferenceIntent::RustTypedCall {
-            method,
-            receiver_types,
-            ..
-        } => rust_calls::resolve_typed_call(method, receiver_types, caller_file, ctx),
-        _ => None,
+        // Those of [`resolve_intent`].
+        _ => (None, RelationshipType::References),
     }
 }
 
@@ -904,21 +1129,30 @@ fn imported_file_candidates(entities: &[ResolutionEntity]) -> Vec<String> {
     files
 }
 
+/// The target of `call`, and what `entity` makes of it. An argument
+/// (`retry(onError)`) is given as a call of it without arguments of its own: a
+/// function will be called, a constant of JavaScript is only read.
 fn resolve_call(
-    method: &str,
-    receiver: Option<&str>,
-    arg_count: Option<usize>,
+    call: CallIntent,
     entity: &ResolutionEntity,
     ctx: &ResolutionContext<'_>,
-) -> Option<Uuid> {
-    let call_intent = crate::models::CallIntent {
-        method: method.to_string(),
-        receiver: receiver.map(str::to_string),
-        line: 0,
-        arg_count: arg_count.filter(|_| overrides::call_arity_is_binding(&entity.file_path)),
+) -> (Option<Uuid>, RelationshipType) {
+    let is_argument = call.arg_count.is_none();
+    let is_binding = |_: &usize| overrides::call_arity_is_binding(&entity.file_path);
+    let call = CallIntent {
+        arg_count: call.arg_count.filter(is_binding),
+        ..call
     };
-    calls::resolve_single_call_intent(&call_intent, &caller_scope(entity), ctx)
-        .map(|uuid| calls::redirect_class_call_to_constructor(uuid, &entity.file_path, ctx))
+    let caller = caller_scope(entity, call.line, ctx);
+    let target = calls::resolve_single_call_intent(&call, &caller, ctx)
+        .map(|uuid| calls::redirect_class_call_to_constructor(uuid, &entity.file_path, ctx));
+    let is_constant = |uuid| ctx.kind_of(&uuid) == Some(&EntityKind::Constant);
+    let rel_type = if is_argument && target.is_some_and(is_constant) {
+        RelationshipType::References
+    } else {
+        RelationshipType::Calls
+    };
+    (target, rel_type)
 }
 
 /// A member access resolves like a call on its receiver (issue #49), but the
@@ -929,18 +1163,12 @@ fn resolve_call(
 /// a `--clean` one (issue #96); a target of unknown kind is treated as a
 /// field.
 fn resolve_member_access(
-    member: &str,
-    receiver: &str,
+    access: &CallIntent,
     entity: &ResolutionEntity,
     ctx: &ResolutionContext<'_>,
 ) -> (Option<Uuid>, RelationshipType) {
-    let access = crate::models::CallIntent {
-        method: member.to_string(),
-        receiver: Some(receiver.to_string()),
-        line: 0,
-        arg_count: None,
-    };
-    let resolved = calls::resolve_single_call_intent(&access, &caller_scope(entity), ctx);
+    let caller = caller_scope(entity, access.line, ctx);
+    let resolved = receivers::resolve_member_access(access, &caller, ctx);
     let callable = resolved
         .and_then(|uuid| ctx.uuid_to_kind.and_then(|kinds| kinds.get(&uuid)))
         .is_some_and(|kind| matches!(kind, EntityKind::Method | EntityKind::Function));
@@ -950,6 +1178,32 @@ fn resolve_member_access(
         RelationshipType::References
     };
     (resolved, rel_type)
+}
+
+/// Counts what a reference led to, `None` being an unresolved one.
+fn counted(target: Option<Uuid>, metrics: &RunMetrics) -> Option<Uuid> {
+    let counter = if target.is_some() {
+        &metrics.references_resolved
+    } else {
+        &metrics.references_unresolved
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    target
+}
+
+/// What a name used as a value stands for: a JavaScript, TypeScript or Python
+/// one is told by the imports of its file.
+fn resolve_value(
+    name: &str,
+    entity: &ResolutionEntity,
+    caller: &calls::CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+    metrics: &RunMetrics,
+) -> Option<Uuid> {
+    match named_types::referenced_value(name, caller, ctx) {
+        Some(target) => counted(target, metrics),
+        None => resolve_plain(name, entity, ctx, metrics),
+    }
 }
 
 /// Name-only non-call reference resolution (no kind/FQN disambiguation).
@@ -993,78 +1247,21 @@ fn resolve_web_reference(
     )
 }
 
-/// A type reference of a Rust file names the FQN the parser qualified it to
-/// (`qa::beta::Config`, issue #146): the type of that FQN, not the `impl`
-/// block sharing it, or the one it leads to through `pub use` (issue #219).
-/// When there is none (a crate outside the index) the simple name is resolved
-/// as before.
-fn resolve_type_reference(
+/// Non-call reference resolution with kind/FQN disambiguation. The name of a
+/// supertype is one of the scopes around `entity`: a class does not see its
+/// own member types there.
+fn resolve_type_name(
     name: &str,
     entity: &ResolutionEntity,
+    caller: &calls::CallerScope<'_>,
     ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> Option<Uuid> {
-    let Some((_, simple)) = name
-        .rsplit_once("::")
-        .filter(|_| entity.file_path.ends_with(".rs"))
-    else {
-        return resolve_typed(name, entity, ctx, metrics);
-    };
-    let named: Vec<Uuid> = ctx
-        .name_to_uuids
-        .get(simple)
-        .into_iter()
-        .flatten()
-        .copied()
-        .filter(|uuid| {
-            ctx.uuid_to_fqn
-                .and_then(|fqns| fqns.get(uuid))
-                .is_some_and(|fqn| fqn == name)
-        })
-        .collect();
-    let exact = match ctx.uuid_to_kind {
-        Some(kinds) => named
-            .into_iter()
-            .find(|uuid| kinds.get(uuid).is_some_and(EntityKind::is_type_like)),
-        None => ctx.fqn_to_uuid.get(name).copied(),
-    }
-    .or_else(|| ctx.rust.reexported_type(name, ctx));
-    match exact {
-        Some(uuid) => {
-            metrics
-                .references_resolved
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(uuid)
-        }
-        None => resolve_typed(simple, entity, ctx, metrics),
-    }
-}
-
-/// Non-call reference resolution with kind/FQN disambiguation.
-fn resolve_typed(
-    name: &str,
-    entity: &ResolutionEntity,
-    ctx: &ResolutionContext<'_>,
-    metrics: &RunMetrics,
-) -> Option<Uuid> {
-    if let Some(pin) = calls::pinned_type(name, &entity.file_path, ctx) {
-        let target = match pin {
-            calls::TypePin::Indexed(type_fqn) => ctx.fqn_to_uuid.get(&type_fqn).copied(),
-            calls::TypePin::External => None,
-        };
-        let counter = if target.is_some() {
-            &metrics.references_resolved
-        } else {
-            &metrics.references_unresolved
-        };
-        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return target;
+    if let Some(target) = named_types::referenced_type(name, caller, ctx) {
+        return counted(target, metrics);
     }
     if let Some(uuid) = type_in_enclosing_scopes(name, &entity.fqn, ctx) {
-        metrics
-            .references_resolved
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return Some(uuid);
+        return counted(Some(uuid), metrics);
     }
     non_calls::resolve_non_call_reference_typed(
         name,
@@ -1122,19 +1319,9 @@ fn type_in_enclosing_scopes(name: &str, scope_fqn: &str, ctx: &ResolutionContext
     None
 }
 
+/// Resolve the batch by itself: no other entity is known.
 pub fn resolve_reference_intents(entities: &mut [ResolutionEntity]) -> RunMetrics {
-    let fqn_to_uuid: HashMap<String, Uuid> =
-        entities.iter().map(|e| (e.fqn.clone(), e.uuid)).collect();
-
-    let mut name_to_uuids: HashMap<String, Vec<Uuid>> = HashMap::new();
-    for e in entities.iter() {
-        name_to_uuids
-            .entry(e.name.clone())
-            .or_default()
-            .push(e.uuid);
-    }
-
-    resolve_reference_intents_with_context(entities, fqn_to_uuid, name_to_uuids)
+    resolve_reference_intents_with_mappings(entities, EntityMappings::default())
 }
 
 /// Whether the first parameter of a Rust `signature` is `self`, by value or
@@ -1246,14 +1433,13 @@ mod tests {
             rust_type_reference_targets(&["qa::Only"], &declared),
             ["qa::inner::Only (RustStruct)"]
         );
-        // A re-export of an ambiguous name, a function, another crate.
-        assert!(
-            rust_type_reference_targets(
-                &["qa::Config", "qa::util::helper", "serde::Serialize"],
-                &declared
-            )
-            .is_empty()
+        // A `use` may import a function.
+        assert_eq!(
+            rust_type_reference_targets(&["qa::util::helper"], &declared),
+            ["qa::util::helper (RustFunction)"]
         );
+        // A re-export of an ambiguous name, another crate.
+        assert!(rust_type_reference_targets(&["qa::Config", "serde::Only"], &declared).is_empty());
     }
 
     /// Issue #142: a `<script src>` / `<link rel="stylesheet" href>` links
@@ -1536,9 +1722,9 @@ mod tests {
     #[test]
     fn test_resolution_deterministic_under_fqn_substring_collisions() {
         let mut entities: Vec<ResolutionEntity> = [
-            ("pkg.alpha.Widget.render", "src/alpha.rs"),
-            ("pkg.beta.Widget.render", "src/beta.rs"),
-            ("pkg.gamma.delta.Widget.render", "src/gamma.rs"),
+            ("pkg.alpha.Widget.render", "src/alpha.java"),
+            ("pkg.beta.Widget.render", "src/beta.java"),
+            ("pkg.gamma.delta.Widget.render", "src/gamma.java"),
         ]
         .into_iter()
         .map(|(fqn, file)| {
@@ -1558,7 +1744,7 @@ mod tests {
             "caller",
             "pkg.app.caller",
             None,
-            "src/app.rs",
+            "src/app.java",
             EntityKind::Method,
         );
         caller.reference_intents.push(ReferenceIntent::Call {
@@ -1587,9 +1773,9 @@ mod tests {
     #[test]
     fn test_resolution_prefers_same_file_candidate_in_fqn_scan() {
         let mut entities: Vec<ResolutionEntity> = [
-            ("pkg.alpha.Widget.render", "src/alpha.rs"),
-            ("pkg.beta.Widget.render", "src/beta.rs"),
-            ("pkg.gamma.delta.Widget.render", "src/gamma.rs"),
+            ("pkg.alpha.Widget.render", "src/alpha.java"),
+            ("pkg.beta.Widget.render", "src/beta.java"),
+            ("pkg.gamma.delta.Widget.render", "src/gamma.java"),
         ]
         .into_iter()
         .map(|(fqn, file)| {
@@ -1609,7 +1795,7 @@ mod tests {
             "caller",
             "pkg.app.caller",
             None,
-            "src/beta.rs",
+            "src/beta.java",
             EntityKind::Method,
         );
         caller.reference_intents.push(ReferenceIntent::Call {
@@ -1640,9 +1826,9 @@ mod tests {
     #[test]
     fn test_resolution_deterministic_under_class_suffix_collisions() {
         let mut entities: Vec<ResolutionEntity> = [
-            ("pkg.alpha.ChatModel", "src/alpha.rs"),
-            ("pkg.beta.ChatModel", "src/beta.rs"),
-            ("pkg.gamma.delta.ChatModel", "src/gamma.rs"),
+            ("pkg.alpha.ChatModel", "src/alpha.java"),
+            ("pkg.beta.ChatModel", "src/beta.java"),
+            ("pkg.gamma.delta.ChatModel", "src/gamma.java"),
         ]
         .into_iter()
         .map(|(fqn, file)| {
@@ -1651,9 +1837,9 @@ mod tests {
         .collect();
 
         let mut run_methods: Vec<ResolutionEntity> = [
-            ("pkg.alpha.ChatModel.run", "src/alpha.rs"),
-            ("pkg.beta.ChatModel.run", "src/beta.rs"),
-            ("pkg.gamma.delta.ChatModel.run", "src/gamma.rs"),
+            ("pkg.alpha.ChatModel.run", "src/alpha.java"),
+            ("pkg.beta.ChatModel.run", "src/beta.java"),
+            ("pkg.gamma.delta.ChatModel.run", "src/gamma.java"),
         ]
         .into_iter()
         .map(|(fqn, file)| {
@@ -1679,7 +1865,7 @@ mod tests {
             "Child",
             "pkg.app.Child",
             None,
-            "src/app.rs",
+            "src/app.java",
             EntityKind::Class,
         );
         child.reference_intents.push(ReferenceIntent::Extends {
@@ -1692,7 +1878,7 @@ mod tests {
             "caller",
             "pkg.app.Child.caller",
             Some("Child"),
-            "src/app.rs",
+            "src/app.java",
             EntityKind::Method,
         );
         caller.reference_intents.push(ReferenceIntent::Call {

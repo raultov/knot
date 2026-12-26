@@ -7,6 +7,8 @@
 //! identifiers with the same boundaries so lexical boosts agree on what a
 //! "token" is.
 
+use crate::models::LanguageFamily;
+
 /// Split an identifier into lowercase tokens at snake_case, kebab-case and
 /// camelCase boundaries.
 ///
@@ -44,9 +46,52 @@ pub fn identifier_token_phrase(name: &str) -> String {
     identifier_tokens(name).join(" ")
 }
 
+/// The word for what `name`, declared in the file at `file_path`, is by the
+/// conventions of its language: `useChangePassword` is a hook of React, which
+/// its name never says.
+fn conventional_word(name: &str, file_path: &str) -> Option<&'static str> {
+    let is_hook = LanguageFamily::of_file(file_path) == Some(LanguageFamily::JavaScript)
+        && name
+            .strip_prefix("use")
+            .is_some_and(|named| named.starts_with(|first: char| first.is_uppercase()));
+    is_hook.then_some("hook")
+}
+
+/// The words an entity is known by: the tokens of its `name`, and what the
+/// conventions of its language make of it.
+pub fn entity_tokens(name: &str, file_path: &str) -> Vec<String> {
+    let mut tokens = identifier_tokens(name);
+    tokens.extend(conventional_word(name, file_path).map(str::to_string));
+    tokens
+}
+
+/// Space-joined [`entity_tokens`]: `use change password hook`.
+pub fn entity_token_phrase(name: &str, file_path: &str) -> String {
+    entity_tokens(name, file_path).join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_is_known_as_one() {
+        for (name, file, phrase) in [
+            (
+                "useChangePassword",
+                "src/profile.tsx",
+                "use change password hook",
+            ),
+            ("useId", "a.js", "use id hook"),
+            ("user", "a.ts", "user"),
+            ("useful", "a.ts", "useful"),
+            ("use", "a.ts", "use"),
+            ("UseFormProps", "a.ts", "use form props"),
+            ("useCache", "Settings.java", "use cache"),
+        ] {
+            assert_eq!(entity_token_phrase(name, file), phrase, "{name} of {file}");
+        }
+    }
 
     #[test]
     fn tokenizes_camel_case() {

@@ -33,6 +33,8 @@
 
 use std::collections::HashSet;
 
+use crate::utils::identifiers::{entity_tokens, identifier_tokens};
+
 /// Boost for definition kinds that describe behavior (functions, methods,
 /// constructors and their per-language twins). Slightly above [`TYPE_BOOST`]
 /// so `Type::method` can outrank its own container when a query describes
@@ -319,14 +321,6 @@ pub fn is_test_path(file_path: &str) -> bool {
     stem.ends_with("Test") || stem.ends_with("Tests")
 }
 
-/// Split an identifier into lowercase tokens at snake_case, kebab-case and
-/// camelCase boundaries. Delegates to the shared tokenizer
-/// ([`crate::utils::identifiers::identifier_tokens`]) so the ranker and the
-/// embed-text builder always agree on token boundaries.
-fn identifier_tokens(name: &str) -> Vec<String> {
-    crate::utils::identifiers::identifier_tokens(name)
-}
-
 /// Lowercase alphanumeric query tokens, minus stopwords and single chars.
 pub(crate) fn query_tokens(query: &str) -> Vec<String> {
     query
@@ -436,6 +430,12 @@ pub fn lexical_boost(query: &str, name: &str) -> f32 {
 /// otherwise [`GENERIC_EXACT_NAME_BOOST`]. Partial token overlap earns
 /// `TOKEN_OVERLAP_WEIGHT * matched/query_tokens` either way.
 pub fn lexical_boost_in_context(query: &str, name: &str, context: Option<&str>) -> f32 {
+    lexical_boost_of(query, name, &identifier_tokens(name), context)
+}
+
+/// [`lexical_boost_in_context`] of an entity known by the words `n_tokens`,
+/// those of its name and more ([`entity_tokens`]).
+fn lexical_boost_of(query: &str, name: &str, n_tokens: &[String], context: Option<&str>) -> f32 {
     let q_tokens = query_tokens(query);
     if q_tokens.is_empty() {
         return 0.0;
@@ -460,7 +460,6 @@ pub fn lexical_boost_in_context(query: &str, name: &str, context: Option<&str>) 
         }
         return GENERIC_EXACT_NAME_BOOST;
     }
-    let n_tokens = identifier_tokens(name);
     let matched = n_tokens.iter().filter(|t| q_tokens.contains(t)).count();
     if matched == 0 {
         return 0.0;
@@ -519,12 +518,14 @@ pub fn final_score(sem: f32, query: &str, candidate: Candidate<'_>) -> f32 {
     let Candidate {
         kind,
         name,
+        file_path,
         context,
         out_degree,
         ..
     } = &candidate;
+    let tokens = entity_tokens(name, file_path);
     let mut score =
-        SEMANTIC_WEIGHT * sem + kind_boost(kind) + lexical_boost_in_context(query, name, *context);
+        SEMANTIC_WEIGHT * sem + kind_boost(kind) + lexical_boost_of(query, name, &tokens, *context);
     // Neutral kinds that orchestrate calls are behavior the taxonomy did
     // not name (TS MCP tools, top-level TS modules); prosa/config/test
     // kinds pay penalties and can never take the boost, and a sub-degree

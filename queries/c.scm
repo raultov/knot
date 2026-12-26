@@ -1,23 +1,25 @@
 ; queries/c.scm
-(struct_specifier name: (type_identifier) @c_struct.name)
+;
+; The handler finds what each capture declares, with its name
+; (src/pipeline/parser/languages/cpp/declarations.rs).
 
-; --- Function definitions: direct ---
-(function_definition 
-  declarator: (function_declarator declarator: (identifier) @c_function.name)
-)
+; --- Types, where they are defined: `struct point *p` only names one ---
+(struct_specifier name: (_) @cpp_type.name body: (_))
+(union_specifier name: (_) @cpp_type.name body: (_))
+(enum_specifier name: (_) @cpp_type.name body: (_))
 
-; --- Function definitions: pointer return (int*) ---
-(function_definition 
-  declarator: (pointer_declarator (function_declarator declarator: (identifier) @c_function.name))
-)
+; --- typedef struct { ... } point; ---
+(type_definition
+  type: [(struct_specifier body: (_)) (union_specifier body: (_)) (enum_specifier body: (_))]
+  declarator: (type_identifier) @cpp_typedef.name)
 
-; --- Function definitions: pointer-to-pointer return (char **, char ***) ---
-(function_definition 
-  declarator: (pointer_declarator (pointer_declarator (function_declarator declarator: (identifier) @c_function.name)))
-)
-(function_definition 
-  declarator: (pointer_declarator (pointer_declarator (pointer_declarator (function_declarator declarator: (identifier) @c_function.name))))
-)
+; --- Function definitions, whatever they return: `char **names(void) {}` ---
+(function_declarator) @c_function.name
+
+; --- Those a macro writes the start of: `TEST(suite, name) { ... }` ---
+(function_definition
+  type: (type_identifier) @c_function.name
+  declarator: (parenthesized_declarator))
 
 (preproc_include path: (_) @preproc.include)
 (preproc_def name: (identifier) @preproc.macro)

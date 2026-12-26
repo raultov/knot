@@ -35,6 +35,9 @@ pub struct Declaration {
     pub signature: String,
     /// Whether only its own file can call it (a C `static` function).
     pub internal_linkage: bool,
+    /// Whether it is compiled for the tests alone, whose methods no other
+    /// Rust code calls.
+    pub is_test_context: bool,
     /// On the first entity of a C or C++ file, the source files it includes.
     pub included_sources: Vec<String>,
     /// On the first entity of a Rust file, what it says for the calls of
@@ -43,8 +46,15 @@ pub struct Declaration {
     /// The default export of a JavaScript or TypeScript module, `""` for
     /// anything else.
     pub default_export: String,
-    /// The module a re-export takes it from, `""` for anything else.
+    /// The module a re-export takes it from, `""` for anything else, and the
+    /// name it has there.
     pub alias_module_path: String,
+    pub original_export_name: String,
+    /// On the first entity of a file, what it gives that others declare
+    /// ([`crate::models::ParsedEntity::given_names`]).
+    pub given_names: Vec<String>,
+    /// Whether a function declares it, for itself alone.
+    pub is_local: bool,
 }
 
 impl From<&ResolutionEntity> for Declaration {
@@ -56,6 +66,7 @@ impl From<&ResolutionEntity> for Declaration {
             kind: entity.kind.to_string(),
             signature: entity.signature.clone().unwrap_or_default(),
             internal_linkage: entity.internal_linkage,
+            is_test_context: entity.is_test_context,
             included_sources: entity.included_sources.clone(),
             rust_facts: {
                 let mut facts: Vec<String> = entity.rust_file.persisted().cloned().collect();
@@ -64,6 +75,9 @@ impl From<&ResolutionEntity> for Declaration {
             },
             default_export: entity.default_export.clone().unwrap_or_default(),
             alias_module_path: entity.alias_module_path.clone().unwrap_or_default(),
+            original_export_name: entity.original_export_name.clone().unwrap_or_default(),
+            given_names: entity.given_names.clone(),
+            is_local: entity.scope_lines.is_some(),
         }
     }
 }
@@ -120,11 +134,15 @@ impl DeclarationExt for GraphDb {
                             e.name AS name, coalesce(e.kind, '') AS kind,
                             coalesce(e.signature, '') AS signature,
                             coalesce(e.internal_linkage, false) AS internal_linkage,
+                            coalesce(e.is_test_context, false) AS is_test_context,
                             coalesce(e.included_sources, []) AS included_sources,
                             coalesce(e.reexports, []) + coalesce(e.ffi_names, [])
                               + coalesce(e.trait_methods, []) AS rust_facts,
                             coalesce(e.default_export, '') AS default_export,
-                            coalesce(e.alias_module_path, '') AS alias_module_path",
+                            coalesce(e.alias_module_path, '') AS alias_module_path,
+                            coalesce(e.original_export_name, '') AS original_export_name,
+                            coalesce(e.given_names, []) AS given_names,
+                            e.scope_lines IS NOT NULL AS is_local",
                 )
                 .param("repo_name", repo_name)
                 .param("file_paths", file_paths),
@@ -142,10 +160,14 @@ impl DeclarationExt for GraphDb {
                 kind: column("kind"),
                 signature: column("signature"),
                 internal_linkage: row.get("internal_linkage").unwrap_or_default(),
+                is_test_context: row.get("is_test_context").unwrap_or_default(),
                 included_sources: row.get("included_sources").unwrap_or_default(),
                 rust_facts,
                 default_export: column("default_export"),
                 alias_module_path: column("alias_module_path"),
+                original_export_name: column("original_export_name"),
+                given_names: row.get("given_names").unwrap_or_default(),
+                is_local: row.get("is_local").unwrap_or_default(),
             });
         }
         Ok(declarations)

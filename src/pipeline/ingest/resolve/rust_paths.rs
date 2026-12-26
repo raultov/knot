@@ -3,8 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// The segment standing for the module a glob import brings a name from.
-const GLOB_SEGMENT: &str = "::*::";
+use crate::pipeline::parser::languages::rust::{GLOB, OR, UNTOLD, USED_AS};
 
 /// The std names every module has without importing them.
 const PRELUDE: &[&str] = &[
@@ -17,6 +16,7 @@ const PRELUDE: &[&str] = &[
     "DoubleEndedIterator",
     "Drop",
     "Eq",
+    "Err",
     "ExactSizeIterator",
     "Extend",
     "Fn",
@@ -29,6 +29,8 @@ const PRELUDE: &[&str] = &[
     "IntoFuture",
     "IntoIterator",
     "Iterator",
+    "None",
+    "Ok",
     "Option",
     "Ord",
     "PartialEq",
@@ -36,6 +38,7 @@ const PRELUDE: &[&str] = &[
     "Result",
     "Send",
     "Sized",
+    "Some",
     "String",
     "Sync",
     "ToOwned",
@@ -43,6 +46,11 @@ const PRELUDE: &[&str] = &[
     "TryFrom",
     "TryInto",
     "Vec",
+    "align_of",
+    "align_of_val",
+    "drop",
+    "size_of",
+    "size_of_val",
 ];
 
 /// The paths a re-export is followed through at most: two modules bringing
@@ -53,7 +61,7 @@ const MAX_FOLLOWED: usize = 64;
 const SEPARATOR: &str = "::";
 
 /// The crate a path starts with (`coreb` for `coreb::util::parse`).
-pub(super) fn crate_of(path: &str) -> &str {
+pub(crate) fn crate_of(path: &str) -> &str {
     path.split_once(SEPARATOR).map_or(path, |(first, _)| first)
 }
 
@@ -62,7 +70,7 @@ pub(super) fn simple_name(path: &str) -> &str {
     path.rsplit(SEPARATOR).next().unwrap_or(path)
 }
 
-/// What the `pub use` declarations of the Rust files re-export
+/// The names the Rust files give to what others declare
 /// ([`crate::models::RustFileFacts::reexports`]).
 #[derive(Debug, Default)]
 pub(super) struct Reexports {
@@ -70,41 +78,64 @@ pub(super) struct Reexports {
     names: HashMap<String, Vec<String>>,
     /// Module → those it brings in the names of.
     globs: HashMap<String, Vec<String>>,
+    /// Type → the types its values are used as: the one an alias names, the
+    /// target of `Deref`, the supertraits of a trait.
+    used_as: HashMap<String, Vec<String>>,
 }
 
 impl Reexports {
     pub(super) fn new<'a>(recorded: impl IntoIterator<Item = &'a String>) -> Self {
         let mut reexports = Self::default();
-        for (path, target) in recorded.into_iter().filter_map(|r| r.split_once('=')) {
-            let (found, path) = match path.strip_suffix("::*") {
-                Some(module) => (&mut reexports.globs, module),
-                None => (&mut reexports.names, path),
-            };
-            let targets = found.entry(path.to_string()).or_default();
-            if !targets.iter().any(|known| known == target) {
-                targets.push(target.to_string());
+        for (paths, targets) in recorded.into_iter().filter_map(|r| r.split_once('=')) {
+            for path in paths.split(OR) {
+                let is_glob = path.strip_suffix("::*");
+                let (found, path) = match (path.strip_suffix(USED_AS), is_glob) {
+                    // Its target is a written path, looked for as any other.
+                    (Some(of_type), _) => {
+                        let known = reexports.used_as.entry(of_type.to_string());
+                        known.or_default().push(targets.to_string());
+                        continue;
+                    }
+                    (_, Some(module)) => (&mut reexports.globs, module),
+                    _ => (&mut reexports.names, path),
+                };
+                let known = found.entry(path.to_string()).or_default();
+                for target in targets.split(OR) {
+                    if !known.iter().any(|known| known == target) {
+                        known.push(target.to_string());
+                    }
+                }
             }
         }
         reexports
     }
 
+    /// Whether a file gives `path` to what another path names, one of its own
+    /// module included: `#[macro_export]`, `pub(crate) use check;`.
+    pub(super) fn gives(&self, path: &str) -> bool {
+        self.names.contains_key(path)
+    }
+
+    /// The paths of the types the values of the type `path` are used as.
+    pub(super) fn used_as(&self, path: &str) -> &[String] {
+        self.used_as.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// Each type of [`Reexports::used_as`], as its file names it.
+    pub(super) fn types_used_as_others(&self) -> impl Iterator<Item = (&String, &Vec<String>)> {
+        self.used_as.iter()
+    }
+
     /// `path`, then the paths it leads to, the nearest first:
     /// `qa::prelude::Store` → `qa::store::Store`, `qa::api::store::Store`
     /// with `pub use crate::store;` in `api`.
-    pub(super) fn follow(&self, path: &str) -> Vec<String> {
-        let mut found = vec![path.to_string()];
-        let mut next = 0;
-        while let Some(path) = found.get(next)
-            && found.len() < MAX_FOLLOWED
-        {
-            for target in self.targets_of(path) {
-                if !found.contains(&target) {
-                    found.push(target);
-                }
-            }
-            next += 1;
+    pub(super) fn follow(&self, path: &str) -> Followed<'_> {
+        Followed {
+            reexports: self,
+            found: vec![path.to_string()],
+            given: 0,
+            read: 0,
         }
-        found
     }
 
     /// The paths `path` or one of the modules it goes through re-exports.
@@ -126,7 +157,39 @@ impl Reexports {
     }
 }
 
-/// A path as a file writes it, anchored by the parser.
+/// The paths one leads to, looked for as they are asked for.
+pub(super) struct Followed<'a> {
+    reexports: &'a Reexports,
+    found: Vec<String>,
+    /// How many of `found` were given, and how many were followed.
+    given: usize,
+    read: usize,
+}
+
+impl Iterator for Followed<'_> {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        while self.given == self.found.len() {
+            if self.found.len() >= MAX_FOLLOWED {
+                return None;
+            }
+            let targets = self.reexports.targets_of(self.found.get(self.read)?);
+            self.read += 1;
+            for target in targets {
+                if !self.found.contains(&target) {
+                    self.found.push(target);
+                }
+            }
+        }
+        self.given += 1;
+        self.found.get(self.given - 1).cloned()
+    }
+}
+
+/// A path as a file writes it, anchored by the parser: the FQN of what it
+/// names, or those it may have, the likeliest first
+/// ([`crate::models::ReferenceIntent::RustPathCall`]).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WrittenPath<'a> {
     pub(super) path: &'a str,
@@ -135,75 +198,90 @@ pub(super) struct WrittenPath<'a> {
     pub(super) crates: &'a HashSet<String>,
 }
 
-impl WrittenPath<'_> {
-    /// The path without the segment of a glob import, and what it leads to.
-    pub(super) fn followed(&self) -> Vec<String> {
-        self.reexports
-            .follow(&self.path.replace(GLOB_SEGMENT, SEPARATOR))
+impl<'a> WrittenPath<'a> {
+    fn alternatives(self) -> impl DoubleEndedIterator<Item = &'a str> {
+        self.path.split(OR)
     }
 
-    /// The declarations the path names among those `of_name` gives for a
-    /// simple name, each with its FQN:
-    ///
-    /// 1. those of its FQN, or of one it leads to through re-exports;
-    /// 2. else those of the crate it starts with, or of any other for one
-    ///    re-exporting it ([`candidates`]). In `qa::model::*::Disk` a glob
-    ///    import brings `Disk` from `qa::model`, which may re-export it.
+    /// Only the last path it may be, which its file tells or which stands for
+    /// any one of the crate, the others being those of glob imports.
+    pub(super) fn last(self) -> Self {
+        Self {
+            path: self.alternatives().next_back().unwrap_or(self.path),
+            ..self
+        }
+    }
+
+    /// The paths it may be and those they lead to.
+    fn followed(self) -> impl Iterator<Item = String> + 'a {
+        let told = self.alternatives().filter(|path| !is_untold(path));
+        told.flat_map(move |path| {
+            let glob = format!("{SEPARATOR}{GLOB}{SEPARATOR}");
+            self.reexports.follow(&path.replace(&glob, SEPARATOR))
+        })
+    }
+
+    /// What it names: what `exact` gives for the first path that names
+    /// something, its own or one it leads to through re-exports; else, for a
+    /// path nothing leads to since a macro writes the declaration, the
+    /// module or the re-export, the only one `of_name` gives the FQN of in
+    /// its crate.
     ///
     /// None for a path of a crate outside the index (`std::error::Error` is
     /// no `Error` of the repository), nor for a name of the prelude that no
-    /// glob import of a module declaring it hides.
-    pub(super) fn names<'t, T: Copy>(&self, of_name: impl Fn(&str) -> Vec<(T, &'t str)>) -> Vec<T> {
-        let followed = self.followed();
-        for path in &followed {
-            let exact: Vec<T> = of_name(simple_name(path))
-                .into_iter()
-                .filter(|(_, fqn)| fqn == path)
-                .map(|(entity, _)| entity)
-                .collect();
-            if !exact.is_empty() {
-                return exact;
-            }
+    /// module it comes from declares.
+    pub(super) fn find<'n, T>(
+        self,
+        exact: impl Fn(&str) -> Option<T>,
+        of_name: impl Fn(&str) -> Vec<&'n str>,
+    ) -> Option<T> {
+        self.exactly(&exact)
+            .or_else(|| self.only_of_crate(exact, of_name))
+    }
+
+    /// The first step of [`WrittenPath::find`].
+    pub(super) fn exactly<T>(self, exact: impl Fn(&str) -> Option<T>) -> Option<T> {
+        self.followed().find_map(|path| exact(&path))
+    }
+
+    /// The second step of [`WrittenPath::find`].
+    pub(super) fn only_of_crate<'n, T>(
+        self,
+        exact: impl Fn(&str) -> Option<T>,
+        of_name: impl Fn(&str) -> Vec<&'n str>,
+    ) -> Option<T> {
+        if !self.is_of_index() {
+            return None;
         }
-        let path = followed[0].as_str();
-        let from_glob = self.path.contains(GLOB_SEGMENT);
-        if from_glob && PRELUDE.contains(&simple_name(path)) {
-            return Vec::new();
+        let path = self.last().path;
+        let name = simple_name(path);
+        if PRELUDE.contains(&name) {
+            return None;
         }
-        let crate_name = crate_of(path);
-        // The synthetic crates of the files outside `src/`.
-        let is_indexed = crate_name.starts_with("__") || self.crates.contains(crate_name);
-        candidates(path, &of_name(simple_name(path)), from_glob || is_indexed)
+        let mut of_crate = of_name(name);
+        of_crate.retain(|fqn| crate_of(fqn) == crate_of(path));
+        let (first, others) = of_crate.split_first()?;
+        let is_only = others.iter().all(|fqn| fqn == first);
+        is_only.then(|| exact(first))?
+    }
+
+    /// Whether all it may lead to is of the crates of the index: a name that
+    /// may come from another one, or be a variant of an enum, is of none.
+    pub(super) fn is_of_index(self) -> bool {
+        let is_of_index = |path: &str| {
+            let crate_name = crate_of(path);
+            let owner = path.rsplit(SEPARATOR).nth(1);
+            let is_member = owner.is_some_and(|owner| owner.starts_with(char::is_uppercase));
+            // The synthetic crates of the files outside `src/`.
+            !is_member && (crate_name.starts_with("__") || self.crates.contains(crate_name))
+        };
+        self.followed().all(|path| is_of_index(&path)) && self.alternatives().all(is_of_index)
     }
 }
 
-/// The entities `path` may name among `named`, those called as its last
-/// segment, each with its FQN (`""` when unknown):
-///
-/// 1. those of that FQN;
-/// 2. else those of the crate it starts with, a module of which re-exports
-///    them;
-/// 3. else all of them when `anywhere`, a crate re-exporting another's, and
-///    otherwise those whose FQN ends with the path, whose first segment a
-///    glob import brought in.
-pub(super) fn candidates<T: Copy>(path: &str, named: &[(T, &str)], anywhere: bool) -> Vec<T> {
-    let crate_prefix = format!("{}{SEPARATOR}", crate_of(path));
-    let suffix = format!("{SEPARATOR}{path}");
-    let accepted = |accepts: &dyn Fn(&str) -> bool| -> Vec<T> {
-        named
-            .iter()
-            .filter(|(_, fqn)| accepts(fqn))
-            .map(|(entity, _)| *entity)
-            .collect()
-    };
-    [
-        accepted(&|fqn| fqn == path),
-        accepted(&|fqn| fqn.starts_with(&crate_prefix)),
-        accepted(&|fqn| anywhere || fqn.ends_with(&suffix)),
-    ]
-    .into_iter()
-    .find(|found| !found.is_empty())
-    .unwrap_or_default()
+/// Whether nothing tells where `path` leads (`qa::?::Vec`).
+pub(super) fn is_untold(path: &str) -> bool {
+    path.split(SEPARATOR).any(|segment| segment == UNTOLD)
 }
 
 #[cfg(test)]
@@ -220,6 +298,10 @@ mod tests {
             "qa::*=qa::prelude",
             "qa::a::*=qa::b",
             "qa::b::*=qa::a",
+            // The root of a test is that of a crate.
+            "__fixture::tests::it::Cfg|__fixture::tests::Cfg=qa::a::Cfg|qa::b::Cfg",
+            // No other name of the type.
+            "qa::store::Disk::&=qa::store::Tape",
             "malformed",
         ]
         .map(str::to_string);
@@ -234,21 +316,26 @@ mod tests {
                 "qa::api::store::Store",
                 vec!["qa::api::store::Store", "qa::store::Store"],
             ),
+            (
+                "__fixture::tests::Cfg",
+                vec!["__fixture::tests::Cfg", "qa::a::Cfg", "qa::b::Cfg"],
+            ),
             ("lib::Store", vec!["lib::Store"]),
         ] {
-            let followed = reexports.follow(path);
+            let followed: Vec<String> = reexports.follow(path).collect();
+            let mut found = followed.iter();
             assert!(
-                expected
-                    .iter()
-                    .all(|path| followed.iter().any(|f| f == path)),
+                expected.iter().all(|path| found.any(|f| f == path)),
                 "{path}: {followed:?}"
             );
         }
         // Through the root of the crate, then the prelude.
-        let followed = reexports.follow("qa::Shop");
-        assert!(followed.iter().any(|path| path == "qa::store::Store"));
+        let mut followed = reexports.follow("qa::Shop");
+        assert!(followed.any(|path| path == "qa::store::Store"));
+        let mut followed = reexports.follow("qa::store::Disk::open");
+        assert!(!followed.any(|path| path.contains("Tape")));
         // Two modules bringing each other in.
-        assert!(reexports.follow("qa::a::Missing").len() <= MAX_FOLLOWED + 2);
+        assert!(reexports.follow("qa::a::Missing").count() <= MAX_FOLLOWED + 2);
     }
 
     #[test]
@@ -258,55 +345,50 @@ mod tests {
             "qa::other::Store",
             "qa::list::Vec",
             "qa::pcm::Pcm",
+            "qb::ring::Ring",
+            "qa::view::Open",
         ];
-        let reexports = Reexports::new(&["qa::prelude::Store=qa::store::Store".to_string()]);
-        let crates = HashSet::from(["qa".to_string()]);
+        let reexports = Reexports::new(&[
+            "qa::prelude::Store=qa::store::Store".to_string(),
+            "qa::prelude::Error=std::io::Error".to_string(),
+        ]);
+        let crates = HashSet::from(["qa".to_string(), "qb".to_string()]);
         for (path, expected) in [
-            ("qa::prelude::Store", vec![fqns[0]]),
-            ("qa::prelude::*::Store", vec![fqns[0]]),
-            ("qa::missing::Store", vec![fqns[0], fqns[1]]),
-            // The prelude's, unless the glob import brings another.
-            ("qa::calls::*::Vec", vec![]),
-            ("qa::list::*::Vec", vec![fqns[2]]),
-            ("qa::calls::*::Pcm", vec![fqns[3]]),
-            ("std::pcm::Pcm", vec![]),
+            ("qa::prelude::Store", Some(fqns[0])),
+            ("qa::prelude::*::Store", Some(fqns[0])),
+            // The first one naming something.
+            ("qa::pcm::*::Store|qa::other::Store", Some(fqns[1])),
+            // Two of them in the crate.
+            ("qa::missing::Store", None),
+            ("qa::?::Store", None),
+            // One: a macro declares the module, or its re-export.
+            ("qa::calls::*::Pcm", Some(fqns[3])),
+            ("qa::missing::Pcm", Some(fqns[3])),
+            ("qa::?::Pcm", Some(fqns[3])),
+            // The prelude's, unless a glob import brings another.
+            ("qa::?::Vec", None),
+            ("qa::calls::*::Vec", None),
+            ("qa::list::*::Vec", Some(fqns[2])),
+            // Of another crate, or that may be.
+            ("std::pcm::Pcm", None),
+            ("serde::*::Pcm|qa::?::Pcm", None),
+            ("qa::prelude::Error", None),
+            ("qa::?::Ring", None),
+            // A variant.
+            ("qa::pcm::Kind::*::Open", None),
         ] {
             let written = WrittenPath {
                 path,
                 reexports: &reexports,
                 crates: &crates,
             };
-            let named = written.names(|name| {
-                fqns.iter()
+            let exact = |path: &str| fqns.into_iter().find(|fqn| *fqn == path);
+            let found = written.find(exact, |name| {
+                fqns.into_iter()
                     .filter(|fqn| simple_name(fqn) == name)
-                    .map(|fqn| (*fqn, *fqn))
                     .collect()
             });
-            assert_eq!(named, expected, "{path}");
-        }
-    }
-
-    #[test]
-    fn a_path_names_the_nearest_declarations() {
-        let fqns = [
-            "coreb::util::parse",
-            "coreb::text::parse",
-            "corec::util::parse",
-            "corec::json::util::parse",
-        ];
-        let named: Vec<(&str, &str)> = fqns.iter().map(|fqn| (*fqn, *fqn)).collect();
-        for (path, anywhere, expected) in [
-            ("coreb::util::parse", false, &fqns[..1]),
-            // Re-exported at the root of the crate.
-            ("coreb::parse", false, &fqns[..2]),
-            ("util::parse", false, &[fqns[0], fqns[2], fqns[3]]),
-            ("json::util::parse", false, &fqns[3..]),
-            ("serde_yaml::parse", false, &[]),
-            ("til::parse", false, &[]),
-            // The facade crate `core` re-exports what the others declare.
-            ("core::parse", true, &fqns[..]),
-        ] {
-            assert_eq!(candidates(path, &named, anywhere), expected, "{path}");
+            assert_eq!(found, expected, "{path}");
         }
         assert_eq!(crate_of("coreb::util::parse"), "coreb");
         assert_eq!(crate_of("parse"), "parse");

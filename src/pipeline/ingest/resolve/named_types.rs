@@ -1,0 +1,449 @@
+//! The type a path of names stands for in a file: what its imports and the
+//! types around the name tell, where several packages, namespaces or modules
+//! declare a type of that name (issue #45).
+
+use uuid::Uuid;
+
+use super::calls::{CallerScope, Language, lookup_in_type_hierarchy, overloads_of};
+use super::context::ResolutionContext;
+use super::cpp;
+use super::hierarchy::{class_in, nested_class};
+use super::modules::{Denoted, Used};
+use crate::models::{EntityKind, ImportScope};
+
+/// What a path names in a file of a language whose FQNs hold the package or
+/// the namespace: Java, Kotlin, Groovy and C#.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NamedType {
+    /// An indexed type, by its FQN.
+    Indexed(String),
+    /// What `members`, in turn, name from the indexed type `owner`, none of
+    /// them a type: `Color.RED`, `Dsl.INSTANCE`.
+    MemberOf { owner: String, members: Vec<String> },
+    /// A type no loaded repository declares.
+    External,
+}
+
+/// A capitalized identifier: `Outer`, `Zeta`, `Inner$1`.
+pub(super) fn is_type_identifier(name: &str) -> bool {
+    name.starts_with(char::is_uppercase) && is_identifier(name)
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// `LOG`, `MAX_SIZE`: a constant, unless it is an acronym.
+fn is_constant_name(name: &str) -> bool {
+    name.len() > 1 && !name.contains(char::is_lowercase)
+}
+
+/// The type some loaded repository declares as `fqn`: a function may share it
+/// (`fun Repo(url: String): Repo`).
+pub(super) fn type_of_fqn(fqn: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let first = ctx.fqn_to_uuid.get(fqn)?;
+    let declared = overloads_of(fqn, first, ctx).iter();
+    declared.copied().find(|uuid| is_type(uuid, ctx))
+}
+
+/// Whether `uuid` is a type, or may be one: its kind is not always known.
+fn is_type(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+    ctx.kind_of(uuid).is_none_or(|kind| {
+        let is_namespace = matches!(kind, EntityKind::CSharpNamespace | EntityKind::CppNamespace);
+        kind.is_type_like() && !is_namespace
+    })
+}
+
+/// The function a Kotlin or Groovy file imports as `name`, by its FQN: that
+/// of a member of a companion object is the one of a member of its type.
+pub(super) fn imported_member<'a>(
+    scope: &'a ImportScope,
+    name: &str,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<(&'a str, &'a Uuid)> {
+    let imported = scope.imported(name)?;
+    let of_companion = || {
+        let (owner, member) = imported.rsplit_once(".Companion.")?;
+        ctx.fqn_to_uuid.get_key_value(&format!("{owner}.{member}"))
+    };
+    let found = ctx
+        .fqn_to_uuid
+        .get_key_value(imported)
+        .or_else(of_companion);
+    found.map(|(fqn, uuid)| (fqn.as_str(), uuid))
+}
+
+/// The types around `fqn`, itself first, from the innermost to the outermost.
+pub(super) fn enclosing_types<'a>(
+    fqn: Option<&'a str>,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = &'a str> {
+    scopes_around(fqn).filter(|scope| type_of_fqn(scope, ctx).is_some())
+}
+
+/// `a.b.C` → `a.b.C`, `a.b`, `a`.
+pub(super) fn scopes_around(fqn: Option<&str>) -> impl Iterator<Item = &str> {
+    std::iter::successors(fqn, |scope| Some(scope.rsplit_once('.')?.0))
+}
+
+/// The type `path` names where `caller` is. `None` when nothing tells: the
+/// name of a value, or a file whose imports are not read.
+pub(crate) fn named_type(
+    path: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<NamedType> {
+    if caller.language == Language::Cpp {
+        return cpp::cpp_type(path, caller, ctx);
+    }
+    let scope = ctx.import_scopes.get(caller.file_path)?;
+    let names: Vec<&str> = path.split('.').collect();
+    if !names.iter().all(|name| is_identifier(name)) {
+        return None;
+    }
+    let is_type = is_type_identifier(names[0]);
+    if is_type {
+        let member = |around: &str| member_type(around, names[0], caller.file_path, ctx);
+        let outer = member_of_object(names[0], caller.object_types, caller, ctx)
+            .or_else(|| enclosing_types(caller.enclosing_class_fqn, ctx).find_map(member));
+        if let Some(outer) = outer {
+            return Some(read_from(outer, &names[1..], caller, ctx));
+        }
+    }
+    let named = match caller.language {
+        Language::Java | Language::Kotlin | Language::Groovy => {
+            jvm_type(&names, scope, caller, ctx)
+        }
+        Language::CSharp => csharp_type(&names, scope, caller, ctx),
+        _ => None,
+    };
+    if is_type && matches!(named, None | Some(NamedType::External)) {
+        // `Key key;` in the `new Table() { … }` of the caller.
+        let outer = member_of_object(names[0], caller.inner_object_types, caller, ctx);
+        if let Some(outer) = outer {
+            return Some(read_from(outer, &names[1..], caller, ctx));
+        }
+    }
+    named
+}
+
+/// The type `name` that one of `types`, those objects of `caller` without a
+/// class of their own are made from, declares or inherits.
+fn member_of_object(
+    name: &str,
+    types: &[String],
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<String> {
+    let outside = CallerScope {
+        object_types: &[],
+        inner_object_types: &[],
+        ..*caller
+    };
+    types
+        .iter()
+        .find_map(|made_from| match named_type(made_from, &outside, ctx)? {
+            NamedType::Indexed(fqn) => member_type(&fqn, name, caller.file_path, ctx),
+            _ => None,
+        })
+}
+
+/// What `names` read from the type `outer`, in turn, stand for.
+fn read_from(
+    outer: String,
+    names: &[&str],
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> NamedType {
+    let mut owner = outer;
+    for (read, name) in names.iter().enumerate() {
+        let rest = &names[read..];
+        // The members of a companion object have the FQN of those of its type.
+        let is_companion = *name == "Companion"
+            || ctx.kind_of_fqn(&format!("{owner}.{name}"))
+                == Some(&EntityKind::KotlinCompanionObject);
+        if is_companion && rest.len() > 1 {
+            continue;
+        }
+        let member = member_type(&owner, name, caller.file_path, ctx).filter(|_| !is_companion);
+        let Some(member) = member else {
+            return NamedType::MemberOf {
+                owner,
+                members: rest.iter().map(ToString::to_string).collect(),
+            };
+        };
+        owner = member;
+    }
+    NamedType::Indexed(owner)
+}
+
+/// The precedence of the JVM languages: a single-type import (by name, or by
+/// the alias of Kotlin and Groovy), then a type of the caller's own package, then an on-demand import.
+/// A name found nowhere is one of the platform.
+fn jvm_type(
+    names: &[&str],
+    scope: &ImportScope,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<NamedType> {
+    let first_type = names.iter().position(|name| is_type_identifier(name))?;
+    let (name, rest) = (names[first_type], &names[first_type + 1..]);
+    // Read from a value or a package: `Limits.MAX`, `holder.CACHE`.
+    let is_constant = is_constant_name(name) && ctx.name_to_uuids.contains_key(name);
+    let imported = scope.imported(name).filter(|_| first_type == 0);
+    let outer = if first_type > 0 {
+        let outer = names[..=first_type].join(".");
+        type_of_fqn(&outer, ctx).map(|_| outer)
+    } else if let Some(imported) = imported {
+        type_of_fqn(imported, ctx).map(|_| imported.to_string())
+    } else {
+        scope
+            .implicit_candidates(name)
+            .find(|fqn| type_of_fqn(fqn, ctx).is_some())
+    };
+    match outer {
+        Some(outer) => Some(read_from(outer, rest, caller, ctx)),
+        None if is_constant && imported.is_none() => None,
+        None => Some(NamedType::External),
+    }
+}
+
+/// The FQN of the type `member` names in the type `outer`, an FQN: one that
+/// `outer` declares or inherits (issue #229).
+pub(super) fn member_type(
+    outer: &str,
+    member: &str,
+    caller_file: &str,
+    ctx: &ResolutionContext<'_>,
+) -> Option<String> {
+    let declared = format!("{outer}.{member}");
+    if type_of_fqn(&declared, ctx).is_some() {
+        return Some(declared);
+    }
+    let found = lookup_in_type_hierarchy(outer, member, caller_file, ctx)?;
+    let is_member = is_type(&found, ctx);
+    ctx.fqn_of(&found).filter(|_| is_member).map(str::to_string)
+}
+
+/// The FQNs of the local types whose path ends with `path`, each once.
+fn types_ending_with<'a>(path: &str, ctx: &'a ResolutionContext<'_>) -> Vec<&'a str> {
+    let last = path.rsplit('.').next().unwrap_or(path);
+    let named = ctx.name_to_uuids.get(last).into_iter().flatten();
+    let mut fqns: Vec<&str> = Vec::new();
+    for fqn in named
+        .filter(|uuid| is_type(uuid, ctx))
+        .filter_map(|uuid| ctx.fqn_of(uuid))
+    {
+        let is_named = fqn
+            .strip_suffix(path)
+            .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'));
+        if is_named && !fqns.contains(&fqn) {
+            fqns.push(fqn);
+        }
+    }
+    fqns
+}
+
+/// C#: an alias of the file, then a type of the namespaces around the caller,
+/// the innermost first, then one of the namespaces the file uses. A project
+/// may use others for all its files: a type of another namespace is meant
+/// when it is the only one of its name.
+fn csharp_type(
+    names: &[&str],
+    scope: &ImportScope,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<NamedType> {
+    let mut names = names.to_vec();
+    if let Some(aliased) = scope.imported(names[0]) {
+        names.splice(..1, aliased.split('.'));
+    }
+    let in_scope = |path: &str| {
+        scopes_around(caller.enclosing_class_fqn)
+            .chain(scopes_around(scope.package.as_deref()))
+            .map(|around| format!("{around}.{path}"))
+            .chain([path.to_string()])
+            .chain(scope.wildcards.iter().map(|used| format!("{used}.{path}")))
+            .find(|fqn| type_of_fqn(fqn, ctx).is_some())
+    };
+    let is_value = |name: &str| ctx.name_to_uuids.contains_key(name);
+    let mut is_ambiguous = false;
+    for read in (1..=names.len()).rev() {
+        if !is_type_identifier(names[read - 1]) {
+            continue;
+        }
+        let path = names[..read].join(".");
+        let named = in_scope(&path).or_else(|| match types_ending_with(&path, ctx).as_slice() {
+            [only] => Some(only.to_string()),
+            several => {
+                is_ambiguous |= !several.is_empty();
+                None
+            }
+        });
+        if let Some(outer) = named {
+            return Some(read_from(outer, &names[read..], caller, ctx));
+        }
+    }
+    // A property is capitalized as a type is, and so is a namespace.
+    let is_type = names.iter().all(|name| is_type_identifier(name)) && !is_value(names[0]);
+    let is_known = is_ambiguous || ctx.fqn_to_uuid.contains_key(&names.join("."));
+    (is_type && !is_known).then_some(NamedType::External)
+}
+
+/// The type `path` names in a JavaScript, TypeScript or Python file: `None`
+/// when nothing tells, and none inside when it is one no loaded repository
+/// declares.
+fn module_type(
+    path: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Option<Uuid>> {
+    let scope = ctx.import_scopes.get(caller.file_path)?;
+    let followed = ctx.modules.denoted(path, caller, scope, Used::AsType);
+    let of_kind = |uuid: Uuid| Some(uuid).filter(|uuid| is_type(uuid, ctx));
+    let last = path.rsplit('.').next().unwrap_or(path);
+    match followed.denoted {
+        Denoted::Declared(uuid) if followed.rest.is_empty() => Some(of_kind(uuid)),
+        Denoted::Declared(uuid) => Some(nested_class(uuid, &followed.rest, ctx)),
+        Denoted::Module(modules) => {
+            let default = ctx.modules.default_export(&modules, last, Used::AsType);
+            Some(default.and_then(of_kind))
+        }
+        Denoted::Foreign => Some(dependency_type(last, ctx)),
+        Denoted::Missing(_) => Some(None),
+        Denoted::Unknown => None,
+        Denoted::Undeclared => {
+            let nested = enclosing_class_named(path, caller, ctx);
+            let is_module = scope.is_module() || caller.language == Language::Python;
+            let ambient = || ctx.modules.ambient(path).and_then(of_kind);
+            match nested.or_else(ambient) {
+                Some(uuid) => Some(Some(uuid)),
+                None => is_module.then_some(None),
+            }
+        }
+    }
+}
+
+/// The class `path` names among those declared in the classes around
+/// `caller`.
+fn enclosing_class_named(
+    path: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let names: Vec<&str> = path.split('.').collect();
+    let around = scopes_around(caller.enclosing_class_fqn.or(caller.enclosing_class));
+    around
+        .filter_map(|class| class_in(caller.file_path, class, caller.line, ctx))
+        .find_map(|class| nested_class(class, &names, ctx))
+}
+
+/// The only type named `name` the dependency repositories declare.
+fn dependency_type(name: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let named = ctx.name_to_uuids.get(name)?.iter();
+    let mut types = named.filter(|uuid| ctx.dependency_uuids.contains(uuid) && is_type(uuid, ctx));
+    let only = types.next().copied()?;
+    types.next().is_none().then_some(only)
+}
+
+/// The function or the constant of the path `path`, which a JVM file imports.
+fn imported_value(
+    path: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let (owner, member) = path.rsplit_once('.')?;
+    // The members of a companion object have the FQN of those of its type.
+    let owner = owner.strip_suffix(".Companion").unwrap_or(owner);
+    if type_of_fqn(owner, ctx).is_some() {
+        return lookup_in_type_hierarchy(owner, member, caller.file_path, ctx);
+    }
+    ctx.fqn_to_uuid.get(path).copied()
+}
+
+/// The function or the constant that `name`, which is no type, stands for in
+/// a JVM file: the one of that path, or the one the file imports or its
+/// package declares by that name.
+fn named_value(name: &str, caller: &CallerScope<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    if name.contains('.') {
+        return imported_value(name, caller, ctx);
+    }
+    let scope = ctx.import_scopes.get(caller.file_path)?;
+    match scope.imported(name) {
+        Some(imported) => imported_value(imported, caller, ctx),
+        None => scope
+            .implicit_candidates(name)
+            .find_map(|fqn| ctx.fqn_to_uuid.get(&fqn).copied()),
+    }
+}
+
+/// What `name`, used as a value in a JavaScript, TypeScript or Python file or
+/// imported by a JVM one, stands for. `None` when nothing tells, and none
+/// inside when no loaded repository declares it.
+pub(super) fn referenced_value(
+    name: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Option<Uuid>> {
+    if matches!(caller.language, Language::Java | Language::Kotlin) && name.contains('.') {
+        return Some(imported_value(name, caller, ctx));
+    }
+    if !matches!(caller.language, Language::JavaScript | Language::Python) {
+        return None;
+    }
+    let scope = ctx.import_scopes.get(caller.file_path)?;
+    let index = ctx.modules;
+    let followed = index.denoted(name, caller, scope, Used::Read);
+    match followed.denoted {
+        Denoted::Declared(uuid) => Some(Some(uuid)),
+        // `const db = require('./db')` declares a name for the module.
+        Denoted::Module(modules) => Some(
+            index
+                .own_name(caller.file_path, name)
+                .or_else(|| index.default_export(&modules, name, Used::Read)),
+        ),
+        Denoted::Foreign => Some(dependency_type(name, ctx)),
+        Denoted::Missing(_) => Some(None),
+        Denoted::Unknown => None,
+        Denoted::Undeclared => {
+            let is_module = scope.is_module() || caller.language == Language::Python;
+            match enclosing_class_named(name, caller, ctx).or_else(|| index.ambient(name)) {
+                Some(uuid) => Some(Some(uuid)),
+                None => is_module.then_some(None),
+            }
+        }
+    }
+}
+
+/// What a reference to the type `name` made by `caller` leads to: the type,
+/// or the constant read from one (`Color.RED`). `None` when nothing tells,
+/// and none inside when it is one no loaded repository declares.
+pub(super) fn referenced_type(
+    name: &str,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Option<Uuid>> {
+    match caller.language {
+        Language::JavaScript | Language::Python => return module_type(name, caller, ctx),
+        Language::Cpp => return Some(cpp::referenced_cpp_type(name, caller, ctx)),
+        _ => {}
+    }
+    let is_jvm = matches!(
+        caller.language,
+        Language::Java | Language::Kotlin | Language::Groovy
+    );
+    let value = || is_jvm.then(|| named_value(name, caller, ctx)).flatten();
+    match named_type(name, caller, ctx) {
+        Some(NamedType::Indexed(fqn)) => Some(type_of_fqn(&fqn, ctx)),
+        // The type, when what is read from it is not indexed.
+        Some(NamedType::MemberOf { owner, members }) => Some(
+            lookup_in_type_hierarchy(&owner, &members[0], caller.file_path, ctx)
+                .or_else(|| type_of_fqn(&owner, ctx)),
+        ),
+        Some(NamedType::External) => Some(value()),
+        None => value().map(Some),
+    }
+}

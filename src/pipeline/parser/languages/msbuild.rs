@@ -31,14 +31,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use crate::models::{EntityKind, ParsedEntity};
+use crate::pipeline::files::read_source;
 
 /// Identity marker carried by `ProjectIdentity.signature` when the identity
 /// came from an explicit `<PackageId>`. The cross-repo resolver
 /// (`cross_repo.rs`) prefers this marker over the depth tie (see §11.5).
 const PACKAGE_ID_MARKER: &str = "identity: package_id";
-
-/// UTF-8 byte-order mark.
-const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Strip a leading UTF-8 BOM if present. The Maven XML parser never had to
 /// do this, but MSBuild files authored on Windows routinely carry one and
@@ -70,12 +68,6 @@ fn attr(node: roxmltree::Node, attr: &str) -> Option<String> {
     node.attributes()
         .find(|a| a.name() == attr)
         .map(|a| a.value().trim().to_string())
-}
-
-/// Strip a leading UTF-8 BOM from raw bytes. Used by the dispatcher which
-/// reads the source as bytes.
-fn strip_bom_bytes(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
 }
 
 // ─── Central Package Management (CPM) cache ────────────────────────────
@@ -146,13 +138,10 @@ fn find_nearest_props(
 /// into a `(Include → Version)` map. Returns an empty map on parse error
 /// or missing file — callers treat missing as "no overrides available".
 fn parse_props_file(path: &Path) -> CpmMap {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(source) = read_source(path) else {
         return HashMap::new();
     };
-    let Ok(source) = std::str::from_utf8(strip_bom_bytes(&bytes)) else {
-        return HashMap::new();
-    };
-    let doc = match roxmltree::Document::parse(source) {
+    let doc = match roxmltree::Document::parse(&source) {
         Ok(d) => d,
         Err(_) => return HashMap::new(),
     };
@@ -924,21 +913,6 @@ mod tests {
             .collect();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "nuget:Foo:unknown");
-    }
-
-    #[test]
-    fn test_strip_bom_bytes_handles_no_bom() {
-        let no_bom = b"<Project />";
-        assert_eq!(strip_bom_bytes(no_bom), no_bom);
-    }
-
-    #[test]
-    fn test_strip_bom_bytes_strips_leading_bom() {
-        let bom = [0xEF, 0xBB, 0xBF];
-        let mut with_bom = Vec::from(bom);
-        with_bom.extend_from_slice(b"<Project />");
-        let stripped = strip_bom_bytes(&with_bom);
-        assert_eq!(stripped, b"<Project />");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use super::{build_csharp_fqn_prefix, extract_file_scoped_namespace};
 use crate::models::{EntityKind, ReferenceIntent, RelationshipType, ResolutionEntity};
 use crate::pipeline::parser::DEFAULT_CSHARP_QUERY;
 use crate::pipeline::parser::context::{ClassContext, extract_class_contexts};
+use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::extractor::extract_entities;
 use crate::pipeline::parser::test_utils::{
     collect_extends, collect_implements, find_first_node, parse_csharp_snippet,
@@ -529,7 +530,12 @@ class UserService
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let type_refs: Vec<&str> = intents
         .iter()
         .filter_map(|i| match i {
@@ -561,7 +567,12 @@ class UserService
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let call = intents.iter().find_map(|i| match i {
         ReferenceIntent::Call {
             method, receiver, ..
@@ -594,7 +605,12 @@ class UserService
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let receiver_of = |name: &str| {
         intents.iter().find_map(|i| match i {
             ReferenceIntent::Call {
@@ -629,7 +645,12 @@ class Service
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let mut calls: Vec<(String, Option<String>, Option<usize>)> = intents
         .into_iter()
         .filter_map(|i| match i {
@@ -657,11 +678,16 @@ class Service
     );
 
     let mut orphans = Vec::new();
-    collect_all_reference_intents_csharp(tree.root_node(), code.as_bytes(), &mut orphans);
+    collect_all_reference_intents_csharp(
+        tree.root_node(),
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut orphans,
+    );
     assert!(
         orphans.iter().any(|(i, _)| matches!(i,
             ReferenceIntent::Call { method, receiver: Some(r), .. }
-                if method == "Ping" && r == "other")),
+                if method == "Ping" && r == "Other")),
         "{orphans:?}"
     );
 }
@@ -754,7 +780,12 @@ class Derived : Base
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let call = intents.iter().find_map(|i| match i {
         ReferenceIntent::Call {
             method, receiver, ..
@@ -1000,7 +1031,12 @@ class Users
             .descendant_for_byte_range(at, at + 5 + method.len())
             .unwrap();
         let mut intents = Vec::new();
-        extract_reference_intents_csharp(node, code.as_bytes(), &mut intents);
+        extract_reference_intents_csharp(
+            node,
+            code.as_bytes(),
+            &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+            &mut intents,
+        );
         intents
             .into_iter()
             .filter_map(|i| match i {
@@ -1081,7 +1117,12 @@ class Service
     let tree = parse_csharp_snippet(code).unwrap();
     let method = find_first_node(tree.root_node(), &["method_declaration"]).unwrap();
     let mut intents = Vec::new();
-    extract_reference_intents_csharp(method, code.as_bytes(), &mut intents);
+    extract_reference_intents_csharp(
+        method,
+        code.as_bytes(),
+        &DeclaredTypes::of("csharp", tree.root_node(), code.as_bytes()),
+        &mut intents,
+    );
     let mut calls: Vec<String> = intents
         .into_iter()
         .filter_map(|i| match i {
@@ -1095,7 +1136,6 @@ class Service
     assert_eq!(
         calls,
         [
-            ".Generic",
             ".Lookup",
             ".Open",
             "Audit.Log",
@@ -1103,6 +1143,7 @@ class Service
             "IArchive.Save",
             "IStore.Save",
             "cache.Hit",
+            "new.Generic",
         ]
     );
 }
