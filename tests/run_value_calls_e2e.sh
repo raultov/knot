@@ -630,6 +630,77 @@ src/lib.rs#qa_rs_types::walk -> src/lib.rs#qa_rs_types::tree
 EDGES
 
 echo ""
+echo "Test 15: a type of another language hides none and is none (#245)..."
+REPO=qa-values-homonyms
+mkdir -p "$WORK_DIR/homonyms"
+cd "$WORK_DIR/homonyms"
+printf 'namespace Qa;\npublic class Usage { public int Total() => 0; }\n' > Usage.cs
+printf 'namespace Qa;\npublic class Reply { public Usage Item; }\n' > Reply.cs
+printf 'namespace Qa;\npublic class Other { public int Total() => 0; }\n' > Other.cs
+cat > Use.cs <<'SRC'
+using Qa;
+namespace App;
+class Use {
+    void Make() { new Usage(); }
+    int Go(Reply r) => r.Item.Total();
+}
+class Sub : Usage { }
+SRC
+printf 'public class Motor { public static void start() {} }\n' > Motor.java
+printf 'class Car extends Motor { void go() { Motor.start(); } }\n' > Car.java
+# Same-named types nothing here names.
+printf 'export class Usage { Total() {} }\nexport class Motor { start() {} }\n' > a.ts
+printf 'class Reply:\n    pass\nclass Motor:\n    def start(self): pass\n' > a.py
+printf 'struct Usage { int a; };\n' > a.h
+expect_edges homonyms "C# and Java types are bound within their languages" Use.cs Usage.cs Car.java a.ts a.py <<'EDGES'
+Car.java#Car extends Motor.java#Motor
+Car.java#Car.go -> Motor.java#Motor.start
+Use.cs#App.Sub extends Usage.cs#Qa.Usage
+Use.cs#App.Use.Go -> Usage.cs#Qa.Usage.Total
+Use.cs#App.Use.Make -> Usage.cs#Qa.Usage
+EDGES
+
+echo ""
+echo "Test 16: an object has its methods and none of its siblings' (#246, #247)..."
+REPO=qa-values-js-objects
+mkdir -p "$WORK_DIR/jsobjects"
+cd "$WORK_DIR/jsobjects"
+cat > parts.ts <<'SRC'
+import { lib } from "some-library";
+import { base } from "./base";
+export const pump = { start() {}, stop() {} };
+export const valve = { ...lib, stop() {} };
+export const made = { ...base };
+export class Page { store = { open() {} }; other = { open() {}, shut() {} }; }
+export function inFile(p: Page) { p.store.open(); p.store.shut(); }
+SRC
+printf 'export const base = { join() {} };\n' > base.ts
+cat > use.ts <<'SRC'
+import { made, valve, Page } from "./parts";
+export function useObject() { valve.start(); valve.stop(); }
+export function useSpread() { made.join(); made.start(); }
+export function useField(p: Page) { p.other.open(); }
+SRC
+cat > proto.js <<'SRC'
+function Pump() {}
+function Valve() {}
+function Fan() {}
+Pump.prototype.run = function () {};
+Fan.prototype = Object.create(Pump.prototype);
+function useProto() { new Valve().run(); }
+function useInherited() { new Fan().run(); }
+SRC
+expect_edges jsobjects "objects, fields and prototypes are told apart" use.ts parts.ts base.ts proto.js <<'EDGES'
+parts.ts#inFile -> parts.ts#Page.store.open
+proto.js#useInherited -> proto.js#Fan
+proto.js#useInherited -> proto.js#Pump.run
+proto.js#useProto -> proto.js#Valve
+use.ts#useField -> parts.ts#Page.other.open
+use.ts#useObject -> parts.ts#stop
+use.ts#useSpread -> base.ts#join
+EDGES
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All value calls E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"

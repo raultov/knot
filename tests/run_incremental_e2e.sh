@@ -1345,6 +1345,41 @@ type_step "$JAVA_GO,$CPP_SPIN,$TS_VIA" "a body edited alone"
 echo -e "${GREEN}✓ An unchanged caller is bound again when the type of what it reads changes${NC}"
 
 echo ""
+echo "Test 38: calls follow what an object and a prototype are made of (#246)..."
+PARTS_DIR="$WORK_DIR/parts"
+PARTS_REPO="incremental_parts_e2e_repo"
+mkdir -p "$PARTS_DIR"
+printf 'export const a = { run() {} };\n' > "$PARTS_DIR/a.ts"
+printf 'export const b = { run() {} };\n' > "$PARTS_DIR/b.ts"
+parts_of() { printf 'import { a } from "./a";\nimport { b } from "./b";\nexport const api = { %s };\n' "$1" > "$PARTS_DIR/api.ts"; }
+parts_of '...a'
+printf 'import { api } from "./api";\nexport function go() { api.run(); }\n' > "$PARTS_DIR/use.ts"
+printf 'export function A() {}\nA.prototype.spin = function () {};\nexport function B() {}\nB.prototype.spin = function () {};\n' > "$PARTS_DIR/kinds.js"
+proto_of() { printf 'import { A, B } from "./kinds";\nexport function C() {}\nC.prototype = Object.create(%s.prototype);\n' "$1" > "$PARTS_DIR/proto.js"; }
+proto_of A
+printf 'import { C } from "./proto";\nexport function turn() { new C().spin(); }\n' > "$PARTS_DIR/turn.js"
+parts_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$PARTS_REPO'})-[:CALLS]->(b:Entity)
+        WHERE b.name IN ['run', 'spin']
+        WITH a.name + ' ' + b.fqn + '@' + b.file_path AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+parts_step() { # <calls> <what>
+    index_repo "$PARTS_DIR" "$PARTS_REPO"
+    [ "$(parts_calls)" = "$1" ] || fail "$2: expected [$1], got [$(parts_calls)]"
+}
+index_repo "$PARTS_DIR" "$PARTS_REPO" --clean
+[ "$(parts_calls)" = "go run@a.ts,turn A.spin@kinds.js" ] || fail "full index: got [$(parts_calls)]"
+# The files calling the methods stay as they are.
+parts_of '...b'
+parts_step "go run@b.ts,turn A.spin@kinds.js" "an object made of another"
+proto_of B
+parts_step "go run@b.ts,turn B.spin@kinds.js" "a prototype made of another"
+printf 'export const b = { walk() {} };\n' > "$PARTS_DIR/b.ts"
+parts_step "turn B.spin@kinds.js" "a method taken from the object spread"
+expect_full_index_edges "$PARTS_DIR" "$PARTS_REPO" "objects made of others"
+echo -e "${GREEN}✓ An unchanged caller is bound again when an object is made of something else${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1384,6 +1419,7 @@ echo "  ✓ Calls follow what a Python, JavaScript or TypeScript module takes fr
 echo "  ✓ A function declared in another one is called from there alone, in any run"
 echo "  ✓ A method given to another factory of its file changes its callers (#242)"
 echo "  ✓ Calls follow the types and the typedefs other files write (#235, #240)"
+echo "  ✓ Calls follow what the objects and the prototypes of other files are made of (#246)"
 echo ""
 
 exit 0

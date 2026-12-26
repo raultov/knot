@@ -688,6 +688,55 @@ else
 fi
 rm -rf "$TWIN_DIR"
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Group J — Arguments that would widen an answer, and names holding a '|'
+# ══════════════════════════════════════════════════════════════════════════════
+PIPE_DIR=$(mktemp -d)
+mkdir -p "$PIPE_DIR/api" "$PIPE_DIR/core"
+printf 'def pipe_alpha(): pass\n' > "$PIPE_DIR/api/a|b.py"
+printf 'def pipe_beta(): pass\n' > "$PIPE_DIR/core/b.py"
+KNOT_REPO_PATH="$PIPE_DIR" KNOT_REPO_NAME="scope|pipe" "$KNOT_INDEXER_BIN" --clean > /dev/null 2>&1
+# "<isError> <text>" of a call of the tool $1 with the arguments $2.
+tool_answer() {
+    call_mcp "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" \
+        | jq -r 'select(.id == 1) | "\(.result.isError // false) \(.result.content[0].text)"'
+}
+WIDENED=""
+for scope in '[]' '[""]' '[" "]' '[","]' '""' '" , "'; do
+    ANSWER=$(tool_answer explore_file "{\"file_path\":\"core/b.py\",\"repo_name\":$scope}")
+    [[ "$ANSWER" == "true "*"Invalid 'repo_name'"* && "$ANSWER" != *pipe_beta* ]] || WIDENED="$WIDENED $scope"
+done
+if [ -z "$WIDENED" ]; then
+    pass "J1. a repo_name without any name is refused (#249)"
+else
+    fail "J1. a repo_name without any name answered:$WIDENED"
+fi
+UNFILTERED=""
+for call in 'list_files path {"path":["api"]}' 'list_endpoints method {"method":["GET"]}' \
+    'list_endpoints path {"path":1}' 'list_repositories filter {"filter":["x"]}' \
+    'find_callers kinds {"entity_name":"pipe_beta","kinds":["callable"]}' \
+    'search_hybrid_context kinds {"query":"pipe","kinds":["callable"]}' \
+    'search_hybrid_context path {"query":"pipe","path":["api"]}'; do
+    read -r tool argument arguments <<<"$call"
+    ANSWER=$(tool_answer "$tool" "$arguments")
+    [[ "$ANSWER" == "true "*"Invalid '$argument'"* ]] || UNFILTERED="$UNFILTERED $tool.$argument"
+done
+FILTERED=$(tool_answer list_files '{"repo_name":"scope|pipe","path":"core"}')
+if [ -z "$UNFILTERED" ] && [[ "$FILTERED" == "false "*"core/b.py"* && "$FILTERED" != *api* ]]; then
+    pass "J2. a filter that is no string is refused, never ignored (#250)"
+else
+    fail "J2. filters ignored:$UNFILTERED; path 'core' gave [$FILTERED]"
+fi
+PIPE_REPOS=$("$KNOT_CLI_BIN" repos --filter 'scope|pipe' -o markdown 2>/dev/null)
+PIPE_FILES=$("$KNOT_CLI_BIN" files -r 'scope|pipe' -o markdown 2>/dev/null)
+if grep -qF '| scope\|pipe | none | python | 2 | 2 |' <<<"$PIPE_REPOS" \
+    && grep -qF '| api/a\|b.py | 1 |' <<<"$PIPE_FILES"; then
+    pass "J3. a '|' in a name stays in its cell of a Markdown table (#248)"
+else
+    fail "J3. Markdown tables: [$PIPE_REPOS] [$PIPE_FILES]"
+fi
+rm -rf "$PIPE_DIR"
+
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${BLUE}========================================${NC}"
