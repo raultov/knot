@@ -94,11 +94,11 @@ pub fn target_resolution_tiers(name: &str) -> Vec<(MatchTier, &'static str)> {
         ));
     }
 
-    // `Motor.startWithSpeed:`, as Objective-C is written about.
-    if name.contains('.') && name.ends_with(':') {
+    // `Motor.startWithSpeed:`, `Motor.boost`, as Objective-C is written about.
+    if name.contains('.') {
         tiers.push((
             MatchTier::ExactFqn,
-            "target.fqn = replace($name, '.', '::')",
+            "target.kind STARTS WITH 'objc_' AND target.fqn = replace($name, '.', '::')",
         ));
     }
 
@@ -2348,7 +2348,24 @@ mod tests {
 
     #[test]
     fn test_tier_ladder_includes_fqn_suffix_for_qualified_name() {
-        for name in ["GestureOwner.Off", "Config::load"] {
+        let tiers = target_resolution_tiers("Config::load");
+        let mapped: Vec<MatchTier> = tiers.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            mapped,
+            vec![
+                MatchTier::ExactFqn,
+                MatchTier::FqnSuffix,
+                MatchTier::ExactName,
+                MatchTier::Fuzzy
+            ]
+        );
+    }
+
+    /// Issue #254: the dotted name of a method of Objective-C, with arguments
+    /// or without, is its FQN once nothing has it as it is written.
+    #[test]
+    fn test_tier_ladder_reads_dotted_names_of_objective_c() {
+        for name in ["Motor.boost", "Motor.startWithSpeed:"] {
             let tiers = target_resolution_tiers(name);
             let mapped: Vec<MatchTier> = tiers.iter().map(|(t, _)| *t).collect();
             assert_eq!(
@@ -2356,11 +2373,14 @@ mod tests {
                 vec![
                     MatchTier::ExactFqn,
                     MatchTier::FqnSuffix,
+                    MatchTier::ExactFqn,
                     MatchTier::ExactName,
                     MatchTier::Fuzzy
                 ],
                 "unexpected ladder for `{name}`"
             );
+            assert!(tiers[2].1.contains("target.kind STARTS WITH 'objc_'"));
+            assert!(tiers[2].1.contains("replace($name, '.', '::')"));
         }
     }
 
