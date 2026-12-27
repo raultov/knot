@@ -1374,10 +1374,56 @@ parts_of '...b'
 parts_step "go run@b.ts,turn A.spin@kinds.js" "an object made of another"
 proto_of B
 parts_step "go run@b.ts,turn B.spin@kinds.js" "a prototype made of another"
+parts_of '...b, ...a'
+parts_step "go run@a.ts,turn B.spin@kinds.js" "an object made of two"
+parts_of '...a, ...b'
+parts_step "go run@b.ts,turn B.spin@kinds.js" "of the same two the other way round"
+parts_of '...b'
 printf 'export const b = { walk() {} };\n' > "$PARTS_DIR/b.ts"
 parts_step "turn B.spin@kinds.js" "a method taken from the object spread"
 expect_full_index_edges "$PARTS_DIR" "$PARTS_REPO" "objects made of others"
 echo -e "${GREEN}✓ An unchanged caller is bound again when an object is made of something else${NC}"
+
+echo ""
+echo "Test 39: methods that share a name stay those of their object (#253)..."
+TWINS_DIR="$WORK_DIR/twins"
+TWINS_REPO="incremental_twins_e2e_repo"
+mkdir -p "$TWINS_DIR"
+twin_object() { printf 'export const %s = {\n  open() {},\n};\n' "$1"; }
+twin_function() { printf 'export function %s() {}\n%s.prototype = {\n  %s() {},\n};\n' "$1" "$1" "$2"; }
+{ twin_object pump; twin_object valve; twin_function Kid shut; twin_function Imp shut; } > "$TWINS_DIR/twins.js"
+cat > "$TWINS_DIR/use.js" <<'SRC'
+import { pump, valve, Kid, Imp } from "./twins";
+export function usePump() { pump.open(); }
+export function useValve() { valve.open(); }
+export function useKid() { new Kid().shut(); }
+export function useImp() { new Imp().shut(); }
+SRC
+twin_calls() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: '$TWINS_REPO'})-[:CALLS]->(b:Entity)
+        WHERE b.name IN ['open', 'shut']
+        WITH a.name + ' ' + b.name + ':' + toString(b.start_line) AS edge RETURN edge ORDER BY edge" | paste -sd, -
+}
+twin_step() { # <calls> <what>
+    index_repo "$TWINS_DIR" "$TWINS_REPO"
+    [ "$(twin_calls)" = "$1" ] || fail "$2: expected [$1], got [$(twin_calls)]"
+}
+index_repo "$TWINS_DIR" "$TWINS_REPO" --clean
+[ "$(twin_calls)" = "useImp shut:13,useKid shut:9,usePump open:2,useValve open:5" ] \
+    || fail "full index: got [$(twin_calls)]"
+# use.js stays as it is.
+{ printf '// One.\n// Two.\n// Three.\n'; cat "$TWINS_DIR/twins.js"; } > "$TWINS_DIR/moved" && mv "$TWINS_DIR/moved" "$TWINS_DIR/twins.js"
+twin_step "useImp shut:16,useKid shut:12,usePump open:5,useValve open:8" "lines inserted above"
+{ twin_object valve; twin_object pump; twin_function Imp shut; twin_function Kid shut; } > "$TWINS_DIR/twins.js"
+twin_step "useImp shut:9,useKid shut:13,usePump open:5,useValve open:2" "objects that changed places"
+{ twin_object valve; twin_object pump; twin_function Imp shut; twin_function Kid 'doors: { shut() {} }, lock'; } > "$TWINS_DIR/twins.js"
+twin_step "useImp shut:9,usePump open:5,useValve open:2" "a method put in an object of its prototype"
+{ twin_object valve; twin_object pump; twin_function Imp shut; twin_function Kid 'lock() {}, shut'; } > "$TWINS_DIR/twins.js"
+twin_step "useImp shut:9,useKid shut:13,usePump open:5,useValve open:2" "and out of it"
+{ twin_object valve; twin_object pump; twin_function Imp shut; twin_function Kid close; } > "$TWINS_DIR/twins.js"
+twin_step "useImp shut:9,usePump open:5,useValve open:2" "a method renamed in one prototype"
+expect_full_index_edges "$TWINS_DIR" "$TWINS_REPO" "methods that share a name"
+echo -e "${GREEN}✓ An unchanged caller keeps the method of its object wherever the object moves${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1420,6 +1466,7 @@ echo "  ✓ A function declared in another one is called from there alone, in an
 echo "  ✓ A method given to another factory of its file changes its callers (#242)"
 echo "  ✓ Calls follow the types and the typedefs other files write (#235, #240)"
 echo "  ✓ Calls follow what the objects and the prototypes of other files are made of (#246)"
+echo "  ✓ Methods that share a name stay those of their object when it moves (#253)"
 echo ""
 
 exit 0

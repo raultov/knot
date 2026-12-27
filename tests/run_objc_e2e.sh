@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# E2E test: Objective-C and Objective-C++ (issue #244)
+# E2E test: Objective-C and Objective-C++ (issues #244, #254)
 # Verifies:
 #  1. Classes, protocols, categories, methods and properties are entities,
 #     through the CLI and the MCP server
@@ -7,6 +7,8 @@
 #     .c, by a full index and by each file indexed again alone
 #  3. A .m file of MATLAB declares nothing
 #  4. An edited header binds again the unchanged files sending its messages
+#  5. Short names, several properties in one declaration, `++` in an argument
+#     and blocks that each branch of an #if opens (issues #257 to #260)
 #
 # Usage: ./tests/run_objc_e2e.sh
 # When KNOT_E2E_EXTERNAL_DB is set, the databases are expected to be already
@@ -152,6 +154,9 @@ pass "2. types, methods and properties are entities, and MATLAB is none"
 for name in startWithSpeed: Motor::startWithSpeed: Motor.startWithSpeed:; do
     scratch_expect "$(scratch_callers "$name" "$REPO")" "bridge,run,start" "callers of $name"
 done
+for name in boost Motor::boost Motor.boost; do
+    scratch_expect "$(scratch_callers "$name" "$REPO")" "startWithSpeed:" "callers of $name"
+done
 EXPLORED=$("$KNOT_CLI_BIN" explore Motor.h -r "$REPO" 2>/dev/null) || true
 grep -qF "startWithSpeed:" <<<"$EXPLORED" || scratch_fail "explore Motor.h: $EXPLORED"
 MCP=$(printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"explore_file\",\"arguments\":{\"file_path\":\"Pump.h\",\"repo_name\":\"$REPO\"}}}" \
@@ -173,5 +178,65 @@ fi
 scratch_index "$APP" "$REPO" --clean
 scratch_expect "$CHANGED" "$(edges)" "an incremental run against a full one"
 pass "4. an edited header binds again the files sending its messages"
+
+FORMS="$WORK_DIR/forms"
+REPO=objc-forms-e2e
+mkdir -p "$FORMS"
+cat > "$FORMS/Lamp.h" <<'SRC'
+@protocol Lamp
+- (void)on;
+- (BOOL)ok;
+- (void)off;
+@end
+SRC
+cat > "$FORMS/Grid.h" <<'SRC'
+@interface Grid : NSObject
+- (void)add:(int)a to:(int)b;
+- (void)paint;
+@end
+SRC
+cat > "$FORMS/Grid.m" <<'SRC'
+@implementation Grid
+- (void)add:(int)a to:(int)b {
+#if TARGET_OS_IPHONE
+    if (a > 1) {
+#else
+    if (a > 2) {
+#endif
+        [self paint];
+    }
+}
+- (void)paint { [self add:1 to:2]; }
+@end
+SRC
+cat > "$FORMS/Panel.h" <<'SRC'
+@interface Panel : NSObject
+@property int width, height;
+@property (nonatomic, strong) Grid *front, *back;
+@end
+SRC
+cat > "$FORMS/use.m" <<'SRC'
+#import "Grid.h"
+#import "Lamp.h"
+#import "Panel.h"
+void useLamp(id<Lamp> l) { [l on]; [l ok]; [l off]; }
+void usePanel(Panel *p) { [p setHeight:[p width]]; [p.back paint]; }
+void increment(Grid *g, int i) { [g add:i++ to:1]; }
+void decrement(Grid *g, int i) { [g add:i-- to:1]; }
+SRC
+EDGES='Grid::add:to: CALLS Grid::paint
+Grid::paint CALLS Grid::add:to:
+decrement CALLS Grid::add:to:
+increment CALLS Grid::add:to:
+useLamp CALLS Lamp::off
+useLamp CALLS Lamp::ok
+useLamp CALLS Lamp::on
+usePanel CALLS Grid::paint
+usePanel CALLS Panel::height
+usePanel CALLS Panel::width'
+scratch_expect_every_run "$FORMS" "$REPO" edges "$EDGES" Lamp.h Grid.h Grid.m Panel.h use.m
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$REPO', kind: 'objc_property'}) RETURN e.fqn + ' ' + e.signature AS x ORDER BY x")" \
+    "Panel::back @property (nonatomic, strong) Grid *front, *back,Panel::front @property (nonatomic, strong) Grid *front, *back,Panel::height @property int width, height,Panel::width @property int width, height" "properties"
+pass "5. short names, several properties, postfix operators and conditional blocks are read"
 
 echo -e "\n${GREEN}✓ All Objective-C E2E tests passed!${NC}"

@@ -701,6 +701,74 @@ use.ts#useSpread -> base.ts#join
 EDGES
 
 echo ""
+echo "Test 17: a function that inherits has none of a third one's methods (#253)..."
+REPO=qa-values-js-inheriting
+mkdir -p "$WORK_DIR/inheriting"
+cd "$WORK_DIR/inheriting"
+cat > kids.js <<'SRC'
+const events = require("events");
+const Emitter = events.EventEmitter;
+function Valve() {}
+Valve.prototype.pour = function () {};
+function Child() {}
+Child.prototype = Object.create(Valve.prototype);
+function Gate() {}
+util.inherits(Gate, Emitter);
+Gate.prototype.shut = function () {};
+function Sibling() {}
+Sibling.prototype.run = function () {};
+function useChild() { new Child().run(); new Child().pour(); }
+function useGate() { new Gate().run(); new Gate().shut(); }
+function useSibling() { new Sibling().run(); }
+const held = new Child();
+module.exports = { held };
+SRC
+cat > kinds.js <<'SRC'
+export function Base() {}
+Base.prototype = {
+  open() {},
+  close() {},
+};
+export function Spare() {}
+Spare.prototype = { walk() {} };
+SRC
+cat > near.js <<'SRC'
+import { Base, Spare } from "./kinds";
+import { held } from "./kids";
+function Near() {}
+Near.prototype = Object.assign(Object.create(Base.prototype), { close() {}, doors: { open() {} } });
+function useNear() { new Near().open(); new Near().close(); new Near().walk(); }
+function useSpare() { new Spare().walk(); new Spare().open(); }
+function useHeld() { held.pour(); held.run(); }
+SRC
+cat > fault.js <<'SRC'
+function Fault() {}
+util.inherits(Fault, Error);
+function useFault() { new Fault().describe(); }
+SRC
+printf 'class Error:\n    def describe(self): pass\n' > errors.py
+expect_edges inheriting "a parent, of another file or of a package, is not a sibling" kids.js kinds.js near.js fault.js errors.py <<'EDGES'
+fault.js#<module> -> fault.js#Fault
+fault.js#useFault -> fault.js#Fault
+kids.js#<module> -> kids.js#Gate
+kids.js#held -> kids.js#Child
+kids.js#useChild -> kids.js#Child
+kids.js#useChild -> kids.js#Valve.pour
+kids.js#useGate -> kids.js#Gate
+kids.js#useGate -> kids.js#Gate.shut
+kids.js#useSibling -> kids.js#Sibling
+kids.js#useSibling -> kids.js#Sibling.run
+near.js#<module> uses kinds.js#Base
+near.js#<module> uses kinds.js#Spare
+near.js#useHeld -> kids.js#Valve.pour
+near.js#useNear -> kinds.js#open
+near.js#useNear -> near.js#Near
+near.js#useNear -> near.js#close
+near.js#useSpare -> kinds.js#Spare
+near.js#useSpare -> kinds.js#walk
+EDGES
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All value calls E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"

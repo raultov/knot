@@ -727,13 +727,24 @@ if [ -z "$UNFILTERED" ] && [[ "$FILTERED" == "false "*"core/b.py"* && "$FILTERED
 else
     fail "J2. filters ignored:$UNFILTERED; path 'core' gave [$FILTERED]"
 fi
+ANSWERED=""
+for name in '""' '" "' '["scope|pipe"]' 1; do
+    ANSWER=$(tool_answer list_repo_dependencies "{\"repo_name\":$name}")
+    [[ "$ANSWER" == "true Invalid 'repo_name'"* ]] || ANSWERED="$ANSWERED $name"
+done
+NAMED=$(tool_answer list_repo_dependencies '{"repo_name":"scope|pipe"}')
+if [ -z "$ANSWERED" ] && [[ "$NAMED" == "false "* && "$NAMED" != *"not indexed"* ]]; then
+    pass "J3. list_repo_dependencies refuses a value that is no name (#256)"
+else
+    fail "J3. list_repo_dependencies answered:$ANSWERED; for a name: [$NAMED]"
+fi
 PIPE_REPOS=$("$KNOT_CLI_BIN" repos --filter 'scope|pipe' -o markdown 2>/dev/null)
 PIPE_FILES=$("$KNOT_CLI_BIN" files -r 'scope|pipe' -o markdown 2>/dev/null)
 if grep -qF '| scope\|pipe | none | python | 2 | 2 |' <<<"$PIPE_REPOS" \
     && grep -qF '| api/a\|b.py | 1 |' <<<"$PIPE_FILES"; then
-    pass "J3. a '|' in a name stays in its cell of a Markdown table (#248)"
+    pass "J4. a '|' in a name stays in its cell of a Markdown table (#248)"
 else
-    fail "J3. Markdown tables: [$PIPE_REPOS] [$PIPE_FILES]"
+    fail "J4. Markdown tables: [$PIPE_REPOS] [$PIPE_FILES]"
 fi
 rm -rf "$PIPE_DIR"
 
