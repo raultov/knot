@@ -113,12 +113,7 @@ impl ListRepoDependenciesTool {
             .arguments
             .ok_or_else(|| CallToolError::from_message("Missing arguments".to_string()))?;
 
-        let repo_name = args
-            .get("repo_name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                CallToolError::from_message("Missing required 'repo_name' parameter".to_string())
-            })?;
+        let repo_name = repo_name_arg(&args).map_err(CallToolError::from_message)?;
 
         let (max_depth, depth_notice) = resolve_requested_depth(args.get("max_depth"));
 
@@ -174,6 +169,23 @@ impl ListRepoDependenciesTool {
     }
 }
 
+/// The required `repo_name`, which is one name, not a scope as in the other
+/// tools. A value naming no repository is an error, not one that is not
+/// indexed (issue #256).
+fn repo_name_arg(
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<&str, String> {
+    match args.get("repo_name") {
+        None | Some(serde_json::Value::Null) => {
+            Err("Missing required 'repo_name' parameter".to_string())
+        }
+        Some(serde_json::Value::String(name)) if !name.trim().is_empty() => Ok(name),
+        Some(received) => Err(format!(
+            "Invalid 'repo_name': {received}. Expected a repository name"
+        )),
+    }
+}
+
 /// The traversal depth for a `max_depth` argument, and the notice explaining
 /// any adjustment. An absent argument, or one that is not an integer, takes
 /// the default; any integer, negative ones (issue #72) and integral floats
@@ -208,6 +220,30 @@ mod tests {
     use super::*;
     use crate::cli_tools::{DEFAULT_MAX_DEPTH, MAX_DEPTH_CEILING};
     use serde_json::json;
+
+    /// Issue #256: a value without a name is refused as in the other tools.
+    #[test]
+    fn repo_name_is_one_name() {
+        let read = |value: serde_json::Value| {
+            let args = serde_json::Map::from_iter([("repo_name".to_string(), value)]);
+            repo_name_arg(&args).map(str::to_string)
+        };
+        assert_eq!(read(json!("my-app")), Ok("my-app".to_string()));
+        for value in [json!(""), json!(" "), json!(["my-app"]), json!(1)] {
+            assert_eq!(
+                read(value.clone()),
+                Err(format!(
+                    "Invalid 'repo_name': {value}. Expected a repository name"
+                ))
+            );
+        }
+        let missing = Err("Missing required 'repo_name' parameter".to_string());
+        assert_eq!(read(json!(null)), missing);
+        assert_eq!(
+            repo_name_arg(&serde_json::Map::new()).map(str::to_string),
+            missing
+        );
+    }
 
     #[test]
     fn absent_or_non_integer_depth_takes_the_default() {
