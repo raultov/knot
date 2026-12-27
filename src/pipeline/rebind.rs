@@ -897,6 +897,7 @@ mod tests {
             given_names: Vec::new(),
             is_local: false,
             owner: String::new(),
+            place: 0,
         }
     }
 
@@ -982,6 +983,29 @@ mod tests {
         let changed = ChangedDeclarations::between(&before, &declared("close", "open"));
         let expected = names(&["close", "open"]);
         assert_eq!(changed.mentioned.names, expected);
+    }
+
+    /// Two methods with one identity are told apart by their place alone.
+    #[test]
+    fn objects_that_changed_places_changed() {
+        let declared = |source: &str| {
+            let parsed = parse_repo(&[("tools.js", source)]);
+            let placed = parsed.iter().map(ResolutionEntity::from);
+            with_owners(placed.map(|entity| Placed::from(&entity)).collect())
+        };
+        let pump = "const pump = {\n  open() {},\n};\n";
+        let valve = "const valve = {\n  open() {},\n};\n";
+        let before = declared(&format!("{pump}{valve}"));
+        let moved_down = declared(&format!("// Two tools.\n\n\n\n{pump}{valve}"));
+        assert!(ChangedDeclarations::between(&before, &moved_down).is_empty());
+        let swapped = declared(&format!("{valve}{pump}"));
+        let changed = ChangedDeclarations::between(&before, &swapped);
+        assert_eq!(changed.mentioned.names, names(&["open"]));
+        // Those of one line are one entity of the graph.
+        let places = declared("const a = { b: { c() {} }, d: { c() {} } };\nconst e = { c() {} };");
+        let places = places.iter().filter(|declared| declared.name == "c");
+        let places: BTreeSet<usize> = places.map(|declared| declared.place).collect();
+        assert_eq!(places, BTreeSet::from([0, 1]));
     }
 
     /// Issue #235: a member of another type changes the calls of the files

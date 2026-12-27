@@ -60,6 +60,18 @@ pub struct Declaration {
     /// a method of an object and for what a function declares: the values
     /// made there have it (issue #242). `""` for anything else.
     pub owner: String,
+    /// How many lines above it, in its file, declare another one with its FQN,
+    /// kind and signature: the edges into them are told apart by it
+    /// ([`super::IncomingEdge::place`]).
+    pub place: usize,
+}
+
+impl Declaration {
+    /// What an edge into it knows it by.
+    fn identity(&self) -> [String; 4] {
+        let identity = [&self.file_path, &self.fqn, &self.kind, &self.signature];
+        identity.map(String::clone)
+    }
 }
 
 /// The types an entity tells of the values it, or its file, declares
@@ -115,7 +127,8 @@ impl Placed {
     }
 }
 
-/// The declarations of `placed`, each with its [`Declaration::owner`].
+/// The declarations of `placed`, each with its [`Declaration::owner`] and its
+/// [`Declaration::place`].
 pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
     let place = |p: &Placed| {
         let (first, last) = p.lines;
@@ -130,6 +143,8 @@ pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
     });
     // What is around the current one, outermost first.
     let mut around: Vec<Placed> = Vec::new();
+    // The line of the last one with an identity, and its place.
+    let mut homonyms: HashMap<[String; 4], (usize, usize)> = HashMap::new();
     let mut declarations = BTreeSet::new();
     for current in placed {
         let is_around = |outer: &Placed| {
@@ -140,11 +155,18 @@ pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
             around.pop();
         }
         let mut declaration = current.declaration.clone();
+        let first_line = current.lines.0;
         if current.is_inner() {
             let of_others = |outer: &&Placed| !outer.is_inner() || outer.lines != current.lines;
             let owner = around.iter().rfind(of_others);
             declaration.owner = owner.map_or(String::new(), |o| o.declaration.name.clone());
         }
+        let homonym = homonyms.entry(declaration.identity());
+        let (line, place) = homonym.or_insert((first_line, 0));
+        // Two on one line are one entity of the graph.
+        *place += usize::from(*line != first_line);
+        *line = first_line;
+        declaration.place = *place;
         declarations.insert(declaration);
         if current.may_hold_functions() {
             around.push(current);
@@ -185,6 +207,7 @@ impl From<&ResolutionEntity> for Declaration {
             given_names: entity.given_names.clone(),
             is_local: entity.scope_lines.is_some(),
             owner: String::new(),
+            place: 0,
         }
     }
 }
@@ -284,6 +307,7 @@ impl DeclarationExt for GraphDb {
                 given_names: row.get("given_names").unwrap_or_default(),
                 is_local: row.get("is_local").unwrap_or_default(),
                 owner: String::new(),
+                place: 0,
             };
             placed.push(Placed {
                 declaration,

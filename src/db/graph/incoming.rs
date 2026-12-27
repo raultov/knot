@@ -4,11 +4,12 @@
 //! it are not: their edges into it (`CALLS`, `REFERENCES`, `EXTENDS`, …) go
 //! with the deleted entities. They are captured before the deletion and
 //! re-pointed afterwards at the re-indexed entity with the same file, FQN,
-//! kind and signature — the nearest one by line when an overload repeats
-//! them. The run then binds the references of this repository's own files
-//! again when a declaration changed (`crate::pipeline::rebind`), which this
-//! module cannot do for the files of other repositories: what follows is
-//! what their edges rely on.
+//! kind and signature. When the file declares several of them, as the methods
+//! of its objects may be, that is the one at the same place among them, or the
+//! nearest one by line if it declares more or fewer than before. The run then
+//! binds the references of this repository's own files again when a declaration
+//! changed (`crate::pipeline::rebind`), which this module cannot do for the
+//! files of other repositories: what follows is what their edges rely on.
 //!
 //! When the file no longer declares the target, or is gone, the edge follows
 //! it to the file it moved to: one of the files the run re-indexed that did
@@ -71,6 +72,10 @@ pub struct IncomingEdge {
     /// How many entities of its file shared its FQN and kind before the run,
     /// itself included: 1 without an overload.
     pub overloads: i64,
+    /// How many of those shared its signature too, and how many of them were
+    /// above it.
+    pub homonyms: i64,
+    pub place: i64,
     /// Whether an earlier run lost the edge and recorded it.
     pub lost_earlier: bool,
 }
@@ -265,6 +270,8 @@ impl GraphDb {
                 start_line: row.get::<i64>("start_line").unwrap_or_default(),
                 also_in: row.get::<Vec<String>>("also_in").unwrap_or_default(),
                 overloads: row.get::<i64>("overloads").unwrap_or_default(),
+                homonyms: row.get::<i64>("homonyms").unwrap_or_default(),
+                place: row.get::<i64>("place").unwrap_or_default(),
                 lost_earlier,
             });
         }
@@ -483,15 +490,18 @@ fn identity_columns(homonyms: &str) -> String {
            AND coalesce(other.signature, '') = coalesce(t.signature, '')
            AND {homonyms}
          WITH t, edges, collect(DISTINCT other.file_path) AS also_in
-         WITH t, edges, also_in, coalesce(t.overloads, COUNT {{
-             MATCH (o:Entity {{repo_name: $repo_name, fqn: t.fqn}})
-             WHERE o.kind = t.kind AND o.file_path = t.file_path
-         }}) AS overloads
+         OPTIONAL MATCH (o:Entity {{repo_name: $repo_name, fqn: t.fqn}})
+         WHERE o.kind = t.kind AND o.file_path = t.file_path
+         WITH t, edges, also_in, coalesce(t.overloads, count(o)) AS overloads,
+              collect(CASE WHEN coalesce(o.signature, '') = coalesce(t.signature, '')
+                           THEN o.start_line END) AS lines
+         WITH t, edges, also_in, overloads, size(lines) AS homonyms,
+              size([line IN lines WHERE line < t.start_line]) AS place
          UNWIND edges AS edge
          RETURN edge[0] AS source, edge[1] AS rel_type, edge[2] AS source_repo,
                 t.file_path AS file_path, t.fqn AS fqn, t.kind AS kind,
                 coalesce(t.signature, '') AS signature, t.start_line AS start_line,
-                also_in, overloads"
+                also_in, overloads, homonyms, place"
     )
 }
 
@@ -556,31 +566,45 @@ fn edge_params(edge: &IncomingEdge) -> HashMap<String, BoltType> {
         ("signature".to_string(), edge.signature.clone().into()),
         ("start_line".to_string(), edge.start_line.into()),
         ("overloads".to_string(), edge.overloads.into()),
+        ("homonyms".to_string(), edge.homonyms.into()),
+        ("place".to_string(), edge.place.into()),
     ])
 }
 
 /// Re-point each edge of type `rel_type` at the entity with the same
-/// identity: in its file, the nearest by line when several match, else in a
-/// file it may have moved to, else with `$anywhere` in any other file unless
-/// the language binds references through module imports. Of several files, the
-/// first by path is taken, as references are resolved (issue #195). Returns
-/// the restored indices.
+/// identity: in its file, the one at the same place when several match, or the
+/// nearest by line when they are not as many as before, or when an earlier run
+/// lost the edge; else in a file it may have moved to, else with `$anywhere` in
+/// any other file unless the language binds references through module imports.
+/// Of several files, the first by path is taken, as references are resolved
+/// (issue #195). Each edge has its own subquery, since a file may declare
+/// thousands with one identity. Returns the restored indices.
 fn restore_query(rel_type: &str) -> String {
     format!(
         "UNWIND $edges AS e
          MATCH (src:Entity {{uuid: e.source}})
-         MATCH (t:Entity {{repo_name: $repo_name, fqn: e.fqn}})
-         WHERE t.kind = e.kind AND coalesce(t.signature, '') = e.signature
-         WITH e, src, t,
-              CASE WHEN t.file_path = e.file_path THEN 0
-                   WHEN t.file_path IN $reindexed AND NOT t.file_path IN e.not_moved_to THEN 1
-                   WHEN $anywhere AND NOT t.language IN $module_bound THEN 2
-              END AS rank
-         WHERE rank IS NOT NULL
-         WITH e, src, t, rank
-         ORDER BY rank, CASE rank WHEN 0 THEN abs(t.start_line - e.start_line) ELSE 0 END,
-                  t.file_path, t.start_line, t.uuid
-         WITH e, src, collect(t)[0] AS target
+         CALL {{
+             WITH e
+             MATCH (t:Entity {{repo_name: $repo_name, fqn: e.fqn}})
+             WHERE t.kind = e.kind AND coalesce(t.signature, '') = e.signature
+             WITH e, t,
+                  CASE WHEN t.file_path = e.file_path THEN 0
+                       WHEN t.file_path IN $reindexed AND NOT t.file_path IN e.not_moved_to THEN 1
+                       WHEN $anywhere AND NOT t.language IN $module_bound THEN 2
+                  END AS rank
+             WHERE rank IS NOT NULL
+             WITH e, t, rank
+             ORDER BY rank, t.file_path, t.start_line, t.uuid
+             WITH e, collect(t) AS found, collect(CASE rank WHEN 0 THEN t END) AS in_file
+             RETURN CASE
+                 WHEN size(in_file) = 0 THEN found[0]
+                 WHEN size(in_file) = e.homonyms AND e.place < e.homonyms THEN in_file[e.place]
+                 ELSE reduce(nearest = in_file[0], t IN in_file |
+                      CASE WHEN abs(t.start_line - e.start_line)
+                                < abs(nearest.start_line - e.start_line)
+                           THEN t ELSE nearest END)
+             END AS target
+         }}
          MERGE (src)-[:{rel_type}]->(target)
          RETURN e.index AS restored"
     )
@@ -589,6 +613,7 @@ fn restore_query(rel_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::graph::test_utils::connect_test_db;
 
     fn edge(rel_type: &str, source: &str) -> IncomingEdge {
         IncomingEdge {
@@ -602,6 +627,8 @@ mod tests {
             start_line: 4,
             also_in: Vec::new(),
             overloads: 1,
+            homonyms: 1,
+            place: 0,
             lost_earlier: false,
         }
     }
@@ -681,8 +708,10 @@ mod tests {
         assert_eq!(calls, ["a", "c"]);
     }
 
+    /// The methods of two objects of a file may share their whole identity:
+    /// lines inserted above them bring one to where the other was.
     #[test]
-    fn restore_query_matches_identity_and_prefers_the_nearest_line() {
+    fn restore_query_tells_homonyms_by_their_place() {
         let q = restore_query("CALLS");
         assert!(q.contains("MERGE (src)-[:CALLS]->(target)"));
         assert!(q.contains("{repo_name: $repo_name, fqn: e.fqn}"));
@@ -691,7 +720,43 @@ mod tests {
         // (issues #76, #176).
         assert!(q.contains("WHEN t.file_path = e.file_path THEN 0"));
         assert!(q.contains("t.file_path IN $reindexed AND NOT t.file_path IN e.not_moved_to"));
-        assert!(q.contains("CASE rank WHEN 0 THEN abs(t.start_line - e.start_line)"));
+        assert!(q.contains(
+            "WHEN size(in_file) = e.homonyms AND e.place < e.homonyms THEN in_file[e.place]"
+        ));
+        assert!(q.contains("abs(nearest.start_line - e.start_line)"));
+        let q = incoming_query("true", "true");
+        assert!(q.contains("size([line IN lines WHERE line < t.start_line]) AS place"));
+    }
+
+    /// A run that failed once `f` was declared again, higher in its file, left
+    /// the edges into it recorded as lost.
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn a_lost_edge_is_restored_after_a_run_that_failed() {
+        let graph_db = connect_test_db().await;
+        let (repo_name, files) = ("lost-edge-test", ["a.py".to_string()]);
+        let run = async |cypher: &str| {
+            let written = graph_db.graph.run(query(cypher).param("repo", repo_name));
+            written.await.expect("the test graph is written");
+        };
+        let wipe = "MATCH (n) WHERE n.repo_name STARTS WITH $repo DETACH DELETE n";
+        run(wipe).await;
+        run(
+            "CREATE (:Entity {uuid: $repo + '-f', repo_name: $repo, file_path: 'a.py', fqn: 'f',
+                              kind: 'python_function', signature: '()', start_line: 5})
+             CREATE (:Entity {uuid: $repo + '-caller', repo_name: $repo + '-consumer'})
+                    -[:LOST_EDGE {rel_type: 'CALLS'}]->
+                    (:MissingEntity {repo_name: $repo, file_path: 'a.py', fqn: 'f',
+                                     kind: 'python_function', signature: '()',
+                                     start_line: 10, overloads: 1})",
+        )
+        .await;
+        let edges = graph_db.incoming_edges(repo_name, &files).await;
+        let edges = edges.expect("the lost edge is read");
+        let restored = graph_db.restore_incoming_edges(repo_name, &edges, &files);
+        let restored = restored.await.expect("the lost edge is restored");
+        run(wipe).await;
+        assert_eq!((restored.restored, restored.lost), (1, 0));
     }
 
     #[test]
