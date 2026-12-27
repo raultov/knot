@@ -76,8 +76,10 @@ fn resolve_against_disk(
     let resolved = super::explore_file::resolve_explore_input(raw, cwd, repo_root);
     // `resolve_explore_input` only returns a shorter, meaningful value
     // when the input exists on disk; otherwise it echoes the normalized
-    // form. Accept whichever is the canonical relative path.
-    if resolved.len() < raw.len() && !resolved.is_empty() {
+    // form. Accept whichever is the canonical relative path. An absolute
+    // path may be the root itself, which is the empty one (issue #255).
+    let is_meaningful = !resolved.is_empty() || Path::new(raw).is_absolute();
+    if resolved.len() < raw.len() && is_meaningful {
         resolved
     } else {
         normalized
@@ -348,10 +350,16 @@ pub(crate) async fn files_matching(
     Ok(files.into_iter().collect())
 }
 
-/// What the files matching the normalized `path` start with: a glob
-/// constrains nothing before the graph is read.
+/// What the files [`path_matches`] accepts for the normalized `path` start
+/// with: a glob constrains nothing before the graph is read, and neither does
+/// the root (issue #255).
 fn literal_prefix(path: &str) -> &str {
-    if path.contains(['*', '?']) { "" } else { path }
+    let prefix = path.trim_matches('/');
+    if prefix == "." || prefix.contains(['*', '?']) {
+        ""
+    } else {
+        prefix
+    }
 }
 
 /// Run the file listing shared by `knot files` and the `list_files` MCP
@@ -435,6 +443,36 @@ mod tests {
             normalize_list_path("/home/dev/repo/src/api", Some(root), Some(root)),
             "src/api"
         );
+    }
+
+    /// Issue #255: an absolute path may be the root itself, which restricts
+    /// nothing.
+    #[test]
+    fn normalize_list_path_of_the_root_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        for input in [root.to_string(), format!("{root}/"), format!("{root}/.")] {
+            assert_eq!(normalize_list_path(&input, Some(dir.path()), None), "");
+        }
+        // A relative one is from the root, whatever it names from elsewhere.
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = package.join("src");
+        assert_eq!(
+            normalize_list_path("src", Some(package), Some(&root)),
+            "src"
+        );
+    }
+
+    /// Issue #255: the files read from the graph are those the filter accepts.
+    #[test]
+    fn literal_prefix_agrees_with_path_matches() {
+        for path in ["", ".", "/", "*.rs", "src/**"] {
+            assert_eq!(literal_prefix(path), "", "{path}");
+        }
+        for path in ["src/api", "/src/api", "src/api/"] {
+            assert!(path_matches(path, "src/api/users.ts"), "{path}");
+            assert_eq!(literal_prefix(path), "src/api", "{path}");
+        }
     }
 
     // --- path_matches ---
