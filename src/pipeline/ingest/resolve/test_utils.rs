@@ -96,6 +96,19 @@ pub(crate) fn located_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> 
     })
 }
 
+/// [`located_edges_of_tree`] with the line of each entity, for the files
+/// declaring several of one FQN:
+/// `<file>:<line>#<caller FQN> -> <file>:<line>#<target FQN>`.
+pub(crate) fn lined_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> Vec<String> {
+    let place = |entity: &ResolutionEntity| {
+        let (file, line) = (&entity.file_path, entity.start_line);
+        format!("{file}:{line}#{}", entity.fqn)
+    };
+    edges_named(&files_of_tree(tree), rel_type, |caller, target| {
+        format!("{} -> {}", place(caller), place(target))
+    })
+}
+
 /// The files (path, content) written in `tree`.
 pub(crate) fn files_of_tree(tree: &str) -> Vec<(&str, &str)> {
     let files = tree

@@ -119,18 +119,20 @@ pub(crate) fn member_around(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// Whether `node` is an object with functions among its members.
-fn has_functions(node: Node<'_>) -> bool {
+pub(super) fn has_functions(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
-    node.kind() == "object"
-        && node
-            .named_children(&mut cursor)
-            .any(|member| match member.kind() {
-                "method_definition" => true,
-                "pair" => member
-                    .child_by_field_name("value")
-                    .is_some_and(is_function_or_class),
-                _ => false,
-            })
+    node.kind() == "object" && node.named_children(&mut cursor).any(is_function_of_object)
+}
+
+/// Whether `member`, one of an object, is a function or a class.
+pub(super) fn is_function_of_object(member: Node<'_>) -> bool {
+    match member.kind() {
+        "method_definition" => true,
+        "pair" => member
+            .child_by_field_name("value")
+            .is_some_and(is_function_or_class),
+        _ => false,
+    }
 }
 
 /// The parts of `declaration`, that of a constant, whose references are its

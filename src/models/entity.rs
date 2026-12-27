@@ -558,8 +558,10 @@ pub struct ParsedEntity {
     /// what another one of the file does (`open()=make`), and the members its
     /// objects have under another name than that of the function they are, or
     /// from another module (`api.stop()=halt`, `useApi().find()=./db#find`),
-    /// and what these, and the prototypes of its functions, are made of
-    /// (`api.*=base`).
+    /// and what these, and the prototypes of its functions, are made of, what
+    /// hides the others first (`api.*=base`, `Valve.*={3-9}` with the lines of
+    /// an object written for it, `Valve.*=run{4-6}` with those of a function
+    /// of that object).
     /// On the identity of a `package.json`, the modules others import from the package, each after
     /// its path in it (`entry=lib/logger.js`, `entry/v2/*=src/v2/*.ts`).
     /// Persisted.

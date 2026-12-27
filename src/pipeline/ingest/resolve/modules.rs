@@ -17,7 +17,7 @@ use super::python_modules::{PythonModules, relative_start};
 use crate::db::graph::StoredEntity;
 use crate::models::{EntityKind, ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::parser::languages::javascript::{
-    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE,
+    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE, undeclared, written,
 };
 
 /// How many modules are followed to the one exporting the default export of
@@ -128,6 +128,8 @@ pub(super) enum Part {
     ResultOf(Uuid),
     /// Those of something of a package.
     Foreign,
+    /// Those of something of the platform, which no repository declares.
+    Platform,
     /// Those of what the repository does not tell.
     Unknown,
 }
@@ -228,6 +230,9 @@ pub(crate) struct ModuleIndex {
     /// What each file gives that others declare, by name
     /// ([`crate::models::ParsedEntity::given_names`]).
     given: HashMap<String, Vec<(String, String)>>,
+    /// What the objects of each file, and the prototypes of its functions, are
+    /// made of, by the name of these.
+    parts: HashMap<String, HashMap<String, Vec<String>>>,
     /// The entities standing for what another module declares, with it.
     pub(super) aliases: HashMap<Uuid, Uuid>,
     /// The first and the last line of the functions, and of the values, which
@@ -361,12 +366,16 @@ impl ModuleIndex {
 
     fn add(&mut self, e: &Indexed<'_>) {
         let of_file = self.by_file.entry(e.file_path.to_string()).or_default();
-        if !e.given_names.is_empty() {
-            let given = e.given_names.iter();
-            let given = given.filter_map(|given| given.split_once('='));
-            let given = given.map(|(name, path)| (name.to_string(), path.to_string()));
-            let of_file = self.given.entry(e.file_path.to_string()).or_default();
-            of_file.extend(given);
+        let given = e.given_names.iter();
+        for (name, path) in given.filter_map(|given| given.split_once('=')) {
+            let (file, path) = (e.file_path.to_string(), path.to_string());
+            if let Some(object) = name.strip_suffix(PARTS) {
+                let of_file = self.parts.entry(file).or_default();
+                of_file.entry(object.to_string()).or_default().push(path);
+            } else {
+                let of_file = self.given.entry(file).or_default();
+                of_file.push((name.to_string(), path));
+            }
         }
         let Some(sort) = Sort::of(e.kind) else {
             return;
@@ -633,14 +642,21 @@ impl ModuleIndex {
         found
     }
 
-    /// The only file-level declaration of `name` in the repository, or the
-    /// one of that path in a namespace, for a script whose names are those of
-    /// every script loaded beside it.
+    /// The only file-level declaration of `name` in the scripts of the
+    /// repository, or the one of that path in a namespace, for a script whose
+    /// names are those of every script loaded beside it.
     pub(super) fn global(&self, name: &str) -> Option<Uuid> {
-        match self.by_name.get(name)?.as_slice() {
-            [(_, declared)] => Some(declared.uuid),
-            _ => None,
-        }
+        let mut declared = self.in_scripts(name);
+        let only = declared.next()?;
+        declared.next().is_none().then_some(only.uuid)
+    }
+
+    /// What the files of JavaScript and TypeScript declare as `name`.
+    fn in_scripts(&self, name: &str) -> impl Iterator<Item = &Declaration> {
+        let declared = self.by_name.get(name).into_iter().flatten();
+        declared
+            .filter(|(file, _)| LanguageFamily::of_file(file) == Some(LanguageFamily::JavaScript))
+            .map(|(_, declared)| declared)
     }
 
     /// The declaration of `name` every module sees without importing it: the
@@ -1009,20 +1025,43 @@ impl ModuleIndex {
     /// What the object `path` of `file`, or the prototype of the function of
     /// that name, is made of: [`Part::Written`] at least for an object.
     pub(super) fn parts_of(&self, file: &str, path: &str) -> Vec<Part> {
-        let given = self.given.get(file).into_iter().flatten();
-        let parts = given.filter(|(name, _)| name.strip_suffix(PARTS) == Some(path));
-        parts.map(|(_, part)| self.part(file, part)).collect()
+        let parts = self.told_parts(file, path).iter();
+        parts.map(|part| self.part(file, part)).collect()
+    }
+
+    fn told_parts(&self, file: &str, path: &str) -> &[String] {
+        let of_file = self.parts.get(file);
+        let parts = of_file.and_then(|paths| paths.get(path));
+        parts.map_or(&[], Vec::as_slice)
+    }
+
+    /// The function `name` written in an object that the prototype of the
+    /// function `path` of `file` is given, not in one of that object.
+    /// `Some(None)` for one that is no entity.
+    pub(super) fn written_for(&self, file: &str, path: &str, name: &str) -> Option<Option<Uuid>> {
+        let mut functions = self.told_parts(file, path).iter();
+        let lines = functions.find_map(|part| {
+            let (function, lines) = written(part)?;
+            (function == name).then_some(lines)
+        })?;
+        Some(self.declared_on(file, lines, name).first().copied())
     }
 
     fn part(&self, file: &str, part: &str) -> Part {
+        if part.is_empty() || written(part).is_some() {
+            return Part::Written;
+        }
         let (name, is_result) = match part.strip_suffix("()") {
             Some(function) => (function, true),
             None => (part, false),
         };
         let found = match name.rsplit_once('#') {
-            None if name.is_empty() => return Part::Written,
             None if name == ANY_PART => return Part::Unknown,
-            None => self.given_by(file, name, Used::Called),
+            None => match undeclared(name) {
+                Some(path) if !self.declares_global(path) => return Part::Platform,
+                Some(path) => self.global(path),
+                None => self.given_by(file, name, Used::Called),
+            },
             Some((module, original)) => match self.specified(file, module) {
                 Denoted::Module(modules) => self.exported_as(&modules, original),
                 Denoted::Foreign => return Part::Foreign,
@@ -1037,24 +1076,39 @@ impl ModuleIndex {
         }
     }
 
+    /// Whether some script declares what `path`, one of no file in particular,
+    /// starts with: `Phaser` for `Phaser.Sprite`.
+    fn declares_global(&self, path: &str) -> bool {
+        let root = path.split('.').next().unwrap_or(path);
+        self.in_scripts(root).next().is_some() || self.namespace_files.contains_key(root)
+    }
+
     /// Whether the function or the method `member` of `file` is written in a
-    /// function or in a value of the file that `other` is not in.
+    /// function or in a value of the file that `other` is not in, or in an
+    /// object given to a prototype: what is that of `other` is told by
+    /// [`Self::written_for`].
     pub(super) fn is_held_apart(&self, file: &str, member: &Uuid, other: &Uuid) -> bool {
         let first_line = |uuid| self.lines.get(uuid).map(|(first, _)| *first);
         let (Some(line), Some(other_line)) = (first_line(member), first_line(other)) else {
             return false;
         };
+        let parts = self.parts.get(file).into_iter().flat_map(HashMap::values);
+        let mut objects = parts.flatten().filter(|part| part.starts_with('{'));
+        let is_of_prototype = objects.any(|part| {
+            written(part).is_some_and(|(_, (first, last))| (first..=last).contains(&line))
+        });
         let declared = self.by_file.get(file).into_iter().flat_map(HashMap::values);
         let mut holders = declared.flatten().filter(|declared| {
             declared.place == Place::Module && ![*member, *other].contains(&declared.uuid)
         });
-        holders.any(|holder| {
-            let lines = self.lines.get(&holder.uuid);
-            lines.is_some_and(|&(first, last)| {
-                let holds = |line| (first..=last).contains(&line);
-                holds(line) && !holds(other_line)
+        is_of_prototype
+            || holders.any(|holder| {
+                let lines = self.lines.get(&holder.uuid);
+                lines.is_some_and(|&(first, last)| {
+                    let holds = |line| (first..=last).contains(&line);
+                    holds(line) && !holds(other_line)
+                })
             })
-        })
     }
 
     /// The functions named `name` that the objects and the functions on some

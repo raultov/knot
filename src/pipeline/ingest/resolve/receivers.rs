@@ -247,6 +247,9 @@ impl<'a, 'c> Call<'a, 'c> {
         let told = expressions.find_map(|expression| type_of_value(expression, caller, ctx));
         match told? {
             ValueType::Indexed(fqn) => Some(self.member_or_extension(&fqn)),
+            ValueType::Class(class) if ctx.kind_of(&class) == Some(&EntityKind::Function) => {
+                Some(self.on_declared(class))
+            }
             ValueType::Class(class) => {
                 let member = class_member(class, &self.intent.method, caller.file_path, ctx);
                 let member = member.map(|uuid| self.overload(uuid));
@@ -307,9 +310,9 @@ impl<'a, 'c> Call<'a, 'c> {
         let steps = steps.checked_sub(1)?;
         let parts = self.ctx.modules.parts_of(file, path);
         let mut are_known = !parts.is_empty();
-        for part in parts {
-            let had = match part {
-                Part::Written | Part::Foreign => Some(None),
+        for part in &parts {
+            let had = match *part {
+                Part::Written | Part::Platform | Part::Foreign => Some(None),
                 Part::Of(uuid) => self.had_by(uuid, steps),
                 Part::ResultOf(function) => self.made_by(function),
                 Part::Unknown => None,
@@ -319,16 +322,20 @@ impl<'a, 'c> Call<'a, 'c> {
                 had => are_known &= had.is_some(),
             }
         }
-        are_known.then_some(None)
+        // The name alone tells what a package may have.
+        let is_of_package = parts.contains(&Part::Foreign);
+        let of_package = is_of_package.then(|| self.of_dependency()).flatten();
+        of_package.map(Some).or(are_known.then_some(None))
     }
 
     /// The method called that `uuid`, a class, a function or an object, has.
     /// None inside when it has none, `None` when its file does not tell.
     fn had_by(&self, uuid: Uuid, steps: usize) -> Option<Option<Uuid>> {
         let (caller, ctx) = (self.caller, self.ctx);
+        let method = &self.intent.method;
         let kind = ctx.kind_of(&uuid);
         if kind.is_none_or(may_have_members)
-            && let Some(member) = class_member(uuid, &self.intent.method, caller.file_path, ctx)
+            && let Some(member) = class_member(uuid, method, caller.file_path, ctx)
         {
             return Some(Some(self.overload(member)));
         }
@@ -336,8 +343,34 @@ impl<'a, 'c> Call<'a, 'c> {
             return Some(None);
         }
         // An object, whose methods are entities of its file.
-        self.made_by(uuid)
-            .or_else(|| self.in_parts(ctx.file_of(&uuid)?, ctx.fqn_of(&uuid)?, steps))
+        let (file, name) = (ctx.file_of(&uuid)?, ctx.fqn_of(&uuid)?);
+        // What is written for its prototype hides what others have.
+        let written = ctx.modules.written_for(file, name, method);
+        if written.is_some() {
+            return written;
+        }
+        let had = self
+            .made_by(uuid)
+            .or_else(|| self.in_parts(file, name, steps));
+        if kind != Some(&EntityKind::Function) || had.is_some_and(|had| had.is_some()) {
+            return had;
+        }
+        // Its file does not tell all it inherits from.
+        if had.is_none() && !ctx.modules.parts_of(file, name).is_empty() {
+            return None;
+        }
+        // Else it has no method of another function (issues #246, #253). What
+        // is of none may be given to it out of sight: the methods of an object
+        // a helper takes and, for the function called but not for its parents,
+        // the functions of the file (`Pump.run = run`).
+        let is_called_on = steps == MAX_PARTS;
+        let mut beside: Vec<Uuid> = ctx.modules.members_in(file, method).collect();
+        beside.retain(|member| {
+            (is_called_on || is_method(member, ctx))
+                && owner_of(member, ctx).is_none()
+                && !ctx.modules.is_held_apart(file, member, &uuid)
+        });
+        Some(self.only(&beside))
     }
 
     /// The declarations of the name called that code of the file can call.
@@ -759,30 +792,27 @@ impl<'a, 'c> Call<'a, 'c> {
 
     /// A call on what a file declares as `uuid`: a class, or a value.
     fn on_declared(&self, uuid: Uuid) -> Option<Uuid> {
-        let ctx = self.ctx;
-        let is_function = ctx.kind_of(&uuid) == Some(&EntityKind::Function);
-        let had = self.had_by(uuid, MAX_PARTS);
-        if let Some(own) = had.filter(|own| own.is_some() || !is_function) {
-            return own;
+        if let Some(own) = self.had_by(uuid, MAX_PARTS) {
+            return own.or_else(|| self.described_apart(uuid));
         }
-        let file = ctx.file_of(&uuid)?;
-        let mut beside: Vec<Uuid> = ctx.modules.members_in(file, &self.intent.method).collect();
-        // A function has the methods its prototype is given, in an object that
-        // is of nothing else, and those of no other function (issue #246).
-        let is_told = || {
-            let parts = ctx.modules.parts_of(file, ctx.fqn_of(&uuid)?);
-            Some(had.is_some() || parts.is_empty())
-        };
-        if is_function && is_told()? {
-            beside.retain(|member| {
-                owner_of(member, ctx).is_none() && !ctx.modules.is_held_apart(file, member, &uuid)
-            });
-            return self.only(&beside);
-        }
+        let modules = self.ctx.modules;
+        let file = self.ctx.file_of(&uuid)?;
+        let beside: Vec<Uuid> = modules.members_in(file, &self.intent.method).collect();
         // An instance of a class beside it.
         self.only(&beside)
             .filter(|target| !self.is_caller(target))
             .or_else(|| self.on_value())
+    }
+
+    /// The member that the declaration file (`index.d.ts`) describing the
+    /// function `uuid` of a JavaScript one gives it, its static ones included.
+    fn described_apart(&self, uuid: Uuid) -> Option<Uuid> {
+        let (caller, ctx) = (self.caller, self.ctx);
+        let is_function = ctx.kind_of(&uuid) == Some(&EntityKind::Function);
+        let name = ctx.fqn_of(&uuid).filter(|_| is_function)?;
+        let class = ctx.modules.ambient(name)?;
+        class_member(class, &self.intent.method, caller.file_path, ctx)
+            .map(|uuid| self.overload(uuid))
     }
 
     /// The method or the function of a library, which a loaded repository may

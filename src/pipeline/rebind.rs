@@ -375,7 +375,11 @@ impl ChangedDeclarations {
             let mut defaults = was.default_exports.iter().chain(&is.default_exports);
             is_changed |= defaults.any(|name| changed.contains(&(*file, *name)))
                 || changed.contains(&(*file, DEFAULT_EXPORT));
-            for (name, _) in was.given.symmetric_difference(&is.given) {
+            let given: BTreeSet<&&str> = was.given.keys().chain(is.given.keys()).collect();
+            for name in given {
+                if was.given.get(name) == is.given.get(name) {
+                    continue;
+                }
                 if matches!(*name, WHOLE_MODULE | DEFAULT_EXPORT) {
                     is_changed = true;
                 } else {
@@ -556,8 +560,8 @@ fn is_jvm(file: &str) -> bool {
 #[derive(Debug, Default)]
 struct OfModule<'a> {
     default_exports: BTreeSet<&'a str>,
-    /// What it gives that others declare, each by a name and a path.
-    given: BTreeSet<(&'a str, &'a str)>,
+    /// What it gives that others declare: the paths of each name, in order.
+    given: BTreeMap<&'a str, Vec<&'a str>>,
 }
 
 /// The modules `declarations` tell of, by their files.
@@ -577,9 +581,9 @@ fn modules_of(declarations: &BTreeSet<Declaration>) -> BTreeMap<&str, OfModule<'
             .default_exports
             .extend(default.filter(|name| !name.is_empty()));
         let given = declared.given_names.iter();
-        module
-            .given
-            .extend(given.filter_map(|given| given.split_once('=')));
+        for (name, path) in given.filter_map(|given| given.split_once('=')) {
+            module.given.entry(name).or_default().push(path);
+        }
     }
     modules
 }
@@ -985,6 +989,56 @@ mod tests {
         assert_eq!(changed.mentioned.names, expected);
     }
 
+    /// Issue #253: a method written in the object of a prototype is of its
+    /// function, wherever that object is, and one of an object in it is not.
+    #[test]
+    fn a_method_moved_to_another_prototype_changed() {
+        let declared = |head: &str, of_a: &str, of_b: &str| {
+            let source = format!(
+                "{head}export function A() {{}}\nA.prototype = {{\n  {of_a}() {{}},\n}};\n\
+                 export function B() {{}}\nB.prototype = {{\n  {of_b}() {{}},\n}};\n"
+            );
+            let parsed = parse_repo(&[("kinds.js", &source)]);
+            let placed = parsed.iter().map(ResolutionEntity::from);
+            with_owners(placed.map(|entity| Placed::from(&entity)).collect())
+        };
+        let before = declared("", "open", "close");
+        let moved_down = declared("\n// Two kinds.\n", "open", "close");
+        assert!(ChangedDeclarations::between(&before, &moved_down).is_empty());
+        let changed = ChangedDeclarations::between(&before, &declared("", "close", "open"));
+        assert_eq!(changed.mentioned.names, names(&["A", "B", "close", "open"]));
+        let nested = declared("", "doors: { shut() {} }, open", "close");
+        let direct = declared("", "shut() {}, open", "close");
+        let changed = ChangedDeclarations::between(&nested, &direct);
+        assert_eq!(changed.mentioned.names, names(&["A", "shut"]));
+    }
+
+    /// Issue #253: what hides an inherited method, or is no method of the
+    /// functions around it, may change without any declaration doing so.
+    #[test]
+    fn a_prototype_given_another_object_changed() {
+        let changed_by = |before: &str, after: &str| {
+            let declared = |source: &str| {
+                let source = format!("export function A() {{}}\n{source}");
+                let parsed = parse_repo(&[("kinds.js", &source)]);
+                let placed = parsed.iter().map(ResolutionEntity::from);
+                with_owners(placed.map(|entity| Placed::from(&entity)).collect())
+            };
+            ChangedDeclarations::between(&declared(before), &declared(after))
+        };
+        let given = |members: &str| format!("Object.assign(A.prototype, {{\n{members}\n}});");
+        // `open: function () {}` is no entity in the arguments of a call.
+        let without = given("shut() {},");
+        let with = given("shut() {},\nopen: function () {},");
+        assert_eq!(changed_by(&without, &with).mentioned.names, names(&["A"]));
+        let moved_down = given("\n\nshut() {},");
+        assert!(changed_by(&without, &moved_down).is_empty());
+        let unnamed = "use({ doors: { shut() {} } });";
+        let nested = given("doors: { shut() {} }, open() {}");
+        let changed = changed_by(unnamed, &nested);
+        assert_eq!(changed.mentioned.names, names(&["A", "open", "shut"]));
+    }
+
     /// Two methods with one identity are told apart by their place alone.
     #[test]
     fn objects_that_changed_places_changed() {
@@ -1181,6 +1235,14 @@ mod tests {
             ("app/__init__.py", vec![], vec!["*=.gen"], &[], &["app"]),
             ("src/lib/index.ts", vec![], vec!["*=./db"], &[], &["lib"]),
             ("src/a.js", vec!["default=./db"], vec![], &[], &["a"]),
+            // The methods of the first part hide those of the second one.
+            (
+                "src/a.js",
+                vec!["A.*=pump", "A.*=valve"],
+                vec!["A.*=valve", "A.*=pump"],
+                &["A"],
+                &[],
+            ),
         ] {
             let changed = changed(&[first(file, &before)], &[first(file, &after)]);
             assert_eq!(changed.mentioned.names, names(expected), "{file}");
@@ -1266,6 +1328,14 @@ mod tests {
                 &["api.stop()=halt", "form().find()=./users#findUser"],
             ),
             gives("app/facade.py", &["plus=app.cg.assist"]),
+            gives(
+                "web/kids.js",
+                &[
+                    "Child.*=./valve#Valve",
+                    "Child.*={3-9}",
+                    "Kid.*=<Phaser.Sprite>",
+                ],
+            ),
             gives("app/stars.py", &["*=.gen"]),
             gives("app/__init__.py", &["*=.stars"]),
             gives("web/pkg/src/index.ts", &["*=./store"]),
@@ -1319,6 +1389,9 @@ mod tests {
             (known(&["halt"], &[]), known(&["stop"], &[])),
             (known(&["findUser"], &[]), known(&["find"], &[])),
             (known(&[], &["users"]), known(&["find"], &[])),
+            (known(&["Valve"], &[]), known(&["Child"], &[])),
+            (known(&[], &["valve"]), known(&["Child"], &[])),
+            (known(&["Sprite"], &[]), known(&["Kid"], &[])),
             (known(&["unknown"], &["none"]), known(&[], &[])),
         ] {
             let mut rebased = changed.clone();

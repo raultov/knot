@@ -134,7 +134,8 @@ pub(super) enum ValueType {
     /// An indexed type of the languages whose FQNs hold the package or the
     /// namespace.
     Indexed(String),
-    /// A class of JavaScript, TypeScript or Python.
+    /// A class of JavaScript, TypeScript or Python, or a function creating
+    /// objects.
     Class(Uuid),
     /// One no loaded repository declares, by the name a file gives it.
     Library(String),
@@ -294,11 +295,12 @@ impl<'a> Reader<'a> {
         let name = path.split('.').next()?;
         match denoted {
             Denoted::Declared(uuid) => {
-                if self
-                    .ctx
-                    .kind_of(&uuid)
-                    .is_some_and(EntityKind::is_type_like)
-                {
+                let kind = self.ctx.kind_of(&uuid);
+                // `new Pump()`, of a function too in JavaScript.
+                let is_type = |kind: &EntityKind| {
+                    kind.is_type_like() || *kind == EntityKind::Function && rest.is_empty()
+                };
+                if kind.is_some_and(is_type) {
                     let nested = nested_class(uuid, &rest, self.ctx).filter(|_| !rest.is_empty());
                     let class = |uuid| Value::Typed(ValueType::Class(uuid));
                     return Some(match nested {

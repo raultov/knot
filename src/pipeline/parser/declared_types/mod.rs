@@ -1498,6 +1498,38 @@ impl DeclaredTypes {
         self.variable_scope(name, at).is_some()
     }
 
+    /// Whether the file declares or imports `name`, for itself or in a
+    /// function.
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.names.declared(name).next().is_some()
+    }
+
+    /// Whether one of these is a function.
+    pub(crate) fn declares_function(&self, name: &str) -> bool {
+        self.functions.declared(name).next().is_some()
+    }
+
+    /// The names the value of the variable `name`, read at byte `at`, is read
+    /// through, and the byte of the first one: `events`, `EventEmitter` for
+    /// `const Base = events.EventEmitter`.
+    pub(crate) fn read_through(&self, name: &str, at: usize) -> Option<(Vec<&str>, usize)> {
+        match self.names.at(name, at) {
+            Binding::Copied(from) if from.table == Table::Names => {
+                Some((vec![&from.name], from.at))
+            }
+            Binding::Made(made) => {
+                let Root::Named(root) = &made.root else {
+                    return None;
+                };
+                let is_name = |read: &String| read != ITEMS && !read.ends_with(')');
+                let path = made.path.iter().rev().map(String::as_str);
+                let names = std::iter::once(root.as_str()).chain(path).collect();
+                made.path.iter().all(is_name).then_some((names, made.at))
+            }
+            _ => None,
+        }
+    }
+
     /// The scope of the variable `name` read at byte `at`.
     fn variable_scope(&self, name: &str, at: usize) -> Option<&Range<usize>> {
         let at = self

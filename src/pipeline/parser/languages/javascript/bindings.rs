@@ -95,7 +95,7 @@ fn statement_of(assignment: Node<'_>) -> Node<'_> {
 }
 
 /// The name the member of an object is written under: `open`, `'open'`.
-fn member_name(key: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn member_name(key: Node<'_>) -> Option<Node<'_>> {
     match key.kind() {
         "property_identifier" | "private_property_identifier" => Some(key),
         "string" => key

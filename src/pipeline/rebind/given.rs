@@ -9,7 +9,7 @@ use crate::models::value_types::names_told;
 use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
 use crate::pipeline::parser::languages::javascript::{
-    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE,
+    ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE, undeclared, written,
 };
 
 /// The npm packages of a repository.
@@ -107,6 +107,8 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
     given.extend(renamed.filter_map(|fact| names_given(fact)));
     let names = entity.given_names.iter();
     let names = names.filter_map(|fact| fact.split_once('='));
+    // What a file writes for a prototype is no name of another one.
+    let names = names.filter(|(_, path)| written(path).is_none());
     given.extend(names.map(|(name, path)| taken_from(name, path, file, packages)));
     // `usage` is something else when `makeUsage` gives another type.
     given.extend(entity.value_types.iter().flat_map(|fact| {
@@ -150,7 +152,7 @@ pub(super) fn called_as(given: &str) -> &str {
 fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given {
     let mut of = Mentioned::default();
     // `open()=make`, `api.stop()=halt`, `api.find()=./users#findUser`,
-    // `api.*=./users#make()`
+    // `api.*=./users#make()`, `Child.*=<Phaser.Sprite>`
     let made_of = name.strip_suffix("()").or_else(|| name.strip_suffix(PARTS));
     if let Some(function) = made_of {
         let path = path.strip_suffix("()").unwrap_or(path);
@@ -158,8 +160,9 @@ fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given 
         of.modules
             .extend(module.map(|module| segment_of_specifier(file, module)));
         let made = made.unwrap_or(path);
-        let is_name = !matches!(made, DEFAULT_EXPORT | ANY_PART | "");
-        of.names.extend(is_name.then(|| made.to_string()));
+        let made = undeclared(made).unwrap_or(made).split('.');
+        let is_name = |name: &&str| !matches!(*name, DEFAULT_EXPORT | ANY_PART | WHOLE_MODULE | "");
+        of.names.extend(made.filter(is_name).map(str::to_string));
         return Given::name(called_as(function), of);
     }
     if LanguageFamily::of_file(file) == Some(LanguageFamily::Python) {

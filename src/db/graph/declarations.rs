@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::{GraphDb, utils};
 use crate::models::{EntityKind, LanguageFamily, ResolutionEntity};
+use crate::pipeline::parser::languages::javascript::{PARTS, written};
 
 /// Sources or edges per query.
 const EDGE_BATCH: usize = 5_000;
@@ -58,7 +59,9 @@ pub struct Declaration {
     pub is_local: bool,
     /// What the function around it, or the object holding it, is named, for
     /// a method of an object and for what a function declares: the values
-    /// made there have it (issue #242). `""` for anything else.
+    /// made there have it (issue #242). For a method of the object a prototype
+    /// is given, its function (`Pump`), and `Pump.*` for one of an object in
+    /// that one. `""` for anything else.
     pub owner: String,
     /// How many lines above it, in its file, declare another one with its FQN,
     /// kind and signature: the edges into them are told apart by it
@@ -127,9 +130,35 @@ impl Placed {
     }
 }
 
+/// The functions written in the objects that prototypes are given, by file and
+/// name: the lines of each, and the function having that prototype (`Pump` for
+/// `run` of `Pump.prototype = { run() {} }`). The objects themselves have no
+/// name.
+type PrototypeOwners = HashMap<(String, String), Vec<((usize, usize), String)>>;
+
+fn owners_of_prototypes(placed: &[Placed]) -> PrototypeOwners {
+    let mut owners = PrototypeOwners::new();
+    for declaration in placed.iter().map(|placed| &placed.declaration) {
+        for given in &declaration.given_names {
+            let Some((name, part)) = given.split_once('=') else {
+                continue;
+            };
+            if let (Some(owner), Some((function, lines))) =
+                (name.strip_suffix(PARTS), written(part))
+            {
+                let function = (declaration.file_path.clone(), function.to_string());
+                let of_name = owners.entry(function).or_default();
+                of_name.push((lines, owner.to_string()));
+            }
+        }
+    }
+    owners
+}
+
 /// The declarations of `placed`, each with its [`Declaration::owner`] and its
 /// [`Declaration::place`].
 pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
+    let of_prototypes = owners_of_prototypes(&placed);
     let place = |p: &Placed| {
         let (first, last) = p.lines;
         (first, Reverse(last), p.is_inner())
@@ -157,9 +186,25 @@ pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
         let mut declaration = current.declaration.clone();
         let first_line = current.lines.0;
         if current.is_inner() {
+            let of_prototype = |function: &str| {
+                let written = (declaration.file_path.clone(), function.to_string());
+                let mut owners = of_prototypes.get(&written)?.iter();
+                let is_on = |lines: &(usize, usize)| (lines.0..=lines.1).contains(&first_line);
+                owners
+                    .find(|(lines, _)| is_on(lines))
+                    .map(|(_, owner)| owner.clone())
+            };
             let of_others = |outer: &&Placed| !outer.is_inner() || outer.lines != current.lines;
-            let owner = around.iter().rfind(of_others);
-            declaration.owner = owner.map_or(String::new(), |o| o.declaration.name.clone());
+            let around = || {
+                let owner = around.iter().rfind(of_others);
+                owner.map(|owner| owner.declaration.name.clone())
+            };
+            // One of an object in that of the prototype.
+            let nested = || of_prototype("").map(|owner| owner + PARTS);
+            let owner = of_prototype(&declaration.name)
+                .or_else(around)
+                .or_else(nested);
+            declaration.owner = owner.unwrap_or_default();
         }
         let homonym = homonyms.entry(declaration.identity());
         let (line, place) = homonym.or_insert((first_line, 0));
@@ -167,6 +212,16 @@ pub(crate) fn with_owners(mut placed: Vec<Placed>) -> BTreeSet<Declaration> {
         *place += usize::from(*line != first_line);
         *line = first_line;
         declaration.place = *place;
+        // Which lines something is on tells nothing to other files.
+        for given in &mut declaration.given_names {
+            let told = given.split_once('=').and_then(|(name, part)| {
+                let (function, _) = written(part)?;
+                Some(format!("{name}={function}{{}}"))
+            });
+            if let Some(told) = told {
+                *given = told;
+            }
+        }
         declarations.insert(declaration);
         if current.may_hold_functions() {
             around.push(current);

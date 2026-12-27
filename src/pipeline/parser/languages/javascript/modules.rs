@@ -388,7 +388,7 @@ fn text_of(node: Node<'_>, source: &[u8]) -> String {
 
 /// The specifier of the module `value` loads, and the property of it that
 /// it reads (`require('./db').open`).
-fn required(value: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
+pub(super) fn required(value: Node<'_>, source: &[u8]) -> Option<(String, Option<String>)> {
     match value.kind() {
         "await_expression"
         | "parenthesized_expression"
