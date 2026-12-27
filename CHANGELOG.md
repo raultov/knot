@@ -5,6 +5,24 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.39.0
+
+- **Fixed(js,ts)**: A method that a constructor function lacks was bound to that of another function of its file when its parent is not in the file (#253). The parent is now followed to where it is declared: through imports and `require`, in a package (`util.inherits(Valve, events.EventEmitter)`), through the variables holding it and, between scripts, by its global name. `valve.run()` is bound to the `run` it inherits, wherever that is, or has no edge; only a parent the file does not tell (`util.inherits(Valve, make())`) leaves the method looked for by its name. What a prototype is given (`Object.assign(Valve.prototype, base)`, `$.extend(…)`) hides what it inherits, and a method of an object nested in it is none of its function.
+- **Fixed(js)**: A script using the name of a Python class (`new Tank().spin()`) was bound to the methods of that class.
+- **Fixed(callers)**: `knot callers Motor.boost`, the dotted name of a method of Objective-C without arguments, found nothing (#254).
+- **Fixed(cli,mcp)**: `knot files --path .` listed nothing, and neither did the absolute path of the root, given to `knot search` too (#255). Both restrict nothing now, in the tools of the MCP server as well.
+- **Fixed(mcp)**: `list_repo_dependencies` answered a blank `repo_name` as a repository that is not indexed (#256). It is an error, as in the other tools.
+- **Fixed(objc)**: A method with a name of one or two letters and no space around it was indexed under its type, `- (void)go;` as `void` (#257).
+- **Fixed(objc)**: A message with `i++`, `i--` or `1.` before another part of its selector had no `CALLS` edge (#258).
+- **Fixed(objc)**: The methods after an `#if` and an `#else` that each open a brace were not indexed (#259).
+- **Fixed(objc)**: Only the first name of `@property int width, height;` was indexed (#260).
+- **Fixed(index)**: An incremental run could give the callers of a method to another one of its file with the same name and signature, as the methods of two objects may have, when lines were added above them or the objects changed places. With a thousand of them, it ran out of the memory of Neo4j.
+- **Test**: One E2E case or more per issue: `run_value_calls_e2e.sh` Test 17, `run_objc_e2e.sh`, `run_index_lifecycle_e2e.sh`, `run_repo_scope_e2e.sh` and `run_incremental_e2e.sh` Tests 38–39.
+- **Upgrade**: Index with `--clean` every repository holding JavaScript, TypeScript or Objective-C. An incremental run gives the fixes to the files it re-indexes only.
+- **Library**: New fields: `IncomingEdge::homonyms`, `IncomingEdge::place`, `Declaration::place`.
+
+---
+
 ## v1.38.0
 
 - **Added(objc)**: Objective-C and Objective-C++ (#244): `.m`, `.mm` and the headers holding Objective-C. Classes, protocols, categories, methods and properties are entities (`objc_class`, `objc_protocol`, `objc_category`, `objc_method`, `objc_property`), and messages, property accesses, `@selector`s, superclasses and protocols are edges, across Objective-C, C and C++. A method is named by its selector, `Motor::startWithSpeed:`, with the `::` of the other C languages; `knot callers` takes `Motor.startWithSpeed:` too. On the sources of AFNetworking, SDWebImage, fmdb and ComponentKit, 790 files, less than 0.03 % of the bytes are not read. A header holding Objective-C used to be read as C or C++. MATLAB files, which have the extension `.m` too, declare nothing.
