@@ -1,5 +1,8 @@
 //! The messages and the methods of Objective-C among the tokens of a text.
 
+use std::iter::successors;
+
+use super::super::conditionals::Branches;
 use super::super::tokens::{Code, Token};
 
 /// The words an expression may follow, unlike the name of a value.
@@ -66,11 +69,15 @@ impl<'s> Tokens<'s> {
     pub(super) fn of(source: &'s str) -> Self {
         let code = Code::of(source);
         let mut closed_by: Vec<usize> = (0..code.tokens.len()).collect();
-        let mut open: Vec<(u8, usize)> = Vec::new();
+        // For each bracket, the one around it.
+        let mut around = vec![None; code.tokens.len()];
+        let mut innermost = None;
+        let mut branches = Branches::default();
         for (at, (token, _)) in code.tokens.iter().enumerate() {
+            branches.read_before(at, &code, &mut innermost);
             let opening = match token {
-                Token::Symbol(bracket @ (b'(' | b'[' | b'{')) => {
-                    open.push((*bracket, at));
+                Token::Symbol(b'(' | b'[' | b'{') => {
+                    around[at] = innermost.replace(at);
                     continue;
                 }
                 Token::Symbol(b')') => b'(',
@@ -78,10 +85,14 @@ impl<'s> Tokens<'s> {
                 Token::Symbol(b'}') => b'{',
                 _ => continue,
             };
-            // What a conditional leaves open inside is closed with it.
-            if let Some(found) = open.iter().rposition(|(bracket, _)| *bracket == opening) {
-                closed_by[open[found].1] = at;
-                open.truncate(found);
+            // What is left open inside is closed with it.
+            let mut open = successors(innermost, |bracket: &usize| around[*bracket]);
+            if let Some(bracket) = open.find(|bracket| code.is_symbol(*bracket, opening)) {
+                // Another branch of a conditional may have closed it.
+                if closed_by[bracket] == bracket {
+                    closed_by[bracket] = at;
+                }
+                innermost = around[bracket];
             }
         }
         Self { code, closed_by }
@@ -293,27 +304,8 @@ impl<'s> Tokens<'s> {
                 Token::Symbol(b'?') => conditions += 1,
                 Token::Symbol(b':') if conditions > 0 => conditions -= 1,
                 Token::Symbol(b':') => {
-                    let is_name = next > last + 2
-                        && self.is_word(next - 1)
-                        && !matches!(
-                            self.code.token(next - 2),
-                            Some(Token::Symbol(
-                                b'+' | b'-'
-                                    | b'*'
-                                    | b'/'
-                                    | b'%'
-                                    | b'&'
-                                    | b'|'
-                                    | b'^'
-                                    | b'<'
-                                    | b'='
-                                    | b','
-                                    | b'!'
-                                    | b'~'
-                                    | b'.'
-                                    | b'?'
-                            ))
-                        );
+                    let is_name =
+                        next > last + 2 && self.is_word(next - 1) && self.ends_argument(next - 2);
                     parts.push(Part {
                         name: is_name.then_some(next - 1),
                         colon: Some(next),
@@ -325,6 +317,29 @@ impl<'s> Tokens<'s> {
             next += 1;
         }
         Some(parts)
+    }
+
+    /// Whether an argument may end with token `at`: the word after it is then
+    /// the next part of the selector.
+    fn ends_argument(&self, at: usize) -> bool {
+        let is_next_to = |at: usize| self.code.bytes(at).end == self.code.bytes(at + 1).start;
+        match self.code.token(at) {
+            // `i++`, unlike `i + +j`, `i++ + j` and `(int)++i`
+            Some(Token::Symbol(sign @ (b'+' | b'-'))) => {
+                let is_double = self.is(at - 1, sign) && is_next_to(at - 1);
+                let is_after_value = at > 1 && self.ends_value(at - 2);
+                let is_of_cast = is_after_value && self.is(at - 2, b')') && is_next_to(at);
+                is_double && is_after_value && !is_of_cast
+            }
+            // `1.`
+            Some(Token::Symbol(b'.')) => {
+                self.code.token(at - 1) == Some(Token::Literal) && is_next_to(at - 1)
+            }
+            Some(Token::Symbol(
+                b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'=' | b',' | b'!' | b'~' | b'?',
+            )) => false,
+            _ => true,
+        }
     }
 
     /// The method whose type, or whose name, token `at` starts.
@@ -421,6 +436,23 @@ mod tests {
             ("(id)[m start]", "start", "m"),
             ("[make(1) go:-a]", "go:", "make(1)"),
             ("[C<B>::get() go]", "go", "C<B>::get()"),
+            // Issue #258: `++` and `--` end the value they follow.
+            ("[m go:a++ to:b]", "go:to:", "m"),
+            ("[m go:a-- to:b--]", "go:to:", "m"),
+            ("[m go:a[0]++ to:b]", "go:to:", "m"),
+            ("[m go:(*a)++ to:b]", "go:to:", "m"),
+            ("[m go:a++ :b]", "go::", "m"),
+            ("[m go:++a :b]", "go::", "m"),
+            ("[m go:(int)++a :b]", "go::", "m"),
+            ("[m go:a - -b :c]", "go::", "m"),
+            ("[m go:a++ + b :c]", "go::", "m"),
+            ("[m go:1. to:b]", "go:to:", "m"),
+            // Issue #259: each branch opens what is closed once.
+            (
+                "[m go:^{\n#if A\nif (a) {\n#else\nif (b) {\n#endif\n} } to:c]",
+                "go:to:",
+                "m",
+            ),
         ] {
             let expected = Some((selector.to_string(), receiver.to_string()));
             assert_eq!(read(text), expected, "{text}");

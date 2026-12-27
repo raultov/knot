@@ -302,12 +302,13 @@ pub(crate) fn declared_type<'t>(name: Node<'t>, source: &[u8]) -> Option<Declare
     Some(Declared::named(name, node, scopes, source))
 }
 
-/// The properties `node`, a field for the grammar, declares in Objective-C.
-pub(crate) fn declared_property<'t>(node: Node<'t>, source: &[u8]) -> Option<Declared<'t>> {
-    if !objc::is_property(node, source) {
-        return None;
-    }
-    let mut name = node.child_by_field_name("declarator")?;
+/// The property of Objective-C `declarator`, one of a field for the grammar,
+/// declares.
+pub(crate) fn declared_property<'t>(declarator: Node<'t>, source: &[u8]) -> Option<Declared<'t>> {
+    let node = declarator
+        .parent()
+        .filter(|field| objc::is_property(*field, source))?;
+    let mut name = declarator;
     // `*pump`, `(^handler)(int)`
     while name.kind() != "field_identifier" {
         let inner = name.child_by_field_name("declarator");

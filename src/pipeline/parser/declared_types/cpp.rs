@@ -13,7 +13,7 @@ use super::{
 use crate::models::BUILTIN_RECEIVER;
 use crate::pipeline::parser::languages::cpp::objc;
 use crate::pipeline::parser::languages::cpp::{
-    declared_function, declared_property, is_in_body, names_of, namespace_path, untyped_parameters,
+    declared_function, is_in_body, names_of, namespace_path, untyped_parameters,
 };
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
 
@@ -250,7 +250,7 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         }
         "field_declaration" => {
             if let Some(class) = &place.class {
-                let is_property = declared_property(node, out.source).is_some();
+                let is_property = objc::is_property(node, out.source);
                 for (name, told) in declarators(node, out) {
                     if is_property {
                         // `_motor`, and `[self motor]`
@@ -429,7 +429,10 @@ fn returned_by(declaration: Node<'_>, place: &Place, out: &mut Collector<'_>) {
         let Some(method) = declared_function(function, out.source) else {
             return;
         };
-        let is_own = written.is_some_and(|written| out.text(written) == "instancetype");
+        // The grammar is not given the type of a method with a short name.
+        let signature = method.signature.unwrap_or_default();
+        let (returns, _) = signature.split_once(')').unwrap_or_default();
+        let is_own = returns.contains("instancetype");
         let returned = match written {
             _ if is_own => Told::Written(THIS.to_string()),
             Some(written) => out.written(written),

@@ -87,12 +87,12 @@ pub(super) fn method(node: Node<'_>, name: Node<'_>, source: &[u8]) -> Option<(S
         .child_by_field_name("body")
         .map_or(node.end_byte(), |body| body.start_byte());
     let written = String::from_utf8_lossy(source.get(start..end)?);
-    // `x{` of `(int)x{` is written from the `)`.
-    let written = written.trim_start_matches(')');
+    // The name may be written from the `)` of the type, or from the sign.
+    let written = written.trim_start_matches([')', '-', '+']);
     let tokens = Tokens::of(written);
     let is_function = tokens.is_word(0) && tokens.is(1, b'(');
     let method = tokens.method(0).filter(|_| !is_function)?;
-    let sign = source[..start]
+    let sign = source[..=start]
         .iter()
         .rposition(|byte| matches!(byte, b'-' | b'+' | b';' | b'}'))
         .filter(|at| matches!(source[*at], b'-' | b'+'))?;
@@ -101,12 +101,16 @@ pub(super) fn method(node: Node<'_>, name: Node<'_>, source: &[u8]) -> Option<(S
     Some((tokens.selector(&method.parts), signature.to_string()))
 }
 
-/// Whether `node`, a field for the grammar, declares a property.
+/// Whether `node`, a field for the grammar, declares properties.
 pub(crate) fn is_property(node: Node<'_>, source: &[u8]) -> bool {
     let before = |node: Node<'_>| node.start_byte().checked_sub(1);
     let mut cursor = node.walk();
+    // Asked for each of the names it declares.
+    let mut before_names = node
+        .children(&mut cursor)
+        .take_while(|part| part.kind() != ",");
     node.kind() == "field_declaration"
-        && node.children(&mut cursor).any(|part| {
+        && before_names.any(|part| {
             part.kind() == "type_qualifier"
                 && before(part).is_some_and(|at| source[at..].starts_with(b"@property"))
         })

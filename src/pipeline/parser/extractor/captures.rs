@@ -849,14 +849,17 @@ fn handle_cpp_captures<'a>(
         }
         "objc_property" => {
             if let Some(property) = cpp::declared_property(ctx.node, ctx.source_bytes) {
+                let written = property.node.child_by_field_name("type");
                 record_cpp(property, EntityKind::ObjcProperty, state);
-                cpp::extract_reference_intents_cpp(
-                    ctx.node,
-                    ctx.source_bytes,
-                    ctx.lang_name,
-                    ctx.types,
-                    &mut state.reference_intents,
-                );
+                for part in written.into_iter().chain([ctx.node]) {
+                    cpp::extract_reference_intents_cpp(
+                        part,
+                        ctx.source_bytes,
+                        ctx.lang_name,
+                        ctx.types,
+                        &mut state.reference_intents,
+                    );
+                }
             }
         }
         "cpp_method.name" | "cpp_method.qualified" | "c_function.name" | "objc_function.name" => {

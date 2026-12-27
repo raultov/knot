@@ -15,7 +15,8 @@
 
 use std::ops::Range;
 
-use super::super::tokens::{Code, Directive, Token, word_of};
+use super::super::conditionals::Branches;
+use super::super::tokens::{Code, Directive, Token, is_word_byte, word_of};
 use super::messages::{Message, Method, Part, Tokens};
 
 /// The words telling of a type what C++ has no use for.
@@ -165,16 +166,18 @@ struct Writer<'s> {
 
 impl Writer<'_> {
     fn write(&mut self) {
+        let mut branches = Branches::default();
         for at in 0..self.is_read.len() {
             let token = self.code().token(at);
+            let mut depth = self.container.map_or(0, |container| container.depth);
+            branches.read_before(at, self.code(), &mut depth);
+            match token {
+                Some(Token::Symbol(b'{')) => depth += 1,
+                Some(Token::Symbol(b'}')) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             if let Some(container) = &mut self.container {
-                match token {
-                    Some(Token::Symbol(b'{')) => container.depth += 1,
-                    Some(Token::Symbol(b'}')) => {
-                        container.depth = container.depth.saturating_sub(1);
-                    }
-                    _ => {}
-                }
+                container.depth = depth;
             }
             if self.is_read[at] {
                 continue;
@@ -525,6 +528,8 @@ impl Writer<'_> {
         let before = at - 1;
         self.tokens.is(before, b';')
             || self.tokens.is(before, b'}')
+            // The first one of a branch, after the `{` of another.
+            || self.code().has_directive_before(at)
             // A macro, or `@optional`.
             || self.code().starts_line(at)
                 && (self.tokens.is_word(before) || self.tokens.is(before, b')'))
@@ -554,7 +559,7 @@ impl Writer<'_> {
         self.blank(method.end..end);
         let is_defined = self.tokens.is(end, b'{');
         if !(is_defined && !method.parameters.is_empty() && self.parameters(&method, end)) {
-            self.without_parameters(&method, end);
+            self.without_parameters(&method, at, end);
         }
     }
 
@@ -634,10 +639,10 @@ impl Writer<'_> {
         matches!(self.text.get(at), Some(b' ' | b'\t')).then_some(at)
     }
 
-    /// Writes the method, whose body or whose `;` is token `end`, as a function
-    /// without parameters: `s()` for `start`, its first letter being enough for
-    /// the name to be read from the source.
-    fn without_parameters(&mut self, method: &Method, end: usize) {
+    /// Writes the method, whose sign is token `sign` and whose body or whose `;`
+    /// is token `end`, as a function without parameters: `s()` for `start`, its
+    /// first letter being enough for the name to be read from the source.
+    fn without_parameters(&mut self, method: &Method, sign: usize, end: usize) {
         let first = method.parts.first().copied();
         let Some(Part { name, colon }) = first else {
             return;
@@ -645,26 +650,30 @@ impl Writer<'_> {
         let Some(start) = name.or(colon) else {
             return;
         };
+        self.blank(start..method.end);
         let end = self.start(end);
         let room = |from: usize, text: &[u8]| -> Vec<usize> {
             let bytes = (from..end).filter(|at| !matches!(text[*at], b'\n' | b'\r'));
-            bytes.take(3).collect()
+            let blank = bytes.take_while(|at| matches!(text[*at], b' ' | b'\t'));
+            blank.take(3).collect()
         };
         let mut written = room(self.start(start), &self.text);
         if written.len() < 3
             && let Some((_, close)) = method.returned
         {
-            // `(int)x{`
-            written = room(self.start(close), &self.text);
+            // `(M *)go;`: over the `)`, where the name is no part of the type.
+            let mut from = self.start(close)..end;
+            let from = from.find(|at| !is_word_byte(self.text[at - 1]));
+            written = room(from.unwrap_or(end), &self.text);
         }
-        if written.len() < 3
-            && let Some((open, close)) = method.returned
-        {
-            // `(id)x;`, whose type is left out.
-            self.blank(open..close + 1);
-            written = room(self.start(open), &self.text);
+        if written.len() < 3 {
+            // `(void)go;`, whose type is left out, or `- x;`. The `{` of the
+            // class may be written over the sign.
+            self.blank(sign..start);
+            let sign = self.start(sign);
+            let is_brace = self.braces.last() == Some(&sign);
+            written = room(sign + usize::from(is_brace), &self.text);
         }
-        self.blank(start..method.end);
         if let [name, open, close] = written[..] {
             let first = self.code().source.as_bytes()[name];
             let is_letter = first.is_ascii_alphabetic() || first == b'_';

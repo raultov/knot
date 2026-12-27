@@ -33,5 +33,5 @@
 ; --- Function-like macros: #define SQUARE(x) ((x) * (x)) ---
 (preproc_function_def name: (identifier) @preproc.macro)
 
-; --- @property (nonatomic) int speed; ---
-(field_declaration) @objc_property
+; --- @property (nonatomic) int speed, power; ---
+(field_declaration declarator: (_) @objc_property)

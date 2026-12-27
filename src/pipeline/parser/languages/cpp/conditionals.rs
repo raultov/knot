@@ -162,6 +162,69 @@ impl Conditional {
     }
 }
 
+/// What is read along a text, the state `S`, through the conditionals in it:
+/// each branch goes on from what precedes its conditional, and what follows
+/// the conditional from the end of its first branch, or of the second one
+/// after `#if 0`.
+#[derive(Default)]
+pub(super) struct Branches<S> {
+    /// The first directive not read.
+    next: usize,
+    /// The branch read of each conditional whose end is not read, the outermost
+    /// first.
+    open: Vec<Branch<S>>,
+}
+
+struct Branch<S> {
+    /// The directive it starts with, by its place among those of the file.
+    directive: usize,
+    /// What precedes its conditional.
+    before: S,
+    /// What the code after its conditional goes on from.
+    kept: Option<S>,
+}
+
+impl<S: Copy> Branches<S> {
+    /// Reads the directives before the token `at` of `code`, `state` being that
+    /// of the code before them.
+    pub(super) fn read_before(&mut self, at: usize, code: &Code<'_>, state: &mut S) {
+        while let Some((directive, _, before)) = code.directives.get(self.next)
+            && *before <= at
+        {
+            match directive {
+                Directive::If => self.open.push(Branch {
+                    directive: self.next,
+                    before: *state,
+                    kept: None,
+                }),
+                Directive::Else => {
+                    if let Some(branch) = self.open.last_mut() {
+                        branch.end(*state, code);
+                        branch.directive = self.next;
+                        *state = branch.before;
+                    }
+                }
+                Directive::EndIf => {
+                    if let Some(mut branch) = self.open.pop() {
+                        branch.end(*state, code);
+                        *state = branch.kept.unwrap_or(branch.before);
+                    }
+                }
+                Directive::Other => {}
+            }
+            self.next += 1;
+        }
+    }
+}
+
+impl<S> Branch<S> {
+    fn end(&mut self, state: S, code: &Code<'_>) {
+        if self.kept.is_none() && !is_dead(code, self.directive) {
+            self.kept = Some(state);
+        }
+    }
+}
+
 /// Whether the directive `at` is `#if 0`.
 fn is_dead(code: &Code<'_>, at: usize) -> bool {
     let (directive, bytes, _) = &code.directives[at];

@@ -238,6 +238,130 @@ fn a_category_of_a_library_class_gives_it_methods() {
     assert_eq!(calls(files), ["Text::go: -> NSString::trimmed"]);
 }
 
+/// Issue #257: `on` and `off` differ by the room their names leave.
+#[test]
+fn a_method_with_a_short_name_is_called() {
+    let files = r#"
+=== Lamp.h
+@protocol Lamp
+- (void)on;
+- (BOOL)ok;
+- (instancetype)me;
+- (void)off;
+@end
+=== Bulb.h
+@interface Bulb : NSObject
++ (nullable instancetype)my;
+- (void)off;
+@end
+=== Bulb.m
+@implementation Bulb
+- (CGFloat)x { return [self dx]; }
+- (CGFloat)dx{ return 1; }
+- y { return [self x]; }
+@end
+=== use.m
+#import "Lamp.h"
+void light(id<Lamp> l) { [l on]; }
+void check(id<Lamp> l) { [l ok]; [[l me] off]; }
+void own(void) { [[Bulb my] off]; }
+"#;
+    assert_eq!(
+        calls(files),
+        [
+            "Bulb::x -> Bulb::dx",
+            "Bulb::y -> Bulb::x",
+            "check -> Lamp::me",
+            "check -> Lamp::off",
+            "check -> Lamp::ok",
+            "light -> Lamp::on",
+            "own -> Bulb::my",
+            "own -> Bulb::off",
+        ]
+    );
+}
+
+/// Issue #259: the methods after a block each branch of a conditional opens.
+#[test]
+fn methods_after_a_conditional_block_are_read() {
+    let files = r#"
+=== View.m
+@implementation View
+#if TARGET_OS_IPHONE
+- (void)draw:(int)a {
+#else
+- (void)draw:(float)a {
+#endif
+#if TARGET_OS_IPHONE
+    if (a > 1) {
+#else
+    if (a > 2) {
+#endif
+        [self paint:^{
+#if TARGET_OS_IPHONE
+            if (a) {
+#else
+            if (!a) {
+#endif
+                [self clean];
+            }
+        }];
+    }
+}
+- (void)paint:(id)then { [self clean]; }
+- (void)clean {}
+@end
+"#;
+    assert_eq!(
+        calls(files),
+        [
+            "View::draw: -> View::clean",
+            "View::draw: -> View::paint:",
+            "View::paint: -> View::clean",
+        ]
+    );
+}
+
+/// Issue #260: each name of a `@property` is one.
+#[test]
+fn a_declaration_of_several_properties_declares_each() {
+    let files = r#"
+=== Panel.h
+@interface Panel : NSObject
+@property int width, height;
+@property (strong) Pump *first, *second;
+@property (copy) void (^done)(int), (^failed)(Pump *);
+@end
+=== use.m
+#import "Panel.h"
+void size(Panel *p) { [p setHeight:[p width]]; }
+void pump(Panel *p) { [p.second flowAt:1]; [[p first] flowAt:2]; }
+void end(Panel *p) { [p failed]; }
+"#;
+    assert_eq!(
+        calls(files),
+        [
+            "end -> Panel::failed",
+            "pump -> Panel::first",
+            "pump -> Pump::flowAt:",
+            "size -> Panel::height",
+            "size -> Panel::width",
+        ]
+    );
+    assert_eq!(
+        edges(files, &RelationshipType::References)
+            .into_iter()
+            .filter(|edge| edge.contains("Panel::"))
+            .collect::<Vec<_>>(),
+        [
+            "Panel::failed -> Pump",
+            "Panel::first -> Pump",
+            "Panel::second -> Pump",
+            "pump -> Panel::second",
+        ]
+    );
+}
+
 #[test]
 fn a_file_of_matlab_declares_nothing() {
     let files = r#"

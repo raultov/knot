@@ -104,6 +104,60 @@ fn methods_are_written_as_functions() {
     }
 }
 
+/// Issue #257: a name with no room for its brackets is never written next to
+/// the type before it, as a part of that type.
+#[test]
+fn a_short_name_is_no_part_of_its_type() {
+    for (method, expected) in [
+        ("- (void)abc;", "void a();"),
+        ("- (void)go;", "x() ;"),
+        ("- (BOOL)a { }", "x() { }"),
+        ("- (BOOL)go{ }", "x() { }"),
+        ("- (BOOL)go\n{ }", "x() { }"),
+        ("- (BOOL)a // b\n{ }", "x() // b { }"),
+        ("- (void) go;", "void x();"),
+        ("- (A *)go;", "A *x();"),
+        ("- (id)go;", "x() ;"),
+        ("- (id) go;", "x() ;"),
+        ("- (id)  go;", "auto x();"),
+        ("- (void)a;", "x() ;"),
+        ("- go;", "x() ;"),
+        ("-a { }", "x(){ }"),
+    ] {
+        let text = as_cpp(&format!("@implementation M\n{method}\n@end"), true);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(
+            words.join(" "),
+            format!("class {{ {expected} }};"),
+            "{method}"
+        );
+    }
+}
+
+/// Issue #259: a block that each branch of a conditional opens is closed once,
+/// after it.
+#[test]
+fn blocks_are_counted_along_one_branch_of_each_conditional() {
+    for method in [
+        "- (void)abc:(int)b {\n#if A\nif (b) {\n#else\nif (!b) {\n#endif\n} }",
+        "- (void)abc:(int)b {\n#if A\nif (b) {\n#elif B\nif (c) {\n#else\nif (d) {\n#endif\n} }",
+        "- (void)abc:(int)b {\n#if A\n#if B\nif (b) {\n#else\nif (c) {\n#endif\n#else\nif (d) {\n#endif\n} }",
+        "- (void)abc:(int)b { if (b) {\n#if A\n} else if (c) {\n#else\n} else {\n#endif\n} }",
+        "- (void)abc:(int)b { if (b) {\n#if A\n}\n#else\nc(); }\n#endif\n}",
+        "- (void)abc:(int)b {\n#if A\nif (b) {\n#endif\nc();\n#if A\n}\n#endif\n}",
+        "- (void)abc:(int)b {\n#if 0\nif (b) { if (c) {\n#else\nif (d) {\n#endif\n} }",
+        "- (void)abc:(int)b {\n#if 0\nif (b) {\n#endif\n}",
+        "#if A\n- (void)abc:(int)b {\n#else\n- (void)abc:(float)b {\n#endif\n}",
+        "#if 0\n- (void)abc:(int)b { {\n#else\n- (void)abc:(float)b {\n#endif\n}",
+    ] {
+        let text = written(&format!(
+            "@implementation M\n{method}\n- (void)def {{ }}\n@end"
+        ));
+        assert!(text.ends_with("}voidd(){}};"), "{method}: {text}");
+        assert!(!text.contains("abc:"), "{method}: {text}");
+    }
+}
+
 #[test]
 fn statements_are_those_of_cpp() {
     for (source, expected) in [
