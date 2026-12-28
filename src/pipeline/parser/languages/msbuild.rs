@@ -32,6 +32,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::files::read_source;
+use crate::pipeline::parser::run_files::nearest_file;
 
 /// Identity marker carried by `ProjectIdentity.signature` when the identity
 /// came from an explicit `<PackageId>`. The cross-repo resolver
@@ -115,23 +116,7 @@ fn find_nearest_props(
     repo_root: &Path,
     readable: &dyn Fn(&Path) -> bool,
 ) -> (Option<PathBuf>, Vec<PathBuf>) {
-    let mut looked_at = Vec::new();
-    let mut current: Option<&Path> = Some(start_dir);
-    while let Some(dir) = current {
-        let candidate = dir.join("Directory.Packages.props");
-        let found = readable(&candidate);
-        looked_at.push(candidate);
-        if found {
-            return (looked_at.last().cloned(), looked_at);
-        }
-        // Stop at the repo root — beyond that, CPM inheritance does not
-        // exist by definition.
-        if dir == repo_root {
-            break;
-        }
-        current = dir.parent();
-    }
-    (None, looked_at)
+    nearest_file(start_dir, repo_root, "Directory.Packages.props", readable)
 }
 
 /// Read the props file at `path` and parse the `<PackageVersion>` entries

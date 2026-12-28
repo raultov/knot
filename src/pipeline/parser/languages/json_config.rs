@@ -1,5 +1,5 @@
 use crate::models::{EntityKind, ParsedEntity};
-use crate::pipeline::ingest::PACKAGE_ENTRY;
+use crate::pipeline::ingest::{IMPORTED_AS, PACKAGE_ENTRY};
 use crate::pipeline::parser::key_path::KeyPath;
 use crate::pipeline::parser::utils::truncate_string;
 
@@ -95,25 +95,10 @@ fn extract_package_json(
 
     for (section, scope) in &dep_sections {
         if let Some(deps) = obj.get(*section).and_then(|v| v.as_object()) {
-            for (dep_name, dep_version) in deps {
-                let ver_str = dep_version.as_str().unwrap_or("unknown");
-                let name = format!("npm:{}:{}", dep_name, ver_str);
-                let fqn = format!("npm:{}:{}", dep_name, ver_str);
-
-                entities.push(ParsedEntity::new(
-                    &name,
-                    EntityKind::BuildDependency,
-                    &fqn,
-                    Some(scope.to_string()),
-                    Some(format!("npm dependency: {}", name)),
-                    "json",
-                    file_path,
-                    1,
-                    1,
-                    None,
-                    repo_name,
-                ));
-            }
+            entities.extend(deps.iter().map(|(name, version)| {
+                let version = version.as_str().unwrap_or("unknown");
+                package_dependency((name, version), scope, file_path, repo_name)
+            }));
         }
     }
 
@@ -168,6 +153,61 @@ fn extract_package_json(
             entities,
         );
     }
+}
+
+/// The dependency a `package.json` declares under `name`, on the package its
+/// `version` names when that is another one (issue #265).
+fn package_dependency(
+    (name, version): (&str, &str),
+    scope: &str,
+    file_path: &str,
+    repo_name: &str,
+) -> ParsedEntity {
+    let (package, range) = aliased_package(version).unwrap_or((name, version));
+    let alias = Some(name).filter(|name| *name != package);
+    let signature = match alias {
+        Some(alias) => format!("{scope}, alias: {alias}"),
+        None => scope.to_string(),
+    };
+    let fqn = format!("npm:{package}:{range}");
+    let mut dependency = ParsedEntity::new(
+        &fqn,
+        EntityKind::BuildDependency,
+        &fqn,
+        Some(signature),
+        Some(format!("npm dependency: {fqn}")),
+        "json",
+        file_path,
+        1,
+        1,
+        None,
+        repo_name,
+    );
+    let given = alias.map(|alias| format!("{IMPORTED_AS}={alias}"));
+    dependency.given_names = given.into_iter().collect();
+    dependency
+}
+
+/// The package a dependency is on, and its range, when its `version` says so
+/// (`npm:@acme/kit@^1.0.0`, `workspace:kit@*`): the name it is declared under is
+/// an alias, that of no package it uses (issue #265). `None` for a range
+/// (`^1.0.0`, and `npm:^1.0.0` or `npm:latest` of Yarn), a path or a URL.
+fn aliased_package(version: &str) -> Option<(&str, &str)> {
+    // What Yarn may write after `npm:` for a version as npm does for a package.
+    const TAGS: [&str; 6] = ["alpha", "beta", "canary", "latest", "next", "rc"];
+    let of_registry = version.strip_prefix("npm:");
+    let target = of_registry.or_else(|| version.strip_prefix("workspace:"))?;
+    let scope = usize::from(target.starts_with('@'));
+    let (name, range) = match target[scope..].split_once('@') {
+        Some((name, range)) => (&target[..scope + name.len()], range),
+        None => (target, ""),
+    };
+    let is_name = !name.is_empty() && name.matches('/').count() == scope;
+    let is_known = name.len() < target.len()
+        || of_registry.is_some()
+            && (scope == 1 || name.starts_with(char::is_alphabetic) && !TAGS.contains(&name));
+    let range = Some(range).filter(|range| !range.is_empty());
+    (is_name && is_known).then_some((name, range.unwrap_or("unknown")))
 }
 
 /// The modules `manifest`, a `package.json`, gives, each after the path it is
@@ -387,6 +427,80 @@ mod tests {
             .collect();
         assert!(props.iter().any(|p| p.name == "start"));
         assert!(props.iter().any(|p| p.name == "test"));
+    }
+
+    #[test]
+    fn a_version_may_name_another_package() {
+        for (version, expected) in [
+            ("npm:@acme/kit@^1.0.0", Some(("@acme/kit", "^1.0.0"))),
+            ("npm:kit@1.x || 2.x", Some(("kit", "1.x || 2.x"))),
+            ("npm:kit@next", Some(("kit", "next"))),
+            ("npm:JSONStream@1.3.5", Some(("JSONStream", "1.3.5"))),
+            ("npm:7zip-bin@5", Some(("7zip-bin", "5"))),
+            ("npm:@acme/kit", Some(("@acme/kit", "unknown"))),
+            ("npm:kit-es", Some(("kit-es", "unknown"))),
+            ("npm:kit@", Some(("kit", "unknown"))),
+            ("workspace:@acme/kit@*", Some(("@acme/kit", "*"))),
+            ("workspace:kit@^", Some(("kit", "^"))),
+            // A range of the package the name is of, as Yarn writes one.
+            ("npm:^1.0.0", None),
+            ("npm:4.17.21", None),
+            ("npm:*", None),
+            ("npm:>=1 <2", None),
+            ("npm:latest", None),
+            ("npm:", None),
+            ("npm:@", None),
+            ("workspace:*", None),
+            ("workspace:^1.0.0", None),
+            ("workspace:../kit", None),
+            ("workspace:packages/kit", None),
+            ("workspace:packages/@acme/kit", None),
+            ("^1.0.0", None),
+            ("latest", None),
+            ("file:../kit", None),
+            ("git+ssh://git@github.com/acme/kit.git", None),
+            ("patch:kit@npm:4.17.21#./kit.patch", None),
+            ("", None),
+        ] {
+            assert_eq!(aliased_package(version), expected, "{version}");
+        }
+    }
+
+    /// Issue #265: a dependency is on the package its version names, and keeps
+    /// the name the files of this one import it by.
+    #[test]
+    fn a_renamed_dependency_is_on_its_package() {
+        let source = r#"{
+  "name": "app",
+  "dependencies": { "kit": "npm:@acme/ui-kit@^1.0.0", "same": "npm:same@2" },
+  "devDependencies": { "kit-next": "workspace:@acme/ui-kit@*", "plain": "^3.0.0" }
+}"#;
+        let entities = extract_entities_json_config(source, "package.json", "qa");
+        let mut found: Vec<_> = entities
+            .iter()
+            .filter(|e| e.kind == EntityKind::BuildDependency)
+            .map(|e| {
+                assert_eq!(e.name, e.fqn);
+                let signature = e.signature.as_deref().unwrap();
+                (e.name.as_str(), signature, e.given_names.join(" "))
+            })
+            .collect();
+        found.sort();
+        let expected = [
+            (
+                "npm:@acme/ui-kit:*",
+                "scope: dev, alias: kit-next",
+                "alias=kit-next",
+            ),
+            (
+                "npm:@acme/ui-kit:^1.0.0",
+                "scope: compile, alias: kit",
+                "alias=kit",
+            ),
+            ("npm:plain:^3.0.0", "scope: dev", ""),
+            ("npm:same:2", "scope: compile", ""),
+        ];
+        assert_eq!(found, expected.map(|(n, s, g)| (n, s, g.to_string())));
     }
 
     #[test]

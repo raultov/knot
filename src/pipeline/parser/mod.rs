@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 
 use crate::models::ParsedEntity;
 use crate::pipeline::files::{decode_source, read_source};
+use crate::pipeline::ingest::relative_module;
 use tokio::sync::mpsc;
 
 mod comments;
@@ -709,11 +710,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             &ctx.parse_cfg.repo_name,
         )),
         "csproj" => Some(dispatch_csproj(ctx)),
-        "toml" => Some(languages::toml::extract_entities_toml(
-            &ctx.source,
-            &ctx.file_path,
-            &ctx.parse_cfg.repo_name,
-        )),
+        "toml" => Some(dispatch_toml(ctx)),
         "vcl" => Some(languages::varnish::extract_entities_vcl(
             &ctx.source,
             &ctx.file_path,
@@ -757,6 +754,41 @@ fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
         &ctx.file_path,
         &ctx.parse_cfg.repo_name,
         root_project.flatten().as_deref(),
+    )
+}
+
+/// Cargo: a dependency a package takes from its workspace is declared by the
+/// manifest of that one, in the directory the package names or in the nearest
+/// one above it (issue #264). The manifests looked at, read only when
+/// discovery lists them, are recorded as dependencies of the file.
+fn dispatch_toml(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+    let repo_root = &ctx.parse_cfg.repo_root;
+    let workspace_of = |named: Option<&str>| {
+        let mut workspace = None;
+        let mut is_of_workspace = |manifest: &Path| {
+            let is_listed = ctx.run_files.is_listed(manifest);
+            let source = is_listed.then(|| read_source(manifest).ok()).flatten();
+            workspace = source.and_then(|s| languages::toml::workspace_dependencies(&s));
+            workspace.is_some()
+        };
+        let looked_at = if let Some(directory) = named {
+            let manifest = format!("./{directory}/Cargo.toml");
+            let manifest = repo_root.join(relative_module(&ctx.file_path, &manifest)?);
+            is_of_workspace(&manifest);
+            vec![manifest]
+        } else {
+            let above = ctx.path.parent()?.parent()?;
+            run_files::nearest_file(above, repo_root, "Cargo.toml", is_of_workspace).1
+        };
+        ctx.run_files
+            .record_dependencies(&ctx.file_path, &looked_at);
+        workspace
+    };
+    languages::toml::extract_entities_toml(
+        &ctx.source,
+        &ctx.file_path,
+        &ctx.parse_cfg.repo_name,
+        &workspace_of,
     )
 }
 

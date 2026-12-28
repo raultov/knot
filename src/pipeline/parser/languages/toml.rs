@@ -1,9 +1,18 @@
+use std::borrow::Cow;
+
+use toml::{Table, Value};
+
 use crate::models::{EntityKind, ParsedEntity};
 
+/// The entities of a `Cargo.toml`. A dependency the package takes from its
+/// workspace (`{ workspace = true }`) is declared by the manifest of that one:
+/// this one, or else the one whose dependencies `workspace_of` gives, told the
+/// directory the package says its workspace is in, if it does.
 pub(crate) fn extract_entities_toml(
     source: &str,
     file_path: &str,
     repo_name: &str,
+    workspace_of: &dyn Fn(Option<&str>) -> Option<Table>,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
 
@@ -26,11 +35,20 @@ pub(crate) fn extract_entities_toml(
         ("build-dependencies", "scope: build"),
     ];
 
+    let mut workspace: Option<Table> = None;
     for (section, scope) in &dep_sections {
         if let Some(deps) = table.get(*section).and_then(|v| v.as_table()) {
             for (dep_name, dep_value) in deps {
+                let mut dep_value = Cow::Borrowed(dep_value);
+                if dep_value.get("workspace").and_then(Value::as_bool) == Some(true) {
+                    let workspace = workspace
+                        .get_or_insert_with(|| dependencies_of_workspace(&table, workspace_of));
+                    if let Some(declared) = workspace.get(dep_name) {
+                        dep_value = Cow::Owned(inherited(declared, &dep_value));
+                    }
+                }
                 entities.extend(extract_dependency(
-                    dep_name, dep_value, scope, file_path, repo_name,
+                    dep_name, &dep_value, scope, file_path, repo_name,
                 ));
             }
         }
@@ -40,6 +58,44 @@ pub(crate) fn extract_entities_toml(
     extract_workspace_members(&table, file_path, repo_name, &mut entities);
 
     entities
+}
+
+/// What the manifest `source` declares for the members of its workspace,
+/// `None` when it is that of no workspace.
+pub(crate) fn workspace_dependencies(source: &str) -> Option<Table> {
+    declared_for_members(&toml::from_str(source).ok()?)
+}
+
+fn declared_for_members(manifest: &Table) -> Option<Table> {
+    let workspace = manifest.get("workspace")?.as_table()?;
+    let dependencies = workspace.get("dependencies").and_then(Value::as_table);
+    Some(dependencies.cloned().unwrap_or_default())
+}
+
+/// What the package of `manifest` may take from its workspace.
+fn dependencies_of_workspace(
+    manifest: &Table,
+    workspace_of: &dyn Fn(Option<&str>) -> Option<Table>,
+) -> Table {
+    let package = manifest.get("package");
+    let directory = package.and_then(|package| package.get("workspace")?.as_str());
+    declared_for_members(manifest)
+        .or_else(|| workspace_of(directory))
+        .unwrap_or_default()
+}
+
+/// A dependency as its workspace has it `declared`, with the features a
+/// `member` adds to those.
+fn inherited(declared: &Value, member: &Value) -> Value {
+    let mut dependency = match declared {
+        Value::Table(table) => table.clone(),
+        version => Table::from_iter([("version".to_string(), version.clone())]),
+    };
+    let features = [declared, member].into_iter();
+    let features = features.filter_map(|of| of.get("features")?.as_array());
+    let features = features.flatten().cloned().collect();
+    dependency.insert("features".to_string(), Value::Array(features));
+    Value::Table(dependency)
 }
 
 fn extract_cargo_package(
@@ -167,6 +223,9 @@ fn extract_workspace_members(
     }
 }
 
+/// The dependency `dep_name = dep_value`. One under another name than its own
+/// (`net = { package = "qa-net" }`) is on the crate `package` names, never on
+/// one called as it is here (issue #264).
 fn extract_dependency(
     dep_name: &str,
     dep_value: &toml::Value,
@@ -177,6 +236,12 @@ fn extract_dependency(
     let mut entities = Vec::new();
     let mut version = String::new();
     let mut extra_sig = Vec::new();
+
+    let package = dep_value.get("package").and_then(|val| val.as_str());
+    let crate_name = package.unwrap_or(dep_name);
+    if crate_name != dep_name {
+        extra_sig.push(format!("alias: {}", dep_name));
+    }
 
     match dep_value {
         // Simple: serde = "1.0"
@@ -221,8 +286,8 @@ fn extract_dependency(
 
     let dep_version = version.clone();
 
-    let name = format!("{}:{}", dep_name, dep_version);
-    let fqn = format!("cargo:{}:{}", dep_name, version);
+    let name = format!("{}:{}", crate_name, dep_version);
+    let fqn = format!("cargo:{}:{}", crate_name, version);
 
     let mut signature_parts = vec![scope.to_string()];
     signature_parts.extend(extra_sig);
@@ -249,6 +314,10 @@ fn extract_dependency(
 mod tests {
     use super::*;
 
+    fn extract(source: &str) -> Vec<ParsedEntity> {
+        extract_entities_toml(source, "Cargo.toml", "test-repo", &|_| None)
+    }
+
     #[test]
     fn test_extract_single_simple_dependency() {
         let source = r#"
@@ -261,7 +330,7 @@ edition = "2024"
 serde = "1.0"
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let deps: Vec<_> = entities
             .iter()
@@ -298,7 +367,7 @@ edition = "2024"
 serde = { version = "1.0", features = ["derive"] }
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let deps: Vec<_> = entities
             .iter()
@@ -334,7 +403,7 @@ edition = "2024"
 my-lib = { git = "https://github.com/user/my-lib", branch = "main" }
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let deps: Vec<_> = entities
             .iter()
@@ -357,7 +426,7 @@ edition = "2024"
 my-lib = { path = "../my-lib" }
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let deps: Vec<_> = entities
             .iter()
@@ -371,6 +440,108 @@ my-lib = { path = "../my-lib" }
                 .as_ref()
                 .unwrap()
                 .contains("path: ../my-lib")
+        );
+    }
+
+    /// The name, the FQN and the signature of each dependency of `source`, a
+    /// member of the workspace with these dependencies.
+    fn dependencies(source: &str, workspace: Option<&str>) -> Vec<[String; 3]> {
+        let workspace_of = |directory: Option<&str>| {
+            assert_eq!(directory, None, "{source}");
+            workspace_dependencies(workspace?)
+        };
+        extract_entities_toml(source, "app/Cargo.toml", "test-repo", &workspace_of)
+            .into_iter()
+            .filter(|e| e.kind == EntityKind::BuildDependency)
+            .map(|e| [e.name, e.fqn, e.signature.unwrap_or_default()])
+            .collect()
+    }
+
+    /// Issue #264: a renamed dependency is on the crate `package` names.
+    #[test]
+    fn a_renamed_dependency_is_on_its_package() {
+        for (declared, expected) in [
+            (
+                r#"net = { package = "qa-net", version = "1" }"#,
+                ["qa-net:1", "cargo:qa-net:1", "scope: compile, alias: net"],
+            ),
+            (
+                r#"net = { version = "1", package = "net" }"#,
+                ["net:1", "cargo:net:1", "scope: compile"],
+            ),
+            (
+                r#"net = { package = "qa-net" }"#,
+                [
+                    "qa-net:unknown",
+                    "cargo:qa-net:unknown",
+                    "scope: compile, alias: net",
+                ],
+            ),
+            (
+                "net.package = \"qa-net\"\nnet.path = \"../net\"",
+                [
+                    "qa-net:path: ../net",
+                    "cargo:qa-net:path: ../net",
+                    "scope: compile, alias: net, path: ../net",
+                ],
+            ),
+        ] {
+            let found = dependencies(&format!("[dependencies]\n{declared}"), None);
+            assert_eq!(found, [expected], "{declared}");
+        }
+    }
+
+    /// Issue #264: a workspace names and renames the dependencies its members
+    /// take from it.
+    #[test]
+    fn an_inherited_dependency_is_as_its_workspace_declares_it() {
+        const WORKSPACE: &str = r#"
+[workspace]
+members = ["app"]
+[workspace.dependencies]
+serde = "1.0"
+net = { package = "qa-net", version = "2", features = ["tls"] }
+"#;
+        const MEMBER: &str = r#"
+[dependencies]
+serde = { workspace = true }
+net = { workspace = true, features = ["http"] }
+gone.workspace = true
+[dev-dependencies]
+serde = { workspace = false, version = "0.9" }
+"#;
+        let expected = [
+            ["serde:1.0", "cargo:serde:1.0", "scope: compile"],
+            [
+                "qa-net:2",
+                "cargo:qa-net:2",
+                "scope: compile, alias: net, features: [tls, http]",
+            ],
+            ["gone:unknown", "cargo:gone:unknown", "scope: compile"],
+            ["serde:0.9", "cargo:serde:0.9", "scope: dev"],
+        ];
+        let sorted = |mut found: Vec<[String; 3]>| {
+            found.sort();
+            found
+        };
+        let expected = sorted(expected.map(|of| of.map(str::to_string)).to_vec());
+        assert_eq!(sorted(dependencies(MEMBER, Some(WORKSPACE))), expected);
+        // The package at the root of the workspace is one of its members.
+        let root = format!("{WORKSPACE}{MEMBER}");
+        assert_eq!(sorted(dependencies(&root, None)), expected);
+        // That of another directory than one around the package.
+        let named = "[package]\nname = \"app\"\nworkspace = \"../root\"\n\
+                     [dependencies]\nnet.workspace = true";
+        let workspace_of = |directory: Option<&str>| {
+            assert_eq!(directory, Some("../root"));
+            workspace_dependencies(WORKSPACE)
+        };
+        let entities = extract_entities_toml(named, "app/Cargo.toml", "test-repo", &workspace_of);
+        assert!(entities.iter().any(|e| e.name == "qa-net:2"));
+        assert_eq!(workspace_dependencies(MEMBER), None);
+        assert_eq!(
+            workspace_dependencies("[workspace]\nmembers = []"),
+            Some(Table::new())
         );
     }
 
@@ -392,7 +563,7 @@ criterion = "0.4"
 cc = "1.0"
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let deps: Vec<_> = entities
             .iter()
@@ -432,7 +603,7 @@ edition = "2024"
 description = "A test crate"
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let packages: Vec<_> = entities
             .iter()
@@ -485,7 +656,7 @@ default = ["std", "derive"]
 serde = ["serde/std"]
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let features: Vec<_> = entities
             .iter()
@@ -519,7 +690,7 @@ edition = "2024"
 members = ["crate-a", "crate-b", "lib/crate-c"]
 "#;
 
-        let entities = extract_entities_toml(source, "Cargo.toml", "test-repo");
+        let entities = extract(source);
 
         let members: Vec<_> = entities
             .iter()

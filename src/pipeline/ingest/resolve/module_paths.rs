@@ -126,8 +126,23 @@ pub(crate) fn relative_module(importer: &str, specifier: &str) -> Option<String>
 
 /// The name of the npm package a `BuildDependency` or a `ProjectIdentity`
 /// declares: `npm:@acme/db:^1.0.0` → `@acme/db`.
-pub(crate) fn npm_package(fqn: &str) -> Option<&str> {
+fn npm_package(fqn: &str) -> Option<&str> {
     fqn.strip_prefix("npm:")?.split(':').next()
+}
+
+/// What the [`ParsedEntity::given_names`] of a dependency declared under
+/// another name than its own start with, before `=` and that name.
+///
+/// [`ParsedEntity::given_names`]: crate::models::ParsedEntity::given_names
+pub(crate) const IMPORTED_AS: &str = "alias";
+
+/// The name that the files of a package import what a `BuildDependency` or a
+/// `ProjectIdentity` declares by: that of the npm package, unless the manifest
+/// gives it another one.
+pub(crate) fn imported_package<'a>(fqn: &'a str, given_names: &'a [String]) -> Option<&'a str> {
+    let alias = |given: &'a String| given.strip_prefix(IMPORTED_AS)?.strip_prefix('=');
+    let package = npm_package(fqn)?;
+    Some(given_names.iter().find_map(alias).unwrap_or(package))
 }
 
 /// What the [`ParsedEntity::given_names`] of a manifest start with: the path
@@ -407,6 +422,19 @@ mod tests {
     fn package(name: &str, manifest: &str, given: &[&str]) -> NpmPackage {
         let given: Vec<String> = given.iter().map(|given| given.to_string()).collect();
         NpmPackage::of(&format!("npm:{name}"), manifest, &given).expect("an npm package")
+    }
+
+    #[test]
+    fn a_dependency_is_imported_by_its_alias() {
+        let of = |fqn: &'static str, given: &str| {
+            let given = [given.to_string()];
+            imported_package(fqn, &given).map(str::to_string)
+        };
+        let found = |name: &str| Some(name.to_string());
+        assert_eq!(of("npm:@acme/kit:^1", "alias=kit"), found("kit"));
+        assert_eq!(of("npm:@acme/kit:^1", ""), found("@acme/kit"));
+        assert_eq!(of("npm:@acme/kit", "entry=a.js"), found("@acme/kit"));
+        assert_eq!(of("cargo:kit:1", "alias=kit"), None);
     }
 
     #[test]

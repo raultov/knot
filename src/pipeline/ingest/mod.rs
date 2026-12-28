@@ -10,7 +10,7 @@ mod resolve;
 pub use batch::ingest_batch;
 pub(crate) use resolve::cross_repo::{find_declaring_consumers, resolve_declared_dependencies};
 pub(crate) use resolve::module_paths::{
-    NpmPackage, PACKAGE_ENTRY, is_below, npm_package, relative_module,
+    IMPORTED_AS, NpmPackage, PACKAGE_ENTRY, imported_package, is_below, relative_module,
 };
 pub(crate) use resolve::overrides::{
     AddressMatch, extended_type, overload_params, params_address, same_parameter_types,

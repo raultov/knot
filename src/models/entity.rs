@@ -563,7 +563,8 @@ pub struct ParsedEntity {
     /// an object written for it, `Valve.*=run{4-6}` with those of a function
     /// of that object).
     /// On the identity of a `package.json`, the modules others import from the package, each after
-    /// its path in it (`entry=lib/logger.js`, `entry/v2/*=src/v2/*.ts`).
+    /// its path in it (`entry=lib/logger.js`, `entry/v2/*=src/v2/*.ts`), and on a dependency it
+    /// declares under another name, that name (`alias=kit`).
     /// Persisted.
     pub given_names: Vec<String>,
 

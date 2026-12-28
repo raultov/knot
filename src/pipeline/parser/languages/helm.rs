@@ -2,6 +2,7 @@ use super::yaml::{key_to_string, parse_with_key_texts};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::files::read_source;
 use crate::pipeline::parser::key_path::KeyPath;
+use crate::pipeline::parser::run_files::nearest_file;
 use crate::pipeline::parser::utils::truncate_string;
 use std::path::{Path, PathBuf};
 
@@ -38,18 +39,8 @@ pub(crate) fn find_chart_yaml(
     repo_root: &Path,
     readable: &dyn Fn(&Path) -> bool,
 ) -> ChartLookup {
-    let mut looked_at = Vec::new();
-    let mut chart_yaml = None;
-    let mut current = file.parent();
-    while let Some(dir) = current.filter(|dir| dir.starts_with(repo_root)) {
-        let candidate = dir.join("Chart.yaml");
-        looked_at.push(candidate.clone());
-        if readable(&candidate) {
-            chart_yaml = Some(candidate);
-            break;
-        }
-        current = dir.parent();
-    }
+    let dir = file.parent().unwrap_or(file);
+    let (chart_yaml, looked_at) = nearest_file(dir, repo_root, "Chart.yaml", readable);
     ChartLookup {
         chart_yaml,
         looked_at,

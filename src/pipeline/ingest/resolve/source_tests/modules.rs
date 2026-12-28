@@ -328,3 +328,27 @@ class Yaml:
         &[],
     );
 }
+
+/// Issue #265: a package is imported by the name its manifest gives it, which a
+/// module of the repository may have too.
+#[test]
+fn a_renamed_package_is_no_module_of_the_repository() {
+    check(
+        r#"
+=== package.json
+{ "name": "app", "dependencies": { "debug": "npm:@acme/debug@^1.0.0", "plain": "^1.0.0" } }
+=== app/debug.ts
+export function log() {}
+=== app/plain.ts
+export function say() {}
+=== app/use.ts
+import { log } from 'debug';
+import { say } from 'plain';
+import { log as own } from './debug';
+export function of_packages() { log(); say(); }
+export function of_module() { own(); }
+"#,
+        &["app/use.ts#of_module -> app/debug.ts#log"],
+        &[],
+    );
+}

@@ -10,7 +10,7 @@ use super::aliases::collapse_alias_cycles;
 use super::calls::CallerScope;
 use super::locals::LocalDeclarations;
 use super::module_paths::{
-    NpmPackage, RepositoryModules, Specified, is_below, module_files, npm_package,
+    NpmPackage, RepositoryModules, Specified, imported_package, is_below, module_files,
 };
 use super::named_types::scopes_around;
 use super::python_modules::{PythonModules, relative_start};
@@ -332,7 +332,7 @@ impl ModuleIndex {
         let packages = of_kind(EntityKind::ProjectIdentity)
             .filter_map(|e| NpmPackage::of(e.fqn, e.file_path, e.given_names));
         let dependencies = of_kind(EntityKind::BuildDependency);
-        let dependencies = dependencies.filter_map(|e| npm_package(e.fqn));
+        let dependencies = dependencies.filter_map(|e| imported_package(e.fqn, e.given_names));
         let files = || indexed.iter().map(|e| e.file_path);
         let mut index = Self {
             javascript: RepositoryModules::of(files(), packages, dependencies),

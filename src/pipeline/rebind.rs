@@ -40,7 +40,7 @@ use crate::db::graph::{
 use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
 use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
-use crate::pipeline::ingest::{NpmPackage, npm_package};
+use crate::pipeline::ingest::{NpmPackage, imported_package};
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
 use crate::pipeline::parser::languages::rust::{OR, USED_AS};
 use crate::pipeline::parser::{FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream};
@@ -588,11 +588,12 @@ fn modules_of(declarations: &BTreeSet<Declaration>) -> BTreeMap<&str, OfModule<'
     modules
 }
 
-/// The npm packages `declarations` hold, by name: those a manifest is of, with
-/// what it opens them with, and those it depends on.
+/// The npm packages `declarations` hold, by the name they are imported with:
+/// those a manifest is of, with what it opens them with, and those it depends
+/// on.
 fn packages_of(declarations: &BTreeSet<Declaration>) -> BTreeSet<(&str, &str, &[String])> {
     let packages = declarations.iter().filter_map(|declared| {
-        let name = npm_package(&declared.fqn)?;
+        let name = imported_package(&declared.fqn, &declared.given_names)?;
         Some((name, declared.file_path.as_str(), &declared.given_names[..]))
     });
     packages.collect()

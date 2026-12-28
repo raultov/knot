@@ -139,6 +139,28 @@ impl RunFiles {
     }
 }
 
+/// The nearest file called `name` that `is_it` accepts, from the directory `dir`
+/// up to `root`, never above it, with every candidate looked at: the nearest
+/// first, the one found last. What the file being parsed says depends on all of
+/// them. Both paths are absolute.
+pub(crate) fn nearest_file(
+    dir: &Path,
+    root: &Path,
+    name: &str,
+    mut is_it: impl FnMut(&Path) -> bool,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut looked_at = Vec::new();
+    for dir in dir.ancestors().take_while(|dir| dir.starts_with(root)) {
+        let candidate = dir.join(name);
+        let found = is_it(&candidate);
+        looked_at.push(candidate);
+        if found {
+            return (looked_at.last().cloned(), looked_at);
+        }
+    }
+    (None, looked_at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,28 +316,26 @@ mod tests {
         );
     }
 
-    /// Issue #98: a parse run reports, for a project using Central Package
-    /// Management, every props candidate its lookup looked at.
-    #[test]
-    fn a_parse_run_reports_the_props_files_of_a_project() {
+    /// Writes `files`, each a path and its content, in a new directory.
+    fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("mkdir");
+            std::fs::write(path, content).expect("write");
+        }
+        root
+    }
+
+    /// The names of the entities of `file`, parsed alone, and the files the run
+    /// reports it was built from.
+    fn parse_alone(root: &tempfile::TempDir, file: &str) -> (Vec<String>, Vec<String>) {
         use std::sync::Arc;
 
-        let root = tempfile::tempdir().expect("tempdir");
-        let root_path = root.path().canonicalize().expect("canonical root");
-        std::fs::create_dir_all(root_path.join("src/App")).expect("mkdir");
-        std::fs::write(
-            root_path.join("Directory.Packages.props"),
-            "<Project><ItemGroup><PackageVersion Include=\"Foo\" Version=\"1.0.0\" /></ItemGroup></Project>",
-        )
-        .expect("write");
-        let csproj = root_path.join("src/App/App.csproj");
-        std::fs::write(
-            &csproj,
-            "<Project><ItemGroup><PackageReference Include=\"Foo\" /></ItemGroup></Project>",
-        )
-        .expect("write");
+        let root = root.path().canonicalize().expect("canonical root");
+        let files = [root.join(file)];
         let cfg = ParseConfig {
-            repo_root: root_path.clone(),
+            repo_root: root,
             ..ParseConfig::default()
         };
         let reported: Arc<Mutex<FileDependencies>> = Arc::default();
@@ -326,22 +346,91 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
 
-        super::super::parse_files_stream(&[csproj], &cfg, tx, 2, Some(callbacks));
+        super::super::parse_files_stream(&files, &cfg, tx, 2, Some(callbacks));
 
         let mut names = Vec::new();
         while let Ok(entity) = rx.try_recv() {
             names.push(entity.name);
         }
+        let built_from = reported.lock().expect("lock").remove(file);
+        (names, built_from.into_iter().flatten().collect())
+    }
+
+    /// Issue #98: a parse run reports, for a project using Central Package
+    /// Management, every props candidate its lookup looked at.
+    #[test]
+    fn a_parse_run_reports_the_props_files_of_a_project() {
+        let root = repository(&[
+            (
+                "Directory.Packages.props",
+                "<Project><ItemGroup><PackageVersion Include=\"Foo\" Version=\"1.0.0\" /></ItemGroup></Project>",
+            ),
+            (
+                "src/App/App.csproj",
+                "<Project><ItemGroup><PackageReference Include=\"Foo\" /></ItemGroup></Project>",
+            ),
+        ]);
+        let (names, built_from) = parse_alone(&root, "src/App/App.csproj");
         assert!(names.contains(&"nuget:Foo:1.0.0".to_string()), "{names:?}");
-        let reported = reported.lock().expect("lock").clone();
         assert_eq!(
-            reported.get("src/App/App.csproj"),
-            Some(&BTreeSet::from([
-                "Directory.Packages.props".to_string(),
-                "src/App/Directory.Packages.props".to_string(),
-                "src/Directory.Packages.props".to_string(),
-            ]))
+            built_from,
+            [
+                "Directory.Packages.props",
+                "src/App/Directory.Packages.props",
+                "src/Directory.Packages.props",
+            ]
         );
+    }
+
+    /// Issue #264: the manifest of the workspace a package takes dependencies
+    /// from is the nearest one above it, or the one it names, if discovery
+    /// lists it. The package follows those looked at.
+    #[test]
+    fn a_crate_follows_the_manifest_of_its_workspace() {
+        const MEMBER: &str = "[dependencies]\nnet.workspace = true\n";
+        let workspace = |package: &str| {
+            format!(
+                "[workspace.dependencies]\nnet = {{ package = \"{package}\", version = \"1\" }}\n"
+            )
+        };
+        let outer = workspace("outer-net");
+        let inner = workspace("inner-net");
+        let named = format!("[package]\nname = \"tool\"\nworkspace = \"../inner\"\n{MEMBER}");
+        let root = repository(&[
+            (".git/HEAD", ""),
+            (".gitignore", "hidden/Cargo.toml\n"),
+            ("Cargo.toml", &outer),
+            ("crates/app/Cargo.toml", MEMBER),
+            ("crates/Cargo.toml", "[package]\nname = \"crates\"\n"),
+            ("inner/Cargo.toml", &inner),
+            ("inner/app/Cargo.toml", MEMBER),
+            ("tool/Cargo.toml", &named),
+            ("hidden/Cargo.toml", &inner),
+            ("hidden/app/Cargo.toml", MEMBER),
+            (
+                "alone/Cargo.toml",
+                "[dependencies]\nnet = { package = \"own-net\", version = \"1\" }\n",
+            ),
+        ]);
+        for (file, expected, looked_at) in [
+            (
+                "crates/app/Cargo.toml",
+                "outer-net:1",
+                &["Cargo.toml", "crates/Cargo.toml"][..],
+            ),
+            ("inner/app/Cargo.toml", "inner-net:1", &["inner/Cargo.toml"]),
+            ("tool/Cargo.toml", "inner-net:1", &["inner/Cargo.toml"]),
+            (
+                "hidden/app/Cargo.toml",
+                "outer-net:1",
+                &["Cargo.toml", "hidden/Cargo.toml"],
+            ),
+            ("alone/Cargo.toml", "own-net:1", &[]),
+        ] {
+            let (names, built_from) = parse_alone(&root, file);
+            assert!(names.contains(&expected.to_string()), "{file}: {names:?}");
+            assert_eq!(built_from, looked_at, "{file}");
+        }
     }
 
     #[test]
