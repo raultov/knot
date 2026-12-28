@@ -461,6 +461,13 @@ mod tests {
             normalize_list_path("src", Some(package), Some(&root)),
             "src"
         );
+        // The current directory is not the root when that is elsewhere (issue
+        // #266).
+        let tests = package.join("tests");
+        let input = tests.to_str().unwrap();
+        let normalized = normalize_list_path(input, Some(&tests), Some(&root));
+        assert!(!path_matches(&normalized, "main.rs"), "{normalized}");
+        assert_eq!(normalize_list_path(input, Some(&tests), None), "");
     }
 
     /// Issue #255: the files read from the graph are those the filter accepts.

@@ -22,9 +22,9 @@ use crate::cli_tools::format_file_line;
 ///
 /// 1. POSIX separators and no leading `./`.
 /// 2. EXACT — caller already supplied the stored form (no further work).
-/// 3. LOCAL-ROOT — if the input exists on disk and lives under one of the
-///    known local roots (`KNOT_REPO_PATH` first, then CWD), strip the root
-///    and retry as a relative path.
+/// 3. LOCAL-ROOT — if the input exists on disk and lives under the known
+///    local root (`KNOT_REPO_PATH`, or the CWD when it is unset), strip the
+///    root and retry as a relative path.
 /// 4. SUFFIX — for the `find_files` fallback: a path-boundary
 ///    `ENDS WITH '/' + suffix` query lets callers pass either `Cargo.toml`
 ///    or `path/to/Cargo.toml` and still hit a stored entity.
@@ -59,8 +59,12 @@ pub fn normalize_explore_input(input: &str, repo_root: Option<&Path>) -> String 
 /// `std::env::current_dir().ok()` and `std::env::var("KNOT_REPO_PATH").ok()`
 /// from production code.
 ///
+/// The root is `repo_root`, and `cwd` only without one: when the checkout is
+/// known to be elsewhere, a path under the current directory names none of its
+/// files (issue #266).
+///
 /// An input written under `repo_root` keeps that textual strip. Otherwise
-/// both the input and the roots are canonicalized before comparing them, so
+/// both the input and the root are canonicalized before comparing them, so
 /// a root reached through a symlink still matches the input's real path
 /// (issue #71). An input that does not exist on disk — a glob, a file
 /// deleted since it was indexed — is canonicalized up to its longest
@@ -70,17 +74,18 @@ pub fn resolve_explore_input(input: &str, cwd: Option<&Path>, repo_root: Option<
     if candidate != normalize_explore_input(input, None) {
         return candidate;
     }
-    let Some(canonical) = canonicalize_existing_prefix(Path::new(input)) else {
+    let (Some(canonical), Some(root)) = (
+        canonicalize_existing_prefix(Path::new(input)),
+        repo_root.or(cwd),
+    ) else {
         return candidate;
     };
-    for root in [repo_root, cwd].into_iter().flatten() {
-        let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if let Ok(rel) = canonical.strip_prefix(&canonical_root) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            return s.trim_start_matches("./").to_string();
-        }
-    }
-    candidate
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(rel) = canonical.strip_prefix(&canonical_root) else {
+        return candidate;
+    };
+    let s = rel.to_string_lossy().replace('\\', "/");
+    s.trim_start_matches("./").to_string()
 }
 
 /// `path` with its longest existing ancestor canonicalized and the
@@ -1334,6 +1339,36 @@ mod tests {
         let glob_dir = real.join("src/**/mod.py");
         let resolved = resolve_explore_input(glob_dir.to_str().unwrap(), Some(&real), None);
         assert_eq!(resolved, "src/**/mod.py");
+    }
+
+    /// Issue #266: a path under the current directory names nothing of a
+    /// checkout that is elsewhere, whether it exists or not.
+    #[test]
+    fn test_resolve_explore_input_ignores_a_cwd_outside_the_checkout() {
+        let base = tempfile::tempdir().unwrap();
+        let (app, elsewhere) = (base.path().join("app"), base.path().join("elsewhere"));
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("src")).unwrap();
+        for input in [
+            elsewhere.clone(),
+            elsewhere.join("src"),
+            elsewhere.join("src/gone.py"),
+            elsewhere.join("src/**/*.py"),
+            base.path().to_path_buf(),
+        ] {
+            let input = input.to_str().unwrap();
+            for cwd in [&elsewhere, &app, base.path()] {
+                let resolved = resolve_explore_input(input, Some(cwd), Some(&app));
+                assert_eq!(resolved, input.replace('\\', "/"), "from {cwd:?}");
+            }
+        }
+        // Under the checkout, wherever the current directory is.
+        let nested = app.join("src");
+        let input = nested.join("gone.py");
+        for cwd in [&elsewhere, &app, &nested] {
+            let resolved = resolve_explore_input(input.to_str().unwrap(), Some(cwd), Some(&app));
+            assert_eq!(resolved, "src/gone.py", "from {cwd:?}");
+        }
     }
 
     #[test]

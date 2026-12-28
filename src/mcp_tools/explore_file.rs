@@ -40,7 +40,7 @@ use crate::mcp_tools::repo_scope_from_args;
 #[derive(JsonSchema)]
 pub struct ExploreFileTool {
     #[json_schema(
-        description = "Path to the source file to explore. PREFERRED: a repo-relative path (e.g. 'src/services/user.ts'). ALSO ACCEPTED: an absolute path under the repository's local checkout (the tool strips KNOT_REPO_PATH / CWD automatically).",
+        description = "Path to the source file to explore. PREFERRED: a repo-relative path (e.g. 'src/services/user.ts'). ALSO ACCEPTED: an absolute path under the repository's local checkout (the tool strips KNOT_REPO_PATH, or the current directory when it is unset).",
         min_length = 1
     )]
     pub file_path: String,
