@@ -769,6 +769,231 @@ near.js#useSpare -> kinds.js#walk
 EDGES
 
 echo ""
+echo "Test 18: a Python decorator is called on its object (#267)..."
+REPO=qa-values-py-decorators
+mkdir -p "$WORK_DIR/decorators"
+cd "$WORK_DIR/decorators"
+printf 'def delete(key):\n    return key\n\nclass Encoder:\n    def default(self, value):\n        return value\n' > store.py
+cat > registry.py <<'SRC'
+class Registry:
+    def register(self, name):
+        return name
+
+class Homonym:
+    def register(self, name):
+        return name
+
+def traced(function):
+    return function
+
+SHARED = Registry()
+SRC
+cat > api.py <<'SRC'
+import attr
+import registry
+from fastapi import APIRouter
+from registry import SHARED, traced
+from store import delete
+
+router = APIRouter()
+
+@router.delete("/items")
+def drop_items():
+    return None
+
+@SHARED.register("a")
+def registered():
+    return 1
+
+@registry.traced
+def through_module():
+    return 2
+
+@traced
+def by_name():
+    return 3
+
+class Box:
+    own = attr.ib()
+
+    @own.default
+    def _own(self):
+        return []
+
+    @property
+    def delete(self):
+        return None
+
+    @delete.setter
+    def delete(self, value):
+        pass
+SRC
+expect_edges decorators "a decorator of a package is no function of the file" api.py registry.py store.py <<'EDGES'
+api.py#<module> -> registry.py#Registry.register
+api.py#<module> uses registry.py#traced
+api.py#by_name -> registry.py#traced
+api.py#registered -> registry.py#Registry.register
+api.py#through_module -> registry.py#traced
+registry.py#SHARED -> registry.py#Registry
+EDGES
+
+echo ""
+echo "Test 19: what a Python context manager yields, and Self (#262, #268)..."
+REPO=qa-values-py-annotations
+mkdir -p "$WORK_DIR/annotations"
+cd "$WORK_DIR/annotations"
+cat > store.py <<'SRC'
+from contextlib import asynccontextmanager, contextmanager
+from typing import AsyncIterator, Generator, Iterator, Self
+
+class Repo:
+    def persist(self): pass
+
+class Query:
+    def narrow(self, key) -> Self:
+        return self
+
+    def fetch(self): pass
+
+class Special(Query):
+    def fetch(self): pass
+
+class Homonym:
+    def persist(self): pass
+    def fetch(self): pass
+
+@contextmanager
+def opened() -> Iterator[Repo]:
+    yield Repo()
+
+class Pool:
+    @contextmanager
+    def session(self) -> Generator[Repo, None, None]:
+        yield Repo()
+
+    @asynccontextmanager
+    async def far(self) -> AsyncIterator["Repo"]:
+        yield Repo()
+
+def here():
+    with opened() as h:
+        h.persist()
+SRC
+cat > use.py <<'SRC'
+from store import Pool, Query, Special, opened
+
+def of_function():
+    with opened() as h:
+        h.persist()
+
+def of_method(pool: Pool):
+    with pool.session() as h:
+        h.persist()
+
+async def of_async(pool: Pool):
+    async with pool.far() as h:
+        h.persist()
+
+def fluent():
+    q = Query().narrow(1)
+    q.narrow(2).fetch()
+
+def of_subclass():
+    Special().narrow(1).fetch()
+SRC
+expect_edges annotations "with and a fluent method keep the type of their value" use.py store.py <<'EDGES'
+store.py#Pool.far -> store.py#Repo
+store.py#Pool.session -> store.py#Repo
+store.py#Special extends store.py#Query
+store.py#here -> store.py#Repo.persist
+store.py#here -> store.py#opened
+store.py#opened -> store.py#Repo
+use.py#fluent -> store.py#Query
+use.py#fluent -> store.py#Query.fetch
+use.py#fluent -> store.py#Query.narrow
+use.py#of_async -> store.py#Pool.far
+use.py#of_async -> store.py#Repo.persist
+use.py#of_function -> store.py#Repo.persist
+use.py#of_function -> store.py#opened
+use.py#of_method -> store.py#Pool.session
+use.py#of_method -> store.py#Repo.persist
+use.py#of_subclass -> store.py#Query.narrow
+use.py#of_subclass -> store.py#Special
+use.py#of_subclass -> store.py#Special.fetch
+EDGES
+
+echo ""
+echo "Test 20: a Python function imports names for itself (#269)..."
+REPO=qa-values-py-imports
+mkdir -p "$WORK_DIR/imports"
+cd "$WORK_DIR/imports"
+for module in alpha gamma; do
+    printf 'class Repo:\n    def find(self): pass\n\ndef main():\n    return 1\n\ndef make():\n    return Repo()\n' > $module.py
+done
+cat > cli.py <<'SRC'
+from gamma import main
+
+def uses_module_import():
+    return main()
+
+def uses_local_import():
+    from alpha import main
+    return main()
+
+def another():
+    from alpha import main as run
+    run()
+
+def nested():
+    from alpha import main
+    def inner():
+        return main()
+    return inner
+SRC
+cat > lazy.py <<'SRC'
+class Page:
+    def __init__(self):
+        from alpha import Repo, make
+        self.repo = Repo()
+        self.made = make()
+
+    def go(self):
+        self.repo.find()
+
+    def of_made(self):
+        self.made.find()
+
+def client():
+    from gamma import make
+    return make()
+SRC
+printf 'from lazy import Page, client\n\ndef of_field(page: Page):\n    page.made.find()\n\ndef of_client():\n    client().find()\n' > use.py
+expect_edges imports "the import of one function changes nothing for the others" cli.py lazy.py use.py alpha.py <<'EDGES'
+alpha.py#make -> alpha.py#Repo
+cli.py#another -> alpha.py#main
+cli.py#inner -> alpha.py#main
+cli.py#nested -> alpha.py#main
+cli.py#nested uses cli.py#inner
+cli.py#uses_local_import -> alpha.py#main
+cli.py#uses_module_import -> gamma.py#main
+gamma.py#make -> gamma.py#Repo
+lazy.py#Page.__init__ -> alpha.py#Repo
+lazy.py#Page.__init__ -> alpha.py#make
+lazy.py#Page.go -> alpha.py#Repo.find
+lazy.py#Page.of_made -> alpha.py#Repo.find
+lazy.py#client -> gamma.py#make
+use.py#of_client -> gamma.py#Repo.find
+use.py#of_client -> lazy.py#client
+use.py#of_field -> alpha.py#Repo.find
+EDGES
+# lazy.py and use.py, unchanged, follow what the functions they import give.
+printf 'from alpha import Repo\n\ndef main():\n    return 1\n\ndef make():\n    return Repo()\n' > gamma.py
+scratch_index "$WORK_DIR/imports" "$REPO"
+scratch_expect "$(edges | grep of_client)" "use.py#of_client -> alpha.py#Repo.find
+use.py#of_client -> lazy.py#client" "calls on what a function makes with a name it imports"
+echo -e "${GREEN}✓ An unchanged caller follows what such a name gives${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All value calls E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"

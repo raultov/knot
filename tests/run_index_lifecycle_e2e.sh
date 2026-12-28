@@ -23,7 +23,8 @@
 #     "did you mean" candidate (issue #71); with KNOT_REPO_PATH unset, an
 #     absolute glob under the CWD and the absolute path of a file deleted
 #     since it was indexed resolve against the CWD (issue #128), and the root
-#     itself, `.` or absolute, restricts neither files nor search (issue #255)
+#     itself, `.` or absolute, restricts neither files nor search (issue
+#     #255); with KNOT_REPO_PATH set, the CWD is no root (issue #266)
 # 11. An unreadable source file is skipped with a warning: the incremental
 #     run indexes the other changes and exits 0 (issue #73), and the next
 #     run, with nothing else changed, has nothing to do (issue #82)
@@ -515,11 +516,26 @@ for path in . ./ "$BASE/real" "$BASE/real/"; do
     echo "$FOUND" | jq -e '[.. | objects | .file_path?] | index("src/pkg/mod.py")' > /dev/null \
         || fail "search --path $path from the root found nothing (#255)" "$FOUND"
 done
+# Issue #266: a path under the CWD names nothing of a checkout that is
+# elsewhere, though it has directories and files of the same names.
+mkdir -p "$BASE/elsewhere/src/pkg"
+touch "$BASE/elsewhere/src/pkg/mod.py"
+for path in "$BASE/elsewhere" "$BASE/elsewhere/src" "$BASE/elsewhere/src/pkg/*.py" "$BASE/elsewhere/src/pkg/mod.py"; do
+    FILES=$(cd "$BASE/elsewhere" && KNOT_REPO_PATH="$BASE/real" indexed_files "$REPO_NAME" --path "$path")
+    [ -z "$FILES" ] || fail "files --path $path, outside the checkout, expected no file, got [$FILES] (#266)"
+    FOUND=$(cd "$BASE/elsewhere" && KNOT_REPO_PATH="$BASE/real" "$KNOT_CLI_BIN" search path_probe_fn -r "$REPO_NAME" --path "$path" -o json 2>/dev/null || true)
+    echo "$FOUND" | grep -q "src/pkg/mod.py" && fail "search --path $path, outside the checkout, found its files (#266)" "$FOUND"
+done
+LISTED=$(cd "$BASE/elsewhere" && printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"list_files\",\"arguments\":{\"repo_name\":\"$REPO_NAME\",\"path\":\"$BASE/elsewhere\"}}}" \
+    | KNOT_REPO_PATH="$BASE/real" "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text')
+echo "$LISTED" | grep -q "No indexed files matched" || fail "list_files of a directory outside the checkout (#266)" "$LISTED"
+FILES=$(cd "$BASE/elsewhere" && KNOT_REPO_PATH="$BASE/real" indexed_files "$REPO_NAME" --path "$BASE/real/src/pkg/mod.py")
+[ "$FILES" = "src/pkg/mod.py" ] || fail "files --path of a file of the checkout, from elsewhere, got [$FILES] (#266)"
 rm "$BASE/real/src/pkg/mod.py"
 DELETED=$(cd "$BASE/real" && unset KNOT_REPO_PATH && "$KNOT_CLI_BIN" explore "$BASE/real/src/pkg/mod.py" -r "$REPO_NAME" -o json 2>/dev/null || true)
 echo "$DELETED" | grep -q path_probe_fn \
     || fail "explore of the absolute path of an indexed file deleted on disk found nothing (#128)" "$DELETED"
-echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate; absolute globs, deleted files and the root resolve against the CWD${NC}"
+echo -e "${GREEN}✓ The symlinked root resolves; a filename with an apostrophe gets its candidate; absolute globs, deleted files and the root resolve against the CWD, unless KNOT_REPO_PATH is set${NC}"
 
 echo ""
 echo "Test 11: an unreadable source file is skipped, the run indexes the other changes (#73) and the next has nothing to do (#82)..."
@@ -1247,6 +1263,7 @@ echo "  ✓ --watch follows moved and renamed directories (#69)"
 echo "  ✓ Paths under a symlinked root and quoted filenames resolve (#71)"
 echo "  ✓ Absolute globs and deleted files resolve against the CWD (#128)"
 echo "  ✓ The root itself restricts neither files nor search (#255)"
+echo "  ✓ A path under the CWD is none of a checkout elsewhere (#266)"
 echo "  ✓ An unreadable source file is skipped, the other changes indexed (#73), and not re-run while unreadable (#82)"
 echo "  ✓ --watch indexes a file saved during its initial run (#77)"
 echo "  ✓ Nothing from a gitignored file reaches the index (#85)"

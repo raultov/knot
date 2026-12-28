@@ -1724,6 +1724,130 @@ scratch_expect "$("$KNOT_CLI_BIN" callers Signer.sign -r over-lib -o json 2>/dev
 rm -rf "$OVERRIDE_DIR"
 echo -e "${GREEN}✓ knot callers Signer.sign lists the consumer's implementations and their caller${NC}"
 
+# expect_consumer <consumer> <expected> <what> <dir>: what the consumer in
+# <dir> depends on, now, after an incremental run and after a full one.
+expect_consumer() {
+    scratch_expect "$(depends_on "$1")" "$2" "$3"
+    for flag in "" --clean; do
+        # shellcheck disable=SC2086
+        scratch_index "$4" "$1" $flag
+        scratch_expect "$(depends_on "$1")" "$2" "$3, re-indexed (${flag:-incremental})"
+    done
+}
+
+echo ""
+echo "Scratch: a Maven project has the groupId and the version of its parent (#261)..."
+PARENT_DIR="$(mktemp -d)"
+mkdir -p "$PARENT_DIR/lib" "$PARENT_DIR/app"
+parent_pom() {
+    printf '<project><modelVersion>4.0.0</modelVersion><parent><groupId>%s</groupId><artifactId>base</artifactId><version>4.2</version></parent><artifactId>qa-parent-lib</artifactId></project>\n' "$1"
+}
+parent_pom com.qaparent > "$PARENT_DIR/lib/pom.xml"
+stale_pom com.qaparentshop qa-parent-app "$(stale_dependency com.qaparent qa-parent-lib)" > "$PARENT_DIR/app/pom.xml"
+scratch_index "$PARENT_DIR/lib" parent-lib --clean
+scratch_index "$PARENT_DIR/app" parent-app --clean
+scratch_expect "$(identity parent-lib)" "maven|com.qaparent|qa-parent-lib" "the identity of a project without a groupId"
+scratch_expect "$(neo4j_query_value "MATCH (r:Repository {name: 'parent-lib'}) RETURN r.version")" "4.2" "its version"
+expect_consumer parent-app parent-lib "DEPENDS_ON a project without a groupId" "$PARENT_DIR/app"
+scratch_expect "$("$KNOT_CLI_BIN" deps parent-lib --reverse -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")')" \
+    "parent-app" "knot deps --reverse of a project without a groupId"
+# Under another parent it is another artifact.
+parent_pom com.qamoved > "$PARENT_DIR/lib/pom.xml"
+scratch_index "$PARENT_DIR/lib" parent-lib
+scratch_expect "$(identity parent-lib)" "maven|com.qamoved|qa-parent-lib" "the identity under another parent"
+scratch_expect "$(depends_on parent-app)" "" "DEPENDS_ON once the parent is another one"
+rm -rf "$PARENT_DIR"
+echo -e "${GREEN}✓ com.qaparent:qa-parent-lib is identified and linked, and follows its parent${NC}"
+
+echo ""
+echo "Scratch: a Gradle dependency in a block comment is none (#263)..."
+COMMENT_DIR="$(mktemp -d)"
+for repo in dead live; do
+    mkdir -p "$COMMENT_DIR/$repo"
+    printf "group = 'com.qacomment'\n" > "$COMMENT_DIR/$repo/build.gradle"
+    printf "rootProject.name = 'qa-%s'\n" "$repo" > "$COMMENT_DIR/$repo/settings.gradle"
+    scratch_index "$COMMENT_DIR/$repo" "comment-$repo" --clean
+done
+mkdir -p "$COMMENT_DIR/app"
+commented_build() {
+    printf "group = 'com.qacomment' /* the shop's\nversion = '9.9' */\ndependencies {\n    implementation 'com.qacomment:qa-live:1.0' // https://example.org/*\n    %s\n    implementation 'com.qacomment:qa-dead:1.0'\n    %s\n}\n" "$1" "$2"
+}
+commented_build '/*' '*/' > "$COMMENT_DIR/app/build.gradle"
+scratch_index "$COMMENT_DIR/app" comment-app --clean
+expect_consumer comment-app comment-live "DEPENDS_ON with a dependency commented out" "$COMMENT_DIR/app"
+commented_build '' '' > "$COMMENT_DIR/app/build.gradle"
+scratch_index "$COMMENT_DIR/app" comment-app
+scratch_expect "$(depends_on comment-app)" "comment-dead,comment-live" "DEPENDS_ON without the comment"
+commented_build '/**' '**/' > "$COMMENT_DIR/app/build.gradle"
+scratch_index "$COMMENT_DIR/app" comment-app
+expect_consumer comment-app comment-live "DEPENDS_ON once it is commented out again" "$COMMENT_DIR/app"
+rm -rf "$COMMENT_DIR"
+echo -e "${GREEN}✓ The edge comes and goes with the comment, incrementally and with --clean${NC}"
+
+echo ""
+echo "Scratch: a renamed Cargo dependency is on the crate it names (#264)..."
+ALIAS_DIR="$(mktemp -d)"
+crate() {
+    mkdir -p "$1/src"
+    printf '[package]\nname = "%s"\nversion = "1.0.0"\nedition = "2021"\n' "$2" > "$1/Cargo.toml"
+    printf 'pub fn hello() {}\n' > "$1/src/lib.rs"
+}
+for repo in net other decoy app; do
+    crate "$ALIAS_DIR/$repo" "qa-alias-$repo"
+done
+# Its name is the one the dependency has in the app.
+crate "$ALIAS_DIR/decoy" qa-wire
+printf '\n[dependencies]\nqa-wire = { package = "qa-alias-net", version = "1" }\n' >> "$ALIAS_DIR/app/Cargo.toml"
+# Whichever side is indexed last.
+for order in "net other decoy app" "app decoy other net"; do
+    for repo in net other decoy app; do
+        neo4j_query_rows "MATCH (r:Repository {name: 'alias-$repo'}) DETACH DELETE r" > /dev/null
+        neo4j_query_rows "MATCH (e:Entity {repo_name: 'alias-$repo'}) DETACH DELETE e" > /dev/null
+    done
+    for repo in $order; do
+        scratch_index "$ALIAS_DIR/$repo" "alias-$repo" --clean
+    done
+    scratch_expect "$(depends_on alias-app)" "alias-net" "DEPENDS_ON indexing $order"
+done
+expect_consumer alias-app alias-net "DEPENDS_ON of a renamed dependency" "$ALIAS_DIR/app"
+# A workspace renames it for its members: they follow its manifest.
+mkdir -p "$ALIAS_DIR/shop"
+crate "$ALIAS_DIR/shop/till" qa-alias-till
+printf '\n[dependencies]\nqa-wire = { workspace = true }\n' >> "$ALIAS_DIR/shop/till/Cargo.toml"
+workspace() {
+    printf '[workspace]\nmembers = ["till"]\n\n[workspace.dependencies]\nqa-wire = { package = "%s", version = "1" }\n' "$1" > "$ALIAS_DIR/shop/Cargo.toml"
+}
+workspace qa-alias-net
+scratch_index "$ALIAS_DIR/shop" alias-shop --clean
+expect_consumer alias-shop alias-net "DEPENDS_ON of a dependency its workspace renames" "$ALIAS_DIR/shop"
+workspace qa-alias-other
+scratch_index "$ALIAS_DIR/shop" alias-shop
+scratch_expect "$(depends_on alias-shop)" "alias-other" "DEPENDS_ON once the workspace names another crate"
+rm -rf "$ALIAS_DIR"
+echo -e "${GREEN}✓ On qa-alias-net, never on the crate called as the alias, for the members of a workspace too${NC}"
+
+echo ""
+echo "Scratch: an npm alias is on the package it names (#265)..."
+KIT_DIR="$(mktemp -d)"
+mkdir -p "$KIT_DIR/uikit" "$KIT_DIR/decoy" "$KIT_DIR/app"
+printf '{ "name": "@qa/ui-kit", "version": "1.0.0" }\n' > "$KIT_DIR/uikit/package.json"
+printf 'export function draw() {}\n' > "$KIT_DIR/uikit/index.ts"
+printf '{ "name": "qa-kit", "version": "1.0.0" }\n' > "$KIT_DIR/decoy/package.json"
+printf 'export function draw() {}\n' > "$KIT_DIR/decoy/index.ts"
+printf '{ "name": "qa-kit-app", "version": "1.0.0", "dependencies": { "qa-kit": "npm:@qa/ui-kit@^1.0.0" } }\n' > "$KIT_DIR/app/package.json"
+printf 'import { draw } from "qa-kit";\nexport function render() { draw(); }\n' > "$KIT_DIR/app/main.ts"
+scratch_index "$KIT_DIR/uikit" kit-uikit --clean
+scratch_index "$KIT_DIR/decoy" kit-decoy --clean
+scratch_index "$KIT_DIR/app" kit-app --clean
+expect_consumer kit-app kit-uikit "DEPENDS_ON of an npm alias" "$KIT_DIR/app"
+scratch_expect "$(scratch_callers draw kit-uikit)|$(scratch_callers draw kit-decoy)" "render|" "callers of draw in the package, and in its homonym"
+# The version alone changes what the alias is of.
+sed -i 's#npm:@qa/ui-kit@^1.0.0#^1.0.0#' "$KIT_DIR/app/package.json"
+scratch_index "$KIT_DIR/app" kit-app
+scratch_expect "$(depends_on kit-app)" "kit-decoy" "DEPENDS_ON without the alias"
+rm -rf "$KIT_DIR"
+echo -e "${GREEN}✓ On @qa/ui-kit, whose functions the app calls, never on the package called as the alias${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
