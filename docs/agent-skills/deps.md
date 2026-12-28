@@ -200,6 +200,11 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   sweep links every already-indexed consumer without re-indexing them. The
   edge appears on whichever run notices the match, also one with no file
   changed — no `--clean` required.
+- **Renamed dependencies**: a dependency under another name than its own
+  (`net = { package = "acme-net" }` in `Cargo.toml`, also when a workspace
+  renames it for its members, `"kit": "npm:@acme/ui-kit@^1.0.0"` in
+  `package.json`) links to the crate or the package it is really on. The alias
+  is in its signature (`alias: net`).
 - **The identity follows the manifest**: deleting, gitignoring or renaming a
   library's build manifest clears or changes its identity at its next run, and
   removes the `DEPENDS_ON` edges of the consumers that no longer declare it.
@@ -298,7 +303,8 @@ always reported separately.
 
 Knot uses the identity declared in the build manifest: the npm package `name`
 field (including `@scope/name`, which is stored split as scope + package),
-Maven's `<groupId>:<artifactId>`, Gradle's `group` with the directory of
+Maven's `<groupId>:<artifactId>` (with the groupId of the `<parent>` when the
+project has none of its own), Gradle's `group` with the directory of
 `build.gradle` (at the repository root, the `rootProject.name` of
 `settings.gradle`, else the repository's directory), Cargo's `[package].name`,
 or MSBuild's `<PackageId>`. A declared dependency is matched within its own
