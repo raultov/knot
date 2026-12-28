@@ -14,10 +14,14 @@ pub(crate) fn extract_entities_xml(
 
     let root = doc.root_element();
 
-    // Extract project identity for cross-repo linking
-    let group_id = child_text(&root, "groupId");
+    // Extract project identity for cross-repo linking. A project that leaves
+    // out its groupId or its version has those of its parent (issue #261).
+    let parent = root.children().find(|n| n.tag_name().name() == "parent");
+    let own_or_inherited =
+        |tag: &str| child_text(&root, tag).or_else(|| child_text(parent.as_ref()?, tag));
+    let group_id = own_or_inherited("groupId");
     let artifact_id = child_text(&root, "artifactId");
-    let version = child_text(&root, "version").unwrap_or_else(|| "unknown".to_string());
+    let version = own_or_inherited("version").unwrap_or_else(|| "unknown".to_string());
 
     if let (Some(gid), Some(aid)) = (&group_id, &artifact_id) {
         let fqn = format!("maven:{}:{}", gid, aid);
@@ -130,7 +134,8 @@ fn extract_plugin(
 fn child_text(parent: &roxmltree::Node, tag: &str) -> Option<String> {
     for child in parent.children() {
         if child.tag_name().name() == tag {
-            return child.text().map(|s| s.trim().to_string());
+            let text = child.text().map(str::trim);
+            return text.filter(|s| !s.is_empty()).map(str::to_string);
         }
     }
     None
@@ -391,5 +396,53 @@ mod tests {
             .filter(|e| e.kind == EntityKind::BuildDependency)
             .collect();
         assert_eq!(deps.len(), 1);
+    }
+
+    /// Issue #261: what a project leaves out is that of its parent, but for
+    /// its artifactId.
+    #[test]
+    fn a_maven_project_inherits_from_its_parent() {
+        const PARENT: &str = "<parent><groupId>io.qa</groupId><artifactId>base</artifactId>\
+            <version>2.1</version></parent>";
+        for (declared, expected) in [
+            (
+                "<artifactId>lib</artifactId>",
+                Some(("maven:io.qa:lib", "version: 2.1, build_system: maven")),
+            ),
+            (
+                "<artifactId>lib</artifactId><version>3.0</version>",
+                Some(("maven:io.qa:lib", "version: 3.0, build_system: maven")),
+            ),
+            (
+                "<groupId>io.own</groupId><artifactId>lib</artifactId>",
+                Some(("maven:io.own:lib", "version: 2.1, build_system: maven")),
+            ),
+            (
+                "<groupId> </groupId><artifactId>lib</artifactId><version/>",
+                Some(("maven:io.qa:lib", "version: 2.1, build_system: maven")),
+            ),
+            ("<version>3.0</version>", None),
+        ] {
+            for source in [
+                format!("<project>{PARENT}{declared}</project>"),
+                format!("<project>{declared}{PARENT}</project>"),
+            ] {
+                let entities = extract_entities_xml(&source, "pom.xml", "test-repo");
+                let identity = entities.first();
+                let identity = identity.map(|e| (e.fqn.as_str(), e.signature.as_deref().unwrap()));
+                assert_eq!(identity, expected, "{source}");
+            }
+        }
+        // That of another element is not its parent's.
+        let source = "<project><artifactId>lib</artifactId><dependencies><dependency>\
+            <groupId>io.qa</groupId><artifactId>dep</artifactId></dependency></dependencies>\
+            <build><plugins><plugin>
+            <parent><groupId>io.qa</groupId></parent></plugin></plugins></build></project>";
+        let entities = extract_entities_xml(source, "pom.xml", "test-repo");
+        assert!(
+            entities
+                .iter()
+                .all(|e| e.kind != EntityKind::ProjectIdentity)
+        );
     }
 }
