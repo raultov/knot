@@ -5,6 +5,22 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.39.1
+
+- **Fixed(deps)**: A Maven project that leaves its `groupId` to its `<parent>` had no build identity, so `knot deps` linked none of its consumers (#261). It has the `groupId` and the `version` of its parent when it writes none of its own.
+- **Fixed(deps)**: A dependency inside a `/* … */` block of several lines in a `build.gradle` was linked as if it were live (#263). Nothing is read from a comment any more: dependencies, plugins, tasks, `group`, `version`, `rootProject.name`, and the stages and steps of a `Jenkinsfile`.
+- **Fixed(deps)**: A renamed dependency was linked to the repository called like its alias, not to the one it is on. `net = { package = "acme-net" }` in a `Cargo.toml` is on `acme-net`, also when a workspace renames it for its members (#264), and `"kit": "npm:@acme/ui-kit@^1.0.0"` in a `package.json` on `@acme/ui-kit`, whose functions the files importing `kit` call (#265). The signature of the dependency tells its alias. A dependency taken with `workspace = true` has the version its workspace gives it, `serde:1.0` where it was `serde:unknown`.
+- **Fixed(cli,mcp)**: With `KNOT_REPO_PATH` set, an absolute path under the current directory was read as one of the checkout, so `knot files --path` listed every file for a directory outside it (#266). The current directory is the root when `KNOT_REPO_PATH` is unset, and only then.
+- **Fixed(python)**: `@router.delete("/items")` was a call of the `delete` its file declares or imports (#267). A decorator read from an object is a call on that object: `@registry.register("a")` is the `register` of the type of `registry`, and one read from a value of an unknown type is bound to nothing.
+- **Fixed(python)**: The calls on the `as` name of a `with` had no caller when the `@contextmanager` is annotated with what it yields, `Iterator[Repo]` or `Generator[Repo, None, None]` (#262). Neither had those on what a method annotated `-> Self` returns, when another class has a method of that name (#268).
+- **Fixed(python)**: What one function imports was seen by the whole file, and hid what the module or another function imports under the same name (#269). It is known in that function alone, and in those written in it.
+- **Fixed(python)**: Reading an attribute of a function (`wrapper.reset`) was a reference to the `reset` that a class of its file declares.
+- **Test**: `run_cross_repo_dep_e2e.sh` has a case for each of the manifests, `run_value_calls_e2e.sh` Tests 18–20 for Python, and `run_index_lifecycle_e2e.sh` Test 10 for `KNOT_REPO_PATH`.
+- **Upgrade**: Index with `--clean` every repository holding Python, and those whose manifest has one of the forms above. An incremental run gives the fixes to the files it re-indexes only.
+- **Library**: New constant `DECORATOR_RECEIVER`.
+
+---
+
 ## v1.39.0
 
 - **Fixed(js,ts)**: A method that a constructor function lacks was bound to that of another function of its file when its parent is not in the file (#253). The parent is now followed to where it is declared: through imports and `require`, in a package (`util.inherits(Valve, events.EventEmitter)`), through the variables holding it and, between scripts, by its global name. `valve.run()` is bound to the `run` it inherits, wherever that is, or has no edge; only a parent the file does not tell (`util.inherits(Valve, make())`) leaves the method looked for by its name. What a prototype is given (`Object.assign(Valve.prototype, base)`, `$.extend(…)`) hides what it inherits, and a method of an object nested in it is none of its function.
