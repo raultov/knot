@@ -220,6 +220,11 @@ impl<'a> Reader<'a> {
             let name = expression.to_string();
             return Some(Value::Typed(ValueType::Library(name)));
         }
+        // An item of `list[Self]`.
+        if scope.is_this(expression) {
+            let class = own_class(scope, self.ctx)?;
+            return Some(Value::Typed(ValueType::Class(class)));
+        }
         if expression.starts_with([')', '(', '{', '='])
             || expression.starts_with(BUILTIN_RECEIVER)
             || expression.starts_with("super")

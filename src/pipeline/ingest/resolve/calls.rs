@@ -8,7 +8,7 @@ use super::named_types::{NamedType, named_type, type_of_fqn};
 use super::{bare_calls, cpp, receivers};
 use crate::models::{
     ATTRIBUTE_RECEIVER, CREATION_RECEIVER, CallIntent, EntityKind, IMPLICIT_OBJECT_RECEIVER,
-    LanguageFamily, OBJECT_RECEIVER,
+    LanguageFamily, OBJECT_RECEIVER, as_declared,
 };
 
 /// Re-pick the overload of an already resolved method when its arity does
@@ -716,6 +716,16 @@ impl<'a> CallerScope<'a> {
             ),
             "cls" => self.language == Language::Python,
             _ => false,
+        }
+    }
+
+    /// `path`, a name of the file or a path starting with one, as what it
+    /// stands for is declared: `open` for the `open$app$db$open` that a
+    /// function of Python imports.
+    pub(super) fn as_declared<'n>(&self, path: &'n str) -> &'n str {
+        match self.language {
+            Language::Python => as_declared(path),
+            _ => path,
         }
     }
 }

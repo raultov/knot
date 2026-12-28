@@ -1,3 +1,14 @@
+/// What follows, in the name a Python file knows by what one of its functions
+/// imports, the one it has in that function, then each name of its path:
+/// `open$app$db$open` after `from app.db import open`.
+pub(crate) const OF_FUNCTION: &str = "$";
+
+/// The path of names `path` with the name its first one is declared under, when
+/// that is one a function imports: `open` for `open$app$db$open`.
+pub(crate) fn as_declared(path: &str) -> &str {
+    path.rsplit(OF_FUNCTION).next().unwrap_or(path)
+}
+
 /// The package and imports of one source file: what tells apart the types of
 /// one name of several packages or namespaces (issue #45), and what a name of
 /// a JavaScript, TypeScript or Python file stands for, whose FQNs hold no
@@ -15,7 +26,8 @@ pub struct ImportScope {
     /// JavaScript and TypeScript: local name → the specifier of the module it
     /// is imported from (`./a.js`, `lodash`). Python: local name → the dotted
     /// path it stands for (`app.db`, `.models.Repo`). A name may appear more
-    /// than once.
+    /// than once, and what a function of Python imports has one of its own
+    /// (`Repo$$models$Repo`), which the parser writes where it is used.
     pub module_sources: Vec<(String, String)>,
     /// JavaScript and TypeScript: local name → what its module exports it as,
     /// for the names an import renames (`import { helper as h }`,

@@ -668,6 +668,7 @@ fn handle_python_capture<'a>(
             python::extract_decorator_intents_python(
                 entity_n,
                 ctx.source_bytes,
+                ctx.types,
                 &mut state.reference_intents,
             );
         }

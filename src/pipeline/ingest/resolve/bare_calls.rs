@@ -71,9 +71,10 @@ fn in_module(
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     let index = ctx.modules;
-    let name = intent.method.as_str();
     let (file, used) = (caller.file_path, Used::Called);
-    let target = match index.denoted(name, caller, scope, used).denoted {
+    let denoted = index.denoted(&intent.method, caller, scope, used).denoted;
+    let name = caller.as_declared(&intent.method);
+    let target = match denoted {
         Denoted::Declared(uuid) => Some(uuid),
         Denoted::Module(modules) => index.default_export(&modules, name, used),
         // The module it is imported from is unknown.

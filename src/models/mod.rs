@@ -22,11 +22,12 @@ pub use entity::{
     EmbeddedEntity, EntityKind, NAMESPACE_KNOT, ObjectTypes, ParsedEntity, ResolutionEntity,
 };
 pub use imports::ImportScope;
+pub(crate) use imports::{OF_FUNCTION, as_declared};
 pub use language_family::LanguageFamily;
 pub use relationship::{
-    ATTRIBUTE_RECEIVER, BUILTIN_RECEIVER, CREATION_RECEIVER, CallIntent, GLOBAL_RECEIVER,
-    IMPLICIT_OBJECT_RECEIVER, MACRO_RECEIVER, OBJECT_RECEIVER, ReferenceIntent, RelationshipType,
-    UNKNOWN_RECEIVER,
+    ATTRIBUTE_RECEIVER, BUILTIN_RECEIVER, CREATION_RECEIVER, CallIntent, DECORATOR_RECEIVER,
+    GLOBAL_RECEIVER, IMPLICIT_OBJECT_RECEIVER, MACRO_RECEIVER, OBJECT_RECEIVER, ReferenceIntent,
+    RelationshipType, UNKNOWN_RECEIVER,
 };
 pub use repo_scope::RepoScope;
 pub use rust_file::RustFileFacts;

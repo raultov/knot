@@ -40,6 +40,7 @@ use crate::models::{
     BUILTIN_RECEIVER, IMPLICIT_OBJECT_RECEIVER, OBJECT_RECEIVER, ObjectTypes, UNKNOWN_RECEIVER,
 };
 use crate::pipeline::parser::languages::cpp::objc::{container, is_objc};
+use crate::pipeline::parser::languages::python::imports_of_functions;
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
 use classes::Classes;
 use items::{Gives, ITEMS, given_by, split_items};
@@ -313,6 +314,12 @@ pub(crate) struct DeclaredTypes {
     /// The names of `names` that are no variable: the functions and classes of
     /// a block, and what is imported there.
     items: Declarations,
+    /// The members the rest of the body of a class sees by their names alone,
+    /// its functions aside: its variables in Python.
+    of_bodies: Declarations,
+    /// What the file knows by another name for a function importing it:
+    /// `open`, with `open$app$db$open`.
+    imports: Declarations,
     classes: Declarations,
     bodies: Declarations,
     named_classes: Classes,
@@ -387,7 +394,9 @@ impl Collector<'_> {
             let name = name.map(|name| self.text(name));
             let name = name.or_else(|| Some(container(node, self.source)?.class));
             let supertypes = declaration.map(|class| (dialect.supertypes)(class, self.source));
-            let supertypes = supertypes.unwrap_or_default();
+            let supertypes = supertypes.unwrap_or_default().into_iter();
+            let supertypes = supertypes.map(|name| self.types.known_by(name, node.start_byte()));
+            let supertypes = supertypes.collect();
             self.types.add_class(name, supertypes, range.clone());
             Some(range)
         } else {
@@ -418,7 +427,8 @@ impl Collector<'_> {
     }
 
     fn type_name(&self, type_node: Node<'_>) -> Option<String> {
-        (self.types.dialect.type_name)(type_node, self.source)
+        let name = (self.types.dialect.type_name)(type_node, self.source)?;
+        Some(self.types.known_by(name, type_node.start_byte()))
     }
 
     /// What a type written beside a name tells of it.
@@ -458,7 +468,9 @@ impl Collector<'_> {
                 Shape::Call(Some(object), name) => {
                     let dialect = self.types.dialect;
                     match created_by_path(dialect, object, name, self.source) {
-                        Some(created) => Told::Shown(created),
+                        Some(created) => {
+                            Told::Shown(self.types.known_by(created, value.start_byte()))
+                        }
                         None => self.read_from(value).map_or(Told::Unknown, Told::Made),
                     }
                 }
@@ -569,6 +581,8 @@ impl DeclaredTypes {
             methods: Declarations::default(),
             type_names: Declarations::default(),
             items: Declarations::default(),
+            of_bodies: Declarations::default(),
+            imports: Declarations::default(),
             classes: Declarations::default(),
             bodies: Declarations::default(),
             named_classes: Classes::default(),
@@ -599,6 +613,14 @@ impl DeclaredTypes {
         };
         if is_objc(lang_name) {
             cpp::add_parts(root, &mut collector);
+        }
+        if lang_name == "python" {
+            let imports = &mut collector.types.imports;
+            for import in imports_of_functions(root, source) {
+                imports.add(import.name, Told::Written(import.known_by), import.bytes);
+            }
+            // A type written before the import is read may name what it brings.
+            imports.index();
         }
         let place = Place {
             block: FILE,
@@ -745,6 +767,7 @@ impl DeclaredTypes {
             &mut self.methods,
             &mut self.type_names,
             &mut self.items,
+            &mut self.of_bodies,
             &mut self.classes,
             &mut self.bodies,
         ] {
@@ -996,6 +1019,38 @@ impl DeclaredTypes {
         }
     }
 
+    /// `path`, at byte `at`, starting with the name the file knows that of
+    /// `path` by: another one when a function around imports it.
+    fn known_by(&self, path: String, at: usize) -> String {
+        self.imported(&path, &(at..at + 1)).unwrap_or(path)
+    }
+
+    /// The same for a `path` in some of `bytes`, `None` when no function
+    /// around imports what it starts with, or when it is something else there:
+    /// a parameter of a function in it, or a value of a type the file tells.
+    pub(crate) fn imported(&self, path: &str, bytes: &Range<usize>) -> Option<String> {
+        let (name, members) = path.split_at(path.find('.').unwrap_or(path.len()));
+        let (Binding::Typed(known_by), function) = self.imports.within(name, bytes)? else {
+            return None;
+        };
+        let is_in =
+            |scope: &Range<usize>| function.start <= scope.start && scope.end <= function.end;
+        let is_hidden = self.names.within(name, bytes).is_some_and(|(told, scope)| {
+            is_in(scope) && (scope != function || matches!(told, Binding::Typed(_)))
+        });
+        let is_replaced = self.functions.within(name, bytes);
+        let is_replaced = is_replaced.is_some_and(|(_, scope)| is_in(scope));
+        (!is_hidden && !is_replaced).then(|| format!("{known_by}{members}"))
+    }
+
+    /// The same for the value `name` has at byte `at`, when it is read from
+    /// nothing else: `except ImportError: open = other`.
+    fn imported_value(&self, name: &str, at: usize) -> Option<String> {
+        let read = self.names.at(name, at);
+        let is_given = matches!(read, Binding::Copied(_) | Binding::Made(_));
+        self.imported(name, &(at..at + 1)).filter(|_| !is_given)
+    }
+
     /// What `path` reads from the value `name` of `table` at byte `at`.
     fn follow_name(
         &self,
@@ -1009,6 +1064,11 @@ impl DeclaredTypes {
                 let is_own = own == THIS && !path.is_empty();
                 is_own.then(|| Value::read(THIS, &path))
             });
+        }
+        if matches!(table, Table::Names | Table::Functions)
+            && let Some(known_by) = self.imported_value(name, at)
+        {
+            return self.follow_name((table, &known_by, at), path, steps);
         }
         let is_known = |told: &String| !matches!(told.as_str(), CONTAINER | UNKNOWN_RECEIVER);
         if let Some(told) = self.typed(table, name, &mut path, at).filter(is_known) {
@@ -1239,6 +1299,10 @@ impl DeclaredTypes {
         let root = loop {
             match shape_of(self.dialect, current, source) {
                 Shape::Same(inner) => current = inner,
+                Shape::Name(name) if self.is_of_body(&name, current.start_byte()) => {
+                    path.push(name);
+                    break Root::This("self".to_string());
+                }
                 Shape::Name(name) => break Root::Named(name),
                 // Written `self` in Objective-C.
                 Shape::This if current.kind() == THIS => break Root::This(THIS.to_string()),
@@ -1257,6 +1321,7 @@ impl DeclaredTypes {
                 Shape::Call(None, name) => break Root::Called(node_text(name, source)),
                 Shape::Call(Some(object), name) => {
                     if let Some(created) = created_by_path(self.dialect, object, name, source) {
+                        let created = self.known_by(created, current.start_byte());
                         break Root::Of(Some(created));
                     }
                     path.push(node_text(name, source) + "()");
@@ -1379,6 +1444,9 @@ impl DeclaredTypes {
         line: &Range<usize>,
         is_declared: impl Fn(&str, &Range<usize>) -> bool,
     ) -> StandsFor {
+        if let Some(known_by) = self.imported(path, line) {
+            return StandsFor::Type(known_by);
+        }
         let mut found = StandsFor::Itself;
         let mut path = path.to_string();
         // An alias may stand for another; two may stand for each other.
@@ -1544,6 +1612,20 @@ impl DeclaredTypes {
             .filter(|scope| !is_item(scope))
     }
 
+    /// Whether `name` is at byte `at` a member the body of the class around it
+    /// sees by its name alone.
+    fn is_of_body(&self, name: &str, at: usize) -> bool {
+        let Some(seen) = self.of_bodies.scope_at(name, at) else {
+            return false;
+        };
+        let function = self.bodies.scope_at(ANY_FUNCTION, at);
+        self.class_at(at).is_some_and(|class| {
+            class.start < seen.start
+                && class.end == seen.end
+                && function.is_none_or(|function| function.start < class.start)
+        })
+    }
+
     /// Whether byte `at` is in a function.
     pub(crate) fn is_in_function(&self, at: usize) -> bool {
         self.bodies.scope_at(ANY_FUNCTION, at).is_some()
@@ -1592,6 +1674,9 @@ impl DeclaredTypes {
         if let Some(receiver) = self.type_of(Table::Names, &name, at) {
             return receiver;
         }
+        if let Some(known_by) = self.imported(&name, &(at..at + 1)) {
+            return known_by;
+        }
         // It is not what the imports of the file say of its name.
         let read_at = self.read_at(Table::Names, &name, at);
         if self
@@ -1615,6 +1700,9 @@ impl DeclaredTypes {
         if let Some(receiver) = self.type_of(Table::Functions, &name, at) {
             return receiver;
         }
+        if let Some(known_by) = self.imported(&name, &(at..at + 1)) {
+            return known_by + "()";
+        }
         let is_declared = [&self.functions, &self.names]
             .iter()
             .any(|declarations| declarations.scope_at(&name, at).is_some());
@@ -1636,6 +1724,14 @@ impl DeclaredTypes {
                 // `const that = this` in the class around the call.
                 let is_own = self.class_at(at) == class && items.is_empty();
                 return is_own.then(|| THIS.to_string());
+            }
+            if matches!(table, Table::Names | Table::Functions)
+                && let Some(known_by) = self.imported_value(name, at)
+            {
+                // Calling a class creates an object of it.
+                let is_created = table == Table::Functions && is_capitalized(name);
+                let is_type = is_created && items.is_empty();
+                return is_type.then(|| self.type_receiver(&known_by, at))?;
             }
             let (read_at, declaring) = self.read_at(table, name, at)?;
             at = read_at;

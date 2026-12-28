@@ -312,6 +312,7 @@ fn module_type(
     let followed = ctx.modules.denoted(path, caller, scope, Used::AsType);
     let of_kind = |uuid: Uuid| Some(uuid).filter(|uuid| is_type(uuid, ctx));
     let last = path.rsplit('.').next().unwrap_or(path);
+    let last = caller.as_declared(last);
     match followed.denoted {
         Denoted::Declared(uuid) if followed.rest.is_empty() => Some(of_kind(uuid)),
         Denoted::Declared(uuid) => Some(nested_class(uuid, &followed.rest, ctx)),
@@ -416,7 +417,7 @@ pub(super) fn referenced_value(
                 .own_name(caller.file_path, name)
                 .or_else(|| index.default_export(&modules, name, Used::Read)),
         ),
-        Denoted::Foreign => Some(dependency_type(name, ctx)),
+        Denoted::Foreign => Some(dependency_type(caller.as_declared(name), ctx)),
         Denoted::Missing(_) => Some(None),
         Denoted::Unknown => None,
         Denoted::Undeclared => {

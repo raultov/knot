@@ -707,7 +707,8 @@ impl LookupMaps {
                 let around = outer_scope(e, intent.line(), &ctx);
                 let target = resolve_type_name(written, e, &around, &ctx, &scratch);
                 let fqn = target.and_then(|uuid| ctx.fqn_of(&uuid));
-                let named = fqn.unwrap_or(written).to_string();
+                let named = fqn.unwrap_or_else(|| around.as_declared(written));
+                let named = named.to_string();
                 let of_type = supertypes.entry(e.fqn.clone()).or_default();
                 if !of_type.contains(&named) {
                     of_type.push(named.clone());

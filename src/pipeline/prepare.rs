@@ -36,7 +36,7 @@
 //! comment stays retrievable through what it does, as observable from its
 //! own body.
 
-use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
+use crate::models::{EntityKind, ParsedEntity, ReferenceIntent, as_declared};
 use crate::utils::identifiers::{entity_token_phrase, identifier_token_phrase};
 
 /// Maximum characters carried from the docstring's first sentence into the
@@ -183,6 +183,7 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
         let name = match entity.language.as_str() {
             // The last segment of every path it may have.
             "rust" | "c" | "cpp" | "objc" | "objcpp" => name.rsplit("::").next().unwrap_or(name),
+            "python" => without_package(as_declared(name)),
             _ => without_package(name),
         };
         if name == entity.name || name.trim().is_empty() {

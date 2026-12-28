@@ -343,6 +343,11 @@ pub const CREATION_RECEIVER: &str = "new";
 /// name is written after.
 pub const ATTRIBUTE_RECEIVER: &str = "[]";
 
+/// What the receiver of a call a Python decorator makes starts with: `@router`
+/// for `@router.get("/items")`. What decorates a function is often of a
+/// package, so that a method is no target for its name alone.
+pub const DECORATOR_RECEIVER: &str = "@";
+
 /// What the receiver of a call made on `this` starts with in the class of an
 /// object that has no name, followed by the types the object is made from:
 /// `this<Thread>` for the `this.start()` of `new Thread() { … }`.
@@ -374,7 +379,7 @@ pub struct CallIntent {
     /// - `Some("objectName")` for instance calls like `client.setProxy()`
     /// - the type of the object, when its file writes it: `Some("Client")`
     /// - [`UNKNOWN_RECEIVER`], [`BUILTIN_RECEIVER`], [`CREATION_RECEIVER`],
-    ///   [`ATTRIBUTE_RECEIVER`], [`OBJECT_RECEIVER`],
+    ///   [`ATTRIBUTE_RECEIVER`], [`DECORATOR_RECEIVER`], [`OBJECT_RECEIVER`],
     ///   [`IMPLICIT_OBJECT_RECEIVER`], [`GLOBAL_RECEIVER`] and
     ///   [`MACRO_RECEIVER`]
     pub receiver: Option<String>,

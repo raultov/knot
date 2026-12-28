@@ -563,6 +563,121 @@ fn python_receivers() {
                  def h(a):\n    if a: return A()\n    return B()\nh().go()",
                 &["Repo", "<builtin>", "h()"],
             ),
+            // `Self` is the class of the object, a subclass included.
+            (
+                "class A:\n  def me(self) -> Self: ...\n  def all(self) -> list[Self]: ...\n  \
+                 def m(self, other: 'Self'):\n    self.me().go()\n    other.go()\n\
+                 class B(A): pass\ndef f(b: B):\n  b.me().go()\n  b.all()[0].go()",
+                &["this", "this", "B", "B"],
+            ),
+            // An object of the class given, not of the one with the method.
+            (
+                "class A(Base):\n  def __new__(cls, *args):\n    a = Base.__new__(cls, *args)\n    \
+                 a.go()\n    super().__new__(cls).go()\n    Base.__new__(Other).go()\n    \
+                 Base.__new__(kind).go()\n    Base.create(cls).go()",
+                &["this", "cls", "Other", "Base.__new__()", "Base.create()"],
+            ),
+        ],
+    );
+}
+
+/// Issue #269: what a function imports has a name of its own in the file.
+#[test]
+fn python_imports_of_functions() {
+    check(
+        "python",
+        &[
+            (
+                "def f():\n  from a import make, db, Repo\n  make().go()\n  db.go()\n  db.s.go()\n  \
+                 Repo().go()\n  r = make()\n  r.go()\n  s = db.s\n  s.go()",
+                &[
+                    "make$a$make()",
+                    "db$a$db",
+                    "db$a$db.s",
+                    "Repo$a$Repo",
+                    "r=make$a$make()",
+                    "s=db$a$db.s",
+                ],
+            ),
+            (
+                "def f():\n  import a.b\n  from ..c import Repo as R\n  a.b.go()\n  a.b.Repo().go()\n  R().go()",
+                &["a$a.b", "a$a.b.Repo", "R$$$c$Repo"],
+            ),
+            // Seen by what is written in the function, and by nothing else.
+            (
+                "from b import db\ndef f():\n  from a import db\n  g(lambda: db.go())\n  \
+                 def h(db):\n    db.go()\ndb.go()\ndef k(): db.go()",
+                &["db$a$db", "()", "db", "db"],
+            ),
+            // The type a function writes may be one its body imports.
+            (
+                "def f() -> 'Repo':\n  from a import Repo\n  return Repo()\nf().go()\n\
+                 class A:\n  def __init__(self):\n    from a import Repo\n    self.r: Repo = None\n  \
+                 def m(self): self.r.go()",
+                &["Repo$a$Repo", "Repo$a$Repo"],
+            ),
+            (
+                "def f():\n  try: import json\n  except ImportError: from a import json\n  json.go()",
+                &["json$json$a$json"],
+            ),
+            // Names of the module, or given to something else.
+            (
+                "def f():\n  global db\n  from a import db\n  db.go()",
+                &["db"],
+            ),
+            (
+                "def f():\n  from a import db, Repo\n  db = Pool()\n  db.go()\n  \
+                 class Repo: pass\n  Repo().go()",
+                &["Pool", "Repo"],
+            ),
+        ],
+    );
+}
+
+/// Issue #262: `with` gives what the generator of a context manager yields.
+#[test]
+fn python_context_managers() {
+    check(
+        "python",
+        &[
+            (
+                "@contextmanager\ndef f() -> Iterator[Repo]: yield Repo()\nwith f() as r: r.go()",
+                &["Repo"],
+            ),
+            (
+                "@contextlib.contextmanager\n@traced('x')\n\
+                 def f() -> 'Generator[Repo, None, None]': yield Repo()\nwith f() as r: r.go()",
+                &["Repo"],
+            ),
+            (
+                "class A:\n  @traced\n  @asynccontextmanager\n  \
+                 async def f(self) -> AsyncIterator[Repo | None]: yield Repo()\n  \
+                 async def g(self):\n    async with self.f() as r: r.go()",
+                &["Repo"],
+            ),
+            (
+                "@contextmanager\ndef f() -> Iterator[list[Repo]]: yield []\n\
+                 with f() as all:\n  for r in all: r.go()",
+                &["Repo"],
+            ),
+            (
+                "def f() -> ContextManager[Repo]: ...\nwith f() as r: r.go()",
+                &["Repo"],
+            ),
+            // It yields nothing of a type that is told.
+            (
+                "@contextmanager\ndef f() -> Iterator[Any]: yield 1\nwith f() as r: r.go()",
+                &["r=f()"],
+            ),
+            (
+                "@contextmanager\ndef f() -> Iterator: yield 1\nwith f() as r: r.go()",
+                &["r=f()"],
+            ),
+            // No context manager.
+            (
+                "@cached\ndef f() -> Iterator[Repo]: yield Repo()\nf().go()\nfor r in f(): r.go()",
+                &["<builtin>=f()", "Repo"],
+            ),
         ],
     );
 }

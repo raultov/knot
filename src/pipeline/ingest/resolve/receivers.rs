@@ -34,7 +34,8 @@ use super::named_types::{NamedType, enclosing_types, imported_member, named_type
 use super::standard_methods::{is_of_foundation, is_standard};
 use super::told::{ValueType, class_of, type_of_value};
 use crate::models::{
-    BUILTIN_RECEIVER, CallIntent, EntityKind, ImportScope, LanguageFamily, UNKNOWN_RECEIVER,
+    BUILTIN_RECEIVER, CallIntent, DECORATOR_RECEIVER, EntityKind, ImportScope, LanguageFamily,
+    UNKNOWN_RECEIVER,
 };
 
 /// The names what a type gives of its only instance is read from: a call on it
@@ -176,6 +177,8 @@ struct Call<'a, 'c> {
     /// What the receiver is read from, when its file does not tell its type,
     /// or the lines of the object it is (`{3-9}this.store`).
     maker: Option<&'a str>,
+    /// A read, or a decorator: what a value of an unknown type has is seldom
+    /// worth a guess.
     is_access: bool,
     caller: &'a CallerScope<'a>,
     ctx: &'a ResolutionContext<'c>,
@@ -189,6 +192,9 @@ impl<'a, 'c> Call<'a, 'c> {
         ctx: &'a ResolutionContext<'c>,
     ) -> Option<Self> {
         let receiver = intent.receiver.as_deref()?;
+        let decorator = receiver.strip_prefix(DECORATOR_RECEIVER);
+        let is_access = is_access || decorator.is_some();
+        let receiver = decorator.unwrap_or(receiver);
         let made = receiver.split_once('=');
         let (receiver, maker) = made.map_or((receiver, None), |(it, maker)| (it, Some(maker)));
         Some(Self {
@@ -795,6 +801,16 @@ impl<'a, 'c> Call<'a, 'c> {
         if let Some(own) = self.had_by(uuid, MAX_PARTS) {
             return own.or_else(|| self.described_apart(uuid));
         }
+        // A function of Python has what it is decorated with gives it, seldom
+        // what is declared beside it: `@render.register`. One with the name of
+        // a class stands for what it gives: `Grid(rows).rank`.
+        let is_function = matches!(
+            self.ctx.kind_of(&uuid),
+            Some(EntityKind::PythonFunction | EntityKind::PythonMethod)
+        );
+        if is_function && self.is_access && !names_type(self.receiver) {
+            return None;
+        }
         let modules = self.ctx.modules;
         let file = self.ctx.file_of(&uuid)?;
         let beside: Vec<Uuid> = modules.members_in(file, &self.intent.method).collect();
@@ -868,11 +884,18 @@ impl<'a, 'c> Call<'a, 'c> {
         })
     }
 
+    /// The receiver by the names it is made of, for what these alone tell.
+    fn receiver_as_declared(&self) -> String {
+        self.caller
+            .as_declared(&unmarked(self.receiver))
+            .to_string()
+    }
+
     /// The method of the type a value is named after: `userService` of
     /// `UserService`.
     fn named_after_type(&self) -> NamedAfter {
         let (caller, ctx) = (self.caller, self.ctx);
-        let receiver = unmarked(self.receiver);
+        let receiver = self.receiver_as_declared();
         let (name, capitalized) = receiver_type_names(&receiver);
         if caller.language == Language::Cpp {
             return NamedAfter::of(cpp::member_named_after(name, self.intent, caller, ctx));
@@ -990,7 +1013,7 @@ impl<'a, 'c> Call<'a, 'c> {
     /// Whether `uuid` is a method of a dependency whose type the repository
     /// declares too, under the name the receiver has.
     fn is_shadowed(&self, uuid: &Uuid) -> bool {
-        let receiver = unmarked(self.receiver);
+        let receiver = self.receiver_as_declared();
         let (class, capitalized) = receiver_type_names(&receiver);
         self.ctx.is_shadowed_dependency(uuid, class)
             || self.ctx.is_shadowed_dependency(uuid, &capitalized)
@@ -1000,7 +1023,7 @@ impl<'a, 'c> Call<'a, 'c> {
     /// the receiver names, or the only one of its name.
     fn by_name(&self, methods: &[Uuid]) -> Option<Uuid> {
         let ctx = self.ctx;
-        let receiver = unmarked(self.receiver);
+        let receiver = self.receiver_as_declared();
         let others = self.fitting(methods);
         let is_result = receiver.contains("()");
         if !is_result && let Some(uuid) = disambiguate_by_receiver_chain(&others, &receiver, ctx) {

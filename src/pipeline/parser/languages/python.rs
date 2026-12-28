@@ -1,4 +1,8 @@
-use crate::models::{CallIntent, EntityKind, ImportScope, ReferenceIntent};
+use std::ops::Range;
+
+use crate::models::{
+    CallIntent, DECORATOR_RECEIVER, EntityKind, ImportScope, OF_FUNCTION, ReferenceIntent,
+};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::languages::javascript::WHOLE_MODULE;
 use crate::pipeline::parser::passed::passed_by_name;
@@ -53,7 +57,7 @@ pub(crate) fn extract_reference_intents_python(
     push_calls(calls, intents);
 
     let mut import_intents = Vec::new();
-    extract_import_intents_python(node, source, &mut import_intents);
+    extract_import_intents_python(node, source, types, &mut import_intents);
     for import in import_intents {
         intents.push(import);
     }
@@ -61,27 +65,33 @@ pub(crate) fn extract_reference_intents_python(
     extract_value_references_python(node, source, types, intents);
 }
 
-/// The call a node makes, `None` for any other node and for a call to what an
-/// expression returns (`handlers[0]()`).
+/// The name of `function`, what a call or a decorator applies, and its
+/// receiver. `None` for what an expression returns (`handlers[0]()`).
+fn applied_function(
+    function: Node<'_>,
+    source: &[u8],
+    types: &DeclaredTypes,
+) -> Option<(String, Option<String>)> {
+    match function.kind() {
+        "identifier" => Some((node_text(function, source), None)),
+        "attribute" => {
+            let object = function.child_by_field_name("object")?;
+            let method = function.child_by_field_name("attribute")?;
+            let receiver = types.receiver(object, source);
+            Some((node_text(method, source), Some(receiver)))
+        }
+        _ => None,
+    }
+}
+
+/// The call a node makes, `None` for any other node.
 fn single_call_intent_python(
     node: Node<'_>,
     source: &[u8],
     types: &DeclaredTypes,
 ) -> Option<CallIntent> {
     let (method, receiver) = match node.kind() {
-        "call" => {
-            let function = node.child_by_field_name("function")?;
-            match function.kind() {
-                "identifier" => (node_text(function, source), None),
-                "attribute" => {
-                    let object = function.child_by_field_name("object")?;
-                    let method = function.child_by_field_name("attribute")?;
-                    let receiver = types.receiver(object, source);
-                    (node_text(method, source), Some(receiver))
-                }
-                _ => return None,
-            }
-        }
+        "call" => applied_function(node.child_by_field_name("function")?, source, types)?,
         "print_statement" => ("print".to_string(), None),
         _ => return None,
     };
@@ -116,7 +126,7 @@ pub(crate) fn collect_all_reference_intents_python(
 ) {
     let mut made = Vec::new();
     push_calls(single_call_intent_python(node, source, types), &mut made);
-    made.extend(import_intents(node, source));
+    made.extend(import_intents(node, source, types));
     made.extend(value_reference(node, source, types));
     intents.extend(made.into_iter().map(|intent| (intent, node.start_byte())));
 
@@ -130,23 +140,30 @@ pub(crate) fn collect_all_reference_intents_python(
 /// (`.models.Repo` after `from .models import Repo`), and the modules it
 /// imports every name of.
 pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope {
-    let mut scope = ImportScope::default();
-    collect_imports(root, source, &[], &mut scope);
-    for paths in [&mut scope.module_sources, &mut scope.imported_names] {
-        paths.sort();
-        paths.dedup();
+    let imports = Imports::of(root, source, &[]);
+    let mut scope = ImportScope {
+        module_sources: imports.of_module,
+        wildcards: imports.whole_modules,
+        ..ImportScope::default()
+    };
+    for LocalImport {
+        known_by, paths, ..
+    } in imports.of_functions
+    {
+        let named = paths.into_iter().map(|path| (known_by.clone(), path));
+        scope.module_sources.extend(named);
     }
+    scope.module_sources.sort();
+    scope.module_sources.dedup();
     scope
 }
 
 /// The names a module has from others ([`crate::models::ParsedEntity::given_names`]):
 /// those it imports outside its functions and its classes.
 pub(crate) fn given_names(root: Node<'_>, source: &[u8]) -> Vec<String> {
-    let mut scope = ImportScope::default();
-    let apart = ["function_definition", "class_definition"];
-    collect_imports(root, source, &apart, &mut scope);
-    let named = scope.module_sources.iter();
-    let whole = scope.wildcards.iter();
+    let imports = Imports::of(root, source, &["function_definition", "class_definition"]);
+    let named = imports.of_module.iter();
+    let whole = imports.whole_modules.iter();
     let mut given: Vec<String> = named
         .map(|(name, path)| format!("{name}={path}"))
         .chain(whole.map(|module| format!("{WHOLE_MODULE}={module}")))
@@ -156,44 +173,142 @@ pub(crate) fn given_names(root: Node<'_>, source: &[u8]) -> Vec<String> {
     given
 }
 
-/// Adds to `scope` what `node` imports, the nodes of the kinds `apart` aside.
-fn collect_imports(node: Node<'_>, source: &[u8], apart: &[&str], scope: &mut ImportScope) {
-    let path = |node: Node<'_>| -> String { node_text(node, source).split_whitespace().collect() };
-    match node.kind() {
-        "import_statement" | "import_from_statement" => {
-            let module = node.child_by_field_name("module_name").map(path);
-            let mut cursor = node.walk();
-            for name in node.children_by_field_name("name", &mut cursor) {
-                let imported = path(name.child_by_field_name("name").unwrap_or(name));
-                let alias = name.child_by_field_name("alias").map(path);
-                let (local, stands_for) = match (&module, alias) {
-                    (Some(module), alias) => {
-                        let dot = if module.ends_with('.') { "" } else { "." };
-                        let stands_for = format!("{module}{dot}{imported}");
-                        (alias.unwrap_or(imported), stands_for)
-                    }
-                    (None, Some(alias)) => (alias, imported),
-                    // `import a.b` binds `a`.
-                    (None, None) => {
-                        let first = imported.split('.').next().unwrap_or("").to_string();
-                        (first.clone(), first)
-                    }
-                };
-                scope.module_sources.push((local, stands_for));
-            }
-            let mut cursor = node.walk();
-            let imports_all = node
-                .named_children(&mut cursor)
-                .any(|child| child.kind() == "wildcard_import");
-            scope.wildcards.extend(module.filter(|_| imports_all));
+/// What the functions of a file import for themselves (issue #269).
+pub(crate) fn imports_of_functions(root: Node<'_>, source: &[u8]) -> Vec<LocalImport> {
+    Imports::of(root, source, &[]).of_functions
+}
+
+/// A name a function imports, seen in its `bytes` alone.
+#[derive(Debug)]
+pub(crate) struct LocalImport {
+    pub name: String,
+    /// The one the file knows it by, since another function may import another
+    /// thing under its name: `open$app$db$open`. No name of Python holds a `$`.
+    pub known_by: String,
+    /// What it stands for: `try: import json`, `except: from app import json`.
+    paths: Vec<String>,
+    pub bytes: Range<usize>,
+}
+
+/// What the import statements of a file bind.
+#[derive(Default)]
+struct Imports {
+    /// The names the whole module sees, those of its classes included.
+    of_module: Vec<(String, String)>,
+    whole_modules: Vec<String>,
+    of_functions: Vec<LocalImport>,
+}
+
+/// A function importing names, all of its own but those it says to be
+/// `global`.
+struct Importing {
+    bytes: Range<usize>,
+    globals: Vec<String>,
+}
+
+impl Imports {
+    /// What a file imports, the nodes of the kinds `apart` aside.
+    fn of(root: Node<'_>, source: &[u8], apart: &[&str]) -> Self {
+        let mut imports = Self::default();
+        imports.collect(root, source, apart, None);
+        for import in &mut imports.of_functions {
+            let paths = import.paths.iter();
+            let paths: Vec<String> = paths.map(|path| path.replace('.', OF_FUNCTION)).collect();
+            let paths = paths.join(OF_FUNCTION);
+            import.known_by = format!("{}{OF_FUNCTION}{paths}", import.name);
         }
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                if !apart.contains(&child.kind()) {
-                    collect_imports(child, source, apart, scope);
-                }
+        imports
+    }
+
+    /// Adds what `node` imports, in `function` if it is in one.
+    fn collect(
+        &mut self,
+        node: Node<'_>,
+        source: &[u8],
+        apart: &[&str],
+        function: Option<&mut Importing>,
+    ) {
+        match node.kind() {
+            "import_statement" | "import_from_statement" => {
+                self.add(node, source, function.as_deref());
+                return;
             }
+            "global_statement" => {
+                if let Some(function) = function {
+                    let mut cursor = node.walk();
+                    let names = node.named_children(&mut cursor);
+                    let names = names.map(|name| node_text(name, source));
+                    function.globals.extend(names);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut importing = Importing {
+            bytes: node.byte_range(),
+            globals: Vec::new(),
+        };
+        let mut function = if node.kind() == "function_definition" {
+            Some(&mut importing)
+        } else {
+            function
+        };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if !apart.contains(&child.kind()) {
+                self.collect(child, source, apart, function.as_deref_mut());
+            }
+        }
+    }
+
+    fn add(&mut self, statement: Node<'_>, source: &[u8], function: Option<&Importing>) {
+        let path =
+            |node: Node<'_>| -> String { node_text(node, source).split_whitespace().collect() };
+        let module = statement.child_by_field_name("module_name").map(path);
+        let mut cursor = statement.walk();
+        for name in statement.children_by_field_name("name", &mut cursor) {
+            let imported = path(name.child_by_field_name("name").unwrap_or(name));
+            let alias = name.child_by_field_name("alias").map(path);
+            let (local, stands_for) = match (&module, alias) {
+                (Some(module), alias) => {
+                    let dot = if module.ends_with('.') { "" } else { "." };
+                    let stands_for = format!("{module}{dot}{imported}");
+                    (alias.unwrap_or(imported), stands_for)
+                }
+                (None, Some(alias)) => (alias, imported),
+                // `import a.b` binds `a`.
+                (None, None) => {
+                    let first = imported.split('.').next().unwrap_or("").to_string();
+                    (first.clone(), first)
+                }
+            };
+            match function.filter(|function| !function.globals.contains(&local)) {
+                Some(function) => self.add_local(local, stands_for, &function.bytes),
+                None => self.of_module.push((local, stands_for)),
+            }
+        }
+        let mut cursor = statement.walk();
+        let imports_all = statement
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "wildcard_import");
+        self.whole_modules.extend(module.filter(|_| imports_all));
+    }
+
+    /// Adds the `name` that the function of these `bytes`, the last one read,
+    /// imports from `path`.
+    fn add_local(&mut self, name: String, path: String, bytes: &Range<usize>) {
+        let of_function = self.of_functions.iter_mut().rev();
+        let mut of_function = of_function.take_while(|import| import.bytes.end > bytes.start);
+        let known = of_function.find(|import| import.name == name && import.bytes == *bytes);
+        match known {
+            Some(import) if import.paths.contains(&path) => {}
+            Some(import) => import.paths.push(path),
+            None => self.of_functions.push(LocalImport {
+                name,
+                known_by: String::new(),
+                paths: vec![path],
+                bytes: bytes.clone(),
+            }),
         }
     }
 }
@@ -201,32 +316,34 @@ fn collect_imports(node: Node<'_>, source: &[u8], apart: &[&str], scope: &mut Im
 pub(crate) fn extract_import_intents_python(
     node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    intents.extend(import_intents(node, source));
+    intents.extend(import_intents(node, source, types));
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_import_intents_python(child, source, intents);
+        extract_import_intents_python(child, source, types, intents);
     }
 }
 
 /// What an import statement names, by the name it is declared under: the
-/// alias it is given here is a name of this file alone.
-fn import_intents(node: Node<'_>, source: &[u8]) -> Vec<ReferenceIntent> {
+/// alias it is given here is a name of this file alone. That of a function
+/// tells what it is too.
+fn import_intents(node: Node<'_>, source: &[u8], types: &DeclaredTypes) -> Vec<ReferenceIntent> {
     if !matches!(node.kind(), "import_statement" | "import_from_statement") {
         return Vec::new();
     }
     let line = node.start_position().row + 1;
     let mut cursor = node.walk();
     node.children_by_field_name("name", &mut cursor)
-        .filter_map(|name| match name.kind() {
-            "aliased_import" => name.child_by_field_name("name"),
-            _ => Some(name),
+        .filter_map(|name| {
+            let Some(alias) = name.child_by_field_name("alias") else {
+                return Some(node_text(name, source));
+            };
+            let of_function = types.imported(&node_text(alias, source), &alias.byte_range());
+            of_function.or_else(|| Some(node_text(name.child_by_field_name("name")?, source)))
         })
-        .map(|name| ReferenceIntent::TypeReference {
-            type_name: node_text(name, source),
-            line,
-        })
+        .map(|type_name| ReferenceIntent::TypeReference { type_name, line })
         .collect()
 }
 
@@ -440,72 +557,65 @@ fn extract_class_references(
     }
 }
 
+/// The calls the decorators of a definition make, each on its own line: what
+/// the definition declares is not seen there.
 pub(crate) fn extract_decorator_intents_python(
     entity_node: Node<'_>,
     source: &[u8],
+    types: &DeclaredTypes,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    // Check if this definition has a decorated_definition parent
-    let parent = match entity_node.parent() {
-        Some(p) if p.kind() == "decorated_definition" => p,
-        _ => return,
+    let decorated = entity_node.parent();
+    let Some(decorated) = decorated.filter(|parent| parent.kind() == "decorated_definition") else {
+        return;
     };
-
-    let line = entity_node.start_position().row + 1;
-
-    for i in 0..parent.child_count() {
-        if let Some(child) = parent.child(i)
-            && child.kind() == "decorator"
-        {
-            extract_decorator_name(child, source, intents, line);
-        }
-    }
+    let mut cursor = decorated.walk();
+    let calls = decorated
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "decorator")
+        .filter_map(|decorator| decorator_call(decorator, entity_node, source, types));
+    push_calls(calls, intents);
 }
 
-fn extract_decorator_name(
-    decorator_node: Node<'_>,
+/// The call `decorator` makes on `definition`: `@cached`, `@app.task`,
+/// `@router.get("/items")`, the last two with their receiver (issue #267).
+fn decorator_call(
+    decorator: Node<'_>,
+    definition: Node<'_>,
     source: &[u8],
-    intents: &mut Vec<ReferenceIntent>,
-    line: usize,
-) {
-    // Case 1: @identifier (e.g., @staticmethod, @property, @dataclass)
-    //   decorator → (identifier)
-    // Case 2: @call(args) (e.g., @route("/path"), @app.get("/"))
-    //   decorator → (call function: (identifier|attribute))
-    for i in 0..decorator_node.child_count() {
-        if let Some(child) = decorator_node.child(i) {
-            let method_name = match child.kind() {
-                "identifier" => Some(node_text(child, source)),
-                "attribute" => child
-                    .child_by_field_name("attribute")
-                    .map(|n| node_text(n, source)),
-                "call" => {
-                    // @decorator(args): extract function name from call
-                    child
-                        .child_by_field_name("function")
-                        .and_then(|func| match func.kind() {
-                            "identifier" => Some(node_text(func, source)),
-                            "attribute" => func
-                                .child_by_field_name("attribute")
-                                .map(|n| node_text(n, source)),
-                            _ => None,
-                        })
-                }
-                _ => None,
-            };
-
-            if let Some(method) = method_name
-                && !is_python_reserved_value(&method)
-            {
-                intents.push(ReferenceIntent::Call {
-                    method,
-                    receiver: None,
-                    line,
-                    arg_count: None,
-                });
-            }
-        }
+    types: &DeclaredTypes,
+) -> Option<CallIntent> {
+    let applied = decorator.named_child(0)?;
+    let function = match applied.kind() {
+        "call" => applied.child_by_field_name("function")?,
+        _ => applied,
+    };
+    if is_python_reserved_value(&node_text(function, source))
+        || is_read_from_replaced(function, definition, source)
+    {
+        return None;
     }
+    let (method, receiver) = applied_function(function, source, types)?;
+    Some(CallIntent {
+        method,
+        receiver: receiver.map(|receiver| format!("{DECORATOR_RECEIVER}{receiver}")),
+        line: decorator.start_position().row + 1,
+        arg_count: None,
+    })
+}
+
+/// Whether `function` is read from the member of the class `definition` takes
+/// the name of, as `size.setter` is before `def size`: it is one of a property,
+/// which no file declares.
+fn is_read_from_replaced(function: Node<'_>, definition: Node<'_>, source: &[u8]) -> bool {
+    let Some(object) = function.child_by_field_name("object") else {
+        return false;
+    };
+    // `@Base.size.setter`
+    let replaced = object.child_by_field_name("attribute").unwrap_or(object);
+    definition.child_by_field_name("name").is_some_and(|name| {
+        is_inside_class_body(name) && node_text(name, source) == node_text(replaced, source)
+    })
 }
 
 pub(crate) fn extract_decorator_names_python(
@@ -758,7 +868,8 @@ mod tests {
         let code = "import os";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        let types = DeclaredTypes::of("python", tree.root_node(), code.as_bytes());
+        extract_import_intents_python(tree.root_node(), code.as_bytes(), &types, &mut intents);
 
         assert_eq!(intents.len(), 1);
         match &intents[0] {
@@ -774,7 +885,8 @@ mod tests {
         let code = "from os import path";
         let tree = parse(code);
         let mut intents = Vec::new();
-        extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+        let types = DeclaredTypes::of("python", tree.root_node(), code.as_bytes());
+        extract_import_intents_python(tree.root_node(), code.as_bytes(), &types, &mut intents);
 
         // Should contain a reference to the imported name
         let has_path = intents.iter().any(|i| {
@@ -800,8 +912,8 @@ mod tests {
             ("c", "a.b"),
             ("f", ".forms"),
             ("helper", "app.util.helper"),
-            ("json", "app.json"),
-            ("json", "json"),
+            ("json$json$app$json", "app.json"),
+            ("json$json$app$json", "json"),
             ("os", "os"),
             ("other", "app.util.other"),
             ("views", ".views"),
@@ -825,7 +937,8 @@ mod tests {
         ] {
             let tree = parse(code);
             let mut intents = Vec::new();
-            extract_import_intents_python(tree.root_node(), code.as_bytes(), &mut intents);
+            let types = DeclaredTypes::of("python", tree.root_node(), code.as_bytes());
+            extract_import_intents_python(tree.root_node(), code.as_bytes(), &types, &mut intents);
             let names: Vec<&str> = intents
                 .iter()
                 .map(|intent| match intent {
@@ -1083,112 +1196,73 @@ class Host:
 
     // ── extract_decorator_intents_python ─────────────────────────
 
-    #[test]
-    fn test_extract_decorator_simple() {
-        let code = "@staticmethod\ndef foo(): pass";
+    /// The calls the decorators of the first function of `code` make:
+    /// `<line> <receiver>.<name>`.
+    fn decorator_calls(code: &str) -> Vec<String> {
         let tree = parse(code);
-        let func_node = crate::pipeline::parser::test_utils::find_first_node(
+        let function = crate::pipeline::parser::test_utils::find_first_node(
             tree.root_node(),
             &["function_definition"],
-        )
-        .expect("function_definition not found");
-        let mut intents = Vec::new();
-        extract_decorator_intents_python(func_node, code.as_bytes(), &mut intents);
-
-        assert_eq!(intents.len(), 1);
-        match &intents[0] {
-            ReferenceIntent::Call {
-                method, receiver, ..
-            } => {
-                assert_eq!(method, "staticmethod");
-                assert_eq!(receiver, &None);
-            }
-            _ => panic!("Expected Call intent"),
-        }
-    }
-
-    #[test]
-    fn test_extract_decorator_with_call() {
-        let code = "@route(\"/path\")\ndef foo(): pass";
-        let tree = parse(code);
-        let func_node = crate::pipeline::parser::test_utils::find_first_node(
-            tree.root_node(),
-            &["function_definition"],
-        )
-        .expect("function_definition not found");
-        let mut intents = Vec::new();
-        extract_decorator_intents_python(func_node, code.as_bytes(), &mut intents);
-
-        assert_eq!(intents.len(), 1);
-        match &intents[0] {
-            ReferenceIntent::Call { method, .. } => {
-                assert_eq!(method, "route");
-            }
-            _ => panic!("Expected Call intent"),
-        }
-    }
-
-    #[test]
-    fn test_extract_decorator_with_attribute() {
-        let code = "@app.route\ndef foo(): pass";
-        let tree = parse(code);
-        let func_node = crate::pipeline::parser::test_utils::find_first_node(
-            tree.root_node(),
-            &["function_definition"],
-        )
-        .expect("function_definition not found");
-        let mut intents = Vec::new();
-        extract_decorator_intents_python(func_node, code.as_bytes(), &mut intents);
-
-        assert_eq!(intents.len(), 1);
-        match &intents[0] {
-            ReferenceIntent::Call { method, .. } => {
-                assert_eq!(method, "route");
-            }
-            _ => panic!("Expected Call intent"),
-        }
-    }
-
-    #[test]
-    fn test_extract_decorator_multiple() {
-        let code = "@staticmethod\n@property\ndef foo(): pass";
-        let tree = parse(code);
-        let func_node = crate::pipeline::parser::test_utils::find_first_node(
-            tree.root_node(),
-            &["function_definition"],
-        )
-        .expect("function_definition not found");
-        let mut intents = Vec::new();
-        extract_decorator_intents_python(func_node, code.as_bytes(), &mut intents);
-
-        assert_eq!(intents.len(), 2);
-        let methods: Vec<&str> = intents
-            .iter()
-            .map(|i| match i {
-                ReferenceIntent::Call { method, .. } => method.as_str(),
-                _ => panic!("Expected Call intent"),
-            })
-            .collect();
-        assert!(methods.contains(&"staticmethod"));
-        assert!(methods.contains(&"property"));
-    }
-
-    #[test]
-    fn test_extract_decorator_no_decorator() {
-        let code = "def foo(): pass";
-        let tree = parse(code);
-        let func_node = crate::pipeline::parser::test_utils::find_first_node(
-            tree.root_node(),
-            &["function_definition"],
-        )
-        .expect("function_definition not found");
-        let mut intents = Vec::new();
-        extract_decorator_intents_python(func_node, code.as_bytes(), &mut intents);
-
-        assert!(
-            intents.is_empty(),
-            "Expected no decorator intents for undecorated function"
         );
+        let types = DeclaredTypes::of("python", tree.root_node(), code.as_bytes());
+        let mut intents = Vec::new();
+        let function = function.expect("function_definition not found");
+        extract_decorator_intents_python(function, code.as_bytes(), &types, &mut intents);
+        let calls = intents.iter().map(|intent| match intent {
+            ReferenceIntent::Call {
+                method,
+                receiver,
+                line,
+                ..
+            } => match receiver {
+                Some(receiver) => format!("{line} {receiver}.{method}"),
+                None => format!("{line} {method}"),
+            },
+            other => panic!("Expected Call intent, not {other:?}"),
+        });
+        calls.collect()
+    }
+
+    /// Issue #267: what a decorator is read from is the receiver of its call.
+    #[test]
+    fn test_extract_decorator_intents() {
+        for (code, expected) in [
+            ("def foo(): pass", vec![]),
+            ("@staticmethod\ndef foo(): pass", vec!["1 staticmethod"]),
+            ("@route(\"/path\")  # why\ndef foo(): pass", vec!["1 route"]),
+            ("@app.route\ndef foo(): pass", vec!["1 @<app>.route"]),
+            ("@app.route(\"/\")\ndef foo(): pass", vec!["1 @<app>.route"]),
+            (
+                "@app.jobs.task()\ndef foo(): pass",
+                vec!["1 @<app>.jobs.task"],
+            ),
+            (
+                "@staticmethod\n@property\ndef foo(): pass",
+                vec!["1 staticmethod", "2 property"],
+            ),
+            (
+                "import web\nrouter = web.Router()\n@router.get(\"/\")\ndef foo(): pass",
+                vec!["3 @web.Router.get"],
+            ),
+            ("@handlers[0]\ndef foo(): pass", vec![]),
+            // The property of the class that the function replaces.
+            ("class A:\n    @foo.setter\n    def foo(self): pass", vec![]),
+            (
+                "class A:\n    @Base.foo.setter\n    def foo(self): pass",
+                vec![],
+            ),
+            (
+                "class A:\n    foo = attr.ib()\n    @foo.default\n    def _foo(self): pass",
+                vec!["3 @self.foo=attr.ib().default"],
+            ),
+            // A module named like the function.
+            (
+                "import foo\n@foo.cached\ndef foo(): pass",
+                vec!["2 @foo.cached"],
+            ),
+        ] {
+            assert_eq!(decorator_calls(code), expected, "{code}");
+        }
     }
 
     // ── extract_decorator_names_python ───────────────────────────

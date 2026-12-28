@@ -6,9 +6,9 @@ use tree_sitter::Node;
 
 use super::items::item_argument;
 use super::table::{Table, Told};
-use super::{CONTAINER, Collector, Dialect, FILE, Place, Shape, block_around, child_of_kind};
+use super::{CONTAINER, Collector, Dialect, FILE, Place, Shape, THIS, block_around, child_of_kind};
 use crate::models::BUILTIN_RECEIVER;
-use crate::pipeline::parser::utils::node_text;
+use crate::pipeline::parser::utils::{is_capitalized, node_text};
 
 pub(super) const DIALECT: Dialect = Dialect {
     blocks: &[],
@@ -50,8 +50,9 @@ fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
     named.map(|base| node_text(base, source)).collect()
 }
 
-/// The generic types whose value is one of their first type argument.
-const TRANSPARENT: [&str; 9] = [
+/// The generic types whose value is one of their first type argument, or gives
+/// one to `with`.
+const TRANSPARENT: [&str; 13] = [
     "Optional",
     "Annotated",
     "Final",
@@ -61,7 +62,14 @@ const TRANSPARENT: [&str; 9] = [
     "NotRequired",
     "Type",
     "type",
+    "ContextManager",
+    "AbstractContextManager",
+    "AsyncContextManager",
+    "AbstractAsyncContextManager",
 ];
+
+/// The decorators of `contextlib` making a context manager of a generator.
+const CONTEXT_MANAGERS: [&str; 2] = ["contextmanager", "asynccontextmanager"];
 
 /// The class an annotation names, with the module it is written with
 /// (`models.Repo`). `None` for a union of several and for `Any`.
@@ -110,7 +118,8 @@ fn simple_type(name: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'));
     let marked = match name.rsplit('.').next()? {
-        "Any" | "object" | "Self" | "None" => return None,
+        "Any" | "object" | "None" => return None,
+        "Self" => THIS,
         "str" | "bytes" | "int" | "float" | "bool" | "complex" | "Callable" => BUILTIN_RECEIVER,
         "list" | "dict" | "set" | "frozenset" | "tuple" | "List" | "Dict" | "Set" | "Tuple"
         | "Sequence" | "Iterable" | "Iterator" | "Mapping" => CONTAINER,
@@ -178,9 +187,34 @@ fn item<'t>(type_node: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
 }
 
 fn shape<'t>(node: Node<'t>, source: &[u8]) -> Option<Shape<'t>> {
+    if node.kind() == "call" {
+        let class = class_created(node, source)?;
+        // An object is known by its class: `cls` is what `self` is.
+        return Some(match shape(class, source) {
+            Some(_) => Shape::Same(class),
+            None => Shape::Of(class),
+        });
+    }
     let is_self =
         node.kind() == "identifier" && matches!(node_text(node, source).as_str(), "self" | "cls");
     is_self.then_some(Shape::This)
+}
+
+/// The class `call` creates an object of, whatever class has the method:
+/// `cls` for `Base.__new__(cls, name)`. Any other variable may hold any class.
+fn class_created<'t>(call: Node<'t>, source: &[u8]) -> Option<Node<'t>> {
+    let method = call.child_by_field_name("function")?;
+    let method = method.child_by_field_name("attribute")?;
+    let class = call.child_by_field_name("arguments")?.named_child(0)?;
+    let is_class = match class.kind() {
+        "identifier" => shape(class, source).is_some() || is_capitalized(&node_text(class, source)),
+        "attribute" => {
+            let name = class.child_by_field_name("attribute")?;
+            is_capitalized(&node_text(name, source))
+        }
+        _ => false,
+    };
+    (is_class && node_text(method, source) == "__new__").then_some(class)
 }
 
 /// The nodes naming a variable in the target of an assignment.
@@ -200,6 +234,13 @@ fn declare(node: Node<'_>, place: &Place, out: &mut Collector<'_>) {
             }
             let told = out.told(field("type"), value);
             assign(target, told, place, out);
+            if target.kind() == "identifier"
+                && let Some(class) = class_around(target)
+            {
+                let seen = node.end_byte()..class.end;
+                let name = out.text(target);
+                out.types.of_bodies.add(name, Told::Nothing, seen);
+            }
         }
         "named_expression" => {
             if let Some(name) = field("name") {
@@ -292,16 +333,10 @@ fn function(node: Node<'_>, out: &mut Collector<'_>) {
         return;
     };
     let scope = block_around(node, DIALECT.functions);
+    let decorators = decorators(node, out);
     let (table, visible) = match class_around(node) {
         Some(class) => {
-            // The parent of any other method is the body of its class.
-            let decorated = node
-                .parent()
-                .filter(|parent| parent.kind() == "decorated_definition");
-            let is_property = decorated.is_some_and(|decorated| {
-                child_of_kind(decorated, &["decorator"])
-                    .is_some_and(|decorator| out.text(decorator).contains("property"))
-            });
+            let is_property = decorators.iter().any(|name| name.contains("property"));
             let table = if is_property {
                 Table::Members
             } else {
@@ -311,9 +346,53 @@ fn function(node: Node<'_>, out: &mut Collector<'_>) {
         }
         None => (Table::Functions, scope.clone()),
     };
-    let named = out.text(name);
-    out.returning(node, field("return_type"), (table, named, visible));
+    let returning = (table, out.text(name), visible);
+    let is_context_manager = decorators.iter().any(|decorator| {
+        let name = decorator.rsplit('.').next().unwrap_or(decorator);
+        CONTEXT_MANAGERS.contains(&name)
+    });
+    match field("return_type").filter(|_| is_context_manager) {
+        // `with` gives what the generator yields.
+        Some(generator) => {
+            let yielded = yielded(generator, out);
+            out.types.add_returning(returning, yielded);
+        }
+        None => out.returning(node, field("return_type"), returning),
+    }
     out.item(name, &scope);
+}
+
+/// The names of the decorators of `function`: `contextlib.contextmanager`.
+fn decorators(function: Node<'_>, out: &Collector<'_>) -> Vec<String> {
+    let decorated = function.parent();
+    let Some(decorated) = decorated.filter(|parent| parent.kind() == "decorated_definition") else {
+        return Vec::new();
+    };
+    let mut cursor = decorated.walk();
+    decorated
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "decorator")
+        .filter_map(|decorator| {
+            let applied = decorator.named_child(0)?;
+            let called = applied.child_by_field_name("function");
+            Some(out.text(called.unwrap_or(applied)))
+        })
+        .collect()
+}
+
+/// What a generator of the type `generator` writes yields: `Repo` for
+/// `Iterator[Repo]` and `Generator[Repo, None, None]`.
+fn yielded(generator: Node<'_>, out: &Collector<'_>) -> Told {
+    if let Some(yielded) = item(generator, out.source) {
+        return out.written(yielded);
+    }
+    // `"Iterator[Repo]"`
+    let text = out.text(generator);
+    let arguments = text.trim_matches(['"', '\'']).split_once('[');
+    let arguments = arguments.and_then(|(_, arguments)| arguments.trim_end().strip_suffix(']'));
+    let arguments = arguments.map(|arguments| split_outside_brackets(arguments, ','));
+    let yielded = arguments.and_then(|arguments| written_type(arguments.first()?));
+    Told::written(yielded.map(|name| out.types.known_by(name, generator.start_byte())))
 }
 
 /// The class `function` is a method of.
