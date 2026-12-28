@@ -1,9 +1,11 @@
+use super::groovy::without_comments;
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;
 
 /// The entities of a Gradle build file. Its project is named after the
 /// file's directory or, at the repository root, `root_project` (see
-/// [`root_project_name`]).
+/// [`root_project_name`]). What a comment holds declares nothing, whether it
+/// spans several lines or not (issue #263).
 pub(crate) fn extract_entities_gradle(
     source: &str,
     file_path: &str,
@@ -11,12 +13,13 @@ pub(crate) fn extract_entities_gradle(
     root_project: Option<&str>,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
+    let code = without_comments(source);
 
-    let group_id = extract_gradle_group(source).unwrap_or_else(|| "unknown".to_string());
+    let group_id = extract_gradle_group(&code).unwrap_or_else(|| "unknown".to_string());
     let artifact_id = extract_gradle_artifact_name(file_path)
         .or_else(|| root_project.map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
-    let version = extract_gradle_version(source).unwrap_or_else(|| "unknown".to_string());
+    let version = extract_gradle_version(&code).unwrap_or_else(|| "unknown".to_string());
 
     let fqn = format!("gradle:{}:{}", group_id, artifact_id);
     entities.push(ParsedEntity::new(
@@ -36,15 +39,16 @@ pub(crate) fn extract_entities_gradle(
         repo_name,
     ));
 
-    for (line_idx, line) in source.lines().enumerate() {
+    for (line_idx, (line, code)) in source.lines().zip(code.lines()).enumerate() {
         let line_num = line_idx + 1;
         let trimmed = line.trim();
+        let code = code.trim();
 
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        if code.is_empty() {
             continue;
         }
 
-        if let Some(dep) = try_extract_gradle_dependency(trimmed) {
+        if let Some(dep) = try_extract_gradle_dependency(code) {
             entities.push(ParsedEntity::new(
                 &dep,
                 EntityKind::BuildDependency,
@@ -61,7 +65,7 @@ pub(crate) fn extract_entities_gradle(
             continue;
         }
 
-        if let Some(plugin) = try_extract_gradle_plugin(trimmed) {
+        if let Some(plugin) = try_extract_gradle_plugin(code) {
             entities.push(ParsedEntity::new(
                 &plugin,
                 EntityKind::BuildPlugin,
@@ -78,7 +82,7 @@ pub(crate) fn extract_entities_gradle(
             continue;
         }
 
-        if let Some(task) = try_extract_gradle_task(trimmed) {
+        if let Some(task) = try_extract_gradle_task(code) {
             entities.push(ParsedEntity::new(
                 &task,
                 EntityKind::BuildTask,
@@ -128,7 +132,7 @@ pub(crate) const SETTINGS_FILES: &[&str] = &["settings.gradle", "settings.gradle
 
 /// The `rootProject.name` a settings file sets, unless it is computed.
 pub(crate) fn root_project_name(settings: &str) -> Option<String> {
-    extract_gradle_property(settings, "rootProject.name")
+    extract_gradle_property(&without_comments(settings), "rootProject.name")
         .filter(|name| !name.is_empty() && !name.contains('$'))
 }
 
@@ -479,6 +483,10 @@ dependencies {
             ("rootProject.name=\"grid\"", Some("grid")),
             ("rootProject.name = \"${prefix}-grid\"", None),
             ("include 'a'", None),
+            (
+                "/*\nrootProject.name = 'old'\n*/\nrootProject.name = 'grid'",
+                Some("grid"),
+            ),
         ] {
             assert_eq!(root_project_name(settings).as_deref(), expected);
         }
@@ -504,5 +512,63 @@ dependencies {
             .collect();
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].name, "implementation:org.example:real-dep:1.0.0");
+    }
+
+    /// Issue #263: a comment ends where it is closed, whatever its lines
+    /// start with, and a string holds none.
+    #[test]
+    fn what_a_comment_holds_declares_nothing() {
+        let source = r#"/*
+group = 'org.old'
+version = '0.1'
+*/
+group = 'org.qa'
+plugins {
+    /*
+    id 'old-plugin'
+    */ id 'java' // id 'none'
+}
+sourceSets { main { java { exclude '**/*.java' } } }
+dependencies {
+    /*
+    implementation 'org.qa:dead:1.0'
+    */
+    /* pinned */ implementation 'org.qa:one:1.0'
+    api 'org.qa:two:2.0' /* implementation 'org.qa:dead:2.0' */
+    /** api 'org.qa:dead:3.0' */
+    runtimeOnly 'org.qa:three:3.0' // used by "it's"
+}
+/*
+task oldTask {
+}
+*/
+task newTask {
+}
+"#;
+        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", None);
+        let found: Vec<(&str, usize)> = entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.start_line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("org.qa:app", 1),
+                ("java", 9),
+                ("implementation:org.qa:one:1.0", 16),
+                ("api:org.qa:two:2.0", 17),
+                ("runtimeOnly:org.qa:three:3.0", 19),
+                ("newTask", 25),
+            ]
+        );
+        assert_eq!(
+            entities[0].signature.as_deref(),
+            Some("version: unknown, build_system: gradle")
+        );
+        // The line is kept as its file has it.
+        assert_eq!(
+            entities[4].docstring.as_deref(),
+            Some("runtimeOnly 'org.qa:three:3.0' // used by \"it's\"")
+        );
     }
 }

@@ -1,3 +1,4 @@
+use super::groovy::without_comments;
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;
 
@@ -7,16 +8,19 @@ pub(crate) fn extract_entities_jenkins(
     repo_name: &str,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
+    // As in a Gradle file, what a comment holds declares nothing (issue #263).
+    let code = without_comments(source);
 
-    for (line_idx, line) in source.lines().enumerate() {
+    for (line_idx, (line, code)) in source.lines().zip(code.lines()).enumerate() {
         let line_num = line_idx + 1;
         let trimmed = line.trim();
+        let code = code.trim();
 
-        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        if code.is_empty() {
             continue;
         }
 
-        if let Some(stage) = try_extract_jenkins_stage(trimmed) {
+        if let Some(stage) = try_extract_jenkins_stage(code) {
             entities.push(ParsedEntity::new(
                 &stage,
                 EntityKind::PipelineStage,
@@ -33,7 +37,7 @@ pub(crate) fn extract_entities_jenkins(
             continue;
         }
 
-        if let Some(step) = try_extract_jenkins_step(trimmed) {
+        if let Some(step) = try_extract_jenkins_step(code) {
             entities.push(ParsedEntity::new(
                 &step,
                 EntityKind::PipelineStep,
@@ -246,6 +250,36 @@ mod tests {
         assert!(entities.iter().all(|e| e.repo_name == "test-repo"));
         // File path preserved
         assert!(entities.iter().all(|e| e.file_path == "Jenkinsfile"));
+    }
+
+    #[test]
+    fn what_a_comment_holds_declares_nothing() {
+        let source = r#"pipeline {
+    /*
+    stage('Old') {
+        steps { sh 'old.sh' }
+    }
+    */
+    /* 1 */ stage('Clean') {
+        // echo 'no'
+        sh 'rm -rf build/*' // all of it
+        echo 'done' /*
+        echo 'no' */
+    }
+}"#;
+        let entities = extract_entities_jenkins(source, "Jenkinsfile", "test-repo");
+        let found: Vec<(&str, usize)> = entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.start_line))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("stage: Clean", 7),
+                ("sh: rm -rf build/*", 9),
+                ("echo: done", 10),
+            ]
+        );
     }
 
     #[test]

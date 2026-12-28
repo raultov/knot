@@ -234,22 +234,27 @@ fn pairs(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
 /// The code of `source`, that of the file first, then what each of its
 /// strings interpolates.
 pub(super) fn read(source: &str) -> Vec<Code<'_>> {
-    let mut reader = Reader {
-        source,
-        at: 0,
-        line: 1,
-        starts_line: true,
-        interpolated: Vec::new(),
-        depth: 0,
-        is_plain: false,
-        lone_until: [0; QUOTES.len()],
-        last_dollar_end: source.rfind("/$").unwrap_or(0),
-    };
+    let mut reader = Reader::of(source);
     let file = reader.code(false).unwrap_or_default();
     std::iter::once(file)
         .chain(reader.interpolated)
         .map(Code::of)
         .collect()
+}
+
+/// `source` with spaces in the place of its comments: the same lines, and what
+/// they hold at the same bytes.
+pub(crate) fn without_comments(source: &str) -> String {
+    let mut reader = Reader::of(source);
+    reader.code(false);
+    let mut code = String::with_capacity(source.len());
+    for comment in reader.comments {
+        code.push_str(&source[code.len()..comment.start]);
+        let blank = |byte| if byte == b'\n' { '\n' } else { ' ' };
+        code.extend(source[comment].bytes().map(blank));
+    }
+    code.push_str(&source[code.len()..]);
+    code
 }
 
 /// How a kind of string is written.
@@ -305,6 +310,9 @@ struct Reader<'s> {
     line: usize,
     /// Whether nothing was read of the line yet.
     starts_line: bool,
+    /// The bytes of each comment of the file, those of what its strings
+    /// interpolate aside.
+    comments: Vec<Range<usize>>,
     interpolated: Vec<Vec<Token<'s>>>,
     depth: usize,
     /// Whether the interpolations are taken for text, one of them having no
@@ -318,6 +326,21 @@ struct Reader<'s> {
 }
 
 impl<'s> Reader<'s> {
+    fn of(source: &'s str) -> Self {
+        Self {
+            source,
+            at: 0,
+            line: 1,
+            starts_line: true,
+            comments: Vec::new(),
+            interpolated: Vec::new(),
+            depth: 0,
+            is_plain: false,
+            lone_until: [0; QUOTES.len()],
+            last_dollar_end: source.rfind("/$").unwrap_or(0),
+        }
+    }
+
     fn rest(&self) -> &'s str {
         &self.source[self.at..]
     }
@@ -327,6 +350,14 @@ impl<'s> Reader<'s> {
         let skipped = &self.rest()[..length];
         self.line += skipped.matches('\n').count();
         self.at += length;
+    }
+
+    /// Goes over a comment of `length` bytes.
+    fn comment(&mut self, length: usize) {
+        if self.depth == 0 {
+            self.comments.push(self.at..self.at + length);
+        }
+        self.skip(length);
     }
 
     /// The tokens up to the end of the source, or up to the `}` ending an
@@ -357,12 +388,11 @@ impl<'s> Reader<'s> {
                 continue;
             }
             if rest.starts_with("//") || (self.at == 0 && rest.starts_with("#!")) {
-                self.at += rest.find('\n').unwrap_or(rest.len());
+                self.comment(rest.find('\n').unwrap_or(rest.len()));
                 continue;
             }
             if let Some(comment) = rest.strip_prefix("/*") {
-                let length = comment.find("*/").map_or(rest.len(), |end| end + 4);
-                self.skip(length);
+                self.comment(comment.find("*/").map_or(rest.len(), |end| end + 4));
                 continue;
             }
 
@@ -549,6 +579,25 @@ mod tests {
             ("x = \"// {\" }", &["x", "=", "\"// {\"", "}"]),
             (r#"x = "a\"{" // }"#, &["x", "=", r#""a\"{""#]),
         ]);
+    }
+
+    /// Issue #263: neither the lines nor what a string holds change.
+    #[test]
+    fn comments_are_blanked_in_place() {
+        for (source, expected) in [
+            ("a // b\nc", "a     \nc"),
+            ("/* é\n*/ a", "     \n   a"),
+            ("a /* b */ c /* d", "a         c     "),
+            ("x '**/*.java' // y", "x '**/*.java'     "),
+            ("u \"http://a/*\" /**/ v", "u \"http://a/*\"      v"),
+            (r"x = /a\/*b/ /* c */", r"x = /a\/*b/        "),
+            ("'''\n// a\n''' // b", "'''\n// a\n'''     "),
+            ("\"${a /* b */}\" /* c */", "\"${a /* b */}\"        "),
+            ("a\r\n// b\r\nc", "a\r\n     \nc"),
+            ("", ""),
+        ] {
+            assert_eq!(without_comments(source), expected, "{source:?}");
+        }
     }
 
     #[test]
