@@ -5,6 +5,22 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.39.2
+
+- **Fixed(deps)**: A Maven dependency written `${project.groupId}:core` was linked to nothing (#270). An expression naming the project (`${project.groupId}`, `${project.version}`), its parent (`${project.parent.version}`) or a property of the same `pom.xml` has its value in the coordinates of the project, of its dependencies and of its plugins: `checkstyle:12.3.1` where it was `checkstyle:${checkstyle.version}`. A property that only a parent POM declares stays as it is written.
+- **Fixed(deps)**: The `group` or the `version` a task sets above those of the project in a `build.gradle` was taken for the project's, whose consumers were not linked (#273). Only what the project sets counts, in `allprojects`, an `if` or a `try` too, and what `subprojects` sets when nothing else does.
+- **Fixed(deps)**: The dependencies of some targets alone, `[target.'cfg(unix)'.dependencies]` in a `Cargo.toml` (#276), and the `optionalDependencies` of a `package.json` (#277) were not dependencies. Their signature tells them from the others: `target: cfg(unix)`, `scope: optional`.
+- **Fixed(build)**: A Maven plugin without a `groupId` was not indexed (#271). It is one of `org.apache.maven.plugins`.
+- **Fixed(build)**: The `<Version>` nested in a `<PackageReference>` was shown as the version of the project, and the package had none (#278). It is that of the package, in a `Directory.Packages.props` too, and what identifies a project is read from its `<PropertyGroup>`s alone.
+- **Fixed(endpoints)**: A comment in a mapping annotation hid the endpoint or was part of its path (#272). `@GetMapping(/* don't cache */ "/owners")` is `GET /owners`, in Spring and in JAX-RS, in Java and in Kotlin, and a comment in the value of a constant is left out as well.
+- **Fixed(endpoints)**: `@GetMapping("/$metadata")` was listed as `/<metadata>` (#275). A `$` stays in the path in Java, and in Kotlin where it starts no template: `\$`, `${'$'}` and `$$"…"` are read, in the attributes and the URLs of HTTP clients too. A property of the configuration, `"${api.base}/x"`, is still listed as `/<api.base>/x`.
+- **Fixed(endpoints)**: A Java route built from a top-level constant of Kotlin, `@GetMapping(RoutesKt.ITEMS)`, was listed as `/<RoutesKt.ITEMS>` (#274). It has the value of the constant, also through `import static` or with a class named by `@file:JvmName`, and follows the Kotlin file on incremental runs.
+- **Test**: `run_cross_repo_dep_e2e.sh` and `run_build_systems_e2e.sh` Tests 25–26 have a case for each of the manifests, `run_java_e2e.sh`, `run_http_clients_e2e.sh` Test 407 and `run_incremental_e2e.sh` Test 40 for the endpoints.
+- **Upgrade**: Index with `--clean` the repositories whose manifests or routes have one of the forms above. An incremental run gives the fixes to the files it re-indexes only.
+- **Library**: `HttpLinkExt::application_path_decorators` gives the language of each type with its decorators.
+
+---
+
 ## v1.39.1
 
 - **Fixed(deps)**: A Maven project that leaves its `groupId` to its `<parent>` had no build identity, so `knot deps` linked none of its consumers (#261). It has the `groupId` and the `version` of its parent when it writes none of its own.
