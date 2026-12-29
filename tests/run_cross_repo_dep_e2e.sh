@@ -1849,6 +1849,90 @@ rm -rf "$KIT_DIR"
 echo -e "${GREEN}✓ On @qa/ui-kit, whose functions the app calls, never on the package called as the alias${NC}"
 
 echo ""
+echo "Scratch: a Maven dependency may name the groupId of its project (#270)..."
+GROUP_DIR="$(mktemp -d)"
+mkdir -p "$GROUP_DIR/lib" "$GROUP_DIR/api" "$GROUP_DIR/app"
+stale_pom com.qagroup qa-group-lib "" > "$GROUP_DIR/lib/pom.xml"
+stale_pom com.qagroup.api qa-group-app-api "" > "$GROUP_DIR/api/pom.xml"
+stale_pom com.qagroup qa-group-app "$(stale_dependency '${project.groupId}' qa-group-lib)" > "$GROUP_DIR/app/pom.xml"
+for repo in lib api app; do
+    scratch_index "$GROUP_DIR/$repo" "group-$repo" --clean
+done
+expect_consumer group-app group-lib 'DEPENDS_ON through ${project.groupId}' "$GROUP_DIR/app"
+scratch_expect "$("$KNOT_CLI_BIN" deps group-app -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")')" \
+    "group-lib" 'knot deps through ${project.groupId}'
+# The group of its parent, and a property of its own.
+printf '<project><parent><groupId>com.qagroup</groupId><artifactId>base</artifactId><version>4.2</version></parent><artifactId>qa-group-app</artifactId><properties><api.group>${project.groupId}.api</api.group></properties>%s</project>\n' \
+    "$(stale_dependency '${api.group}' '${project.artifactId}-api')" > "$GROUP_DIR/app/pom.xml"
+scratch_index "$GROUP_DIR/app" group-app
+expect_consumer group-app group-api "DEPENDS_ON through a property" "$GROUP_DIR/app"
+rm -rf "$GROUP_DIR"
+echo -e "${GREEN}✓ \${project.groupId} is com.qagroup, declared or inherited, in a property too${NC}"
+
+echo ""
+echo "Scratch: a Gradle project has its own group, not that of a task (#273)..."
+TASK_DIR="$(mktemp -d)"
+mkdir -p "$TASK_DIR/lib" "$TASK_DIR/app"
+printf "rootProject.name = 'qa-task-lib'\n" > "$TASK_DIR/lib/settings.gradle"
+printf "group = 'com.qatask'\n\ndependencies {\n    implementation 'com.qatask:qa-task-lib:1.0'\n}\n" > "$TASK_DIR/app/build.gradle"
+scratch_index "$TASK_DIR/app" task-app --clean
+task_version() {
+    neo4j_query_value "MATCH (r:Repository {name: 'task-lib'}) RETURN r.version"
+}
+for block in "task manual" "tasks.register('manual')" "tasks.withType(Jar)" "subprojects"; do
+    printf "%s {\n    group = 'documentation'\n    version = '9.9'\n}\n\ngroup = 'com.qatask'\nversion = '1.0'\n" "$block" > "$TASK_DIR/lib/build.gradle"
+    scratch_index "$TASK_DIR/lib" task-lib
+    scratch_expect "$(identity task-lib)|$(task_version)" "gradle|com.qatask|qa-task-lib|1.0" "the identity below $block"
+    scratch_expect "$(depends_on task-app)" "task-lib" "DEPENDS_ON with $block first"
+done
+# What allprojects sets is of the project, that of a task in it is not.
+printf "allprojects {\n    tasks.withType(Test) {\n        group = 'checks'\n    }\n    group = 'com.qatask'\n    version = '1.1'\n}\n" > "$TASK_DIR/lib/build.gradle"
+scratch_index "$TASK_DIR/lib" task-lib
+scratch_expect "$(identity task-lib)|$(task_version)" "gradle|com.qatask|qa-task-lib|1.1" "the identity allprojects gives"
+expect_consumer task-app task-lib "DEPENDS_ON a project allprojects names" "$TASK_DIR/app"
+rm -rf "$TASK_DIR"
+echo -e "${GREEN}✓ com.qatask:qa-task-lib is identified and linked, whatever the blocks above its group set${NC}"
+
+echo ""
+echo "Scratch: a Cargo dependency of some targets alone is one (#276)..."
+TARGET_DIR="$(mktemp -d)"
+for repo in unix pipe tool app; do
+    crate "$TARGET_DIR/$repo" "qa-target-$repo"
+done
+cat >> "$TARGET_DIR/app/Cargo.toml" <<'TOML'
+
+[target.'cfg(unix)'.dependencies]
+qa-target-unix = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+wire = { package = "qa-target-pipe", version = "1" }
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+qa-target-tool = "1"
+TOML
+for repo in unix pipe tool app; do
+    scratch_index "$TARGET_DIR/$repo" "target-$repo" --clean
+done
+expect_consumer target-app target-pipe,target-tool,target-unix "DEPENDS_ON of the target tables" "$TARGET_DIR/app"
+rm -rf "$TARGET_DIR"
+echo -e "${GREEN}✓ On those of cfg(unix), cfg(windows) and a target triple, renamed or not${NC}"
+
+echo ""
+echo "Scratch: an optional npm dependency is one (#277)..."
+OPTIONAL_DIR="$(mktemp -d)"
+mkdir -p "$OPTIONAL_DIR/kit" "$OPTIONAL_DIR/app"
+printf '{ "name": "@qa/optional-kit", "version": "1.0.0" }\n' > "$OPTIONAL_DIR/kit/package.json"
+printf 'export function paint() {}\n' > "$OPTIONAL_DIR/kit/index.ts"
+printf '{ "name": "qa-optional-app", "version": "1.0.0", "optionalDependencies": { "@qa/optional-kit": "^1.0.0" } }\n' > "$OPTIONAL_DIR/app/package.json"
+printf 'import { paint } from "@qa/optional-kit";\nexport function show() { paint(); }\n' > "$OPTIONAL_DIR/app/main.ts"
+scratch_index "$OPTIONAL_DIR/kit" optional-kit --clean
+scratch_index "$OPTIONAL_DIR/app" optional-app --clean
+expect_consumer optional-app optional-kit "DEPENDS_ON of an optional dependency" "$OPTIONAL_DIR/app"
+scratch_expect "$(scratch_callers paint optional-kit)" "show" "callers of paint in the package"
+rm -rf "$OPTIONAL_DIR"
+echo -e "${GREEN}✓ On @qa/optional-kit, whose functions the app calls${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

@@ -59,6 +59,8 @@
 #     (issue #200)
 # 31. A VCL file added after the files including it is linked to them
 #     (issue #203)
+# 40. Java routes built from the constants of a Kotlin file follow its edits,
+#     the name it gives its class and the directory it is in (issue #274)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1426,6 +1428,38 @@ expect_full_index_edges "$TWINS_DIR" "$TWINS_REPO" "methods that share a name"
 echo -e "${GREEN}✓ An unchanged caller keeps the method of its object wherever the object moves${NC}"
 
 echo ""
+echo "Test 40: Java routes built from the constants of a Kotlin file follow it (#274)..."
+KF_DIR="$WORK_DIR/kotlin_file_constants"
+KF_REPO="incremental_kotlin_file_constants_e2e_repo"
+KF_KT="$KF_DIR/src/main/kotlin/com/qa/kfc"
+KF_JAVA="$KF_DIR/src/main/java/com/qa/kfc"
+mkdir -p "$KF_KT" "$KF_DIR/shared" "$KF_JAVA/web"
+file_constants() {
+    printf '%spackage com.qa.kfc\n\nconst val ITEMS = "/items/%s"\nconst val ORDERS = "/orders/%s"\n' "${2:-}" "$1" "$1"
+}
+expect_file_constants() {
+    index_repo "$KF_DIR" "$KF_REPO"
+    [ "$(repo_paths "$KF_REPO")" = "$1" ] || fail "$2: expected [$1], got [$(repo_paths "$KF_REPO")]"
+}
+printf 'package com.qa.kfc;\n\n@RestController\npublic class ItemController {\n    @GetMapping(RoutesKt.ITEMS)\n    public String list() {\n        return "";\n    }\n}\n' > "$KF_JAVA/ItemController.java"
+printf 'package com.qa.kfc.web;\n\nimport static com.qa.kfc.RoutesKt.ORDERS;\n\n@RestController\npublic class OrderController {\n    @GetMapping(ORDERS)\n    public String list() {\n        return "";\n    }\n}\n' > "$KF_JAVA/web/OrderController.java"
+expect_file_constants "/<ORDERS>,/<RoutesKt.ITEMS>" "without Routes.kt"
+file_constants v1 > "$KF_KT/Routes.kt"
+expect_file_constants "/items/v1,/orders/v1" "after adding Routes.kt"
+file_constants v2 > "$KF_KT/Routes.kt"
+expect_file_constants "/items/v2,/orders/v2" "after editing Routes.kt alone"
+printf '// edited\n' >> "$KF_JAVA/ItemController.java"
+printf '// edited\n' >> "$KF_JAVA/web/OrderController.java"
+expect_file_constants "/items/v2,/orders/v2" "after editing the controllers alone"
+# The file gives its class another name.
+file_constants v2 $'@file:JvmName("Paths")\n' > "$KF_KT/Routes.kt"
+expect_file_constants "/<ORDERS>,/<RoutesKt.ITEMS>" "after naming the class of Routes.kt"
+rm "$KF_KT/Routes.kt"
+file_constants v3 > "$KF_DIR/shared/routes.kt"
+expect_file_constants "/items/v3,/orders/v3" "after moving the constants to a file of another directory"
+echo -e "${GREEN}✓ RoutesKt.ITEMS, and ORDERS imported from it, follow the edits, the name and the place of the file${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1467,6 +1501,7 @@ echo "  ✓ A method given to another factory of its file changes its callers (#
 echo "  ✓ Calls follow the types and the typedefs other files write (#235, #240)"
 echo "  ✓ Calls follow what the objects and the prototypes of other files are made of (#246)"
 echo "  ✓ Methods that share a name stay those of their object when it moves (#253)"
+echo "  ✓ Java routes built from the constants of a Kotlin file follow it (#274)"
 echo ""
 
 exit 0

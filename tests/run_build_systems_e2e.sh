@@ -26,6 +26,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 TEST_FILES_DIR="$SCRIPT_DIR/testing_files/build_systems"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_build_systems_data"
@@ -589,6 +590,60 @@ else
     exit 1
 fi
 rm -rf "$GROOVY_DSL"
+
+# scratch_manifest <repo> <file> <kinds>: the names of the entities of those
+# kinds in a manifest of a scratch repository.
+scratch_manifest() {
+    "$KNOT_CLI_BIN" explore "$2" -r "$1" -o json 2>/dev/null \
+        | jq -r --arg kinds "$3" '[.entities[] | select(.kind as $k | $kinds | split(",") | index($k)) | .name] | sort | join("|")'
+}
+
+# Test 25: Maven looks for a plugin without a groupId in its own group
+echo ""
+echo "Test 25: a Maven plugin without a groupId is one of org.apache.maven.plugins (#271)..."
+PLUGIN_DIR="$(mktemp -d)"
+cat > "$PLUGIN_DIR/pom.xml" <<'POM'
+<project>
+  <groupId>com.qaplugin</groupId>
+  <artifactId>qa-plugin-app</artifactId>
+  <version>1.0</version>
+  <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.1.0</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+POM
+scratch_index "$PLUGIN_DIR" build_systems_scratch_plugin_e2e_repo --clean
+scratch_expect "$(scratch_manifest build_systems_scratch_plugin_e2e_repo pom.xml build_plugin)" \
+    "org.apache.maven.plugins:maven-surefire-plugin:3.2.5|org.codehaus.mojo:exec-maven-plugin:3.1.0" "the plugins of pom.xml"
+rm -rf "$PLUGIN_DIR"
+echo -e "${GREEN}✓ maven-surefire-plugin is indexed as with its groupId written out${NC}"
+
+# Test 26: the metadata of a package is not that of the project
+echo ""
+echo "Test 26: a <Version> nested in a PackageReference is that of the package (#278)..."
+NESTED_DIR="$(mktemp -d)"
+NESTED_REPO="build_systems_scratch_nested_version_e2e_repo"
+nested_project() {
+    printf '<Project Sdk="Microsoft.NET.Sdk">\n  <ItemGroup>\n    <PackageReference Include="Serilog">\n      <Version>9.8.7</Version>\n    </PackageReference>\n  </ItemGroup>\n%s</Project>\n' "$1" > "$NESTED_DIR/App.csproj"
+    scratch_index "$NESTED_DIR" "$NESTED_REPO"
+    scratch_expect "$(scratch_manifest "$NESTED_REPO" App.csproj project_identity,build_dependency)" "App|nuget:Serilog:9.8.7" "the project and its package"
+    scratch_expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: '$NESTED_REPO', kind: 'project_identity'}) RETURN e.signature")" "version: $2, build_system: nuget" "the identity"
+    scratch_expect "$(neo4j_query_value "MATCH (r:Repository {name: '$NESTED_REPO'}) RETURN r.version")" "$2" "the version of the repository"
+}
+nested_project "" unknown
+nested_project $'  <PropertyGroup>\n    <Version>1.4.0</Version>\n  </PropertyGroup>\n' 1.4.0
+rm -rf "$NESTED_DIR"
+echo -e "${GREEN}✓ App has no version, then the 1.4.0 of its PropertyGroup, never the 9.8.7 of Serilog${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"

@@ -475,6 +475,64 @@ rm -rf "$YE_DIR"
 echo -e "${GREEN}✓ The run ends and takes the context path next to @project.version@${NC}"
 
 echo ""
+echo "Test 407: a \$ in a path links as any other character, in Java and in Kotlin (#275)..."
+OD_DIR="$(mktemp -d)"
+mkdir -p "$OD_DIR/srv" "$OD_DIR/ktsrv" "$OD_DIR/cli"
+cat > "$OD_DIR/srv/Metadata.java" <<'JAVA'
+package qa.od;
+
+@ApplicationPath(/* it's the root */ "/odata/$v4")
+public class Metadata extends Application {
+}
+
+@Path("/$metadata")
+class MetadataResource {
+    @GET
+    public String read() { return ""; }
+
+    @POST
+    @Path("/$batch")
+    public String batch() { return ""; }
+}
+JAVA
+# A template of Kotlin, in an annotation read without the constants of its file.
+printf 'package qa.od\n\nconst val ROOT = "root"\n\n@ApplicationPath("/\\$v4/$ROOT")\nclass KotlinApp : Application()\n' > "$OD_DIR/ktsrv/KotlinApp.kt"
+cat > "$OD_DIR/cli/JavaClient.java" <<'JAVA'
+package qa.od;
+
+public class JavaClient {
+    private final RestTemplate rest = new RestTemplate();
+
+    public String read() { return rest.getForObject("http://qa-od/odata/$v4/$metadata", String.class); }
+}
+JAVA
+cat > "$OD_DIR/cli/KotlinClient.kt" <<'KOTLIN'
+package qa.od
+
+const val METADATA = $$"/odata/$v4/$metadata"
+
+class KotlinClient(private val rest: RestTemplate) {
+    fun read(): String? {
+        /* it's gone /* nested */ rest.getForObject("http://qa-od/gone", String::class.java) */
+        return rest.getForObject("http://qa-od$METADATA", String::class.java)
+    }
+
+    fun batch(): String? = rest.postForObject("http://qa-od/odata/\$v4/${'$'}metadata/\$batch", null, String::class.java)
+}
+KOTLIN
+for od_repo in srv ktsrv cli; do
+    scratch_index "$OD_DIR/$od_repo" "qa-od-$od_repo" --clean
+done
+scratch_expect "$(scratch_rows "MATCH (c:Entity {repo_name: 'qa-od-cli', kind: 'http_client_call'}) WITH split(c.fqn, '[')[0] + ' ' + c.name AS call RETURN call ORDER BY call")" \
+    'qa.od.JavaClient.read GET /odata/$v4/$metadata,qa.od.KotlinClient.batch POST /odata/$v4/$metadata/$batch,qa.od.KotlinClient.read GET /odata/$v4/$metadata' "client calls"
+scratch_expect "$(scratch_rows "MATCH (c:Entity {repo_name: 'qa-od-cli'})-[:HTTP_CALLS]->(e:Entity {repo_name: 'qa-od-srv'}) WITH split(c.fqn, '[')[0] + '->' + e.name AS link RETURN link ORDER BY link")" \
+    'qa.od.JavaClient.read->GET /$metadata,qa.od.KotlinClient.batch->POST /$metadata/$batch,qa.od.KotlinClient.read->GET /$metadata' "HTTP_CALLS links"
+scratch_expect "$(scratch_rows "MATCH (r:Repository) WHERE r.name IN ['qa-od-srv', 'qa-od-ktsrv'] UNWIND r.http_context_paths AS path RETURN path ORDER BY path")" \
+    '/$v4/<ROOT>,/odata/$v4' "the paths of the applications"
+rm -rf "$OD_DIR"
+echo -e "${GREEN}✓ The calls to /\$metadata and /\$batch reach their handlers, through @ApplicationPath(\"/odata/\$v4\")${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -491,6 +549,7 @@ echo "  ✓ An unchanged run relinks after a server's configuration changes"
 echo "  ✓ --watch relinks when only a server's application.yml is saved"
 echo "  ✓ Paths built from constants of other files resolve and follow them"
 echo "  ✓ A configuration file with an error is read once, its other documents kept"
+echo "  ✓ A \$ that starts no template stays in the paths of clients and servers"
 echo ""
 
 exit 0

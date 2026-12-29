@@ -1118,6 +1118,104 @@ STATIC_PKG="com.example.knot.statics.web"
 assert_endpoints 77 "GET /statics/api/v1/orders/{id} $STATIC_PKG.OrderController.read,GET /statics/items $STATIC_PKG.ItemController.list" \
     "Statically imported route constants resolve" --path /statics
 
+# scratch_endpoints <repo> [flags...]: "<method> <path>" of its endpoints.
+scratch_endpoints() {
+    local repo=$1
+    shift
+    "$KNOT_CLI_BIN" endpoints -r "$repo" "$@" -o json 2>/dev/null \
+        | jq -r '[.endpoints[] | "\(.method) \(.path)"] | sort | join(",")'
+}
+
+# A comment is no part of an annotation, whatever it holds (issue #272).
+echo ""
+echo "Scratch: a comment in a mapping annotation is no part of its path (#272)..."
+NOTED_SCRATCH="$(mktemp -d)"
+NOTED_REPO="java_scratch_noted_routes_e2e_repo"
+cat > "$NOTED_SCRATCH/NotedController.java" <<'JAVA'
+package qa.noted;
+
+@RestController
+@RequestMapping(/* it's the root */ "/noted")
+public class NotedController {
+    static final String BASE = "/base" /* it's, one */ + "/x";
+
+    @GetMapping(/* don't cache */ "/owners")
+    public String owners() { return ""; }
+
+    @GetMapping({
+        "/first", // the main one, kept
+        /* "/gone", */
+        "/second" // it's (still) used
+    })
+    public String both() { return ""; }
+
+    @GetMapping("/files/*/meta") // don't
+    public String files() { return ""; }
+
+    @GetMapping(BASE)
+    public String base() { return ""; }
+}
+JAVA
+printf 'package qa.noted;\n\n@Path(/* it'"'"'s */ "/stock")\npublic class StockResource {\n    @GET\n    @Path("{id}" /* don'"'"'t */)\n    public String read() { return ""; }\n}\n' > "$NOTED_SCRATCH/StockResource.java"
+printf 'package qa.noted\n\n@RestController\nclass NestedController {\n    @GetMapping(/* outer /* don'"'"'t */ it'"'"'s still one */ "/nested")\n    fun nested(): String = ""\n}\n' > "$NOTED_SCRATCH/NestedController.kt"
+noted_routes() {
+    scratch_endpoints "$NOTED_REPO"
+}
+scratch_expect_every_run "$NOTED_SCRATCH" "$NOTED_REPO" noted_routes \
+    "GET /nested,GET /noted/base/x,GET /noted/files/*/meta,GET /noted/first,GET /noted/owners,GET /noted/second,GET /stock/{id}" NotedController.java
+rm -rf "$NOTED_SCRATCH"
+echo -e "${GREEN}✓ Each path is listed as without the comments, in Spring, JAX-RS and Kotlin${NC}"
+
+# A `$` is one in Java, and in Kotlin where it starts no template (issue #275).
+echo ""
+echo "Scratch: a literal \$ stays in the path of a route (#275)..."
+DOLLAR_SCRATCH="$(mktemp -d)"
+DOLLAR_REPO="java_scratch_dollar_routes_e2e_repo"
+cat > "$DOLLAR_SCRATCH/ODataController.java" <<'JAVA'
+package qa.odata;
+
+@RestController
+public class ODataController {
+    static final String BATCH = "/$batch";
+
+    @GetMapping("/$metadata")
+    public String metadata() { return ""; }
+
+    @PostMapping(BATCH)
+    public String batch() { return ""; }
+
+    @GetMapping("${api.base}/configured")
+    public String configured() { return ""; }
+}
+JAVA
+printf 'package qa.odata;\n\n@Path("/$meta")\npublic class MetaResource {\n    @GET\n    public String read() { return ""; }\n}\n' > "$DOLLAR_SCRATCH/MetaResource.java"
+cat > "$DOLLAR_SCRATCH/KotlinController.kt" <<'KOTLIN'
+package qa.odata
+
+const val API = "/k"
+
+@RestController
+@RequestMapping("$API/v1")
+class KotlinController {
+    @GetMapping("/\$escaped")
+    fun escaped(): String = ""
+
+    @GetMapping("/${'$'}char")
+    fun char(): String = ""
+
+    @GetMapping($$"/$many$$API")
+    fun many(): String = ""
+}
+KOTLIN
+dollar_routes() {
+    scratch_endpoints "$DOLLAR_REPO"
+}
+scratch_expect_every_run "$DOLLAR_SCRATCH" "$DOLLAR_REPO" dollar_routes \
+    'GET /$meta,GET /$metadata,GET /<api.base>/configured,GET /k/v1/$char,GET /k/v1/$escaped,GET /k/v1/$many/k,POST /$batch' ODataController.java
+scratch_expect "$(scratch_endpoints "$DOLLAR_REPO" --path '/$metadata')" 'GET /$metadata' "endpoints --path"
+rm -rf "$DOLLAR_SCRATCH"
+echo -e "${GREEN}✓ /\$metadata is listed as it is written and found by --path${NC}"
+
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
 # Page with the same names; each Page.head calls the inherited title(), bare
