@@ -25,7 +25,7 @@ mod utils;
 mod tests;
 
 pub(crate) use capture::handle_groovy_capture;
-pub(crate) use tokens::without_comments;
+pub(crate) use tokens::{string_set, without_comments};
 
 use std::cmp::Reverse;
 use std::collections::HashSet;

@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::pipeline::parser::utils::is_capitalized;
+use crate::pipeline::parser::utils::{is_capitalized, leading_string_literal};
 
 /// How many tokens a list of type arguments may have.
 const MAX_TYPE_ARGUMENTS: usize = 256;
@@ -158,6 +158,29 @@ impl<'s> Code<'s> {
         None
     }
 
+    /// Whether the token at `index` is the first of a statement.
+    fn starts_statement(&self, index: usize) -> bool {
+        let is_end = |token: &Token<'_>| [";", "{", "}", "->"].iter().any(|end| token.is(end));
+        self.get(index).is_some_and(|token| token.starts_line)
+            || self.before(index).is_some_and(is_end)
+    }
+
+    /// The word naming the block that the brace at `open` opens: `if` for
+    /// `if (…) {`, `allprojects` for `configure(allprojects) {`.
+    fn block_name(&self, open: usize) -> Option<&'s str> {
+        let before = open.checked_sub(1)?;
+        if !self.is(before, ")") {
+            return self.word(before);
+        }
+        let arguments = self.opening(before)?;
+        let name = self.word(arguments.checked_sub(1)?)?;
+        if name == "configure" {
+            self.word(arguments + 1)
+        } else {
+            Some(name)
+        }
+    }
+
     /// The bytes of the source `tokens` span.
     pub(super) fn bytes(&self, tokens: &Range<usize>) -> Range<usize> {
         let start = self.get(tokens.start).map_or(usize::MAX, |token| token.at);
@@ -255,6 +278,34 @@ pub(crate) fn without_comments(source: &str) -> String {
     }
     code.push_str(&source[code.len()..]);
     code
+}
+
+/// The first string a statement of `source` sets `name` to (`group = 'org.qa'`,
+/// `group 'org.qa'`), in no block or in those `enters` accepts the name of
+/// ([`Code::block_name`]): the others set it for something else.
+pub(crate) fn string_set(
+    source: &str,
+    name: &str,
+    enters: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let code = Code::of(Reader::of(source).code(false).unwrap_or_default());
+    let mut index = 0;
+    while let Some(token) = code.get(index) {
+        if token.is_word(name) && code.starts_statement(index) {
+            let value = code.get(index + 1 + usize::from(code.is(index + 1, "=")));
+            let value = value.and_then(|value| leading_string_literal(value.text));
+            if value.is_some() {
+                return value;
+            }
+        }
+        let is_entered = token.is("{") && code.block_name(index).is_some_and(&enters);
+        index = if is_entered {
+            index + 1
+        } else {
+            code.after(index)
+        };
+    }
+    None
 }
 
 /// How a kind of string is written.

@@ -1,4 +1,4 @@
-use super::groovy::without_comments;
+use super::groovy::{string_set, without_comments};
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;
 
@@ -103,19 +103,16 @@ pub(crate) fn extract_entities_gradle(
     entities
 }
 
+/// What the project sets `key` to, or else what it sets for its subprojects. A
+/// block may set one of its own, as that of a task does, wherever it is in the
+/// file (issue #273).
 fn extract_gradle_property(source: &str, key: &str) -> Option<String> {
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(key)
-            && let Some(after_keyword) = trimmed.strip_prefix(key)
-        {
-            let rest = after_keyword.trim_start_matches([' ', '=']).trim();
-            if let Some(quoted) = leading_string_literal(rest) {
-                return Some(quoted);
-            }
-        }
-    }
-    None
+    let is_of_project = |block: &str| matches!(block, "allprojects" | "if" | "else" | "try");
+    string_set(source, key, is_of_project).or_else(|| {
+        string_set(source, key, |block| {
+            is_of_project(block) || block == "subprojects"
+        })
+    })
 }
 
 fn extract_gradle_group(source: &str) -> Option<String> {
@@ -132,7 +129,10 @@ pub(crate) const SETTINGS_FILES: &[&str] = &["settings.gradle", "settings.gradle
 
 /// The `rootProject.name` a settings file sets, unless it is computed.
 pub(crate) fn root_project_name(settings: &str) -> Option<String> {
-    extract_gradle_property(&without_comments(settings), "rootProject.name")
+    without_comments(settings)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("rootProject.name"))
+        .find_map(|rest| leading_string_literal(rest.trim_start_matches([' ', '='])))
         .filter(|name| !name.is_empty() && !name.contains('$'))
 }
 
@@ -570,5 +570,70 @@ task newTask {
             entities[4].docstring.as_deref(),
             Some("runtimeOnly 'org.qa:three:3.0' // used by \"it's\"")
         );
+    }
+
+    /// Issue #273: a block sets the `group` and the `version` of what it
+    /// configures, unless that is the project.
+    #[test]
+    fn a_project_has_the_group_no_other_block_sets() {
+        const OWN: &str = "\ngroup = 'org.qa'\nversion = '1.0'\n";
+        for block in [
+            "task manual {\n    group = 'docs'\n    version = '9'\n}",
+            "task manual { group = 'docs'; version = '9' }",
+            "tasks.register('manual') {\n    group = 'docs'\n    version = '9'\n}",
+            "tasks.register(\n    'manual',\n    Copy\n) {\n    group 'docs'\n    version '9'\n}",
+            "tasks.withType(Jar) {\n    if (it) {\n        group = 'docs'\n        version = '9'\n    }\n}",
+            "publishing {\n    publications {\n        maven(Publication) {\n            version = '9'\n        }\n    }\n}",
+            "plugins {\n    id 'org.x' \\\n    version '9'\n}",
+            "configure(project(':docs')) {\n    group = 'docs'\n    version = '9'\n}",
+            "subprojects {\n    group = 'docs'\n    version = '9'\n}",
+            "def shown = {\n    group = 'docs'\n    version = '9'\n}",
+            "def text = '''\ngroup = 'docs'\nversion = '9'\n'''",
+            "copy(\n    group: 'docs',\n    version: '9'\n)",
+            "println \"}\"\ntask manual {\n    println '}'\n    group = 'docs'\n    version = '9'\n}",
+        ] {
+            for source in [format!("{block}{OWN}"), format!("{OWN}{block}")] {
+                assert_eq!(coordinates(&source), ["org.qa", "1.0"], "{source}");
+            }
+        }
+        // What only a block of another thing sets is not told of the project.
+        let source = "task manual {\n    group = 'docs'\n    version = '9'\n}";
+        assert_eq!(coordinates(source), ["unknown", "unknown"]);
+    }
+
+    /// Issue #273: these blocks are of the project too, that of its
+    /// subprojects when nothing else tells.
+    #[test]
+    fn some_blocks_are_of_the_project() {
+        const OWN: &str = "    group = 'org.qa'\n    version = '1.0'\n";
+        for source in [
+            format!("allprojects {{\n{OWN}}}"),
+            format!("allprojects {{ project ->\n{OWN}}}"),
+            format!("configure(allprojects) {{ project ->\n{OWN}}}"),
+            format!("allprojects {{\n    tasks.withType(Test) {{ group = 'docs' }}\n{OWN}}}"),
+            "allprojects { group = 'org.qa'; version = '1.0' }".to_string(),
+            format!("if (release) {{\n{OWN}}} else {{\n    version = '1.0-SNAPSHOT'\n}}"),
+            format!("if (!release) {{\n    group = other\n}} else {{\n{OWN}}}"),
+            format!("if (release)\n{{\n{OWN}}}"),
+            format!("try {{\n{OWN}}} catch (ignored) {{\n    version = 'none'\n}}"),
+            format!("subprojects {{\n{OWN}}}"),
+            format!("configure(subprojects) {{\n{OWN}}}"),
+            "group='org.qa'\nversion \"1.0\"".to_string(),
+            "group 'org.qa'; version '1.0'".to_string(),
+            "group = \"\"\"org.qa\"\"\"\nversion = '1.0' // '2.0'".to_string(),
+        ] {
+            assert_eq!(coordinates(&source), ["org.qa", "1.0"], "{source}");
+        }
+    }
+
+    /// The group and the version of the project of `source`.
+    fn coordinates(source: &str) -> [String; 2] {
+        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", None);
+        let group = entities[0].name.strip_suffix(":app").unwrap();
+        let signature = entities[0].signature.as_deref().unwrap();
+        let version = signature
+            .strip_prefix("version: ")
+            .and_then(|rest| rest.strip_suffix(", build_system: gradle"));
+        [group.to_string(), version.unwrap().to_string()]
     }
 }
