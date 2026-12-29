@@ -205,6 +205,15 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   renames it for its members, `"kit": "npm:@acme/ui-kit@^1.0.0"` in
   `package.json`) links to the crate or the package it is really on. The alias
   is in its signature (`alias: net`).
+- **Dependencies of some targets and optional ones** link as any other:
+  `[target.'cfg(unix)'.dependencies]` in `Cargo.toml` (`target: cfg(unix)` in
+  the signature) and `optionalDependencies` in `package.json`
+  (`scope: optional`).
+- **Maven expressions**: a coordinate may name the project
+  (`${project.groupId}`, `${project.version}`, those of its `<parent>`
+  included) or a property of the same `pom.xml`. One that only a parent POM
+  declares is not read: the dependency keeps the expression as it is written
+  and links to nothing.
 - **The identity follows the manifest**: deleting, gitignoring or renaming a
   library's build manifest clears or changes its identity at its next run, and
   removes the `DEPENDS_ON` edges of the consumers that no longer declare it.
@@ -304,13 +313,15 @@ always reported separately.
 Knot uses the identity declared in the build manifest: the npm package `name`
 field (including `@scope/name`, which is stored split as scope + package),
 Maven's `<groupId>:<artifactId>` (with the groupId of the `<parent>` when the
-project has none of its own), Gradle's `group` with the directory of
-`build.gradle` (at the repository root, the `rootProject.name` of
-`settings.gradle`, else the repository's directory), Cargo's `[package].name`,
-or MSBuild's `<PackageId>`. A declared dependency is matched within its own
-ecosystem: a Maven or Gradle one never links to a crate named like its group. The dashes-to-underscores conversion applies to Rust crates
-picked up without a nearest-crate anchor only — it does not apply to npm,
-Maven, or Gradle names. Use `knot repos` to confirm the canonical name.
+project has none of its own), Gradle's `group` (the one the project sets, not
+that of a task or a publication) with the directory of `build.gradle` (at the
+repository root, the `rootProject.name` of `settings.gradle`, else the
+repository's directory), Cargo's `[package].name`, or MSBuild's `<PackageId>`.
+A declared dependency is matched within its own ecosystem: a Maven or Gradle
+one never links to a crate named like its group. The dashes-to-underscores
+conversion applies to Rust crates picked up without a nearest-crate anchor
+only — it does not apply to npm, Maven, or Gradle names. Use `knot repos` to
+confirm the canonical name.
 
 ### Results look stale after a build-file change
 

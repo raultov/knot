@@ -23,7 +23,11 @@ serves `GET /api/owners/42`?".
 - Paths built from string constants resolve: literals, `+` concatenation,
   Kotlin templates (`"$API/items"`), and constants declared in the same
   file or in another file of the repository (found through the imports and
-  the package).
+  the package; from Java, a Kotlin top-level one by the class of its file,
+  `RoutesKt.ITEMS`).
+- A `$` that starts no Kotlin template stays in the path, and comments in an
+  annotation are left out. Quote such a path, or the shell takes the `$` for
+  a variable: `knot endpoints --path '/$metadata'`.
 - Path-variable patterns are dropped: `{id: [0-9]+}` → `{id}`.
 
 ## Not covered
@@ -38,7 +42,8 @@ serves `GET /api/owners/42`?".
   OpenAPI generator) are not in the source tree, so their implementations
   carry no routing annotations to index.
 - A constant that cannot be resolved stays visible as `<expression>`
-  (`GET /api/<Routes.BASE>/items`).
+  (`GET /api/<Routes.BASE>/items`), and so does a property of the
+  configuration (`"${api.base}/items"` → `GET /<api.base>/items`).
 
 ## Parameters
 
