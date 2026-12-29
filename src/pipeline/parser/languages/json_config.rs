@@ -91,6 +91,7 @@ fn extract_package_json(
         ("dependencies", "scope: compile"),
         ("devDependencies", "scope: dev"),
         ("peerDependencies", "scope: peer"),
+        ("optionalDependencies", "scope: optional"),
     ];
 
     for (section, scope) in &dep_sections {
@@ -134,6 +135,7 @@ fn extract_package_json(
         "dependencies",
         "devDependencies",
         "peerDependencies",
+        "optionalDependencies",
         "scripts",
     ]
     .iter()
@@ -427,6 +429,35 @@ mod tests {
             .collect();
         assert!(props.iter().any(|p| p.name == "start"));
         assert!(props.iter().any(|p| p.name == "test"));
+    }
+
+    /// Issue #277: an optional dependency is one, not a property.
+    #[test]
+    fn every_section_of_dependencies_is_read() {
+        let source = r#"{
+  "name": "app",
+  "dependencies": { "one": "1" },
+  "devDependencies": { "two": "2" },
+  "peerDependencies": { "three": "3" },
+  "optionalDependencies": { "@qa/four": "^4.0.0", "kit": "npm:@qa/five@5" }
+}"#;
+        let entities = extract_entities_json_config(source, "package.json", "qa");
+        let mut found: Vec<_> = entities
+            .iter()
+            .filter(|e| e.kind == EntityKind::BuildDependency)
+            .map(|e| (e.name.as_str(), e.signature.as_deref().unwrap()))
+            .collect();
+        found.sort();
+        let expected = [
+            ("npm:@qa/five:5", "scope: optional, alias: kit"),
+            ("npm:@qa/four:^4.0.0", "scope: optional"),
+            ("npm:one:1", "scope: compile"),
+            ("npm:three:3", "scope: peer"),
+            ("npm:two:2", "scope: dev"),
+        ];
+        assert_eq!(found, expected);
+        let is_property = |e: &&ParsedEntity| e.kind == EntityKind::ConfigProperty;
+        assert_eq!(entities.iter().filter(is_property).count(), 0);
     }
 
     #[test]
