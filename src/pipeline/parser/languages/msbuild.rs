@@ -244,8 +244,12 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
         let include = attr(item, "Include").or_else(|| attr(item, "Update"));
         let Some(name) = include else { continue };
 
-        // Version resolution: attribute or element → CPM → "unknown"
-        let version = if let Some(v) = metadata(item, "Version") {
+        // Version resolution: VersionOverride → Version → CPM → "unknown".
+        // VersionOverride on a PackageReference takes precedence over the
+        // centrally defined PackageVersion (#280).
+        let version = if let Some(v) = metadata(item, "VersionOverride") {
+            v
+        } else if let Some(v) = metadata(item, "Version") {
             v
         } else if let Some(v) = cpm.get(&name) {
             v.clone()
@@ -774,6 +778,37 @@ mod tests {
     }
 
     // ---- B-3 CPM resolution ----
+
+    #[test]
+    fn test_extract_csproj_version_override_beats_cpm() {
+        // #280: VersionOverride on a PackageReference takes precedence over the
+        // centrally defined PackageVersion, both as an attribute and nested.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+        let app_dir = repo_root.join("src").join("App");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            repo_root.join("Directory.Packages.props"),
+            props_declaring("1.0.0").replace("Foo", "Serilog"),
+        )
+        .unwrap();
+
+        let attribute = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog" VersionOverride="2.0.0" />
+  </ItemGroup>
+</Project>"#;
+        assert_eq!(only_dependency(repo_root, attribute), "nuget:Serilog:2.0.0");
+
+        let nested = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog">
+      <VersionOverride>2.0.0</VersionOverride>
+    </PackageReference>
+  </ItemGroup>
+</Project>"#;
+        assert_eq!(only_dependency(repo_root, nested), "nuget:Serilog:2.0.0");
+    }
 
     #[test]
     fn test_extract_csproj_cpm_resolves_version_from_props() {
