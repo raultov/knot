@@ -8,8 +8,8 @@
 //!
 //! - [`extract_entities_csproj`] — emits one `ProjectIdentity` and one
 //!   `BuildDependency` per `<PackageReference>`. Version comes from the
-//!   element's `Version` attribute; if absent, falls back to the
-//!   Central Package Management map built from
+//!   element's `Version` attribute or child element; if absent, falls back
+//!   to the Central Package Management map built from
 //!   [`extract_entities_props`], then to `"unknown"`.
 //! - [`extract_entities_props`] — emits no entities in v1; the props file
 //!   is parsed into the parse run's CPM cache on its first lookup by a
@@ -22,6 +22,9 @@
 //! 2. `<AssemblyName>...</AssemblyName>`
 //! 3. The csproj's file stem (the `gradle.rs:127-134` containing-directory
 //!    precedent)
+//!
+//! The first two are properties, as the `<Version>` of the project is
+//! ([`property`]).
 //!
 //! MSBuild files are commonly UTF-8 with a leading BOM on Windows — defensive
 //! strip is applied unconditionally before parsing (see §10.4).
@@ -48,19 +51,34 @@ fn strip_utf8_bom(source: &str) -> &str {
     source.strip_prefix('\u{FEFF}').unwrap_or(source)
 }
 
-/// Local-name child lookup — recursive, since `<PackageId>`, `<Version>`,
-/// `<AssemblyName>` live one or two levels deep (e.g. inside
-/// `<PropertyGroup>`). Mirrors `xml.rs:130-137` semantics for direct
-/// children but walks the subtree for MSBuild's nested shape.
-fn child_text(parent: &roxmltree::Node, tag: &str) -> Option<String> {
-    for node in parent.descendants() {
-        if node.tag_name().name() == tag
-            && let Some(text) = node.text()
-        {
-            return Some(text.trim().to_string());
-        }
-    }
-    None
+/// The value of the first property `name` of the project that has one. The
+/// metadata of its items (`<PackageReference>`) and what its targets set while
+/// they run are none of its properties (issue #278).
+fn property(project: &roxmltree::Node, name: &str) -> Option<String> {
+    let is_in_target = |node: &roxmltree::Node| {
+        node.ancestors()
+            .any(|outer| outer.tag_name().name() == "Target")
+    };
+    project
+        .descendants()
+        .filter(|node| node.tag_name().name() == "PropertyGroup" && !is_in_target(node))
+        .flat_map(|group| group.children())
+        .filter(|node| node.tag_name().name() == name)
+        .find_map(text_of)
+}
+
+/// The metadata `name` of an item, written as an attribute or as an element.
+fn metadata(item: roxmltree::Node, name: &str) -> Option<String> {
+    attr(item, name).or_else(|| {
+        item.children()
+            .filter(|node| node.tag_name().name() == name)
+            .find_map(text_of)
+    })
+}
+
+fn text_of(node: roxmltree::Node) -> Option<String> {
+    let text = node.text().map(str::trim);
+    text.filter(|text| !text.is_empty()).map(str::to_string)
 }
 
 /// Locate the first attribute value matching `attr` on `node`. Local-name
@@ -134,7 +152,7 @@ fn parse_props_file(path: &Path) -> CpmMap {
     for item in doc.descendants().filter(|n| {
         n.tag_name().name() == "PackageVersion" || n.tag_name().name() == "PackageVersionOverride"
     }) {
-        if let (Some(include), Some(version)) = (attr(item, "Include"), attr(item, "Version")) {
+        if let (Some(include), Some(version)) = (attr(item, "Include"), metadata(item, "Version")) {
             map.insert(include, version);
         }
     }
@@ -180,15 +198,15 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown");
-    let (identity, identity_marker) = if let Some(pkg_id) = child_text(&root, "PackageId") {
+    let (identity, identity_marker) = if let Some(pkg_id) = property(&root, "PackageId") {
         (pkg_id, Some(PACKAGE_ID_MARKER))
-    } else if let Some(asm) = child_text(&root, "AssemblyName") {
+    } else if let Some(asm) = property(&root, "AssemblyName") {
         (asm, None)
     } else {
         (stem.to_string(), None)
     };
 
-    let version = child_text(&root, "Version").unwrap_or_else(|| "unknown".to_string());
+    let version = property(&root, "Version").unwrap_or_else(|| "unknown".to_string());
 
     let fqn = format!("nuget:{identity}");
     let mut signature = format!("version: {}, build_system: nuget", version);
@@ -213,7 +231,8 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
 
     // Walk for <PackageReference> elements. We accept any of:
     //   <PackageReference Include="X" Version="Y" />
-    //   <PackageReference Include="X">         ← version via CPM or unknown
+    //   <PackageReference Include="X"><Version>Y</Version></PackageReference>
+    //   <PackageReference Include="X" />       ← version via CPM or unknown
     //   <PackageReference Update="X" Version="Y" />   (Update is rare but valid)
     //   <PackageReference Update="X" />        (CPM fallback)
     //
@@ -225,8 +244,8 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
         let include = attr(item, "Include").or_else(|| attr(item, "Update"));
         let Some(name) = include else { continue };
 
-        // Version resolution: attribute → CPM → "unknown"
-        let version = if let Some(v) = attr(item, "Version") {
+        // Version resolution: attribute or element → CPM → "unknown"
+        let version = if let Some(v) = metadata(item, "Version") {
             v
         } else if let Some(v) = cpm.get(&name) {
             v.clone()
@@ -541,6 +560,69 @@ mod tests {
             .collect();
         let sig = identities[0].signature.as_ref().unwrap();
         assert!(sig.contains("version: 1.4.0"), "got {sig}");
+    }
+
+    /// Issue #278: the identity of a project is told by its properties. An item
+    /// and a target may have a `<Version>` of their own.
+    #[test]
+    fn the_metadata_of_an_item_is_none_of_the_project() {
+        const SERILOG: &str = r#"<ItemGroup><PackageReference Include="Serilog">
+            <Version> 9.8.7 </Version><PackageId>Item.Id</PackageId>
+            <AssemblyName>Item.Name</AssemblyName></PackageReference></ItemGroup>"#;
+        const TARGET: &str = r#"<Target Name="Pack"><PropertyGroup><Version>7.7.7</Version>
+            <PackageId>Target.Id</PackageId></PropertyGroup></Target>"#;
+        const UNKNOWN: &str = "version: unknown, build_system: nuget";
+        for (properties, name, signature) in [
+            ("", "App", UNKNOWN),
+            ("<PropertyGroup><Version/></PropertyGroup>", "App", UNKNOWN),
+            (
+                "<PropertyGroup><Version>1.4.0</Version></PropertyGroup>",
+                "App",
+                "version: 1.4.0, build_system: nuget",
+            ),
+            (
+                "<PropertyGroup/><Choose><When Condition=\"true\"><PropertyGroup>\
+                 <Version>1.4.0</Version><AssemblyName>Own</AssemblyName>\
+                 </PropertyGroup></When></Choose>",
+                "Own",
+                "version: 1.4.0, build_system: nuget",
+            ),
+            (
+                "<PropertyGroup><PackageId>Own.Id</PackageId></PropertyGroup>",
+                "Own.Id",
+                "version: unknown, build_system: nuget, identity: package_id",
+            ),
+        ] {
+            for source in [
+                format!("<Project>{SERILOG}{TARGET}{properties}</Project>"),
+                format!("<Project>{properties}{TARGET}{SERILOG}</Project>"),
+            ] {
+                let entities = call_extract(&source, "App.csproj", "/repo", "/repo");
+                let identity = &entities[0];
+                assert_eq!(identity.kind, EntityKind::ProjectIdentity);
+                assert_eq!(identity.name, name, "{source}");
+                assert_eq!(identity.signature.as_deref(), Some(signature), "{source}");
+                // It is that of the dependency.
+                assert_eq!(entities[1].name, "nuget:Serilog:9.8.7", "{source}");
+                assert_eq!(entities.len(), 2, "{source}");
+            }
+        }
+    }
+
+    /// Issue #278: the metadata of an item is an attribute or an element.
+    #[test]
+    fn test_cpm_version_of_an_element() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Directory.Packages.props"),
+            "<Project><ItemGroup><PackageVersion Include=\"Foo\"><Version>3.1.0</Version>\
+             </PackageVersion></ItemGroup></Project>",
+        )
+        .unwrap();
+        assert_eq!(
+            only_dependency(dir.path(), VERSIONLESS_FOO),
+            "nuget:Foo:3.1.0"
+        );
     }
 
     #[test]
