@@ -734,6 +734,151 @@ fn test_java_route_constants_from_static_imports() {
     }
 }
 
+const FACADE_FILES: &[(&str, &str)] = &[
+    (
+        "src/main/kotlin/com/qa/api/Routes.kt",
+        "package com.qa.api\n\nconst val ITEMS = \"/items\"\nconst val ORDERS = \"$ITEMS/orders\"\n\nobject Hidden {\n    const val INNER = \"/inner\"\n}\n",
+    ),
+    // Before `Routes.kt`, with a constant of its own under one of its names.
+    (
+        "src/main/kotlin/com/qa/api/Extra.kt",
+        "package com.qa.api\n\nprivate const val ITEMS = \"/private\"\nconst val EXTRA = \"/extra$ITEMS\"\n",
+    ),
+    (
+        "src/main/kotlin/com/qa/api/named.kt",
+        "// The API\n@file:Suppress(\"unused\")\n@file:JvmName(/* it's */ \"Named\")\npackage com.qa.api\n\nconst val USERS = \"/users\"\n",
+    ),
+    (
+        "src/main/kotlin/com/qa/api/parts.kt",
+        "@file:[JvmName(\"Parts\") JvmMultifileClass]\n\npackage com.qa.api\n\nconst val PART = \"/part\"\n",
+    ),
+    // Nor is a directory that of its package.
+    (
+        "src/main/kotlin/1-api.v2.kt",
+        "package com.qa.api\n\nconst val DATED = \"/dated\"\n",
+    ),
+    ("src/main/kotlin/Root.kt", "const val ROOT = \"/root\"\n"),
+];
+
+const FACADE_SAME_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/api/SameController.java",
+    r#"package com.qa.api;
+@RestController
+public class SameController {
+    @GetMapping(RoutesKt.ITEMS) void a() {}
+    @GetMapping(RoutesKt.ORDERS + "/{id}") void b() {}
+    @GetMapping(ExtraKt.EXTRA) void c() {}
+    @GetMapping(ExtraKt.ITEMS) void d() {}
+    @GetMapping(Named.USERS) void e() {}
+    @GetMapping(Parts.PART) void f() {}
+    @GetMapping(_1_api_v2Kt.DATED) void g() {}
+}
+"#,
+);
+
+const FACADE_IMPORT_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/web/ImportController.java",
+    r#"package com.qa.web;
+import com.qa.api.RoutesKt;
+import static com.qa.api.RoutesKt.ORDERS;
+import static com.qa.api.Named.*;
+@RestController
+@RequestMapping("/web")
+public class ImportController {
+    @GetMapping(RoutesKt.ITEMS) void a() {}
+    @GetMapping(ORDERS) void b() {}
+    @GetMapping(USERS) void c() {}
+    @GetMapping(com.qa.api.ExtraKt.EXTRA) void d() {}
+}
+"#,
+);
+
+const FACADE_ROOT_JAVA: (&str, &str) = (
+    "src/main/java/RootController.java",
+    "@RestController\npublic class RootController {\n    @GetMapping(RootKt.ROOT) void a() {}\n}\n",
+);
+
+/// What names no constant: another class, one whose name is given by an
+/// annotation, a member of an object, and all of them from Kotlin.
+const FACADE_WRONG: [(&str, &str); 2] = [
+    (
+        "src/main/java/com/qa/api/WrongController.java",
+        r#"package com.qa.api;
+@RestController
+@RequestMapping("/wrong")
+public class WrongController {
+    @GetMapping(OtherKt.ITEMS) void a() {}
+    @GetMapping(NamedKt.USERS) void b() {}
+    @GetMapping(RoutesKt.INNER) void c() {}
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/api/KotlinController.kt",
+        r#"package com.qa.api
+@RestController
+@RequestMapping("/kotlin")
+class KotlinController {
+    @GetMapping(RoutesKt.ITEMS) fun a() {}
+    @GetMapping(ORDERS) fun b() {}
+}
+"#,
+    ),
+];
+
+/// Issue #274: Java names a top-level constant of Kotlin after the class its
+/// file is compiled to, `RoutesKt` for `Routes.kt` unless the file says
+/// another, whether that file is parsed in the same batch or only found on
+/// disk. That file is a dependency of the controller.
+#[test]
+fn test_java_route_constants_from_kotlin_files() {
+    let controllers = [
+        FACADE_SAME_JAVA,
+        FACADE_IMPORT_JAVA,
+        FACADE_ROOT_JAVA,
+        FACADE_WRONG[0],
+        FACADE_WRONG[1],
+    ];
+    let files = [FACADE_FILES, &controllers].concat();
+    let paths = |files: &[(&'static str, &str)]| files.iter().map(|f| f.0).collect::<Vec<_>>();
+    for parse in [paths(&files), paths(&controllers)] {
+        let (names, dependencies) = parse_with_dependencies(&files, &parse);
+        assert_eq!(
+            names,
+            [
+                "GET /dated",
+                "GET /extra/private",
+                "GET /items",
+                "GET /items/orders/{id}",
+                "GET /kotlin/<RoutesKt.ITEMS>",
+                "GET /kotlin/items/orders",
+                "GET /part",
+                "GET /private",
+                "GET /root",
+                "GET /users",
+                "GET /web/extra/private",
+                "GET /web/items",
+                "GET /web/items/orders",
+                "GET /web/users",
+                "GET /wrong/<NamedKt.USERS>",
+                "GET /wrong/<OtherKt.ITEMS>",
+                "GET /wrong/<RoutesKt.INNER>",
+            ],
+            "parsing {parse:?}"
+        );
+        for (controller, constants) in [
+            (FACADE_SAME_JAVA.0, "src/main/kotlin/com/qa/api/Routes.kt"),
+            (FACADE_SAME_JAVA.0, "src/main/kotlin/1-api.v2.kt"),
+            (FACADE_IMPORT_JAVA.0, "src/main/kotlin/com/qa/api/Routes.kt"),
+            (FACADE_IMPORT_JAVA.0, "src/main/kotlin/com/qa/api/named.kt"),
+            (FACADE_ROOT_JAVA.0, "src/main/kotlin/Root.kt"),
+        ] {
+            let files = &dependencies[controller];
+            assert!(files.contains(constants), "{controller}: {files:?}");
+        }
+    }
+}
+
 const CLIENT_PATHS: &str = "src/main/java/com/qa/api/ApiPaths.java";
 const CLIENT_FEIGN: &str = "src/main/java/com/qa/cli/ItemsFeign.java";
 const CLIENT_EXCHANGE: &str = "src/main/java/com/qa/cli/ItemsExchange.java";

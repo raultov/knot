@@ -2,10 +2,13 @@
 //! from them (`@Path(ITEMS)`, `@GetMapping(Api.BASE + "/{id}")`) resolve.
 
 use std::ops::Range;
+use std::path::Path;
 
 use tree_sitter::Node;
 
-use super::annotation::{JvmLanguage, StringConstants, eval_concatenation, mask_comments};
+use super::annotation::{
+    JvmLanguage, StringConstants, eval_concatenation, mask_comments, parse_annotation,
+};
 use crate::pipeline::parser::utils::{find_parent_by_kind_any, node_text};
 
 /// A declared constant before evaluation: its owner type (if any), its
@@ -179,6 +182,39 @@ fn kotlin_constant(node: Node<'_>, source: &[u8], out: &mut Vec<RawConstant>) {
 
 fn kotlin_owner(node: Node<'_>, source: &[u8]) -> Option<String> {
     owner_name(node, source, &["class_declaration", "object_declaration"])
+}
+
+/// The class that what the Kotlin file at `path` declares outside any type
+/// belongs to on the JVM: the one `@file:JvmName("Routes")` names, else
+/// `RoutesKt` for `routes.kt`.
+pub(crate) fn file_class(root: Node<'_>, source: &[u8], path: &Path) -> String {
+    let mut cursor = root.walk();
+    let given = root
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "file_annotation")
+        .flat_map(|annotation| {
+            annotation
+                .children(&mut annotation.walk())
+                .collect::<Vec<_>>()
+        })
+        .filter_map(|child| {
+            let text = format!("@{}", node_text(child, source));
+            parse_annotation(&text, JvmLanguage::Kotlin)
+        })
+        .find(|annotation| annotation.name == "JvmName")
+        .and_then(|annotation| annotation.property(&["value", "name"], &StringConstants::new()));
+    if let Some(name) = given {
+        return name;
+    }
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    let name = stem
+        .unwrap_or_default()
+        .replace(|c: char| !(c.is_alphabetic() || c.is_ascii_digit()), "_");
+    let mut rest = name.chars();
+    match rest.next().filter(|first| !first.is_ascii_digit()) {
+        Some(first) => format!("{}{}Kt", first.to_uppercase(), rest.as_str()),
+        None => format!("_{name}Kt"),
+    }
 }
 
 fn first_child_text(node: Node<'_>, kind: &str, source: &[u8]) -> Option<String> {
