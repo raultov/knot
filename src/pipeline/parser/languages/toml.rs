@@ -35,9 +35,25 @@ pub(crate) fn extract_entities_toml(
         ("build-dependencies", "scope: build"),
     ];
 
+    // Those of every target, then those of some alone, as in
+    // [target.'cfg(unix)'.dependencies] (issue #276).
+    let targets = table.get("target").and_then(Value::as_table);
+    let of_targets = targets
+        .into_iter()
+        .flatten()
+        .filter_map(|(target, table)| Some((Some(target), table.as_table()?)));
+    let tables: Vec<_> = std::iter::once((None, &table)).chain(of_targets).collect();
+
     let mut workspace: Option<Table> = None;
-    for (section, scope) in &dep_sections {
-        if let Some(deps) = table.get(*section).and_then(|v| v.as_table()) {
+    for (target, table_of_target) in tables {
+        for (section, scope) in &dep_sections {
+            let Some(deps) = table_of_target.get(*section).and_then(Value::as_table) else {
+                continue;
+            };
+            let scope = match target {
+                Some(target) => format!("{scope}, target: {target}"),
+                None => scope.to_string(),
+            };
             for (dep_name, dep_value) in deps {
                 let mut dep_value = Cow::Borrowed(dep_value);
                 if dep_value.get("workspace").and_then(Value::as_bool) == Some(true) {
@@ -48,7 +64,7 @@ pub(crate) fn extract_entities_toml(
                     }
                 }
                 entities.extend(extract_dependency(
-                    dep_name, &dep_value, scope, file_path, repo_name,
+                    dep_name, &dep_value, &scope, file_path, repo_name,
                 ));
             }
         }
@@ -543,6 +559,65 @@ serde = { workspace = false, version = "0.9" }
             workspace_dependencies("[workspace]\nmembers = []"),
             Some(Table::new())
         );
+    }
+
+    /// Issue #276: a dependency of some targets alone is one of the package,
+    /// renamed or taken from the workspace as any other.
+    #[test]
+    fn a_dependency_of_a_target_is_one_of_the_package() {
+        const WORKSPACE: &str = r#"
+[workspace.dependencies]
+net = { package = "qa-net", version = "2" }
+"#;
+        const MEMBER: &str = r#"
+[dependencies]
+serde = "1.0"
+[target.'cfg(unix)'.dependencies]
+qa-unix = "1"
+net.workspace = true
+[target.'cfg(windows)'.dev-dependencies]
+pipe = { package = "qa-pipe", version = "3" }
+[target."cfg(any(unix, windows))".build-dependencies]
+qa-build = { path = "../build" }
+[target.x86_64-pc-windows-gnu.dependencies]
+qa-gnu = "4"
+[target.wasm32-unknown-unknown]
+rustflags = []
+"#;
+        let mut found = dependencies(MEMBER, Some(WORKSPACE));
+        found.sort();
+        let expected = [
+            [
+                "qa-build:path: ../build",
+                "cargo:qa-build:path: ../build",
+                "scope: build, target: cfg(any(unix, windows)), path: ../build",
+            ],
+            [
+                "qa-gnu:4",
+                "cargo:qa-gnu:4",
+                "scope: compile, target: x86_64-pc-windows-gnu",
+            ],
+            [
+                "qa-net:2",
+                "cargo:qa-net:2",
+                "scope: compile, target: cfg(unix), alias: net",
+            ],
+            [
+                "qa-pipe:3",
+                "cargo:qa-pipe:3",
+                "scope: dev, target: cfg(windows), alias: pipe",
+            ],
+            [
+                "qa-unix:1",
+                "cargo:qa-unix:1",
+                "scope: compile, target: cfg(unix)",
+            ],
+            ["serde:1.0", "cargo:serde:1.0", "scope: compile"],
+        ];
+        assert_eq!(found, expected);
+        // Neither is a table of another shape.
+        assert!(dependencies("target = 'x'\n", None).is_empty());
+        assert!(dependencies("[target]\ndependencies = 'x'\n", None).is_empty());
     }
 
     #[test]
