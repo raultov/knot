@@ -1,13 +1,15 @@
 //! Compile-time string constants of one Java/Kotlin file, so routes built
 //! from them (`@Path(ITEMS)`, `@GetMapping(Api.BASE + "/{id}")`) resolve.
 
+use std::ops::Range;
+
 use tree_sitter::Node;
 
-use super::annotation::{StringConstants, eval_concatenation};
+use super::annotation::{JvmLanguage, StringConstants, eval_concatenation, mask_comments};
 use crate::pipeline::parser::utils::{find_parent_by_kind_any, node_text};
 
 /// A declared constant before evaluation: its owner type (if any), its
-/// name and its initializer text.
+/// name and its initializer text, comments aside.
 struct RawConstant {
     owner: Option<String>,
     name: String,
@@ -46,24 +48,25 @@ pub(crate) fn extract_file_constants(
 ) -> FileConstants {
     let mut raw = Vec::new();
     collect(root, source, lang_name, &mut raw);
-    let values = evaluate(&raw);
+    let language = JvmLanguage::of(lang_name);
+    let values = evaluate(&raw, language);
     let top_level = raw
         .iter()
         .filter(|constant| constant.owner.is_none())
         .filter_map(|constant| {
-            let value = eval_concatenation(&constant.initializer, &values);
+            let value = eval_concatenation(&constant.initializer, language, &values);
             (!value.contains('<')).then(|| (constant.name.clone(), value))
         })
         .collect();
     FileConstants { values, top_level }
 }
 
-fn evaluate(raw: &[RawConstant]) -> StringConstants {
+fn evaluate(raw: &[RawConstant], language: JvmLanguage) -> StringConstants {
     let mut constants = StringConstants::new();
     for _ in 0..MAX_ROUNDS {
         let before = constants.len();
         for constant in raw {
-            let value = eval_concatenation(&constant.initializer, &constants);
+            let value = eval_concatenation(&constant.initializer, language, &constants);
             if value.contains('<') {
                 continue;
             }
@@ -116,10 +119,16 @@ fn java_constants(node: Node<'_>, source: &[u8], out: &mut Vec<RawConstant>) {
             out.push(RawConstant {
                 owner: owner.clone(),
                 name: node_text(name, source),
-                initializer: node_text(value, source),
+                initializer: initializer(value.byte_range(), source, JvmLanguage::Java),
             });
         }
     }
+}
+
+/// The expression at `range`, its comments blanked out.
+fn initializer(range: Range<usize>, source: &[u8], language: JvmLanguage) -> String {
+    let text = std::str::from_utf8(&source[range]).unwrap_or_default();
+    mask_comments(text, language).0
 }
 
 fn java_owner(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -150,25 +159,21 @@ fn kotlin_constant(node: Node<'_>, source: &[u8], out: &mut Vec<RawConstant>) {
         return;
     }
     let mut cursor = node.walk();
-    let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-    let Some(name) = children
-        .iter()
-        .find(|c| c.kind() == "variable_declaration")
-        .and_then(|v| v.named_child(0))
-    else {
+    let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+    let child = |kind: &str| children.iter().find(|c| c.kind() == kind);
+    let (Some(name), Some(equals), Some(value)) = (
+        child("variable_declaration").and_then(|v| v.named_child(0)),
+        child("="),
+        children.last(),
+    ) else {
         return;
     };
-    let Some(value) = children
-        .iter()
-        .rev()
-        .find(|c| !matches!(c.kind(), "modifiers" | "variable_declaration"))
-    else {
-        return;
-    };
+    // The dollars before a string (`$$"..."`) are in no node.
+    let value = equals.end_byte()..value.end_byte();
     out.push(RawConstant {
         owner: kotlin_owner(node, source),
         name: node_text(name, source),
-        initializer: node_text(*value, source),
+        initializer: initializer(value, source, JvmLanguage::Kotlin),
     });
 }
 

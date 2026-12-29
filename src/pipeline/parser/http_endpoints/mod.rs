@@ -28,7 +28,7 @@ pub(crate) use cross_file::resolve_cross_file_constants;
 pub(crate) use imperative::extract_imperative_calls;
 pub(crate) use repo_files::declared_package;
 
-use annotation::{Annotation, StringConstants, eval_identifiers, eval_strings, parse_annotation};
+use annotation::{Annotation, JvmLanguage, StringConstants, eval_identifiers, parse_annotation};
 
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 
@@ -78,17 +78,19 @@ fn annotated_methods(entities: &[ParsedEntity]) -> impl Iterator<Item = Annotate
                 method,
                 owner,
                 class_annotations: owner
-                    .map(|t| annotations(&t.decorators))
+                    .map(|t| annotations(&t.language, &t.decorators))
                     .unwrap_or_default(),
-                method_annotations: annotations(&method.decorators),
+                method_annotations: annotations(&method.language, &method.decorators),
             }
         })
 }
 
-fn annotations(decorators: &[String]) -> Vec<Annotation> {
+/// The annotations among the decorators of an entity of `language`.
+fn annotations(language: &str, decorators: &[String]) -> Vec<Annotation> {
+    let language = JvmLanguage::of(language);
     decorators
         .iter()
-        .filter_map(|d| parse_annotation(d))
+        .filter_map(|d| parse_annotation(d, language))
         .collect()
 }
 
@@ -117,14 +119,15 @@ pub(crate) fn extract_http_endpoints(
         .collect()
 }
 
-/// The JAX-RS `@ApplicationPath` values among a type's annotations: the
-/// root path every endpoint of the application is served under.
-pub(crate) fn application_paths(decorators: &[String]) -> Vec<String> {
-    annotations(decorators)
+/// The JAX-RS `@ApplicationPath` values among the annotations of a type of
+/// `language`: the root path every endpoint of the application is served
+/// under.
+pub(crate) fn application_paths(language: &str, decorators: &[String]) -> Vec<String> {
+    annotations(language, decorators)
         .iter()
         .filter(|a| a.name == "ApplicationPath")
-        .filter_map(|a| a.arg(&["value"]))
-        .flat_map(|expr| eval_strings(expr, &StringConstants::new()))
+        .filter_map(|a| a.strings(&["value"], &StringConstants::new()))
+        .flatten()
         .map(|path| normalize_path(&path))
         .collect()
 }
@@ -206,8 +209,7 @@ fn spring_routes(
             None => continue,
         };
         let subs = annotation
-            .arg(&["value", "path"])
-            .map(|expr| eval_strings(expr, constants))
+            .strings(&["value", "path"], constants)
             .unwrap_or_else(|| vec![String::new()]);
         let verbs: Vec<&str> = verbs.iter().map(String::as_str).collect();
         routes.extend(combine(&verbs, &bases, &subs));
@@ -238,8 +240,7 @@ fn paths_of(
     annotations
         .iter()
         .find(|a| a.name == name)
-        .and_then(|a| a.arg(keys))
-        .map(|expr| eval_strings(expr, constants))
+        .and_then(|a| a.strings(keys, constants))
         .unwrap_or_else(|| vec![String::new()])
 }
 

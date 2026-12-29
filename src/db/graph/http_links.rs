@@ -67,8 +67,12 @@ const RELINK_ATTEMPTS: u32 = 3;
     reason = "async trait method is required for the db interfaces"
 )]
 pub trait HttpLinkExt {
-    /// The decorators of the repository's `@ApplicationPath` types.
-    async fn application_path_decorators(&self, repo_name: &str) -> Result<Vec<Vec<String>>>;
+    /// The language and the decorators of each `@ApplicationPath` type of the
+    /// repository.
+    async fn application_path_decorators(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<(String, Vec<String>)>>;
     /// The facts the last relink pass recorded on the repository's
     /// `:Repository` node; `None` when none did.
     async fn stored_http_facts(&self, repo_name: &str) -> Result<Option<RepoHttpFacts>>;
@@ -88,14 +92,17 @@ pub trait HttpLinkExt {
 }
 
 impl HttpLinkExt for GraphDb {
-    async fn application_path_decorators(&self, repo_name: &str) -> Result<Vec<Vec<String>>> {
+    async fn application_path_decorators(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
         let mut rows = self
             .graph
             .execute(
                 query(
                     "MATCH (e:Entity {repo_name: $repo_name})
                      WHERE any(d IN coalesce(e.decorators, []) WHERE d CONTAINS 'ApplicationPath')
-                     RETURN e.decorators AS decorators",
+                     RETURN e.language AS language, e.decorators AS decorators",
                 )
                 .param("repo_name", repo_name),
             )
@@ -103,7 +110,10 @@ impl HttpLinkExt for GraphDb {
             .context("Failed to query @ApplicationPath types")?;
         let mut result = Vec::new();
         while let Ok(Some(row)) = rows.next().await {
-            result.push(row.get::<Vec<String>>("decorators").unwrap_or_default());
+            result.push((
+                row.get::<String>("language").unwrap_or_default(),
+                row.get::<Vec<String>>("decorators").unwrap_or_default(),
+            ));
         }
         Ok(result)
     }

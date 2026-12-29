@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::annotation::{Annotation, StringConstants, eval_property_strings, eval_strings};
+use super::annotation::{Annotation, StringConstants};
 use super::config::AppConfig;
 use super::cross_file::substitute_placeholders;
 use super::imperative::{CallUrl, PendingUrl};
@@ -166,8 +166,7 @@ fn client_routes(
     let class_annotation = |name: &str| annotated.class_annotations.iter().find(|a| a.name == name);
     let attribute = |annotation: &Annotation, keys: &[&str]| {
         annotation
-            .arg(keys)
-            .and_then(|expr| eval_property_strings(expr, constants).into_iter().next())
+            .property(keys, constants)
             .filter(|value| !value.is_empty())
     };
     let interface = annotated.owner.map(|owner| owner.fqn.clone());
@@ -251,8 +250,7 @@ fn exchange_routes(
         {
             Some((_, verb)) => vec![verb.to_string()],
             None if annotation.name == "HttpExchange" => annotation
-                .arg(&["method"])
-                .map(|expr| eval_strings(expr, constants))
+                .strings(&["method"], constants)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|verb| verb.to_uppercase())
@@ -266,8 +264,7 @@ fn exchange_routes(
             verbs
         };
         let subs = annotation
-            .arg(&["value", "url"])
-            .map(|expr| eval_strings(expr, constants))
+            .strings(&["value", "url"], constants)
             .unwrap_or_else(|| vec![String::new()]);
         let verbs: Vec<&str> = verbs.iter().map(String::as_str).collect();
         routes.extend(combine(&verbs, &bases, &subs));

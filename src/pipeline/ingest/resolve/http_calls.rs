@@ -91,11 +91,12 @@ async fn relink(graph_db: &GraphDb, facts: &RepoHttpFacts) -> Result<()> {
 }
 
 /// Service names and context paths of a repository, from its
-/// configuration and its `@ApplicationPath` types' decorators.
+/// configuration and the language and decorators of its `@ApplicationPath`
+/// types.
 fn repo_http_facts(
     repo_name: &str,
     config: &AppConfig,
-    application_path_decorators: &[Vec<String>],
+    application_path_decorators: &[(String, Vec<String>)],
 ) -> RepoHttpFacts {
     let usable = |value: &String| !value.is_empty() && !value.contains("${");
     let mut service_names: Vec<String> = SERVICE_NAME_KEYS
@@ -118,7 +119,7 @@ fn repo_http_facts(
     context_paths.extend(
         application_path_decorators
             .iter()
-            .flat_map(|decorators| application_paths(decorators)),
+            .flat_map(|(language, decorators)| application_paths(language, decorators)),
     );
     let mut context_paths: Vec<String> = context_paths
         .iter()
@@ -397,13 +398,17 @@ mod tests {
             "spring:\n  application:\n    name: items-service\n  mvc:\n    servlet:\n      path: /v1\nserver:\n  servlet:\n    context-path: /api/\n",
         );
         config.add_source("application-k8s.yml", "spring.application.name: ${NAME}\n");
-        let decorators = vec![vec![r#"@ApplicationPath("/rest")"#.to_string()]];
+        let decorators = [
+            ("java", r#"@ApplicationPath(/* it's v2 */ "/rest/$2")"#),
+            ("kotlin", r#"@ApplicationPath("/k/\$3")"#),
+        ]
+        .map(|(language, decorator)| (language.to_string(), vec![decorator.to_string()]));
         assert_eq!(
             repo_http_facts("items", &config, &decorators),
             repo(
                 "items",
                 &["items-service"],
-                &["/api", "/api/v1", "/rest", "/v1"]
+                &["/api", "/api/v1", "/k/$3", "/rest/$2", "/v1"]
             )
         );
     }

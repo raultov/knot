@@ -1,4 +1,4 @@
-use super::annotation::{StringConstants, eval_strings, parse_annotation};
+use super::annotation::{JvmLanguage, StringConstants, parse_annotation};
 use super::normalize_path;
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::extractor::extract_entities;
@@ -45,6 +45,7 @@ fn endpoints(lang: &str, source: &str) -> Vec<String> {
 
 #[test]
 fn test_parse_annotation_arguments() {
+    let parse_annotation = |text: &str| parse_annotation(text, JvmLanguage::Java);
     let a =
         parse_annotation(r#"@PatchMapping(value = "/p/{id}", consumes = { "a", "b" })"#).unwrap();
     assert_eq!(a.name, "PatchMapping");
@@ -59,6 +60,10 @@ fn test_parse_annotation_arguments() {
 
 #[test]
 fn test_eval_strings_arrays_concatenation_and_constants() {
+    let eval_strings = |expr: &str, constants: &StringConstants| {
+        let annotation = parse_annotation(&format!("@Path({expr})"), JvmLanguage::Kotlin);
+        annotation.unwrap().strings(&["value"], constants).unwrap()
+    };
     let constants: StringConstants = [
         ("BASE".to_string(), "/api".to_string()),
         ("Paths.ITEMS".to_string(), "/items".to_string()),
@@ -238,6 +243,153 @@ class ArticleController(private val repository: ArticleRepository) {
             "GET /api/article/{slug} -> blog.ArticleController.findOne",
             "POST /api/article/a -> blog.ArticleController.post",
             "POST /api/article/b -> blog.ArticleController.post",
+        ]
+    );
+}
+
+/// The names of the endpoints of a controller holding `members`, in the order
+/// of their handlers.
+fn routes_of(lang: &str, header: &str, members: &str) -> Vec<String> {
+    let source = format!("{header}\nclass Controller {{\n{members}\n}}\n");
+    extract(lang, &source)
+        .into_iter()
+        .filter(|e| e.kind == EntityKind::HttpEndpoint)
+        .map(|e| e.name)
+        .collect()
+}
+
+/// Issue #272: a comment is no part of an annotation, whatever it holds: an
+/// apostrophe, a comma, a parenthesis, a path of old.
+#[test]
+fn test_comments_in_annotations() {
+    const JAVA: &str = r#"
+    static final String BASE = /* don't */ "/base" /* it's, one */ + // isn't
+        "/x";
+
+    @GetMapping(/* don't cache */ "/owners") void a() {}
+    @GetMapping(/* primary */ "/v1") void b() {}
+    @GetMapping({
+        "/first", // the main one, kept
+        /* "/gone", */
+        "/second" // it's (still) used
+    }) void c() {}
+    @GetMapping /* don't */ (value /* , */ = /* ( */ "/value", produces = "a/b" /* it's */) void d() {}
+    @RequestMapping(path = "/verbs", method = { RequestMethod.GET, /* RequestMethod.PUT, */ RequestMethod.HEAD /* ' */ }) void e() {}
+    @GetMapping("/files/*/meta") /* don't */ void f() {}
+    @GetMapping("/a//b/*c*/" + '/' /* '"' */ + "d") void g() {}
+    @GetMapping(BASE + /* it's */ "/y") void h() {}
+    @GetMapping(/* don't */) void i() {}
+    @GET @Path("{id}" /* it's */) void j() {}
+"#;
+    let header = "@Path(/* don't */ \"/rs\")\n@RequestMapping(// it's the root\n\"/api\")";
+    assert_eq!(
+        routes_of("java", header, JAVA),
+        [
+            "GET /api/owners",
+            "GET /api/v1",
+            "GET /api/first",
+            "GET /api/second",
+            "GET /api/value",
+            "GET /api/verbs",
+            "HEAD /api/verbs",
+            "GET /api/files/*/meta",
+            "GET /api/a/b/*c*/d",
+            "GET /api/base/x/y",
+            "GET /api",
+            "GET /rs/{id}",
+        ]
+    );
+
+    // Those of Kotlin nest.
+    const KOTLIN: &str = r#"
+    @GetMapping(/* don't /* it's one */ isn't, "/gone" */ "/nested") fun a() {}
+    @GetMapping(["/first", // the main one, kept
+        "/second" /* it's */]) fun b() {}
+    @GetMapping(BASE + /* it's */ "/y") fun c() {}
+"#;
+    let header = "const val BASE = /* don't */ \"/base\" /* it's */ + /* , */ \"/x\" // isn't\n\
+                  @RequestMapping(/* don't */ \"/api\")";
+    assert_eq!(
+        routes_of("kotlin", header, KOTLIN),
+        [
+            "GET /api/nested",
+            "GET /api/first",
+            "GET /api/second",
+            "GET /api/base/x/y",
+        ]
+    );
+}
+
+/// Issue #275: a `$` is one in Java, whose strings have no templates. What is
+/// between `${` and `}` is a property of the configuration.
+#[test]
+fn test_dollars_of_java() {
+    const MEMBERS: &str = r#"
+    static final String BATCH = "/$batch";
+    static final String metadata = "wrong";
+
+    @GetMapping("/$metadata") void a() {}
+    @GetMapping(BATCH + "/$count") void b() {}
+    @GetMapping("/a$/$$/b$c/$") void c() {}
+    @GetMapping("/{id:[a-z]+$}/$x") void d() {}
+    @GetMapping("/${api.base}/$x") void e() {}
+    @GetMapping("/${metadata}") void f() {}
+    @GetMapping("/caf\u00e9/\u0024x") void g() {}
+    @GET @Path("/$meta") void h() {}
+"#;
+    assert_eq!(
+        routes_of("java", "", MEMBERS),
+        [
+            "GET /$metadata",
+            "GET /$batch/$count",
+            "GET /a$/$$/b$c/$",
+            "GET /{id}/$x",
+            "GET /<api.base>/$x",
+            "GET /<metadata>",
+            "GET /café/$x",
+            "GET /$meta",
+        ]
+    );
+}
+
+/// Issue #275: a `$` of Kotlin starts a template unless it is escaped, given as
+/// a character, or there are fewer of them than before the string.
+#[test]
+fn test_dollars_of_kotlin() {
+    const HEADER: &str = r#"
+const val API = "/api"
+const val BATCH = "/\$batch"
+const val COUNT = $$"/$count$$API"
+"#;
+    const MEMBERS: &str = r#"
+    @GetMapping("/k/\$esc") fun a() {}
+    @GetMapping("$API/\$x/${API}") fun b() {}
+    @GetMapping("/${'$'}char/${"$"}text") fun c() {}
+    @GetMapping($$"/$many/$${API}/$$$API") fun d() {}
+    @GetMapping("""$API/\d${'$'}""") fun e() {}
+    @GetMapping($$"""/$raw/$$API""") fun f() {}
+    @GetMapping("/$1/$/$$API") fun g() {}
+    @GetMapping(BATCH + COUNT) fun h() {}
+    @GetMapping("\${api.base}/x") fun i() {}
+    @GetMapping($$"${api.base}/x") fun j() {}
+    @GetMapping("/${API + "/x" + '/' + "y"}") fun k() {}
+    @GetMapping("/$MISSING/${Missing.PART}") fun l() {}
+"#;
+    assert_eq!(
+        routes_of("kotlin", HEADER, MEMBERS),
+        [
+            "GET /k/$esc",
+            "GET /api/$x/api",
+            "GET /$char/$text",
+            "GET /$many/api/$/api",
+            "GET /api/\\d$",
+            "GET /$raw/api",
+            "GET /$1/$/$/api",
+            "GET /$batch/$count/api",
+            "GET /<api.base>/x",
+            "GET /<api.base>/x",
+            "GET /api/x/y",
+            "GET /<MISSING>/<Missing.PART>",
         ]
     );
 }
@@ -726,6 +878,75 @@ fn test_client_calls_resolve_constants_from_other_files() {
             );
         }
     }
+}
+
+const DOLLAR_CLIENTS: &str = "src/main/kotlin/com/qa/cli/Clients.kt";
+
+const DOLLAR_FILES: &[(&str, &str)] = &[
+    (
+        "src/main/resources/application.yml",
+        "items:\n  url: http://items-host/v1\n",
+    ),
+    (
+        "src/main/kotlin/com/qa/cli/Names.kt",
+        "package com.qa.cli\n\nconst val SERVICE = \"orders-service\"\nconst val ROOT = \"/\\$v2\"\n",
+    ),
+    (
+        DOLLAR_CLIENTS,
+        r#"package com.qa.cli
+
+@FeignClient(name = "items", url = "\${items.url}")
+interface ItemsFeign {
+    @GetMapping("/\$count")
+    fun count(): Int
+}
+
+@FeignClient(name = "$SERVICE", path = "${ROOT}/orders")
+interface OrdersFeign {
+    @GetMapping($$"/$all")
+    fun all(): String
+}
+
+@HttpExchange($$"${items.url}/x")
+interface ItemsExchange {
+    @GetExchange("/{id}")
+    fun read(): String
+}
+"#,
+    ),
+];
+
+/// Issue #275: a `$` a Kotlin client escapes is that of a property of the
+/// configuration, any other the start of a template, whose constant may be one
+/// of another file.
+#[test]
+fn test_dollars_of_kotlin_clients() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), DOLLAR_FILES);
+    let (entities, _) = parse_entities_in(root.path(), &[DOLLAR_CLIENTS]);
+    let mut calls: Vec<_> = entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::HttpClientCall)
+        .map(|e| (e.fqn.as_str(), e.signature.as_deref().unwrap_or_default()))
+        .collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        [
+            (
+                "com.qa.cli.ItemsExchange.read[client GET /v1/x/{id}]",
+                "service: items-host",
+            ),
+            (
+                "com.qa.cli.ItemsFeign.count[client GET /v1/$count]",
+                "service: items | items-host",
+            ),
+            (
+                "com.qa.cli.OrdersFeign.all[client GET /$v2/orders/$all]",
+                "service: orders-service",
+            ),
+        ]
+    );
 }
 
 const SECRET_PATHS_JAVA: (&str, &str) = (

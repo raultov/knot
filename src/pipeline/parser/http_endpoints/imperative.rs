@@ -23,13 +23,12 @@
 //! evaluated with the constants of the other files (issue #190).
 
 use std::collections::HashMap;
-use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
 use super::annotation::{
-    StringConstants, eval_property_strings, is_qualified_name, lookup_constant, parse_annotation,
-    skip_literal, split_top_level, string_literal, unmatched,
+    JvmLanguage, LiteralPart, StringConstants, group_end, is_qualified_name, literal_parts,
+    lookup_constant, mask_comments, parse_annotation, split_top_level, unmatched,
 };
 use super::clients::{CallSite, RawClient, client_call_entity};
 use super::{Route, normalize_path, owner_type};
@@ -91,11 +90,12 @@ pub(crate) fn extract_imperative_calls(
     if is_test_path(file_path) {
         return Vec::new();
     }
-    let (code, literals) = mask_comments(source);
+    let language = JvmLanguage::of(lang_name);
+    let (code, literals) = mask_comments(source, language);
     let ctx = UrlContext {
         constants,
-        values: value_bindings(&code, constants),
-        kotlin: lang_name == "kotlin",
+        values: value_bindings(&code, language, constants),
+        language,
     };
     let bases = builder_bases(&code, &ctx);
     call_sites(&code)
@@ -386,22 +386,6 @@ fn member_calls<'a>(code: &'a str, name: &str) -> Vec<MemberCall<'a>> {
     calls
 }
 
-/// Index of the `close` delimiter ending the group `text` follows.
-fn group_end(text: &str, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' | '\'' => skip_literal(text, i, &mut chars),
-            c if c == close && depth == 0 => return Some(i),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Index of the `(` matching the `)` that ends right after `text`.
 fn matching_open(text: &str) -> Option<usize> {
     unmatched(text.char_indices().rev(), ')', '(')
@@ -488,56 +472,21 @@ fn innermost_method(entities: &[ParsedEntity], line: usize) -> Option<&ParsedEnt
         .min_by_key(|e| e.end_line - e.start_line)
 }
 
-/// `code` with every comment blanked out (line breaks kept), so commented
-/// calls are not found, and the ranges of its string literals.
-fn mask_comments(code: &str) -> (String, Vec<Range<usize>>) {
-    let mut out = String::with_capacity(code.len());
-    let mut literals = Vec::new();
-    let mut chars = code.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let rest = &code[i..];
-        if rest.starts_with("//") {
-            let end = rest.find('\n').unwrap_or(rest.len());
-            out.extend(std::iter::repeat_n(' ', end));
-            while chars.peek().is_some_and(|(j, _)| *j < i + end) {
-                chars.next();
-            }
-        } else if let Some(body) = rest.strip_prefix("/*") {
-            let end = body.find("*/").map_or(rest.len(), |e| e + 4);
-            out.extend(
-                rest[..end]
-                    .chars()
-                    .map(|c| if c == '\n' { '\n' } else { ' ' }),
-            );
-            while chars.peek().is_some_and(|(j, _)| *j < i + end) {
-                chars.next();
-            }
-        } else if c == '"' || c == '\'' {
-            let mut literal = chars.clone();
-            skip_literal(code, i, &mut literal);
-            let end = literal.peek().map_or(code.len(), |(j, _)| *j);
-            let start = out.len();
-            out.push_str(&code[i..end]);
-            literals.push(start..out.len());
-            chars = literal;
-        } else {
-            out.push(c);
-        }
-    }
-    (out, literals)
-}
-
 /// What URL expressions are evaluated against.
 struct UrlContext<'a> {
     constants: &'a StringConstants,
     /// `@Value("${…}")` fields and parameters → their placeholder.
     values: HashMap<String, String>,
-    kotlin: bool,
+    language: JvmLanguage,
 }
 
 /// `@Value("${items.url}") private String itemsUrl` → `itemsUrl` →
 /// `${items.url}`, for fields and constructor parameters alike.
-fn value_bindings(code: &str, constants: &StringConstants) -> HashMap<String, String> {
+fn value_bindings(
+    code: &str,
+    language: JvmLanguage,
+    constants: &StringConstants,
+) -> HashMap<String, String> {
     let mut values = HashMap::new();
     for (at, _) in code.match_indices("@Value") {
         let rest = code[at + "@Value".len()..].trim_start();
@@ -547,13 +496,8 @@ fn value_bindings(code: &str, constants: &StringConstants) -> HashMap<String, St
         let Some(end) = group_end(inner, ')') else {
             continue;
         };
-        let Some(annotation) = parse_annotation(&format!("@Value({})", &inner[..end])) else {
-            continue;
-        };
-        let Some(value) = annotation
-            .arg(&["value"])
-            .and_then(|expr| eval_property_strings(expr, constants).into_iter().next())
-        else {
+        let annotation = parse_annotation(&format!("@Value({})", &inner[..end]), language);
+        let Some(value) = annotation.and_then(|a| a.property(&["value"], constants)) else {
             continue;
         };
         if let Some(name) = declared_name(&inner[end + 1..]) {
@@ -639,7 +583,7 @@ fn eval_url(expr: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
             return format_pieces(format, values, ctx);
         }
     }
-    if let Some((format, values)) = format_receiver(expr) {
+    if let Some((format, values)) = format_receiver(expr, ctx.language) {
         return format_pieces(format, &values, ctx);
     }
     if ["UriComponentsBuilder", "fromHttpUrl(", "fromUriString("]
@@ -663,14 +607,11 @@ fn call_args<'a>(expr: &'a str, prefix: &str) -> Option<Vec<&'a str>> {
 
 /// `"…".formatted(a)` / Kotlin `"…".format(a)` → the literal and the
 /// arguments.
-fn format_receiver(expr: &str) -> Option<(&str, Vec<&str>)> {
-    if !expr.starts_with('"') {
-        return None;
-    }
+fn format_receiver(expr: &str, language: JvmLanguage) -> Option<(&str, Vec<&str>)> {
     ["\".formatted(", "\".format("].iter().find_map(|marker| {
         let at = expr.rfind(marker)?;
         let literal = &expr[..=at];
-        string_literal(literal)?;
+        literal_parts(literal, language)?;
         let args = &expr[at + marker.len()..];
         let end = group_end(args, ')')?;
         (end + 1 == args.len()).then(|| (literal, split_top_level(&args[..end], ',')))
@@ -680,32 +621,41 @@ fn format_receiver(expr: &str) -> Option<(&str, Vec<&str>)> {
 /// `String.format("%s/items/%d", base, id)`: each conversion takes the
 /// pieces of its argument.
 fn format_pieces(format: &str, values: &[&str], ctx: &UrlContext<'_>) -> Vec<Piece> {
-    let Some(format) = string_literal(format.trim()) else {
+    let Some(parts) = literal_parts(format.trim(), ctx.language) else {
         return vec![Piece::Hole("var".to_string())];
     };
     let mut pieces = Vec::new();
-    let mut text = String::new();
     let mut values = values.iter();
-    let mut chars = format.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '%' {
-            text.push(c);
-            continue;
-        }
-        if chars.peek() == Some(&'%') {
+    for part in parts {
+        let format = match part {
+            LiteralPart::Text(format) => format,
+            LiteralPart::Template(expr) => {
+                pieces.extend(term_pieces(expr.trim(), ctx));
+                continue;
+            }
+        };
+        let mut text = String::new();
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                text.push(c);
+                continue;
+            }
+            if chars.peek() == Some(&'%') {
+                chars.next();
+                text.push('%');
+                continue;
+            }
+            while chars.next_if(|c| !c.is_alphabetic()).is_some() {}
             chars.next();
-            text.push('%');
-            continue;
+            pieces.push(Piece::Text(std::mem::take(&mut text)));
+            match values.next() {
+                Some(value) => pieces.extend(term_pieces(value.trim(), ctx)),
+                None => pieces.push(Piece::Hole("var".to_string())),
+            }
         }
-        while chars.next_if(|c| !c.is_alphabetic()).is_some() {}
-        chars.next();
-        pieces.push(Piece::Text(std::mem::take(&mut text)));
-        match values.next() {
-            Some(value) => pieces.extend(term_pieces(value.trim(), ctx)),
-            None => pieces.push(Piece::Hole("var".to_string())),
-        }
+        pieces.push(Piece::Text(text));
     }
-    pieces.push(Piece::Text(text));
     pieces
 }
 
@@ -740,8 +690,14 @@ fn builder_pieces(expr: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
 }
 
 fn term_pieces(term: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
-    if term.starts_with('"') {
-        return literal_pieces(term, ctx);
+    if let Some(parts) = literal_parts(term, ctx.language) {
+        return parts
+            .into_iter()
+            .flat_map(|part| match part {
+                LiteralPart::Text(text) => vec![Piece::Text(text)],
+                LiteralPart::Template(expr) => term_pieces(expr.trim(), ctx),
+            })
+            .collect();
     }
     let name = term.strip_prefix("this.").unwrap_or(term);
     if is_qualified_name(name) {
@@ -767,58 +723,6 @@ fn may_be_constant(name: &str) -> bool {
         Some((owner, _)) => last_segment(owner).starts_with(char::is_uppercase),
         None => name.contains(char::is_uppercase) && !name.contains(char::is_lowercase),
     }
-}
-
-/// A string literal; in Kotlin, its `$name` / `${expr}` templates are
-/// evaluated as terms.
-fn literal_pieces(literal: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
-    if !ctx.kotlin {
-        return match string_literal(literal) {
-            Some(text) => vec![Piece::Text(text)],
-            None => vec![Piece::Hole("var".to_string())],
-        };
-    }
-    let Some(raw) = literal
-        .strip_prefix("\"\"\"")
-        .and_then(|l| l.strip_suffix("\"\"\""))
-        .or_else(|| literal.strip_prefix('"').and_then(|l| l.strip_suffix('"')))
-    else {
-        return vec![Piece::Hole("var".to_string())];
-    };
-    let mut pieces = Vec::new();
-    let mut text = String::new();
-    let mut chars = raw.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' => match chars.next().map(|(_, c)| c) {
-                Some('n') => text.push('\n'),
-                Some('t') => text.push('\t'),
-                Some(other) => text.push(other),
-                None => {}
-            },
-            '$' if raw[i + 1..].starts_with('{') => {
-                let body = &raw[i + 2..];
-                let Some(end) = group_end(body, '}') else {
-                    text.push('$');
-                    continue;
-                };
-                pieces.push(Piece::Text(std::mem::take(&mut text)));
-                pieces.extend(term_pieces(body[..end].trim(), ctx));
-                while chars.next_if(|(j, _)| *j < i + 2 + end + 1).is_some() {}
-            }
-            '$' if raw[i + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_') => {
-                let name_len = raw[i + 1..]
-                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .unwrap_or(raw.len() - i - 1);
-                pieces.push(Piece::Text(std::mem::take(&mut text)));
-                pieces.extend(term_pieces(&raw[i + 1..i + 1 + name_len], ctx));
-                while chars.next_if(|(j, _)| *j < i + 1 + name_len).is_some() {}
-            }
-            _ => text.push(c),
-        }
-    }
-    pieces.push(Piece::Text(text));
-    pieces
 }
 
 /// Where a URL's base comes from.
@@ -1050,6 +954,49 @@ mod tests {
             names(source, "kotlin"),
             vec!["PUT /api/items/{id}", "GET /items/{id}", "GET /items/{id}"]
         );
+    }
+
+    /// Issue #275: a `$` of a Kotlin URL starts a template or is one, as in
+    /// the path of an endpoint, and its comments nest.
+    #[test]
+    fn kotlin_dollars_and_nested_comments() {
+        let source = r#"
+            class Svc(
+                @Value("\${items.url}") private val items: String,
+                @Value($$"${orders.url}") private val orders: String,
+            ) {
+                fun run(id: Long) {
+                    restTemplate.getForObject("$items/a/\$count/$id", Int::class.java)
+                    /* it's /* one */ restTemplate.getForObject("http://x/gone", Int::class.java) */
+                    restTemplate.getForObject("${orders}/b/${'$'}count", Int::class.java)
+                    restTemplate.getForObject($$"$$items/c/$count/$$id", Int::class.java)
+                    restTemplate.getForObject("%s/d/$id/\$count".format(items), Int::class.java)
+                    restTemplate.getForObject($$"%s/e/$count".format(items), Int::class.java)
+                    restTemplate.getForObject(items + '/' + "f", Int::class.java)
+                }
+            }"#;
+        assert_eq!(
+            names(source, "kotlin"),
+            vec![
+                "GET /a/$count/{id}",
+                "GET /b/$count",
+                "GET /c/$count/{id}",
+                "GET /d/{id}/$count",
+                "GET /e/$count",
+                "GET /f",
+            ]
+        );
+        for (call, signature) in calls_in(source, "kotlin") {
+            let property = if call.starts_with("GET /b") {
+                "${orders.url}"
+            } else {
+                "${items.url}"
+            };
+            assert!(
+                signature.is_some_and(|s| s.contains(&format!("\"url\":\"{property}\""))),
+                "{call}"
+            );
+        }
     }
 
     #[test]
