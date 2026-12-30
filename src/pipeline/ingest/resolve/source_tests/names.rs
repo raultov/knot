@@ -383,6 +383,69 @@ class Shape { public Color Color { get; set; } bool IsRed() => Color.IsRed; }
     );
 }
 
+/// A `using` written in a namespace of C# is read from there: `Topology` is a
+/// namespace of `Qa.Orders` in `Qa.Orders.Setup`, else one of `Qa`.
+#[test]
+fn a_using_of_csharp_is_read_from_its_namespace() {
+    let types = ["Qa.Billing.Topology", "Qa.Orders.Topology", "Topology"];
+    let types = types.map(|namespace| {
+        format!(
+            "
+=== {namespace}.cs
+namespace {namespace};
+public class Base {{ public void Add() {{ }} }}
+public class Builder : Base {{ }}"
+        )
+    });
+    let types = types.concat();
+    let class = "class Use : Builder { Builder Own; void Run(Builder one) { one.Add(); } }";
+    for (code, meant) in [
+        (
+            format!("namespace Qa.Orders.Setup {{ using Topology; {class} }}"),
+            "Qa.Orders.Topology",
+        ),
+        (
+            format!("namespace Qa {{ namespace Orders.Setup {{ using Topology; {class} }} }}"),
+            "Qa.Orders.Topology",
+        ),
+        (
+            format!("namespace Qa.Orders.Setup; using Topology; {class}"),
+            "Qa.Orders.Topology",
+        ),
+        (
+            format!("namespace Qa.Orders.Setup {{ using Billing.Topology; {class} }}"),
+            "Qa.Billing.Topology",
+        ),
+        // Neither is read from a namespace.
+        (
+            format!("namespace Qa.Orders.Setup {{ using global::Topology; {class} }}"),
+            "Topology",
+        ),
+        (
+            format!("using Topology; namespace Qa.Orders.Setup {{ {class} }}"),
+            "Topology",
+        ),
+    ] {
+        let tree = format!("{types}\n=== Use.cs\n{code}\n");
+        let edges = |rel_type| edges_of_tree(&tree, &rel_type);
+        let from_use = |rel_type| {
+            let edges = edges(rel_type).into_iter();
+            let made = edges.filter_map(|edge| Some(edge.strip_prefix("Qa.Orders.Setup.")?.into()));
+            made.collect::<Vec<String>>()
+        };
+        assert_eq!(
+            from_use(RelationshipType::Extends),
+            [format!("Use -> {meant}.Builder")],
+            "{code}"
+        );
+        assert_eq!(
+            from_use(RelationshipType::Calls),
+            [format!("Use.Run -> {meant}.Base.Add")],
+            "{code}"
+        );
+    }
+}
+
 /// The base of a Python class is what its module or its import says, even one
 /// of the name of the class, which that name stands for from there on.
 #[test]
