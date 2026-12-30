@@ -344,8 +344,8 @@ fn check_deprecated_embed_dim(supplied: Option<u64>, native: u64, model: &str) -
         Some(value) => anyhow::bail!(
             "KNOT_EMBED_DIM ({value}) contradicts the derived dimension of model \
              '{model}' ({native}). The dimension is now derived from \
-             KNOT_EMBED_MODEL — unset the KNOT_EMBED_DIM variable / drop the \
-             --embed-dim flag and re-run."
+             KNOT_EMBED_MODEL — unset the KNOT_EMBED_DIM variable (in the shell or \
+             in knot's .env file) / drop the --embed-dim flag and re-run."
         ),
     }
 }
@@ -826,6 +826,25 @@ mod tests {
             err.to_string().contains("Unknown embedding model 'gpt99'"),
             "{err}"
         );
+    }
+
+    /// Issue #292: `.env.example` is copied as the configuration file (README,
+    /// "Configure"), so it sets nothing that belongs to one model, nor a log
+    /// level all three binaries would take (issue #293).
+    #[test]
+    fn the_example_env_file_pins_no_model_nor_log_level() {
+        let example = concat!(env!("CARGO_MANIFEST_DIR"), "/.env.example");
+        let set: Vec<String> = dotenvy::from_path_iter(example)
+            .expect("read .env.example")
+            .map(|variable| variable.expect("parse .env.example").0)
+            .collect();
+
+        for name in ["KNOT_REPO_PATH", "KNOT_NEO4J_PASSWORD"] {
+            assert!(set.iter().any(|v| v == name), "{name} is not in {set:?}");
+        }
+        for name in ["KNOT_EMBED_DIM", "KNOT_QDRANT_COLLECTION", "RUST_LOG"] {
+            assert!(set.iter().all(|v| v != name), "{name} is set");
+        }
     }
 
     static ENV_MUTEX: Mutex<()> = Mutex::new(());
