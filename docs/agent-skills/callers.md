@@ -152,6 +152,12 @@ they reference:
 A genuinely single-target resolution (exact FQN, or one unique name) keeps
 the concise ungrouped form with no `### Target:` header.
 
+**Classes of one name in several modules:** two modules of a repository (each
+with its own `src` directory), or two C# projects, may declare a class of the
+same package and name. Each is a target of its own under that FQN: the path in
+its `### Target:` header tells them apart, and the references listed there are
+those of the code that uses that one.
+
 **Repo attribution:** every caller entry, target group header, and resolved
 target states its repository as `(repo: name)`. When the scope spans multiple
 repositories (`all`, a comma list, or a JSON array), use the annotation to
