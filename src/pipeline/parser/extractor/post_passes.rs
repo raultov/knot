@@ -98,7 +98,7 @@ fn add_http_endpoints(
     let client_calls = http_endpoints::extract_http_client_calls(entities, &constants);
     let imperative_calls = std::str::from_utf8(source_bytes)
         .map(|source| {
-            http_endpoints::extract_imperative_calls(source, lang_name, entities, &constants)
+            http_endpoints::extract_imperative_calls(source, lang_name, entities, constants)
         })
         .unwrap_or_default();
     entities.extend(endpoints);

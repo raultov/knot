@@ -22,15 +22,14 @@
 //! kept as a [`PendingUrl`] until every file of the batch is parsed, then
 //! evaluated with the constants of the other files (issue #190).
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 
 use super::annotation::{
-    JvmLanguage, LiteralPart, StringConstants, group_end, is_qualified_name, literal_parts,
-    mask_comments, parse_annotation, split_top_level, unmatched,
+    JvmLanguage, LiteralPart, group_end, is_qualified_name, literal_parts, mask_comments,
+    parse_annotation, split_top_level, unmatched,
 };
 use super::clients::{CallSite, RawClient, client_call_entity};
+use super::constants::{FileConstants, Scope};
 use super::{Route, normalize_path, owner_type};
 use crate::cli_tools::search_hybrid_context::rank::is_test_path;
 use crate::models::{EntityKind, ParsedEntity};
@@ -82,7 +81,7 @@ pub(crate) fn extract_imperative_calls(
     source: &str,
     lang_name: &str,
     entities: &[ParsedEntity],
-    constants: &StringConstants,
+    mut constants: FileConstants,
 ) -> Vec<ParsedEntity> {
     let Some(file_path) = entities.first().map(|e| e.file_path.as_str()) else {
         return Vec::new();
@@ -92,12 +91,8 @@ pub(crate) fn extract_imperative_calls(
     }
     let language = JvmLanguage::of(lang_name);
     let (code, literals) = mask_comments(source, language);
-    let ctx = UrlContext {
-        constants,
-        values: value_bindings(&code, language, constants),
-        language,
-    };
-    let bases = builder_bases(&code, &ctx);
+    add_value_bindings(&code, language, &mut constants);
+    let bases = builder_bases(&code, language, &constants);
     call_sites(&code)
         .into_iter()
         .filter(|site| {
@@ -106,9 +101,10 @@ pub(crate) fn extract_imperative_calls(
                 .any(|literal| literal.contains(&site.offset))
         })
         .filter_map(|site| {
+            let scope = constants.at(site.offset, language);
             let pieces = match site.url {
-                UrlArg::Expr(expr) => eval_url(expr, &ctx),
-                UrlArg::Builder(body) => builder_pieces(body, &ctx),
+                UrlArg::Expr(expr) => eval_url(expr, scope),
+                UrlArg::Builder(body) => builder_pieces(body, scope),
             };
             let url = PendingUrl {
                 pieces,
@@ -472,22 +468,10 @@ fn innermost_method(entities: &[ParsedEntity], line: usize) -> Option<&ParsedEnt
         .min_by_key(|e| e.end_line - e.start_line)
 }
 
-/// What URL expressions are evaluated against.
-struct UrlContext<'a> {
-    constants: &'a StringConstants,
-    /// `@Value("${…}")` fields and parameters → their placeholder.
-    values: HashMap<String, String>,
-    language: JvmLanguage,
-}
-
+/// Adds to `constants` what `@Value` gives each type:
 /// `@Value("${items.url}") private String itemsUrl` → `itemsUrl` →
 /// `${items.url}`, for fields and constructor parameters alike.
-fn value_bindings(
-    code: &str,
-    language: JvmLanguage,
-    constants: &StringConstants,
-) -> HashMap<String, String> {
-    let mut values = HashMap::new();
+fn add_value_bindings(code: &str, language: JvmLanguage, constants: &mut FileConstants) {
     for (at, _) in code.match_indices("@Value") {
         let rest = code[at + "@Value".len()..].trim_start();
         let Some(inner) = rest.strip_prefix('(') else {
@@ -496,15 +480,15 @@ fn value_bindings(
         let Some(end) = group_end(inner, ')') else {
             continue;
         };
-        let annotation = parse_annotation(&format!("@Value({})", &inner[..end]), language);
-        let Some(value) = annotation.and_then(|a| a.property(&["value"], constants)) else {
+        let annotation = format!("@Value({})", &inner[..end]);
+        let annotation = parse_annotation(&annotation, constants.at(at, language));
+        let Some(value) = annotation.and_then(|a| a.property(&["value"])) else {
             continue;
         };
         if let Some(name) = declared_name(&inner[end + 1..]) {
-            values.insert(name.to_string(), value);
+            constants.add_value(at, name, value);
         }
     }
-    values
 }
 
 /// The name a declaration following an annotation declares:
@@ -525,12 +509,12 @@ fn declared_name(after: &str) -> Option<&str> {
 }
 
 /// The base URL each `baseUrl(…)` / `rootUri(…)` call of the file sets.
-fn builder_bases(code: &str, ctx: &UrlContext<'_>) -> Vec<Vec<Piece>> {
+fn builder_bases(code: &str, language: JvmLanguage, constants: &FileConstants) -> Vec<Vec<Piece>> {
     BASE_URL_SETTERS
         .iter()
         .flat_map(|setter| member_calls(code, setter))
         .map(|call| match call.group {
-            Group::Args(args) => eval_url(args, ctx),
+            Group::Args(args) => eval_url(args, constants.at(call.dot, language)),
             Group::Lambda(_) => vec![Piece::Hole("var".to_string())],
         })
         .collect()
@@ -567,34 +551,34 @@ fn known_text(pieces: &[Piece]) -> Option<String> {
         .collect()
 }
 
-fn eval_url(expr: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
+fn eval_url(expr: &str, scope: Scope<'_>) -> Vec<Piece> {
     let expr = expr.trim();
     for wrapper in ["java.net.URI.create(", "URI.create(", "new URI(", "URI("] {
         if let Some(args) = call_args(expr, wrapper)
             && let Some(first) = args.first()
         {
-            return eval_url(first, ctx);
+            return eval_url(first, scope);
         }
     }
     for formatter in ["java.lang.String.format(", "String.format("] {
         if let Some(args) = call_args(expr, formatter)
             && let Some((format, values)) = args.split_first()
         {
-            return format_pieces(format, values, ctx);
+            return format_pieces(format, values, scope);
         }
     }
-    if let Some((format, values)) = format_receiver(expr, ctx.language) {
-        return format_pieces(format, &values, ctx);
+    if let Some((format, values)) = format_receiver(expr, scope.language) {
+        return format_pieces(format, &values, scope);
     }
     if ["UriComponentsBuilder", "fromHttpUrl(", "fromUriString("]
         .iter()
         .any(|marker| expr.contains(marker))
     {
-        return builder_pieces(expr, ctx);
+        return builder_pieces(expr, scope);
     }
     split_top_level(expr, '+')
         .into_iter()
-        .flat_map(|term| term_pieces(term.trim(), ctx))
+        .flat_map(|term| term_pieces(term.trim(), scope))
         .collect()
 }
 
@@ -620,8 +604,8 @@ fn format_receiver(expr: &str, language: JvmLanguage) -> Option<(&str, Vec<&str>
 
 /// `String.format("%s/items/%d", base, id)`: each conversion takes the
 /// pieces of its argument.
-fn format_pieces(format: &str, values: &[&str], ctx: &UrlContext<'_>) -> Vec<Piece> {
-    let Some(parts) = literal_parts(format.trim(), ctx.language) else {
+fn format_pieces(format: &str, values: &[&str], scope: Scope<'_>) -> Vec<Piece> {
+    let Some(parts) = literal_parts(format.trim(), scope.language) else {
         return vec![Piece::Hole("var".to_string())];
     };
     let mut pieces = Vec::new();
@@ -630,7 +614,7 @@ fn format_pieces(format: &str, values: &[&str], ctx: &UrlContext<'_>) -> Vec<Pie
         let format = match part {
             LiteralPart::Text(format) => format,
             LiteralPart::Template(expr) => {
-                pieces.extend(term_pieces(expr.trim(), ctx));
+                pieces.extend(term_pieces(expr.trim(), scope));
                 continue;
             }
         };
@@ -650,7 +634,7 @@ fn format_pieces(format: &str, values: &[&str], ctx: &UrlContext<'_>) -> Vec<Pie
             chars.next();
             pieces.push(Piece::Text(std::mem::take(&mut text)));
             match values.next() {
-                Some(value) => pieces.extend(term_pieces(value.trim(), ctx)),
+                Some(value) => pieces.extend(term_pieces(value.trim(), scope)),
                 None => pieces.push(Piece::Hole("var".to_string())),
             }
         }
@@ -662,7 +646,7 @@ fn format_pieces(format: &str, values: &[&str], ctx: &UrlContext<'_>) -> Vec<Pie
 /// `UriComponentsBuilder.fromHttpUrl(base).path("/items/{id}")` and
 /// `uriBuilder.path("/refunds").pathSegment(id)`: the base and path parts,
 /// in order; query parameters and the rest are ignored.
-fn builder_pieces(expr: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
+fn builder_pieces(expr: &str, scope: Scope<'_>) -> Vec<Piece> {
     let mut calls: Vec<(usize, &str, &str)> = PATH_BUILDERS
         .iter()
         .flat_map(|name| {
@@ -680,43 +664,40 @@ fn builder_pieces(expr: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
         if name == "pathSegment" {
             for segment in split_top_level(args, ',') {
                 pieces.push(Piece::Text("/".to_string()));
-                pieces.extend(term_pieces(segment.trim(), ctx));
+                pieces.extend(term_pieces(segment.trim(), scope));
             }
         } else {
-            pieces.extend(eval_url(args, ctx));
+            pieces.extend(eval_url(args, scope));
         }
     }
     pieces
 }
 
-fn term_pieces(term: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
-    if let Some(parts) = literal_parts(term, ctx.language) {
+fn term_pieces(term: &str, scope: Scope<'_>) -> Vec<Piece> {
+    if let Some(parts) = literal_parts(term, scope.language) {
         return parts
             .into_iter()
             .flat_map(|part| match part {
                 LiteralPart::Text(text) => vec![Piece::Text(text)],
-                LiteralPart::Template(expr) => term_pieces(expr.trim(), ctx),
+                LiteralPart::Template(expr) => term_pieces(expr.trim(), scope),
             })
             .collect();
     }
-    let name = match term.rsplit_once('.') {
+    let (constant, name) = match term.rsplit_once('.') {
         // `this.HOST`, `Client.this.HOST`, `super.HOST`
-        Some((receiver, name)) if matches!(last_segment(receiver), "this" | "super") => name,
-        _ => term.strip_prefix("this.").unwrap_or(term),
+        Some((object, name)) if matches!(last_segment(object), "this" | "super") => {
+            (scope.constant_of(object, name), name)
+        }
+        _ => (scope.constant(term), term),
     };
-    if is_qualified_name(name) {
-        if let Some(value) = ctx.values.get(name) {
-            return vec![Piece::Text(value.clone())];
-        }
-        if let Some(value) = ctx.constants.get(name) {
-            return value_pieces(value);
-        }
-        if name == term && may_be_constant(name) {
-            return vec![Piece::Constant(name.to_string())];
-        }
-        return vec![Piece::Hole(last_segment(name).to_string())];
+    if !is_qualified_name(name) {
+        return vec![Piece::Hole("var".to_string())];
     }
-    vec![Piece::Hole("var".to_string())]
+    match constant.map(|constant| constant.value.as_deref()) {
+        Some(Some(value)) => value_pieces(value),
+        None if name == term && may_be_constant(name) => vec![Piece::Constant(name.to_string())],
+        _ => vec![Piece::Hole(last_segment(name).to_string())],
+    }
 }
 
 /// The pieces of the value of a constant of the file, with those of other
@@ -864,7 +845,7 @@ mod tests {
             source,
             language,
             &entities(file, language),
-            &StringConstants::new(),
+            FileConstants::default(),
         )
         .into_iter()
         .map(|call| (call.name, call.signature))
@@ -1069,7 +1050,7 @@ mod tests {
         let source = r#"void run() { rest.getForObject("http://x/items", Item.class); }"#;
         let in_test = entities("src/test/java/SvcTest.java", "java");
         assert!(
-            extract_imperative_calls(source, "java", &in_test, &StringConstants::new()).is_empty()
+            extract_imperative_calls(source, "java", &in_test, FileConstants::default()).is_empty()
         );
         let typed = r#"
             private TestRestTemplate rest;

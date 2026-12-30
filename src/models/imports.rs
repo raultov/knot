@@ -76,6 +76,20 @@ impl ImportScope {
             .map(|(_, fqn)| fqn.as_str())
     }
 
+    /// The FQN a single import binds `local_name` to: that of a type, or of
+    /// the static member of one.
+    pub fn imported_member(&self, local_name: &str) -> Option<&str> {
+        self.imported(local_name)
+            .or_else(|| self.statically_imported(local_name))
+    }
+
+    fn statically_imported(&self, name: &str) -> Option<&str> {
+        self.static_imports
+            .iter()
+            .find(|(member, _)| member == name)
+            .map(|(_, fqn)| fqn.as_str())
+    }
+
     /// The FQNs an unqualified type `name` may denote without a single-type
     /// import, in precedence order: the file's own package, then each
     /// on-demand import.
@@ -92,10 +106,8 @@ impl ImportScope {
     /// on demand.
     pub fn static_owners<'a>(&'a self, name: &str) -> Vec<&'a str> {
         let single = self
-            .static_imports
-            .iter()
-            .find(|(member, _)| member == name)
-            .and_then(|(_, fqn)| fqn.rsplit_once('.'))
+            .statically_imported(name)
+            .and_then(|fqn| fqn.rsplit_once('.'))
             .map(|(owner, _)| owner);
         match single {
             Some(owner) => vec![owner],

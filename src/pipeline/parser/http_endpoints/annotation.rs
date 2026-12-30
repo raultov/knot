@@ -2,12 +2,10 @@
 //! string expressions they carry: literals, `+` concatenation, arrays
 //! (`{..}`, `[..]`, `arrayOf(..)`), constant names and enum values.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::str::Chars;
 
-/// Compile-time string constants: `NAME`, `Owner.NAME`, `pkg.Owner.NAME` → value.
-pub(crate) type StringConstants = HashMap<String, String>;
+use super::constants::Scope;
 
 /// The language a text is written in, which tells what its strings and its
 /// comments hold.
@@ -29,32 +27,34 @@ impl JvmLanguage {
 
 /// One annotation: its simple name and its arguments, each with its
 /// attribute name when written `name = value`.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Annotation {
+pub(crate) struct Annotation<'a> {
     pub name: String,
     pub args: Vec<(Option<String>, String)>,
-    language: JvmLanguage,
+    /// What the names in it stand for.
+    scope: Scope<'a>,
 }
 
-impl Annotation {
+impl Annotation<'_> {
     /// Every string attribute `keys` denotes: one per array element. A part
     /// that cannot be evaluated (a constant declared in another file, a
     /// method call, a property of the configuration) is kept as
     /// `<expression>`.
-    pub fn strings(&self, keys: &[&str], constants: &StringConstants) -> Option<Vec<String>> {
+    pub fn strings(&self, keys: &[&str]) -> Option<Vec<String>> {
         let elements = array_elements(self.arg(keys)?);
         let values = elements
             .into_iter()
-            .map(|element| eval_concatenation(element, self.language, constants));
+            .map(|element| eval_concatenation(element, self.scope));
         Some(values.collect())
     }
 
     /// The first string of an attribute that may name properties of the
     /// configuration (`url = "${billing.url}"`), which are kept as they are
     /// written, to be read from it.
-    pub fn property(&self, keys: &[&str], constants: &StringConstants) -> Option<String> {
+    pub fn property(&self, keys: &[&str]) -> Option<String> {
         let element = array_elements(self.arg(keys)?).into_iter().next()?;
-        Some(concatenate(element, self.language, constants))
+        Some(concatenate(element, self.scope.language, &|name| {
+            self.scope.value(name)
+        }))
     }
 
     /// The raw expression of attribute `key`; the positional argument
@@ -71,8 +71,12 @@ impl Annotation {
 }
 
 /// `@Name`, `@pkg.Name(args)` → [`Annotation`]; `None` for anything else.
-pub(crate) fn parse_annotation(text: &str, language: JvmLanguage) -> Option<Annotation> {
-    let (code, _) = mask_comments(text, language);
+pub(crate) fn parse_annotation<'a>(
+    text: &str,
+    scope: impl Into<Scope<'a>>,
+) -> Option<Annotation<'a>> {
+    let scope = scope.into();
+    let (code, _) = mask_comments(text, scope.language);
     let body = code.trim().strip_prefix('@')?;
     let name_end = body
         .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '$'))
@@ -93,11 +97,7 @@ pub(crate) fn parse_annotation(text: &str, language: JvmLanguage) -> Option<Anno
         }
         None => Vec::new(),
     };
-    Some(Annotation {
-        name,
-        args,
-        language,
-    })
+    Some(Annotation { name, args, scope })
 }
 
 /// `key = expr` → (`Some(key)`, `expr`); anything else is positional.
@@ -116,16 +116,16 @@ fn named_argument(arg: &str) -> (Option<String>, String) {
     (None, arg.to_string())
 }
 
-/// `code` with every comment blanked out (line breaks kept), so nothing in
-/// them is read as code, and the ranges of its string literals.
+/// `code` with every comment blanked out, line breaks and lengths kept, so
+/// nothing in them is read as code, and the ranges of its string literals.
 pub(super) fn mask_comments(code: &str, language: JvmLanguage) -> (String, Vec<Range<usize>>) {
     let mut out = String::with_capacity(code.len());
     let mut literals = Vec::new();
     let mut chars = code.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if let Some(length) = comment_length(&code[i..], language) {
-            let comment = &code[i..i + length];
-            out.extend(comment.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
+            let comment = code[i..i + length].bytes();
+            out.extend(comment.map(|b| if b == b'\n' { '\n' } else { ' ' }));
             while chars.next_if(|(j, _)| *j < i + length).is_some() {}
         } else if c == '"' || c == '\'' {
             let mut literal = chars.clone();
@@ -283,12 +283,8 @@ fn array_elements(expr: &str) -> Vec<&str> {
 
 /// `"/a" + BASE + "/b"` → the concatenated value. What cannot be evaluated,
 /// a property of the configuration included, is `<expression>`.
-pub(crate) fn eval_concatenation(
-    expr: &str,
-    language: JvmLanguage,
-    constants: &StringConstants,
-) -> String {
-    let value = concatenate(expr, language, constants);
+fn eval_concatenation(expr: &str, scope: Scope<'_>) -> String {
+    let value = concatenate(expr, scope.language, &|name| scope.value(name));
     let mut out = String::with_capacity(value.len());
     let mut rest = value.as_str();
     while let Some((before, inner)) = rest.split_once("${")
@@ -300,33 +296,29 @@ pub(crate) fn eval_concatenation(
     out + rest
 }
 
+/// The value of the constant a name stands for, when it is told.
+type Values<'v> = dyn Fn(&str) -> Option<&'v str> + 'v;
+
 /// [`eval_concatenation`] with the properties of the configuration as they are
 /// written.
-pub(super) fn concatenate(
-    expr: &str,
-    language: JvmLanguage,
-    constants: &StringConstants,
-) -> String {
+pub(super) fn concatenate(expr: &str, language: JvmLanguage, values: &Values<'_>) -> String {
     split_top_level(expr, '+')
         .into_iter()
-        .map(|term| eval_term(term.trim(), language, constants))
+        .map(|term| eval_term(term.trim(), language, values))
         .collect()
 }
 
-fn eval_term(term: &str, language: JvmLanguage, constants: &StringConstants) -> String {
+fn eval_term(term: &str, language: JvmLanguage, values: &Values<'_>) -> String {
     if let Some(parts) = literal_parts(term, language) {
         return parts
             .into_iter()
             .map(|part| match part {
                 LiteralPart::Text(text) => text,
-                LiteralPart::Template(expr) => concatenate(expr, language, constants),
+                LiteralPart::Template(expr) => concatenate(expr, language, values),
             })
             .collect();
     }
-    match constants.get(term) {
-        Some(value) => value.clone(),
-        None => format!("<{term}>"),
-    }
+    values(term).map_or_else(|| format!("<{term}>"), str::to_string)
 }
 
 /// A part of a string.

@@ -28,7 +28,8 @@ pub(crate) use cross_file::resolve_cross_file_constants;
 pub(crate) use imperative::extract_imperative_calls;
 pub(crate) use repo_files::declared_package;
 
-use annotation::{Annotation, JvmLanguage, StringConstants, eval_identifiers, parse_annotation};
+use annotation::{Annotation, JvmLanguage, eval_identifiers, parse_annotation};
+use constants::{FileConstants, Scope};
 
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 
@@ -62,44 +63,49 @@ struct Route {
 struct AnnotatedMethod<'a> {
     method: &'a ParsedEntity,
     owner: Option<&'a ParsedEntity>,
-    class_annotations: Vec<Annotation>,
-    method_annotations: Vec<Annotation>,
+    class_annotations: Vec<Annotation<'a>>,
+    method_annotations: Vec<Annotation<'a>>,
 }
 
-/// The annotated methods among one file's entities.
-fn annotated_methods(entities: &[ParsedEntity]) -> impl Iterator<Item = AnnotatedMethod<'_>> {
+/// The annotated methods among one file's entities, whose annotations name its
+/// `constants`.
+fn annotated_methods<'a>(
+    entities: &'a [ParsedEntity],
+    constants: &'a FileConstants,
+) -> impl Iterator<Item = AnnotatedMethod<'a>> {
     entities
         .iter()
         .filter(|e| matches!(e.kind, EntityKind::Method | EntityKind::KotlinMethod))
         .filter(|e| !e.decorators.is_empty())
-        .map(|method| {
+        .map(move |method| {
             let owner = owner_type(method, entities);
+            let owner_fqn = owner_fqn(method).unwrap_or_default();
+            let scope = constants.in_type(owner_fqn, JvmLanguage::of(&method.language));
             AnnotatedMethod {
                 method,
                 owner,
                 class_annotations: owner
-                    .map(|t| annotations(&t.language, &t.decorators))
+                    .map(|t| annotations(&t.decorators, scope.outside()))
                     .unwrap_or_default(),
-                method_annotations: annotations(&method.language, &method.decorators),
+                method_annotations: annotations(&method.decorators, scope),
             }
         })
 }
 
-/// The annotations among the decorators of an entity of `language`.
-fn annotations(language: &str, decorators: &[String]) -> Vec<Annotation> {
-    let language = JvmLanguage::of(language);
+/// The annotations among `decorators`, whose names are seen from `scope`.
+fn annotations<'a>(decorators: &[String], scope: Scope<'a>) -> Vec<Annotation<'a>> {
     decorators
         .iter()
-        .filter_map(|d| parse_annotation(d, language))
+        .filter_map(|d| parse_annotation(d, scope))
         .collect()
 }
 
 /// The `HttpEndpoint` entities of one file's handler methods.
 pub(crate) fn extract_http_endpoints(
     entities: &[ParsedEntity],
-    constants: &StringConstants,
+    constants: &FileConstants,
 ) -> Vec<ParsedEntity> {
-    annotated_methods(entities)
+    annotated_methods(entities, constants)
         .filter(|annotated| {
             !annotated
                 .class_annotations
@@ -107,14 +113,10 @@ pub(crate) fn extract_http_endpoints(
                 .any(|a| CLIENT_MARKERS.contains(&a.name.as_str()))
         })
         .flat_map(|annotated| {
-            routes(
-                &annotated.class_annotations,
-                &annotated.method_annotations,
-                constants,
-            )
-            .into_iter()
-            .map(|route| endpoint_entity(annotated.method, annotated.owner, &route))
-            .collect::<Vec<_>>()
+            routes(&annotated)
+                .into_iter()
+                .map(|route| endpoint_entity(annotated.method, annotated.owner, &route))
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -123,13 +125,18 @@ pub(crate) fn extract_http_endpoints(
 /// `language`: the root path every endpoint of the application is served
 /// under.
 pub(crate) fn application_paths(language: &str, decorators: &[String]) -> Vec<String> {
-    annotations(language, decorators)
+    annotations(decorators, JvmLanguage::of(language).into())
         .iter()
         .filter(|a| a.name == "ApplicationPath")
-        .filter_map(|a| a.strings(&["value"], &StringConstants::new()))
+        .filter_map(|a| a.strings(&["value"]))
         .flatten()
         .map(|path| normalize_path(&path))
         .collect()
+}
+
+/// The FQN of the type declaring `handler`.
+fn owner_fqn(handler: &ParsedEntity) -> Option<&str> {
+    handler.fqn.strip_suffix(&handler.name)?.strip_suffix('.')
 }
 
 /// The type declaring `handler`, among the entities of its file.
@@ -137,7 +144,7 @@ fn owner_type<'a>(
     handler: &ParsedEntity,
     entities: &'a [ParsedEntity],
 ) -> Option<&'a ParsedEntity> {
-    let owner_fqn = handler.fqn.strip_suffix(&handler.name)?.strip_suffix('.')?;
+    let owner_fqn = owner_fqn(handler)?;
     entities.iter().find(|e| {
         e.fqn == owner_fqn
             && matches!(
@@ -153,17 +160,14 @@ fn owner_type<'a>(
 
 /// Every route of a handler: JAX-RS verbs with `@Path`, and Spring
 /// mappings, each under its class-level base paths.
-fn routes(
-    class_annotations: &[Annotation],
-    method_annotations: &[Annotation],
-    constants: &StringConstants,
-) -> Vec<Route> {
-    let mut routes = jaxrs_routes(class_annotations, method_annotations, constants);
-    routes.extend(spring_routes(
+fn routes(annotated: &AnnotatedMethod<'_>) -> Vec<Route> {
+    let AnnotatedMethod {
         class_annotations,
         method_annotations,
-        constants,
-    ));
+        ..
+    } = annotated;
+    let mut routes = jaxrs_routes(class_annotations, method_annotations);
+    routes.extend(spring_routes(class_annotations, method_annotations));
     routes.dedup();
     routes
 }
@@ -171,9 +175,8 @@ fn routes(
 /// JAX-RS: a verb annotation is required; a method with `@Path` alone is a
 /// sub-resource locator, not an endpoint.
 fn jaxrs_routes(
-    class_annotations: &[Annotation],
-    method_annotations: &[Annotation],
-    constants: &StringConstants,
+    class_annotations: &[Annotation<'_>],
+    method_annotations: &[Annotation<'_>],
 ) -> Vec<Route> {
     let verbs: Vec<&str> = method_annotations
         .iter()
@@ -182,22 +185,16 @@ fn jaxrs_routes(
     if verbs.is_empty() {
         return Vec::new();
     }
-    let bases = paths_of(class_annotations, "Path", &["value"], constants);
-    let subs = paths_of(method_annotations, "Path", &["value"], constants);
+    let bases = paths_of(class_annotations, "Path", &["value"]);
+    let subs = paths_of(method_annotations, "Path", &["value"]);
     combine(&verbs, &bases, &subs)
 }
 
 fn spring_routes(
-    class_annotations: &[Annotation],
-    method_annotations: &[Annotation],
-    constants: &StringConstants,
+    class_annotations: &[Annotation<'_>],
+    method_annotations: &[Annotation<'_>],
 ) -> Vec<Route> {
-    let bases = paths_of(
-        class_annotations,
-        "RequestMapping",
-        &["value", "path"],
-        constants,
-    );
+    let bases = paths_of(class_annotations, "RequestMapping", &["value", "path"]);
     let mut routes = Vec::new();
     for annotation in method_annotations {
         let verbs: Vec<String> = match SPRING_MAPPINGS
@@ -209,7 +206,7 @@ fn spring_routes(
             None => continue,
         };
         let subs = annotation
-            .strings(&["value", "path"], constants)
+            .strings(&["value", "path"])
             .unwrap_or_else(|| vec![String::new()]);
         let verbs: Vec<&str> = verbs.iter().map(String::as_str).collect();
         routes.extend(combine(&verbs, &bases, &subs));
@@ -218,7 +215,7 @@ fn spring_routes(
 }
 
 /// `@RequestMapping(method = …)`'s verbs; [`ANY_METHOD`] without `method`.
-fn request_mapping_verbs(annotation: &Annotation) -> Vec<String> {
+fn request_mapping_verbs(annotation: &Annotation<'_>) -> Vec<String> {
     let verbs = annotation
         .arg(&["method"])
         .map(eval_identifiers)
@@ -231,16 +228,11 @@ fn request_mapping_verbs(annotation: &Annotation) -> Vec<String> {
 }
 
 /// The paths of the first annotation named `name`, `[""]` without one.
-fn paths_of(
-    annotations: &[Annotation],
-    name: &str,
-    keys: &[&str],
-    constants: &StringConstants,
-) -> Vec<String> {
+fn paths_of(annotations: &[Annotation<'_>], name: &str, keys: &[&str]) -> Vec<String> {
     annotations
         .iter()
         .find(|a| a.name == name)
-        .and_then(|a| a.strings(keys, constants))
+        .and_then(|a| a.strings(keys))
         .unwrap_or_else(|| vec![String::new()])
 }
 

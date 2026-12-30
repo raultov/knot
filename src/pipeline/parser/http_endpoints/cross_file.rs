@@ -8,7 +8,9 @@
 //! (issue #80), then its file among the parsed entities or, when it was not
 //! re-parsed (incremental runs), by the JVM layout convention
 //! `<source root>/<package path>/<Type>.java|.kt`, else among the files
-//! declaring its package wherever they are (issue #90). A Kotlin top-level
+//! declaring its package wherever they are (issue #90). A bare name is first
+//! looked for in the types of other files that the one of the endpoint
+//! inherits from (issue #283). A Kotlin top-level
 //! constant is looked up in its package: the parsed file declaring it, else
 //! the `.kt` files of the package directory (issue #79), else the other
 //! files declaring the package. Java names it after the class its file is
@@ -30,7 +32,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::clients::{names_foreign_constants, with_foreign_constants};
-use super::constants::{FileConstants, extract_file_constants, file_class, member_of};
+use super::constants::{Constant, FileConstants, extract_string_constants, file_class, member_of};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
@@ -41,6 +43,10 @@ use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 /// Constants of the files read so far, by repo-relative path (`None`:
 /// missing or unreadable).
 type ConstantsCache = HashMap<String, Option<FileConstants>>;
+
+/// The value of a constant found in a file, `None` when that file does not
+/// tell it alone: no other constant of that name stands for it.
+type Found = Option<String>;
 
 /// The dependency pattern naming the `.kt` files of a directory (see
 /// [`FileDependencies`]).
@@ -187,21 +193,43 @@ struct OwnerLookup<'a> {
 }
 
 impl OwnerLookup<'_> {
-    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, of a Kotlin top-level
-    /// `NAME`, or of a Java `NAME` brought in by a static import.
+    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, of a `NAME` the type of
+    /// the endpoint inherits, of a Kotlin top-level one, or of a Java one
+    /// brought in by a static import.
     fn constant(&mut self, expr: &str) -> Option<String> {
-        match expr.rsplit_once('.') {
+        let found = match expr.rsplit_once('.') {
             Some((owner, name)) => self.member_constant(owner, name),
-            None if self.endpoint.language == "kotlin" => self.top_level_constant(expr),
-            None if self.endpoint.language == "java" => self.statically_imported_constant(expr),
-            None => None,
+            None => {
+                self.inherited_constant(expr)
+                    .or_else(|| match self.endpoint.language.as_str() {
+                        "kotlin" => self.top_level_constant(expr),
+                        "java" => self.statically_imported_constant(expr),
+                        _ => None,
+                    })
+            }
+        };
+        found.flatten()
+    }
+
+    /// The value of the constant that the type of the endpoint, or one around
+    /// it, has under the bare `name` from a type of another file, unless the
+    /// file imports that name (issue #283).
+    fn inherited_constant(&mut self, name: &str) -> Option<Found> {
+        let endpoint = self.endpoint;
+        if self.scope()?.imported_member(name).is_some() {
+            return None;
         }
+        let constants = self.constants_of(&endpoint.file_path)?;
+        let supertypes = constants.foreign_supertypes(&endpoint.fqn);
+        supertypes
+            .iter()
+            .find_map(|supertype| self.member_constant(supertype, name))
     }
 
     /// The value of the Java constant the bare `name` denotes through a
     /// static import: its single static import, else each type imported on
     /// demand (issue #80).
-    fn statically_imported_constant(&mut self, name: &str) -> Option<String> {
+    fn statically_imported_constant(&mut self, name: &str) -> Option<Found> {
         let scope = self.endpoint.import_scope.clone()?;
         scope
             .static_owners(name)
@@ -217,29 +245,29 @@ impl OwnerLookup<'_> {
     /// declaring it when it was parsed, else at its layout paths, else in
     /// the other files declaring its package, else in the Kotlin files
     /// declaring the constant outside any type.
-    fn member_constant(&mut self, owner: &str, name: &str) -> Option<String> {
+    fn member_constant(&mut self, owner: &str, name: &str) -> Option<Found> {
         let owner_fqns = self.owner_fqns(owner);
-        let value = owner_fqns.iter().find_map(|fqn| {
+        let found = owner_fqns.iter().find_map(|fqn| {
             let key = member_of(fqn, name);
             let owner_files = self.owner_files(fqn);
             self.member_in(&owner_files, &key)
                 .or_else(|| self.member_in(&self.package_files(fqn, &owner_files), &key))
                 .or_else(|| self.member_in(&self.top_level_files(fqn, name), &key))
         });
-        if value.is_none() {
+        if found.is_none() {
             for fqn in &owner_fqns {
                 self.consult_package(split_package(fqn).0);
             }
         }
-        value
+        found
     }
 
     /// The value of the constant `key` (`pkg.Owner.NAME`) in the first of
-    /// `files` that has one.
-    fn member_in(&mut self, files: &[String], key: &str) -> Option<String> {
+    /// `files` that has it.
+    fn member_in(&mut self, files: &[String], key: &str) -> Option<Found> {
         files
             .iter()
-            .find_map(|file| self.value_in(file, |c| c.values.get(key)))
+            .find_map(|file| self.found_in(file, |c| c.member(key)))
     }
 
     /// Record `package` as consulted: its constant was found nowhere, and a
@@ -320,7 +348,7 @@ impl OwnerLookup<'_> {
     /// The value of the Kotlin top-level constant the bare `name` denotes:
     /// the one imported under that name, else the one of the file's package,
     /// else one of a package imported on demand.
-    fn top_level_constant(&mut self, name: &str) -> Option<String> {
+    fn top_level_constant(&mut self, name: &str) -> Option<Found> {
         let scope = self.endpoint.import_scope.clone()?;
         if let Some(fqn) = scope.imported(name) {
             // `import com.x.NAME` (top level) or `import com.x.Routes.NAME`
@@ -342,21 +370,21 @@ impl OwnerLookup<'_> {
     /// (issue #90). A directory where no file declares it is recorded as
     /// consulted too, as `<dir>/*.kt` (issue #81), and so is the package
     /// (issue #105).
-    fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<String> {
+    fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<Found> {
         let declared = self.declared;
         if let Some(files) = declared.top_level_constants.get(&member_of(package, name)) {
             return files
                 .iter()
-                .find_map(|file| self.value_in(file, |c| c.top_level.get(name)));
+                .find_map(|file| self.found_in(file, |c| c.top_level(name)));
         }
         let dir = self.package_dir(package);
         let in_dir = dir
             .as_deref()
             .map(|dir| self.kotlin_files_in(dir))
             .unwrap_or_default();
-        let value = in_dir
+        let found = in_dir
             .iter()
-            .find_map(|file| self.value_in(file, |c| c.top_level.get(name)))
+            .find_map(|file| self.found_in(file, |c| c.top_level(name)))
             .or_else(|| {
                 let elsewhere: Vec<String> = self
                     .files
@@ -366,15 +394,15 @@ impl OwnerLookup<'_> {
                     .collect();
                 elsewhere
                     .iter()
-                    .find_map(|file| self.value_in(file, |c| c.top_level.get(name)))
+                    .find_map(|file| self.found_in(file, |c| c.top_level(name)))
             });
-        if value.is_none() {
+        if found.is_none() {
             if let Some(dir) = dir {
                 self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
             }
             self.consult_package(package);
         }
-        value
+        found
     }
 
     /// The repo-relative directory of `package`: the endpoint file's
@@ -403,27 +431,30 @@ impl OwnerLookup<'_> {
             .collect()
     }
 
-    /// `get` applied to the constants of the repo-relative `file`, which is
-    /// recorded as consulted. A file [`RepoFiles`] does not list is never
-    /// read (issues #85, #86).
-    fn value_in(
+    /// The value of the constant `get` finds in the repo-relative `file`,
+    /// which is recorded as consulted. No other file sees a private one.
+    fn found_in(
         &mut self,
         file: &str,
-        get: impl Fn(&FileConstants) -> Option<&String>,
-    ) -> Option<String> {
+        get: impl Fn(&FileConstants) -> Option<&Constant>,
+    ) -> Option<Found> {
         self.consulted.insert(file.to_string());
+        let is_own = file == self.endpoint.file_path;
+        let constant = get(self.constants_of(file)?).filter(|c| is_own || !c.is_private)?;
+        Some(constant.known().map(str::to_string))
+    }
+
+    /// The constants of the repo-relative `file`. One [`RepoFiles`] does not
+    /// list is never read (issues #85, #86).
+    fn constants_of(&mut self, file: &str) -> Option<&FileConstants> {
         let files = self.files;
-        self.cache
-            .entry(file.to_string())
-            .or_insert_with(|| {
-                files
-                    .readable(file)
-                    .then(|| read_constants(&files.path(file)))
-                    .flatten()
-            })
-            .as_ref()
-            .and_then(get)
-            .cloned()
+        let constants = self.cache.entry(file.to_string()).or_insert_with(|| {
+            files
+                .readable(file)
+                .then(|| read_constants(&files.path(file)))
+                .flatten()
+        });
+        constants.as_ref()
     }
 }
 
@@ -478,13 +509,9 @@ fn read_constants(path: &Path) -> Option<FileConstants> {
     ) {
         return None;
     }
-    let mut constants = extract_file_constants(tree.root_node(), source.as_bytes(), lang_name);
+    let mut constants = extract_string_constants(tree.root_node(), source.as_bytes(), lang_name);
     if lang_name == "kotlin" {
-        let class = file_class(tree.root_node(), source.as_bytes(), path);
-        let class = member_of(&constants.package, &class);
-        let top_level = constants.top_level.iter();
-        let members = top_level.map(|(name, value)| (member_of(&class, name), value.clone()));
-        constants.values.extend(members);
+        constants.name_file(file_class(tree.root_node(), source.as_bytes(), path));
     }
     Some(constants)
 }

@@ -1,7 +1,8 @@
-use super::annotation::{JvmLanguage, StringConstants, parse_annotation};
-use super::normalize_path;
+use super::annotation::{JvmLanguage, parse_annotation};
+use super::{FileConstants, extract_string_constants, normalize_path};
 use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::extractor::extract_entities;
+use crate::pipeline::parser::test_utils::parse_kotlin_snippet;
 
 fn extract(lang: &str, source: &str) -> Vec<ParsedEntity> {
     let (language, query, file) = match lang {
@@ -60,17 +61,15 @@ fn test_parse_annotation_arguments() {
 
 #[test]
 fn test_eval_strings_arrays_concatenation_and_constants() {
-    let eval_strings = |expr: &str, constants: &StringConstants| {
-        let annotation = parse_annotation(&format!("@Path({expr})"), JvmLanguage::Kotlin);
-        annotation.unwrap().strings(&["value"], constants).unwrap()
+    let source = "package com.x\nconst val BASE = \"/api\"\n\
+                  object Paths { const val ITEMS = \"/items\" }\n";
+    let tree = parse_kotlin_snippet(source).unwrap();
+    let constants = extract_string_constants(tree.root_node(), source.as_bytes(), "kotlin");
+    let eval_strings = |expr: &str, constants: &FileConstants| {
+        let scope = constants.in_type("com.x.Controller", JvmLanguage::Kotlin);
+        let annotation = parse_annotation(&format!("@Path({expr})"), scope);
+        annotation.unwrap().strings(&["value"]).unwrap()
     };
-    let constants: StringConstants = [
-        ("BASE".to_string(), "/api".to_string()),
-        ("Paths.ITEMS".to_string(), "/items".to_string()),
-        ("com.x.Paths.ITEMS".to_string(), "/items".to_string()),
-    ]
-    .into_iter()
-    .collect();
     assert_eq!(
         eval_strings(r#"{ "/a", "/b" }"#, &constants),
         vec!["/a", "/b"]
@@ -740,7 +739,8 @@ const FACADE_FILES: &[(&str, &str)] = &[
         "src/main/kotlin/com/qa/api/Routes.kt",
         "package com.qa.api\n\nconst val ITEMS = \"/items\"\nconst val ORDERS = \"$ITEMS/orders\"\n\nobject Hidden {\n    const val INNER = \"/inner\"\n}\n",
     ),
-    // Before `Routes.kt`, with a constant of its own under one of its names.
+    // Before `Routes.kt`, with a constant of its own under one of its names,
+    // which no other file sees.
     (
         "src/main/kotlin/com/qa/api/Extra.kt",
         "package com.qa.api\n\nprivate const val ITEMS = \"/private\"\nconst val EXTRA = \"/extra$ITEMS\"\n",
@@ -847,6 +847,7 @@ fn test_java_route_constants_from_kotlin_files() {
         assert_eq!(
             names,
             [
+                "GET /<ExtraKt.ITEMS>",
                 "GET /dated",
                 "GET /extra/private",
                 "GET /items",
@@ -854,7 +855,6 @@ fn test_java_route_constants_from_kotlin_files() {
                 "GET /kotlin/<RoutesKt.ITEMS>",
                 "GET /kotlin/items/orders",
                 "GET /part",
-                "GET /private",
                 "GET /root",
                 "GET /users",
                 "GET /web/extra/private",
@@ -1088,8 +1088,308 @@ public class Second {
     );
 }
 
+/// The types of a file, and another file, have constants of one name.
+const SCOPES_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/web/Scopes.java",
+    r#"package com.qa.web;
+import static com.qa.Api.BASE;
+import static com.qa.Api.ITEMS;
+import static com.qa.web.Own.Paths.OWN;
+@RestController
+@RequestMapping(BASE)
+class Top {
+    static final String BASE = "/top";
+    @GetMapping(BASE) void a() {}
+}
+@RestController
+class Nested {
+    static class Headers { static final String ITEMS = "X-Items"; }
+    static final String ALL = ITEMS + "/all";
+    @GetMapping(ITEMS) void a() {}
+    @GetMapping(ALL) void b() {}
+    @GetMapping(Headers.ITEMS) void c() {}
+}
+class Outer {
+    static final String BASE = "/outer";
+    @RestController
+    @RequestMapping(BASE)
+    static class Hiding {
+        static final String BASE = "/hiding";
+        @GetMapping(BASE) void a() {}
+        @GetMapping(Outer.BASE + Hiding.BASE) void b() {}
+    }
+    @RestController
+    static class Seeing { @GetMapping(BASE) void a() {} }
+    @RestController
+    static class Extending extends Parent {
+        @GetMapping(BASE) void a() {}
+        @GetMapping(Paths.ALL) void b() {}
+    }
+    @RestController
+    static class Implementing implements Rooted { @GetMapping(BASE) void a() {} }
+    @RestController
+    static class Skipping extends Secret { @GetMapping(BASE) void a() {} }
+}
+class Parent extends Grandparent { static class Paths { static final String ALL = BASE + "/all"; } }
+class Grandparent { static final String BASE = "/grandparent"; }
+interface Rooted { String BASE = "/rooted"; }
+class Secret { private static final String BASE = "/secret"; }
+@RestController
+class V1 {
+    static class Paths { static final String ALL = ROOT + "/v1"; }
+    static final String ROOT = "/first";
+    @GetMapping(Paths.ALL) void a() {}
+}
+@RestController
+class V2 {
+    static class Paths { static final String ALL = ROOT + "/v2"; }
+    static final String ROOT = "/second";
+    @GetMapping(Paths.ALL) void a() {}
+}
+@RestController
+@RequestMapping(OWN)
+class Own {
+    static class Paths { static final String OWN = "/own"; }
+    @GetMapping("/a") void a() {}
+}
+"#,
+);
+
+const SCOPES_KOTLIN: (&str, &str) = (
+    "src/main/kotlin/com/qa/kt/Scopes.kt",
+    r#"package com.qa.kt
+import com.qa.Api.BASE
+import com.qa.Api.ITEMS
+import com.qa.kt.Own.Companion.OWN
+import com.qa.kt.Own.Companion.OWN as MINE
+const val ITEMS = "/file"
+const val TOP = "/top"
+@RestController
+@RequestMapping(BASE)
+class First {
+    @GetMapping("$BASE/a") fun a() {}
+    @GetMapping(ITEMS) fun b() {}
+    companion object { const val BASE = "/first" }
+}
+@RestController
+class Second {
+    @GetMapping(BASE + "/a") fun a() {}
+    @GetMapping("${Second.BASE}/$NAME") fun b() {}
+    companion object {
+        private const val BASE = "/second"
+        const val NAME = "$BASE-name"
+    }
+}
+open class Parent {
+    object Paths { const val ALL = "$ROOT/all" }
+    companion object {
+        const val ROOT = "/parent"
+        private const val TOP = "/secret"
+    }
+}
+interface Rooted { companion object { const val TOP = "/rooted" } }
+@RestController
+class Third : Parent(), Rooted {
+    @GetMapping(ROOT) fun a() {}
+    @GetMapping(TOP) fun b() {}
+    @GetMapping(Paths.ALL) fun c() {}
+}
+@RestController
+class Fourth {
+    @GetMapping(TOP + ALL) fun a() {}
+    companion object : Parent() { const val ALL = "$ROOT/fourth" }
+}
+@RestController
+@RequestMapping("$OWN/$MINE")
+class Own {
+    @GetMapping("/a") fun a() {}
+    companion object { const val OWN = "/own" }
+}
+"#,
+);
+
+/// The route of each handler of the files of `root` listed in `parse`.
+fn routes_in(root: &std::path::Path, parse: &[&str]) -> Vec<String> {
+    let (entities, _) = parse_entities_in(root, parse);
+    let endpoints = entities
+        .into_iter()
+        .filter(|e| e.kind == EntityKind::HttpEndpoint);
+    let mut routes: Vec<String> = endpoints.map(|e| e.fqn).collect();
+    routes.sort();
+    routes
+}
+
+/// Issue #283: a name is that of the type it is written in, of one this has
+/// the constants of or of one around it, before those the file imports: what
+/// `javac` and `kotlinc` give each handler. The annotations of a type are
+/// outside it.
+#[test]
+fn test_constants_are_named_from_where_they_are_written() {
+    let root = tempfile::tempdir().unwrap();
+    let files = [FOREIGN_API, SCOPES_JAVA, SCOPES_KOTLIN];
+    write_files(root.path(), &files);
+    let all = files.map(|(path, _)| path);
+    for parse in [&all[..], &all[1..]] {
+        assert_eq!(
+            routes_in(root.path(), parse),
+            [
+                "com.qa.kt.First.a[GET /api/first/a]",
+                "com.qa.kt.First.b[GET /api/api-items]",
+                "com.qa.kt.Fourth.a[GET /top/parent/fourth]",
+                "com.qa.kt.Own.a[GET /own/own/a]",
+                "com.qa.kt.Second.a[GET /second/a]",
+                "com.qa.kt.Second.b[GET /second/second-name]",
+                "com.qa.kt.Third.a[GET /parent]",
+                "com.qa.kt.Third.b[GET /top]",
+                "com.qa.kt.Third.c[GET /parent/all]",
+                "com.qa.web.Nested.a[GET /api-items]",
+                "com.qa.web.Nested.b[GET /api-items/all]",
+                "com.qa.web.Nested.c[GET /X-Items]",
+                "com.qa.web.Outer.Extending.a[GET /grandparent]",
+                "com.qa.web.Outer.Extending.b[GET /grandparent/all]",
+                "com.qa.web.Outer.Hiding.a[GET /outer/hiding]",
+                "com.qa.web.Outer.Hiding.b[GET /outer/outer/hiding]",
+                "com.qa.web.Outer.Implementing.a[GET /rooted]",
+                "com.qa.web.Outer.Seeing.a[GET /outer]",
+                "com.qa.web.Outer.Skipping.a[GET /outer]",
+                "com.qa.web.Own.a[GET /own/a]",
+                "com.qa.web.Top.a[GET /api/top]",
+                "com.qa.web.V1.a[GET /first/v1]",
+                "com.qa.web.V2.a[GET /second/v2]",
+            ],
+            "parsing {parse:?}"
+        );
+    }
+}
+
+/// Constants the types of two files, the last ones, inherit from those of the
+/// others, which declare more of the same names.
+const HEIRS: [(&str, &str); 7] = [
+    (
+        "src/main/java/com/qa/base/JavaBase.java",
+        r#"package com.qa.base;
+public class JavaBase {
+    public static final String BASE = "/java-base";
+    private static final String HIDDEN = "/hidden";
+}
+"#,
+    ),
+    (
+        "src/main/java/com/qa/base/JavaPaths.java",
+        r#"package com.qa.base;
+public interface JavaPaths { String ITEMS = "/java-items"; }
+"#,
+    ),
+    (
+        "src/main/java/com/qa/base/Others.java",
+        r#"package com.qa.base;
+public interface Others { String BASE = "/other", HIDDEN = "/other-hidden", ITEMS = "/other-items"; }
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/base/KotlinBase.kt",
+        r#"package com.qa.base
+open class KotlinRoot { companion object { const val ROOT = "/kotlin-root" } }
+open class KotlinBase : KotlinRoot() { companion object { const val BASE = "/kotlin-base" } }
+interface KotlinPaths { companion object { const val ITEMS = "/kotlin-items" } }
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/kt/Constants.kt",
+        r#"package com.qa.kt
+const val BASE = "/package"
+const val HIDDEN = "/package-hidden"
+const val ITEMS = "/package-items"
+"#,
+    ),
+    (
+        "src/main/java/com/qa/web/Heirs.java",
+        r#"package com.qa.web;
+import com.qa.base.*;
+import static com.qa.base.Others.*;
+@RestController
+@RequestMapping("/java")
+class FromJava extends JavaBase implements JavaPaths {
+    static class Headers { static final String BASE = "X-Base", ITEMS = "X-Items"; }
+    static final String ALL = BASE + "/all";
+    @GetMapping(BASE) void a() {}
+    @GetMapping(ITEMS) void b() {}
+    @GetMapping(HIDDEN) void c() {}
+    @GetMapping(ALL) void d() {}
+    @RestController
+    static class Inner { @GetMapping(ITEMS) void a() {} }
+}
+class Middle extends KotlinBase {}
+@RestController
+class FromKotlin extends Middle implements KotlinPaths {
+    @GetMapping(BASE) void a() {}
+    @GetMapping(ITEMS) void b() {}
+    @GetMapping(ROOT) void c() {}
+}
+@RestController
+class FromNone { @GetMapping(BASE) void a() {} }
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/kt/Heirs.kt",
+        r#"package com.qa.kt
+import com.qa.base.*
+@RestController
+@RequestMapping("/kotlin")
+class FromJava : JavaBase(), JavaPaths {
+    @GetMapping("$BASE/a") fun a() {}
+    @GetMapping(ITEMS) fun b() {}
+    @GetMapping(HIDDEN) fun c() {}
+}
+@RestController
+class FromKotlin : KotlinPaths, KotlinBase {
+    constructor() : super()
+    @GetMapping(BASE) fun a() {}
+}
+@RestController
+class Implementing : KotlinPaths { @GetMapping(ITEMS) fun a() {} }
+@RestController
+class FromNone { @GetMapping(BASE) fun a() {} }
+"#,
+    ),
+];
+
+/// Issue #283: a type has the constants of those of other files it inherits
+/// from, before those its file and its package give it: what `javac` and
+/// `kotlinc` give each handler. A private one is not inherited, nor does a
+/// Kotlin class have those of an interface.
+#[test]
+fn test_constants_inherited_from_another_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &HEIRS);
+    let all = HEIRS.map(|(path, _)| path);
+    for parse in [&all[..], &all[5..]] {
+        assert_eq!(
+            routes_in(root.path(), parse),
+            [
+                "com.qa.kt.FromJava.a[GET /kotlin/java-base/a]",
+                "com.qa.kt.FromJava.b[GET /kotlin/package-items]",
+                "com.qa.kt.FromJava.c[GET /kotlin/package-hidden]",
+                "com.qa.kt.FromKotlin.a[GET /kotlin-base]",
+                "com.qa.kt.FromNone.a[GET /package]",
+                "com.qa.kt.Implementing.a[GET /package-items]",
+                "com.qa.web.FromJava.Inner.a[GET /java-items]",
+                "com.qa.web.FromJava.a[GET /java/java-base]",
+                "com.qa.web.FromJava.b[GET /java/java-items]",
+                "com.qa.web.FromJava.c[GET /java/other-hidden]",
+                "com.qa.web.FromJava.d[GET /java/java-base/all]",
+                "com.qa.web.FromKotlin.a[GET /kotlin-base]",
+                "com.qa.web.FromKotlin.b[GET /kotlin-items]",
+                "com.qa.web.FromKotlin.c[GET /kotlin-root]",
+                "com.qa.web.FromNone.a[GET /other]",
+            ],
+            "parsing {parse:?}"
+        );
+    }
+}
+
 /// What is built from a constant of another file is told by it. What is not a
-/// constant stays unknown, as does which of two constants a bare name is.
+/// constant stays unknown.
 #[test]
 fn test_constants_built_from_those_of_another_file() {
     let members = r#"
@@ -1113,10 +1413,25 @@ fn test_constants_built_from_those_of_another_file() {
             "GET /<READ>",
             "GET /<FROM_READ>",
             "GET /<IMPORTED>/static",
-            "GET /<TWICE>",
+            "GET /<Api.BASE>/first",
             "GET /<Api.BASE>/second",
         ]
     );
+}
+
+/// Each constant is twice the one before.
+#[test]
+fn test_constants_longer_than_a_class_file_holds_are_unknown() {
+    let doubled = |i: usize| format!("static final String A{} = A{i} + A{i};\n", i + 1);
+    let doubled: String = (0..64).map(doubled).collect();
+    let members = format!(
+        r#"static final String A0 = "/a";
+{doubled}
+@GetMapping(A1) void a() {{}}
+@GetMapping(A64) void b() {{}}
+"#
+    );
+    assert_eq!(routes_of("java", "", &members), ["GET /a/a", "GET /<A64>"]);
 }
 
 const FOREIGN_CLIENTS: &[(&str, &str)] = &[
@@ -1178,6 +1493,22 @@ class KotlinRest(private val rest: RestTemplate, builder: WebClient.Builder) {
     ),
 ];
 
+/// Each call the clients of the files of `root` listed in `parse` make, with
+/// the services it is sent to.
+fn client_calls_in(root: &std::path::Path, parse: &[&str]) -> Vec<String> {
+    let (entities, _) = parse_entities_in(root, parse);
+    let mut calls: Vec<String> = entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::HttpClientCall)
+        .map(|e| {
+            let service = e.signature.as_deref().unwrap_or_default();
+            format!("{} {service}", e.fqn.replace("[client", ""))
+        })
+        .collect();
+    calls.sort();
+    calls
+}
+
 /// Issue #279: the clients name constants by the same rules.
 #[test]
 fn test_client_constants_named_by_a_type_of_another_file() {
@@ -1187,18 +1518,8 @@ fn test_client_constants_named_by_a_type_of_another_file() {
     let clients: Vec<&str> = FOREIGN_CLIENTS.iter().map(|(path, _)| *path).collect();
     let all = [&clients[..], &[FOREIGN_API.0]].concat();
     for parse in [all, clients] {
-        let (entities, _) = parse_entities_in(root.path(), &parse);
-        let mut calls: Vec<_> = entities
-            .iter()
-            .filter(|e| e.kind == EntityKind::HttpClientCall)
-            .map(|e| {
-                let service = e.signature.as_deref().unwrap_or_default();
-                format!("{} {service}", e.fqn.replace("[client", ""))
-            })
-            .collect();
-        calls.sort();
         assert_eq!(
-            calls,
+            client_calls_in(root.path(), &parse),
             [
                 "com.qa.ItemsExchange.a GET /v1/a] service: items-host",
                 "com.qa.ItemsFeign.a GET /api/api-items] service: items-service",
@@ -1213,6 +1534,177 @@ fn test_client_constants_named_by_a_type_of_another_file() {
                 "com.qa.KotlinRest.a GET /v1/a] service: items-host",
                 "com.qa.KotlinRest.b GET /b] service: own-host",
                 "com.qa.KotlinRest.c GET /v1/base/c] service: items-host",
+            ],
+            "parsing {parse:?}"
+        );
+    }
+}
+
+const SCOPED_CLIENTS: [(&str, &str); 3] = [
+    (
+        "src/main/resources/application.yml",
+        "items:\n  url: http://items-url\norders:\n  url: http://orders-url\n",
+    ),
+    (
+        "src/main/java/com/qa/Clients.java",
+        r#"package com.qa;
+/* ¿Cuál es el anfitrión de cada cliente? El suyo… */
+class Hosts {
+    static final String HOST = "http://parent-host";
+    RestTemplate rest;
+}
+class ItemsClient extends Hosts {
+    private static final String HOST = "http://items-host";
+    void a() { rest.getForObject(HOST + "/a", String.class); }
+    void b() { rest.getForObject(this.HOST + "/b", String.class); }
+    void c() { rest.getForObject(super.HOST + "/c", String.class); }
+    class Inner extends Hosts {
+        static final String HOST = "http://inner-host";
+        void d() { rest.getForObject(HOST + "/d", String.class); }
+        void e() { rest.getForObject(ItemsClient.this.HOST + "/e", String.class); }
+    }
+}
+class OrdersClient extends Hosts {
+    void f() { rest.getForObject(HOST + "/f", String.class); }
+}
+class ItemsByUrl {
+    @Value("${items.url}") private String url;
+    private RestTemplate rest;
+    void g() { rest.getForObject(url + "/g", String.class); }
+}
+class OrdersByUrl {
+    private final String url;
+    private RestTemplate rest;
+    OrdersByUrl(@Value("${orders.url}") String url) { this.url = url; }
+    void h() { rest.getForObject(url + "/h", String.class); }
+}
+class OtherByUrl {
+    private String url;
+    private RestTemplate rest;
+    void i() { rest.getForObject(url + "/i", String.class); }
+}
+class SeveralByUrl {
+    private RestTemplate rest;
+    void j(@Value("${items.url}") String url) { rest.getForObject(url + "/j", String.class); }
+    void k(@Value("${orders.url}") String url) { rest.getForObject(url + "/k", String.class); }
+}
+@FeignClient(name = ItemsFeign.SERVICE)
+interface ItemsFeign {
+    String SERVICE = "items-service";
+    String BASE = "/items";
+    @GetMapping(BASE) String l();
+}
+@FeignClient(name = OrdersFeign.SERVICE)
+interface OrdersFeign {
+    String SERVICE = "orders-service";
+    String BASE = "/orders";
+    @GetMapping(BASE) String m();
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/kt/Clients.kt",
+        r#"package com.qa.kt
+class ItemsClient(private val rest: RestTemplate, @Value("\${items.url}") private val url: String) {
+    fun a() = rest.getForObject("$url/a", String::class.java)
+    fun b() = rest.getForObject("$HOST/b", String::class.java)
+    companion object { private const val HOST = "http://items-host" }
+}
+class OrdersClient(private val rest: RestTemplate, @Value("\${orders.url}") private val url: String) {
+    fun c() = rest.getForObject("$url/c", String::class.java)
+    fun d() = rest.getForObject("$HOST/d", String::class.java)
+    companion object { private const val HOST = "http://orders-host" }
+}
+"#,
+    ),
+];
+
+/// Issue #283: so do the clients of one file, each with constants and
+/// `@Value`s of its own. Which `@Value` is meant is not told when a class
+/// gives one name to several.
+#[test]
+fn test_client_constants_are_named_from_where_they_are_written() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &SCOPED_CLIENTS);
+    let clients = [SCOPED_CLIENTS[1].0, SCOPED_CLIENTS[2].0];
+    assert_eq!(
+        client_calls_in(root.path(), &clients),
+        [
+            "com.qa.ItemsByUrl.g GET /g] service: items-url",
+            "com.qa.ItemsClient.Inner.d GET /d] service: inner-host",
+            "com.qa.ItemsClient.Inner.e GET /e] service: items-host",
+            "com.qa.ItemsClient.a GET /a] service: items-host",
+            "com.qa.ItemsClient.b GET /b] service: items-host",
+            "com.qa.ItemsClient.c GET /c] service: parent-host",
+            "com.qa.ItemsFeign.l GET /items] service: items-service",
+            "com.qa.OrdersByUrl.h GET /h] service: orders-url",
+            "com.qa.OrdersClient.f GET /f] service: parent-host",
+            "com.qa.OrdersFeign.m GET /orders] service: orders-service",
+            "com.qa.OtherByUrl.i GET /i] ",
+            "com.qa.SeveralByUrl.j GET /j] ",
+            "com.qa.SeveralByUrl.k GET /k] ",
+            "com.qa.kt.ItemsClient.a GET /a] service: items-url",
+            "com.qa.kt.ItemsClient.b GET /b] service: items-host",
+            "com.qa.kt.OrdersClient.c GET /c] service: orders-url",
+            "com.qa.kt.OrdersClient.d GET /d] service: orders-host",
+        ]
+    );
+}
+
+const HEIR_CLIENTS: [(&str, &str); 3] = [
+    (
+        "src/main/java/com/qa/base/BaseClient.java",
+        r#"package com.qa.base;
+public abstract class BaseClient {
+    protected static final String HOST = "http://base-host/v1";
+    protected RestTemplate rest;
+}
+"#,
+    ),
+    (
+        "src/main/java/com/qa/cli/Clients.java",
+        r#"package com.qa.cli;
+import com.qa.base.BaseClient;
+class ItemsClient extends BaseClient {
+    void a() { rest.getForObject(HOST + "/a", String.class); }
+}
+class OtherClient {
+    private static final String HOST = "http://other-host";
+    private RestTemplate rest;
+    void b() { rest.getForObject(HOST + "/b", String.class); }
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/kt/Clients.kt",
+        r#"package com.qa.kt
+import com.qa.base.BaseClient
+private const val HOST = "http://file-host"
+class ItemsClient : BaseClient() {
+    fun c() = rest.getForObject("$ITEMS_HOST/c", String::class.java)
+    companion object { private const val ITEMS_HOST = "${BaseClient.HOST}/items" }
+}
+class OtherClient(private val rest: RestTemplate) {
+    fun d() = rest.getForObject("$HOST/d", String::class.java)
+}
+"#,
+    ),
+];
+
+/// Issue #283: a client has the constants of a class of another file too.
+#[test]
+fn test_client_constants_inherited_from_another_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &HEIR_CLIENTS);
+    let all = HEIR_CLIENTS.map(|(path, _)| path);
+    for parse in [&all[..], &all[1..]] {
+        assert_eq!(
+            client_calls_in(root.path(), parse),
+            [
+                "com.qa.cli.ItemsClient.a GET /v1/a] service: base-host",
+                "com.qa.cli.OtherClient.b GET /b] service: other-host",
+                "com.qa.kt.ItemsClient.c GET /v1/items/c] service: base-host",
+                "com.qa.kt.OtherClient.d GET /d] service: file-host",
             ],
             "parsing {parse:?}"
         );

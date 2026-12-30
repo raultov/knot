@@ -14,8 +14,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::annotation::{Annotation, StringConstants};
+use super::annotation::Annotation;
 use super::config::AppConfig;
+use super::constants::FileConstants;
 use super::cross_file::substitute_placeholders;
 use super::imperative::{CallUrl, PendingUrl};
 use super::{
@@ -131,11 +132,11 @@ struct ClientTarget {
 /// The `HttpClientCall` entities of one file's client methods.
 pub(crate) fn extract_http_client_calls(
     entities: &[ParsedEntity],
-    constants: &StringConstants,
+    constants: &FileConstants,
 ) -> Vec<ParsedEntity> {
-    annotated_methods(entities)
+    annotated_methods(entities, constants)
         .flat_map(|annotated| {
-            let Some((client, routes)) = client_routes(&annotated, constants) else {
+            let Some((client, routes)) = client_routes(&annotated) else {
                 return Vec::new();
             };
             routes
@@ -159,15 +160,10 @@ pub(crate) fn extract_http_client_calls(
 
 /// The client a method belongs to and the routes it calls; `None` for a
 /// method of anything else.
-fn client_routes(
-    annotated: &AnnotatedMethod<'_>,
-    constants: &StringConstants,
-) -> Option<(RawClient, Vec<Route>)> {
+fn client_routes(annotated: &AnnotatedMethod<'_>) -> Option<(RawClient, Vec<Route>)> {
     let class_annotation = |name: &str| annotated.class_annotations.iter().find(|a| a.name == name);
-    let attribute = |annotation: &Annotation, keys: &[&str]| {
-        annotation
-            .property(keys, constants)
-            .filter(|value| !value.is_empty())
+    let attribute = |annotation: &Annotation<'_>, keys: &[&str]| {
+        annotation.property(keys).filter(|value| !value.is_empty())
     };
     let interface = annotated.owner.map(|owner| owner.fqn.clone());
     if let Some(feign) = class_annotation("FeignClient") {
@@ -181,12 +177,7 @@ fn client_routes(
             interface,
             pending: None,
         };
-        let routes = routes(
-            &annotated.class_annotations,
-            &annotated.method_annotations,
-            constants,
-        );
-        return Some((client, routes));
+        return Some((client, routes(annotated)));
     }
     if let Some(rest_client) = class_annotation("RegisterRestClient") {
         let client = RawClient {
@@ -199,12 +190,7 @@ fn client_routes(
             interface,
             pending: None,
         };
-        let routes = routes(
-            &annotated.class_annotations,
-            &annotated.method_annotations,
-            constants,
-        );
-        return Some((client, routes));
+        return Some((client, routes(annotated)));
     }
     let exchange = class_annotation("HttpExchange").and_then(|a| attribute(a, &["value", "url"]));
     let (url, base) = match exchange {
@@ -212,7 +198,7 @@ fn client_routes(
         Some(value) => (None, value),
         None => (None, String::new()),
     };
-    let routes = exchange_routes(&annotated.method_annotations, &base, constants);
+    let routes = exchange_routes(&annotated.method_annotations, &base);
     if routes.is_empty() {
         return None;
     }
@@ -236,11 +222,7 @@ fn is_url(value: &str) -> bool {
 }
 
 /// Spring HTTP interface exchanges of a method, under the type-level path.
-fn exchange_routes(
-    method_annotations: &[Annotation],
-    base: &str,
-    constants: &StringConstants,
-) -> Vec<Route> {
+fn exchange_routes(method_annotations: &[Annotation<'_>], base: &str) -> Vec<Route> {
     let bases = [base.to_string()];
     let mut routes = Vec::new();
     for annotation in method_annotations {
@@ -250,7 +232,7 @@ fn exchange_routes(
         {
             Some((_, verb)) => vec![verb.to_string()],
             None if annotation.name == "HttpExchange" => annotation
-                .strings(&["method"], constants)
+                .strings(&["method"])
                 .unwrap_or_default()
                 .into_iter()
                 .map(|verb| verb.to_uppercase())
@@ -264,7 +246,7 @@ fn exchange_routes(
             verbs
         };
         let subs = annotation
-            .strings(&["value", "url"], constants)
+            .strings(&["value", "url"])
             .unwrap_or_else(|| vec![String::new()]);
         let verbs: Vec<&str> = verbs.iter().map(String::as_str).collect();
         routes.extend(combine(&verbs, &bases, &subs));
@@ -545,7 +527,7 @@ mod tests {
     fn calls(class: &[&str], methods: &[(&str, &[&str])]) -> Vec<ParsedEntity> {
         let mut entities = vec![interface(class)];
         entities.extend(methods.iter().map(|(name, d)| method(name, d)));
-        extract_http_client_calls(&entities, &StringConstants::new())
+        extract_http_client_calls(&entities, &FileConstants::default())
     }
 
     fn resolve(mut calls: Vec<ParsedEntity>, config: &str) -> Vec<(String, Option<String>)> {

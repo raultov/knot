@@ -1,15 +1,24 @@
 //! Compile-time string constants of one Java/Kotlin file, so routes built
 //! from them (`@Path(ITEMS)`, `@GetMapping(Api.BASE + "/{id}")`) resolve.
+//!
+//! Each type of a file may have a `BASE` of its own, and so may another file:
+//! a name is looked for from the type it is written in outwards, as compilers
+//! do, then through the imports of the file and in what it declares outside
+//! any type (issue #283). What none of these has leads to another file
+//! ([`super::cross_file`]), whatever constants of that name this one has
+//! (issue #279).
 
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
 use tree_sitter::Node;
 
 use super::annotation::{
-    JvmLanguage, StringConstants, concatenate, is_qualified_name, mask_comments, parse_annotation,
+    JvmLanguage, concatenate, is_qualified_name, mask_comments, parse_annotation,
 };
+use crate::models::ImportScope;
 use crate::pipeline::parser::declared_types::java::supertypes;
 use crate::pipeline::parser::languages::{java, kotlin};
 use crate::pipeline::parser::utils::node_text;
@@ -25,88 +34,424 @@ const TYPES: &[&str] = &[
     "record_declaration",
 ];
 
-/// A declared constant before evaluation.
-struct RawConstant {
-    /// The paths of the types of the file that have it (`Outer.Api`): the one
-    /// declaring it, `""` outside any, then those inheriting it.
-    owners: Vec<String>,
-    name: String,
+/// The place of a type among those of its file.
+type TypeIndex = usize;
+
+/// The place of a constant among those of its file.
+type ConstantIndex = usize;
+
+/// The file itself, which has what it declares outside any type.
+const FILE: TypeIndex = 0;
+
+/// How many types are read to find what one inherits.
+const MAX_HIERARCHY: usize = 16;
+
+/// Rounds of evaluation, so constants built from other constants of the
+/// same file, and types named by what others inherit, resolve whatever their
+/// declaration order.
+const MAX_ROUNDS: usize = 4;
+
+/// The longest string a class file holds. Without a limit, a few constants
+/// built from two times the one before fill the memory.
+const MAX_VALUE_BYTES: usize = 65_535;
+
+/// A type of a file, or the file.
+#[derive(Default)]
+struct Type {
+    /// The one around it.
+    outer: TypeIndex,
+    bytes: Range<usize>,
+    types: HashMap<String, TypeIndex>,
+    constants: HashMap<String, ConstantIndex>,
+    /// The object whose constants and types a Kotlin class has too.
+    companion: Option<TypeIndex>,
+    /// The types it has the constants and the types of, as they are written.
+    /// A Kotlin class has none from the interfaces it implements.
+    supertypes: Vec<String>,
+    /// It and those of the file it inherits from, the nearest first.
+    hierarchy: Vec<TypeIndex>,
+}
+
+/// A constant, or a name `@Value` gives a property of the configuration.
+pub(super) struct Constant {
+    declared_in: TypeIndex,
+    pub(super) is_private: bool,
     /// Its text, comments aside.
     initializer: String,
+    /// Its value, with the names of the constants of other files it is built
+    /// from: `<Api.BASE>/items`. `None` when it is built from anything else
+    /// the file does not tell (`System.getenv("ROOT")`), or is too long.
+    pub(super) value: Option<String>,
 }
 
-/// How many names shorter than its whole path a constant has: a file may nest
-/// a type in another a thousand times.
-const MAX_SHORT_NAMES: usize = 8;
-
-impl RawConstant {
-    /// What its file, of `package`, names it by: `BASE`, `Api.BASE`,
-    /// `Outer.Api.BASE` and `com.qa.Outer.Api.BASE`.
-    fn names(&self, package: &str) -> Vec<String> {
-        let mut names = Vec::new();
-        for owner in &self.owners {
-            let path = member_of(owner, &self.name);
-            let dots = path.rmatch_indices('.').take(MAX_SHORT_NAMES);
-            names.extend(dots.map(|(dot, _)| path[dot + 1..].to_string()));
-            names.push(member_of(package, &path));
-            names.push(path);
-        }
-        names
+impl Constant {
+    /// Its value, when it has no part that another file or the configuration
+    /// tells.
+    pub(super) fn known(&self) -> Option<&str> {
+        let value = self.value.as_deref();
+        value.filter(|value| !value.contains('<') && !value.contains("${"))
     }
 }
 
-/// What a file declares, before evaluation.
-#[derive(Default)]
-struct Declared {
-    constants: Vec<RawConstant>,
-    /// The paths of its types.
-    types: HashSet<String>,
-    /// The paths of the types that have the constants of another one too, and
-    /// the name they give it: a subtype in Java, the class of a companion
-    /// object in Kotlin.
-    heirs: Vec<(String, String)>,
+/// The string constants of one file: Java `static final` fields and interface
+/// constants, Kotlin `const val`.
+pub(crate) struct FileConstants {
+    imports: ImportScope,
+    /// In the order of the file, each after the one around it.
+    types: Vec<Type>,
+    constants: Vec<Constant>,
 }
 
-impl Declared {
-    /// The constants, each with the types that inherit it. One that a type
-    /// declares hides those it would inherit under the same name.
-    fn inherited(self) -> Vec<RawConstant> {
-        let mut heirs: HashMap<&String, Vec<&String>> = HashMap::new();
-        for (heir, parent) in &self.heirs {
-            if let Some(parent) = type_named(parent, heir, &self.types) {
-                heirs.entry(parent).or_default().push(heir);
-            }
-        }
-        let mut constants = self.constants;
-        let mut had: HashSet<String> = constants
-            .iter()
-            .flat_map(|c| c.owners.iter().map(|owner| member_of(owner, &c.name)))
-            .collect();
-        for constant in &mut constants {
-            let mut next = 0;
-            while let Some(owner) = constant.owners.get(next) {
-                let heirs = heirs.get(owner).into_iter().flatten();
-                let new = heirs.filter(|heir| had.insert(member_of(heir, &constant.name)));
-                let new: Vec<String> = new.map(|heir| heir.to_string()).collect();
-                constant.owners.extend(new);
-                next += 1;
-            }
-        }
+impl Default for FileConstants {
+    fn default() -> Self {
+        Self::new(ImportScope::default())
+    }
+}
+
+impl FileConstants {
+    fn new(imports: ImportScope) -> Self {
+        let mut constants = Self {
+            imports,
+            types: Vec::new(),
+            constants: Vec::new(),
+        };
+        constants.add_type(Type::default());
         constants
     }
-}
 
-/// The path among `types` of the one the declaration of the type at `path`
-/// names `name`: a type around it, or beside one of these.
-fn type_named<'a>(name: &str, path: &str, types: &'a HashSet<String>) -> Option<&'a String> {
-    let mut scope = path;
-    while !scope.is_empty() {
-        scope = scope.rsplit_once('.').map_or("", |(outer, _)| outer);
-        if let Some(found) = types.get(&member_of(scope, name)) {
-            return Some(found);
+    pub(super) fn package(&self) -> &str {
+        self.imports.package.as_deref().unwrap_or_default()
+    }
+
+    /// The constant whose FQN is `fqn`, when the file declares it.
+    pub(super) fn member(&self, fqn: &str) -> Option<&Constant> {
+        let constant = self.constant_at(FILE, self.path_of(fqn)?)?;
+        Some(&self.constants[constant])
+    }
+
+    /// The constant `name` declared outside any type: only these are visible
+    /// by their bare name from other files (Kotlin top-level `const val`).
+    pub(super) fn top_level(&self, name: &str) -> Option<&Constant> {
+        Some(&self.constants[self.constant_in(FILE, name)?])
+    }
+
+    /// The types of other files that the one declaring what has the FQN `fqn`
+    /// and those around it inherit from, as they are written.
+    pub(super) fn foreign_supertypes(&self, fqn: &str) -> Vec<String> {
+        self.around(self.place_of(fqn))
+            .flat_map(|place| &self.types[place].hierarchy)
+            .flat_map(|&ty| self.supertypes_of(&self.types[ty]))
+            .filter(|(_, supertype)| supertype.is_none())
+            .map(|(path, _)| path.to_string())
+            .collect()
+    }
+
+    /// Makes what is declared outside any type a member of `class` too.
+    pub(super) fn name_file(&mut self, class: String) {
+        self.types[FILE].types.insert(class, FILE);
+    }
+
+    /// What names stand for in the type whose FQN is `fqn`.
+    pub(super) fn in_type(&self, fqn: &str, language: JvmLanguage) -> Scope<'_> {
+        self.scope(self.place_of(fqn), language)
+    }
+
+    /// What names stand for at `byte`.
+    pub(super) fn at(&self, byte: usize, language: JvmLanguage) -> Scope<'_> {
+        self.scope(self.type_at(byte), language)
+    }
+
+    fn scope(&self, place: TypeIndex, language: JvmLanguage) -> Scope<'_> {
+        Scope {
+            seen: Some((self, place)),
+            language,
         }
     }
-    None
+
+    /// The innermost type around `byte`.
+    fn type_at(&self, byte: usize) -> TypeIndex {
+        let started = self.types.partition_point(|ty| ty.bytes.start <= byte);
+        let mut place = started.saturating_sub(1);
+        while place != FILE && self.types[place].bytes.end <= byte {
+            place = self.types[place].outer;
+        }
+        place
+    }
+
+    /// Gives the constant `name` of the type around `byte` a `value` told by
+    /// `@Value`. Several of one name are the parameters of several methods:
+    /// which of them is meant is not told.
+    pub(super) fn add_value(&mut self, byte: usize, name: &str, value: String) {
+        let place = self.type_at(byte);
+        match self.types[place].constants.get(name) {
+            Some(&index) => {
+                let constant = &mut self.constants[index];
+                constant.value = constant.value.take().filter(|other| *other == value);
+            }
+            None => self.add_constant(
+                name.to_string(),
+                Constant {
+                    declared_in: place,
+                    is_private: false,
+                    initializer: String::new(),
+                    value: Some(value),
+                },
+            ),
+        }
+    }
+
+    fn add_type(&mut self, mut ty: Type) -> TypeIndex {
+        let index = self.types.len();
+        ty.hierarchy.push(index);
+        self.types.push(ty);
+        index
+    }
+
+    fn add_constant(&mut self, name: String, constant: Constant) {
+        let names = &mut self.types[constant.declared_in].constants;
+        names.insert(name, self.constants.len());
+        self.constants.push(constant);
+    }
+
+    /// The path in the file of what has the FQN `fqn`.
+    fn path_of<'n>(&self, fqn: &'n str) -> Option<&'n str> {
+        match self.package() {
+            "" => Some(fqn),
+            package => fqn.strip_prefix(package)?.strip_prefix('.'),
+        }
+    }
+
+    /// The innermost type of the file that `fqn` goes through.
+    fn place_of(&self, fqn: &str) -> TypeIndex {
+        let mut names = self.path_of(fqn).into_iter().flat_map(|p| p.split('.'));
+        let place = names.try_fold(FILE, |place, name| self.type_in(place, name).ok_or(place));
+        place.unwrap_or_else(|around| around)
+    }
+
+    /// The types whose members the one at `place` has, the nearest first, and
+    /// whether they are its own, private ones included.
+    fn parts_of(&self, place: TypeIndex) -> impl Iterator<Item = (&Type, bool)> {
+        self.types[place].hierarchy.iter().flat_map(move |&index| {
+            let ty = &self.types[index];
+            let companion = ty.companion.map(|companion| &self.types[companion]);
+            let parts = std::iter::once(ty).chain(companion);
+            parts.map(move |part| (part, index == place))
+        })
+    }
+
+    fn type_in(&self, place: TypeIndex, name: &str) -> Option<TypeIndex> {
+        self.parts_of(place)
+            .find_map(|(part, _)| part.types.get(name).copied())
+    }
+
+    fn constant_in(&self, place: TypeIndex, name: &str) -> Option<ConstantIndex> {
+        self.parts_of(place).find_map(|(part, is_own)| {
+            let constant = part.constants.get(name).copied();
+            constant.filter(|&index| is_own || !self.constants[index].is_private)
+        })
+    }
+
+    /// The constant `name` the type at `place` has from another one.
+    fn inherited_constant(&self, place: TypeIndex, name: &str) -> Option<ConstantIndex> {
+        let mut inherited = self.parts_of(place).filter(|(_, is_own)| !is_own);
+        inherited.find_map(|(part, _)| part.constants.get(name).copied())
+    }
+
+    /// The type `path` leads to from the one at `place`.
+    fn type_path(&self, place: TypeIndex, path: &str) -> Option<TypeIndex> {
+        path.split('.')
+            .try_fold(place, |place, name| self.type_in(place, name))
+    }
+
+    /// The constant `path` leads to from the type at `place`.
+    fn constant_at(&self, place: TypeIndex, path: &str) -> Option<ConstantIndex> {
+        match path.rsplit_once('.') {
+            Some((owner, name)) => self.constant_in(self.type_path(place, owner)?, name),
+            None => self.constant_in(place, path),
+        }
+    }
+
+    /// The types around what is written in the one at `place`, the innermost
+    /// first, the file aside.
+    fn around(&self, place: TypeIndex) -> impl Iterator<Item = TypeIndex> {
+        std::iter::successors(Some(place), |&place| Some(self.types[place].outer))
+            .take_while(|&place| place != FILE)
+    }
+
+    /// The innermost type around `place` that `path` names.
+    fn type_around(&self, place: TypeIndex, path: &str) -> Option<TypeIndex> {
+        let name = path.rsplit('.').next()?;
+        let declared = |ty: TypeIndex| self.types[self.types[ty].outer].types.get(name);
+        self.around(place).find(|ty| declared(*ty) == Some(ty))
+    }
+
+    /// What `path` leads to where it is written, in the type at `place`, when
+    /// the file declares it. `lead` follows a path from a type.
+    ///
+    /// The innermost type having the first name of the path is the only one
+    /// looked in, and so is what the file imports that name from.
+    fn named(
+        &self,
+        path: &str,
+        place: TypeIndex,
+        lead: impl Fn(TypeIndex, &str) -> Option<usize>,
+    ) -> Option<usize> {
+        let (first, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+        let has_first = |place: &TypeIndex| match rest {
+            "" => lead(*place, first).is_some(),
+            _ => self.type_in(*place, first).is_some(),
+        };
+        if let Some(around) = self.around(place).find(has_first) {
+            return lead(around, path);
+        }
+        let absolute = |fqn: &str| lead(FILE, self.path_of(fqn)?);
+        if let Some(imported) = self.imports.imported_member(first) {
+            return absolute(&format!("{imported}{rest}"));
+        }
+        let found = lead(FILE, path).or_else(|| absolute(path));
+        // A path may start with a type of the package that another file
+        // declares, which comes before those imported on demand.
+        if found.is_some() || !rest.is_empty() {
+            return found;
+        }
+        let mut on_demand = self.imports.static_wildcards.iter();
+        on_demand.find_map(|owner| absolute(&member_of(owner, path)))
+    }
+
+    /// Finds the types each one inherits from, which may be named by what
+    /// those around it inherit.
+    fn inherit(&mut self) {
+        for _ in 0..MAX_ROUNDS {
+            let supertypes = self.types.iter().map(|ty| self.supertypes_of(ty));
+            let supertypes: Vec<Vec<TypeIndex>> = supertypes
+                .map(|named| named.filter_map(|(_, supertype)| supertype).collect())
+                .collect();
+            let mut is_over = true;
+            for (index, ty) in self.types.iter_mut().enumerate() {
+                let hierarchy = hierarchy_of(index, &supertypes);
+                is_over &= hierarchy == ty.hierarchy;
+                ty.hierarchy = hierarchy;
+            }
+            if is_over {
+                break;
+            }
+        }
+    }
+
+    /// The types `ty` is declared with, which are named from outside it: as
+    /// they are written, with the one of the file each is.
+    fn supertypes_of<'a>(
+        &'a self,
+        ty: &'a Type,
+    ) -> impl Iterator<Item = (&'a str, Option<TypeIndex>)> {
+        let lead = |place, path: &str| self.type_path(place, path);
+        let supertypes = ty.supertypes.iter();
+        supertypes.map(move |path| (path.as_str(), self.named(path, ty.outer, lead)))
+    }
+
+    /// Gives every constant its value.
+    fn evaluate(&mut self, language: JvmLanguage) {
+        for _ in 0..MAX_ROUNDS {
+            let mut is_over = true;
+            for index in 0..self.constants.len() {
+                let constant = &self.constants[index];
+                if constant.value.is_none() {
+                    let value = self.evaluated(constant, language);
+                    is_over &= value.is_none();
+                    self.constants[index].value = value;
+                }
+            }
+            if is_over {
+                break;
+            }
+        }
+    }
+
+    /// The value of `constant`, unless it is built from one of the file not
+    /// known yet or from what is no constant.
+    fn evaluated(&self, constant: &Constant, language: JvmLanguage) -> Option<String> {
+        let scope = self.scope(constant.declared_in, language);
+        let is_told = Cell::new(true);
+        let value = concatenate(&constant.initializer, language, &|name| {
+            let value = scope.constant(name)?.value.as_deref();
+            is_told.set(is_told.get() && value.is_some());
+            value
+        });
+        let is_told = is_told.get()
+            && value.len() <= MAX_VALUE_BYTES
+            && unknown_parts(&value).all(is_qualified_name);
+        is_told.then_some(value)
+    }
+}
+
+/// The type at `place` and those it inherits from, the nearest first, each
+/// having `supertypes`.
+fn hierarchy_of(place: TypeIndex, supertypes: &[Vec<TypeIndex>]) -> Vec<TypeIndex> {
+    let mut hierarchy = vec![place];
+    let mut next = 0;
+    while let Some(&read) = hierarchy.get(next) {
+        for supertype in &supertypes[read] {
+            if hierarchy.len() < MAX_HIERARCHY && !hierarchy.contains(supertype) {
+                hierarchy.push(*supertype);
+            }
+        }
+        next += 1;
+    }
+    hierarchy
+}
+
+/// What the names of constants stand for in a place of a file.
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    /// The constants of the file and the innermost type around the place.
+    /// `None` where no name stands for one.
+    seen: Option<(&'a FileConstants, TypeIndex)>,
+    pub(super) language: JvmLanguage,
+}
+
+impl From<JvmLanguage> for Scope<'_> {
+    fn from(language: JvmLanguage) -> Self {
+        Self {
+            seen: None,
+            language,
+        }
+    }
+}
+
+impl<'a> Scope<'a> {
+    /// The constant `path` names, when the file declares it.
+    pub(super) fn constant(self, path: &str) -> Option<&'a Constant> {
+        let (file, place) = self.seen?;
+        let constant = file.named(path, place, |place, path| file.constant_at(place, path))?;
+        Some(&file.constants[constant])
+    }
+
+    /// The value of the constant `path` names, when the file tells it.
+    pub(super) fn value(self, path: &str) -> Option<&'a str> {
+        self.constant(path)?.value.as_deref()
+    }
+
+    /// The scope of the annotations of the type around this one, which are
+    /// outside it.
+    pub(super) fn outside(self) -> Self {
+        let seen = self.seen;
+        Self {
+            seen: seen.map(|(file, place)| (file, file.types[place].outer)),
+            ..self
+        }
+    }
+
+    /// The constant `name` of an object: `this`, `Client.this`, or `super` for
+    /// what the type inherits.
+    pub(super) fn constant_of(self, object: &str, name: &str) -> Option<&'a Constant> {
+        let (file, place) = self.seen?;
+        let constant = match object.rsplit_once('.') {
+            Some((outer, _)) => file.constant_in(file.type_around(place, outer)?, name),
+            None if object == "super" => file.inherited_constant(place, name),
+            None => file.constant_in(place, name),
+        }?;
+        Some(&file.constants[constant])
+    }
 }
 
 /// The path of what `owner`, a package or a type, declares as `name`.
@@ -118,114 +463,21 @@ pub(super) fn member_of(owner: &str, name: &str) -> String {
     }
 }
 
-/// Rounds of evaluation, so constants built from other constants of the
-/// same file resolve whatever their declaration order.
-const MAX_ROUNDS: usize = 4;
-
-/// The string constants of one file (see [`extract_string_constants`]) whose
-/// value it tells alone, with those declared outside any type apart: only
-/// these are visible by their bare name from other files (Kotlin top-level
-/// `const val`).
-pub(crate) struct FileConstants {
-    pub(crate) values: StringConstants,
-    pub(crate) top_level: StringConstants,
-    pub(crate) package: String,
-}
-
-/// Every string constant of the file: Java `static final` fields and interface
-/// constants, Kotlin `const val`. Its keys are its name and every path the file
-/// may write before it (`Api.BASE`, `com.qa.Api.BASE`), a type inheriting it
-/// included. A path that is no key leads to another file, whatever constants of
-/// that name this one has (issue #279).
-///
-/// A value holds the names of the constants of other files it is built from:
-/// `<Api.BASE>/items`. A constant built from anything else the file does not
-/// tell (`System.getenv("ROOT")`) is left out.
+/// The constants of the file `root` is the tree of.
 pub(crate) fn extract_string_constants(
     root: Node<'_>,
     source: &[u8],
     lang_name: &str,
-) -> StringConstants {
-    let package = package_of(root, source, lang_name);
-    let raw = declared_constants(root, source, lang_name);
-    evaluate(&raw, &package, JvmLanguage::of(lang_name))
-}
-
-/// [`extract_string_constants`] for the other files to read.
-pub(crate) fn extract_file_constants(
-    root: Node<'_>,
-    source: &[u8],
-    lang_name: &str,
 ) -> FileConstants {
-    let language = JvmLanguage::of(lang_name);
-    let package = package_of(root, source, lang_name);
-    let raw = declared_constants(root, source, lang_name);
-    let mut values = evaluate(&raw, &package, language);
-    let top_level = raw
-        .iter()
-        .filter(|constant| constant.owners.iter().any(String::is_empty))
-        .filter_map(|constant| {
-            let value = concatenate(&constant.initializer, language, &values);
-            is_known(&value).then(|| (constant.name.clone(), value))
-        })
-        .collect();
-    values.retain(|_, value| is_known(value));
-    FileConstants {
-        values,
-        top_level,
-        package,
-    }
-}
-
-fn package_of(root: Node<'_>, source: &[u8], lang_name: &str) -> String {
-    let package = match lang_name {
-        "kotlin" => kotlin::extract_package_name(root, source),
-        _ => java::extract_package_name(root, source),
+    let imports = match lang_name {
+        "kotlin" => kotlin::extract_import_scope(root, source),
+        _ => java::extract_import_scope(root, source),
     };
-    package.unwrap_or_default()
-}
-
-fn declared_constants(root: Node<'_>, source: &[u8], lang_name: &str) -> Vec<RawConstant> {
-    let mut declared = Declared::default();
-    collect(root, source, lang_name, "", &mut declared);
-    declared.inherited()
-}
-
-/// The values of the constants of a file of `package`, by each of their names.
-fn evaluate(raw: &[RawConstant], package: &str, language: JvmLanguage) -> StringConstants {
-    let names: Vec<Vec<String>> = raw.iter().map(|c| c.names(package)).collect();
-    let own: HashSet<&str> = names.iter().flatten().map(String::as_str).collect();
-    let mut homonyms: HashMap<&str, usize> = HashMap::new();
-    for constant in raw {
-        *homonyms.entry(&constant.name).or_default() += 1;
-    }
-    let mut constants = StringConstants::new();
-    for _ in 0..MAX_ROUNDS {
-        let before = constants.len();
-        for (constant, names) in raw.iter().zip(&names) {
-            let value = concatenate(&constant.initializer, language, &constants);
-            let is_foreign = |name: &str| is_qualified_name(name) && !own.contains(name);
-            if !unknown_parts(&value).all(is_foreign) {
-                continue;
-            }
-            // A bare name does not tell which constant it is when several have
-            // it: one not known yet never stands for the others.
-            let has_bare_name = is_known(&value) || homonyms[constant.name.as_str()] == 1;
-            let names = names
-                .iter()
-                .filter(|name| has_bare_name || name.contains('.'));
-            constants.extend(names.map(|name| (name.clone(), value.clone())));
-        }
-        if constants.len() == before {
-            break;
-        }
-    }
+    let mut constants = FileConstants::new(imports);
+    collect(root, source, lang_name, FILE, &mut constants);
+    constants.inherit();
+    constants.evaluate(JvmLanguage::of(lang_name));
     constants
-}
-
-/// Whether `value` has no part another file or the configuration tells.
-fn is_known(value: &str) -> bool {
-    !value.contains('<') && !value.contains("${")
 }
 
 /// The expressions `value` has in the place of what they stand for: `Api.BASE`
@@ -235,47 +487,61 @@ fn unknown_parts(value: &str) -> impl Iterator<Item = &str> {
     parts.map(|part| part.split_once('>').map_or("", |(expr, _)| expr))
 }
 
-/// Adds to `out` what `node` declares in the type at `path`, `""` outside any.
-fn collect(node: Node<'_>, source: &[u8], lang_name: &str, path: &str, out: &mut Declared) {
-    let mut declared = None;
+/// Adds to `out` what `node` declares in the type at `place`.
+fn collect(
+    node: Node<'_>,
+    source: &[u8],
+    lang_name: &str,
+    place: TypeIndex,
+    out: &mut FileConstants,
+) {
+    let mut place = place;
     match (lang_name, node.kind()) {
         ("java", "field_declaration" | "constant_declaration") => {
-            java_constants(node, source, path, &mut out.constants);
+            java_constants(node, source, place, out);
         }
-        ("kotlin", "property_declaration") => {
-            kotlin_constant(node, source, path, &mut out.constants);
-        }
+        ("kotlin", "property_declaration") => kotlin_constant(node, source, place, out),
         (_, kind) if TYPES.contains(&kind) => {
-            declared = Some(declare_type(node, source, path, out));
+            place = declare_type(node, source, lang_name, place, out);
         }
         _ => {}
     }
-    let path = declared.as_deref().unwrap_or(path);
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect(child, source, lang_name, path, out);
+        collect(child, source, lang_name, place, out);
     }
 }
 
 /// Adds to `out` the type `node` declares in the one at `outer`, and returns
-/// its path.
-fn declare_type(node: Node<'_>, source: &[u8], outer: &str, out: &mut Declared) -> String {
+/// its place.
+fn declare_type(
+    node: Node<'_>,
+    source: &[u8],
+    lang_name: &str,
+    outer: TypeIndex,
+    out: &mut FileConstants,
+) -> TypeIndex {
+    let place = out.add_type(Type {
+        outer,
+        bytes: node.byte_range(),
+        supertypes: match lang_name {
+            "kotlin" => kotlin::superclass_of(node, source),
+            _ => supertypes(node, source),
+        },
+        ..Type::default()
+    });
     let name = node.child_by_field_name("name");
     let name = name.map_or_else(|| "Companion".to_string(), |name| node_text(name, source));
-    let path = member_of(outer, &name);
+    out.types[outer].types.entry(name).or_insert(place);
     if node.kind() == "companion_object" {
-        out.heirs.push((outer.to_string(), path.clone()));
+        out.types[outer].companion = Some(place);
     }
-    let parents = supertypes(node, source).into_iter();
-    out.heirs
-        .extend(parents.map(|parent| (path.clone(), parent)));
-    out.types.insert(path.clone());
-    path
+    place
 }
 
 /// `static final String X = ...;` and interface constants (implicitly
 /// static final).
-fn java_constants(node: Node<'_>, source: &[u8], owner: &str, out: &mut Vec<RawConstant>) {
+fn java_constants(node: Node<'_>, source: &[u8], place: TypeIndex, out: &mut FileConstants) {
     let is_type_string = node
         .child_by_field_name("type")
         .is_some_and(|t| matches!(node_text(t, source).as_str(), "String" | "java.lang.String"));
@@ -292,11 +558,13 @@ fn java_constants(node: Node<'_>, source: &[u8], owner: &str, out: &mut Vec<RawC
             declarator.child_by_field_name("name"),
             declarator.child_by_field_name("value"),
         ) {
-            out.push(RawConstant {
-                owners: vec![owner.to_string()],
-                name: node_text(name, source),
+            let constant = Constant {
+                declared_in: place,
+                is_private: has_word(&modifiers, "private"),
                 initializer: initializer(value.byte_range(), source, JvmLanguage::Java),
-            });
+                value: None,
+            };
+            out.add_constant(node_text(name, source), constant);
         }
     }
 }
@@ -308,7 +576,7 @@ fn initializer(range: Range<usize>, source: &[u8], language: JvmLanguage) -> Str
 }
 
 /// `const val X = ...` at top level, in an object or in a companion object.
-fn kotlin_constant(node: Node<'_>, source: &[u8], owner: &str, out: &mut Vec<RawConstant>) {
+fn kotlin_constant(node: Node<'_>, source: &[u8], place: TypeIndex, out: &mut FileConstants) {
     let modifiers = first_child_text(node, "modifiers", source).unwrap_or_default();
     if !has_word(&modifiers, "const") {
         return;
@@ -325,11 +593,13 @@ fn kotlin_constant(node: Node<'_>, source: &[u8], owner: &str, out: &mut Vec<Raw
     };
     // The dollars before a string (`$$"..."`) are in no node.
     let value = equals.end_byte()..value.end_byte();
-    out.push(RawConstant {
-        owners: vec![owner.to_string()],
-        name: node_text(name, source),
+    let constant = Constant {
+        declared_in: place,
+        is_private: has_word(&modifiers, "private"),
         initializer: initializer(value, source, JvmLanguage::Kotlin),
-    });
+        value: None,
+    };
+    out.add_constant(node_text(name, source), constant);
 }
 
 /// The class that what the Kotlin file at `path` declares outside any type
@@ -350,7 +620,7 @@ pub(crate) fn file_class(root: Node<'_>, source: &[u8], path: &Path) -> String {
             parse_annotation(&text, JvmLanguage::Kotlin)
         })
         .find(|annotation| annotation.name == "JvmName")
-        .and_then(|annotation| annotation.property(&["value", "name"], &StringConstants::new()));
+        .and_then(|annotation| annotation.property(&["value", "name"]));
     if let Some(name) = given {
         return name;
     }

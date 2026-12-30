@@ -515,13 +515,32 @@ fn extract_single_delegation(
 
 /// The types a class or an object is declared with, as they are written.
 pub(crate) fn supertypes_of(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
+    declared_with(declaration, source, |_| true)
+}
+
+/// The one of its [`supertypes_of`] a class or an object extends, whose
+/// constructor it calls. A class may call it from constructors in its body:
+/// any of them may be that one then.
+pub(crate) fn superclass_of(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
+    let body = child_of_kind(declaration, &["class_body"]);
+    let is_told = body.is_none_or(|b| child_of_kind(b, &["secondary_constructor"]).is_none());
+    declared_with(declaration, source, |specifier| {
+        !is_told || child_of_kind(specifier, &["constructor_invocation"]).is_some()
+    })
+}
+
+fn declared_with(
+    declaration: Node<'_>,
+    source: &[u8],
+    keep: impl Fn(Node<'_>) -> bool,
+) -> Vec<String> {
     let Some(specifiers) = child_of_kind(declaration, &["delegation_specifiers"]) else {
         return Vec::new();
     };
     let mut cursor = specifiers.walk();
     specifiers
         .children(&mut cursor)
-        .filter(|specifier| specifier.kind() == "delegation_specifier")
+        .filter(|specifier| specifier.kind() == "delegation_specifier" && keep(*specifier))
         .filter_map(|specifier| extract_delegation_type_name(specifier, source))
         .collect()
 }
