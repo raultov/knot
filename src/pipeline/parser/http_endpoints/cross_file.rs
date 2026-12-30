@@ -42,6 +42,7 @@ use super::clients::{names_foreign_constants, with_foreign_constants};
 use super::constants::{
     FileConstants, MAX_VALUE_BYTES, extract_string_constants, file_class, member_of, split_package,
 };
+use super::imperative::{Piece, value_pieces};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
@@ -127,27 +128,17 @@ fn resolved_endpoint(
     rename_endpoint(endpoint, &format!("{verb} {resolved}"))
 }
 
-/// Rewrite every `<expr>` of `path` with `resolve(expr)` when it succeeds.
+/// `value` with each constant of another file that it names replaced with
+/// what `resolve` finds.
 pub(super) fn substitute_placeholders(
-    path: &str,
+    value: &str,
     mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut rest = path;
-    while let Some(open) = rest.find('<') {
-        let Some(close) = rest[open..].find('>').map(|i| open + i) else {
-            break;
-        };
-        out.push_str(&rest[..open]);
-        let expr = &rest[open + 1..close];
-        match resolve(expr) {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(&rest[open..=close]),
-        }
-        rest = &rest[close + 1..];
-    }
-    out.push_str(rest);
-    out
+    let pieces = value_pieces(value).into_iter().map(|piece| match piece {
+        Piece::Constant(name) => resolve(&name).unwrap_or_else(|| format!("<{name}>")),
+        Piece::Text(text) | Piece::Hole(text) => text,
+    });
+    pieces.collect()
 }
 
 /// Where a name is written, which tells what it stands for.

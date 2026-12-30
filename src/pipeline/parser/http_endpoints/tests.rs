@@ -2005,6 +2005,84 @@ public class Paths { public static final String ITEMS = "/api/items", LIBRARY = 
     }
 }
 
+/// Issue #288: the `<` of a regular expression is text. It neither leaves the
+/// constant without a value nor hides the names of those of other files after
+/// it.
+#[test]
+fn test_constants_holding_regular_expressions() {
+    let files = [
+        (
+            "src/main/java/com/qa/web/Browse.java",
+            r#"package com.qa.web;
+import com.qa.paths.Paths;
+@Path(Browse.URI)
+class Browse {
+    private static final String SEGMENT = "{noop: (/)?}{path: ((?<=/).*)?}";
+    static final String URI = "/browse/{name}" + SEGMENT;
+    @GET void own() {}
+    @GET @Path(Paths.NUMBER + "/of") void foreign() {}
+    @GET @Path("/{id: (?<number>[0-9]+)}/" + Paths.LAST) void literal() {}
+}
+class Client {
+    private RestTemplate rest;
+    void a() { rest.getForObject(Paths.HOST + Paths.NUMBER, String.class); }
+}
+"#,
+        ),
+        (
+            "src/main/kotlin/com/qa/web/Tail.kt",
+            r#"package com.qa.web
+import com.qa.paths.Paths
+const val number = "no group"
+const val TAIL = "{tail: (?<number>[^<>]+)(?<!/)}"
+@Path("/tail/" + TAIL + Paths.FILE)
+class Tail { @GET fun get() {} }
+"#,
+        ),
+        (
+            "src/main/java/com/qa/paths/Paths.java",
+            r#"package com.qa.paths;
+import com.qa.base.Base;
+public class Paths {
+    public static final String HOST = "http://files";
+    public static final String LAST = "last";
+    public static final String FILE = "/files/{file: (?<=/)[^<>]*}" + Base.END;
+    public static final String NUMBER = "/numbers/{number: (?<number>[0-9]+)}" + FILE;
+}
+"#,
+        ),
+        (
+            "src/main/java/com/qa/base/Base.java",
+            r#"package com.qa.base;
+public class Base { public static final String END = "/end"; }
+"#,
+        ),
+    ];
+    let all = files.map(|(file, _)| file);
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &files);
+    for parse in [&all[..], &all[..2]] {
+        let (names, dependencies) = parse_in(root.path(), parse);
+        let expected = [
+            "GET /browse/{name}{noop}{path}",
+            "GET /browse/{name}{noop}{path}/numbers/{number}/files/{file}/end/of",
+            "GET /browse/{name}{noop}{path}/{id}/last",
+            "GET /tail/{tail}/files/{file}/end",
+        ];
+        assert_eq!(names, expected, "parsing {parse:?}");
+        // A group is not the constant of its name.
+        let paths = "jvm-package:com.qa.paths#Paths";
+        assert_eq!(
+            dependencies[all[1]],
+            dependency_set(&[paths, all[2], all[3]])
+        );
+        assert_eq!(
+            client_calls_in(root.path(), parse),
+            ["com.qa.web.Client.a GET /numbers/{number}/files/{file}/end] service: files"]
+        );
+    }
+}
+
 /// A constant built from itself, which no compiler accepts, and one built from
 /// two times the one before, soon too long, take no longer to read.
 #[test]

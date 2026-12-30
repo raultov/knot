@@ -400,14 +400,13 @@ impl FileConstants {
         let scope = self.scope(constant.declared_in, language);
         let is_told = Cell::new(true);
         let value = concatenate(&constant.initializer, language, &|name| {
-            let value = scope.constant(name)?.value.as_deref();
-            is_told.set(is_told.get() && value.is_some());
+            let constant = scope.constant(name);
+            let value = constant.and_then(|constant| constant.value.as_deref());
+            let is_foreign = constant.is_none() && is_qualified_name(name);
+            is_told.set(is_told.get() && (value.is_some() || is_foreign));
             value
         });
-        let is_told = is_told.get()
-            && value.len() <= MAX_VALUE_BYTES
-            && unknown_parts(&value).all(is_qualified_name);
-        is_told.then_some(value)
+        (is_told.get() && value.len() <= MAX_VALUE_BYTES).then_some(value)
     }
 }
 
@@ -511,13 +510,6 @@ pub(crate) fn extract_string_constants(
     constants.inherit();
     constants.evaluate(JvmLanguage::of(lang_name));
     constants
-}
-
-/// The expressions `value` has in the place of what they stand for: `Api.BASE`
-/// for `<Api.BASE>/items`.
-fn unknown_parts(value: &str) -> impl Iterator<Item = &str> {
-    let parts = value.split('<').skip(1);
-    parts.map(|part| part.split_once('>').map_or("", |(expr, _)| expr))
 }
 
 /// Adds to `out` what `node` declares in the type at `place`.

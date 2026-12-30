@@ -30,7 +30,7 @@ use super::annotation::{
 };
 use super::clients::{CallSite, RawClient, client_call_entity};
 use super::constants::{FileConstants, Scope};
-use super::{Route, normalize_path, owner_type};
+use super::{Route, normalize_path, owner_type, strip_variable_patterns};
 use crate::cli_tools::search_hybrid_context::rank::is_test_path;
 use crate::models::{EntityKind, ParsedEntity};
 
@@ -530,9 +530,9 @@ fn single_base(bases: &[Option<String>]) -> Option<String> {
         .then(|| first.clone())
 }
 
-/// One part of an evaluated URL.
+/// One part of an evaluated URL, or of the value of a constant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-enum Piece {
+pub(super) enum Piece {
     Text(String),
     /// An unknown part, named after its expression when it is a name.
     Hole(String),
@@ -701,18 +701,23 @@ fn term_pieces(term: &str, scope: Scope<'_>) -> Vec<Piece> {
 }
 
 /// The pieces of the value of a constant, with those of other files it is
-/// built from: `<Api.HOST>/items`.
-fn value_pieces(value: &str) -> Vec<Piece> {
+/// built from: `<Api.HOST>/items`. A `<` of its text starts none, as those of
+/// regular expressions: `{path: (?<=/).*}`, `{id: (?<number>[0-9]+)}` (issue
+/// #288).
+pub(super) fn value_pieces(value: &str) -> Vec<Piece> {
     let mut pieces = Vec::new();
-    let mut rest = value;
-    while let Some((text, after)) = rest.split_once('<')
-        && let Some((name, after)) = after.split_once('>')
-    {
-        pieces.push(Piece::Text(text.to_string()));
-        pieces.push(Piece::Constant(name.to_string()));
-        rest = after;
+    let mut text = 0;
+    for (open, _) in value.match_indices('<') {
+        if let Some((name, after)) = value[open + 1..].split_once('>')
+            && is_qualified_name(name)
+            && !value[..open].ends_with("(?")
+        {
+            pieces.push(Piece::Text(value[text..open].to_string()));
+            pieces.push(Piece::Constant(name.to_string()));
+            text = value.len() - after.len();
+        }
     }
-    pieces.push(Piece::Text(rest.to_string()));
+    pieces.push(Piece::Text(value[text..].to_string()));
     pieces
 }
 
@@ -778,6 +783,7 @@ fn split_base(pieces: &[Piece]) -> Option<(Base, String)> {
     } else {
         (Base::Relative, text.as_str())
     };
+    let rest = strip_variable_patterns(rest);
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let segments: Vec<String> = rest
         .split('/')
