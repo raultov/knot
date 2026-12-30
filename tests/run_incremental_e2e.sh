@@ -1489,6 +1489,39 @@ expect_nested_constants "/items/v3,/root/v3" "after creating it again in another
 echo -e "${GREEN}✓ ApiPaths.Items.ALL, and ROOT inherited from ApiPaths, follow the edits, the deletion and the place of the file${NC}"
 
 echo ""
+echo "Test 42: a route and a client built from a third file through another one follow it (#286)..."
+CH_DIR="$WORK_DIR/constant_chain"
+CH_REPO="incremental_constant_chain_e2e_repo"
+CH_JAVA="$CH_DIR/src/main/java/com/qa/ch"
+mkdir -p "$CH_DIR/shared" "$CH_JAVA/web"
+chain_base() {
+    printf 'package com.qa.ch;\n\npublic interface Base {\n    String API = "/api/%s";\n    String HOST = "http://host-%s";\n}\n' "$1" "$1"
+}
+expect_chain() {
+    index_repo "$CH_DIR" "$CH_REPO"
+    local calls
+    calls="$(repo_paths "$CH_REPO") $(neo4j_query_rows "MATCH (c:Entity {repo_name: '$CH_REPO', kind: 'http_client_call'}) RETURN c.name + ' ' + coalesce(c.signature, '')")"
+    [ "$calls" = "$1" ] || fail "$2: expected [$1], got [$calls]"
+}
+printf 'package com.qa.ch;\n\npublic final class Paths implements Base {\n    public static final String ITEMS = Base.API + "/items";\n    public static final String URL = Base.HOST + ITEMS;\n}\n' > "$CH_JAVA/Paths.java"
+printf 'package com.qa.ch.web;\n\nimport com.qa.ch.Paths;\n\n@RestController\npublic class ItemController {\n    @GetMapping(Paths.ITEMS)\n    public String items() {\n        return "";\n    }\n\n    @GetMapping(Paths.API)\n    public String root() {\n        return "";\n    }\n}\n' > "$CH_JAVA/web/ItemController.java"
+printf 'package com.qa.ch.web;\n\nimport com.qa.ch.Paths;\n\npublic class ItemClient {\n    private RestTemplate rest;\n\n    public String items() {\n        return rest.getForObject(Paths.URL, String.class);\n    }\n}\n' > "$CH_JAVA/web/ItemClient.java"
+expect_chain "/<Base.API>/items,/<Paths.API> GET /items " "without Base.java"
+chain_base v1 > "$CH_JAVA/Base.java"
+expect_chain "/api/v1,/api/v1/items GET /api/v1/items service: host-v1" "after adding Base.java"
+chain_base v2 > "$CH_JAVA/Base.java"
+expect_chain "/api/v2,/api/v2/items GET /api/v2/items service: host-v2" "after editing Base.java alone"
+printf '// edited\n' | tee -a "$CH_JAVA/web/ItemController.java" >> "$CH_JAVA/web/ItemClient.java"
+expect_chain "/api/v2,/api/v2/items GET /api/v2/items service: host-v2" "after editing the controller and the client alone"
+sed -i 's|"/items"|"/things"|' "$CH_JAVA/Paths.java"
+expect_chain "/api/v2,/api/v2/things GET /api/v2/things service: host-v2" "after editing Paths.java alone"
+rm "$CH_JAVA/Base.java"
+expect_chain "/<Base.API>/things,/<Paths.API> GET /things " "after deleting Base.java"
+chain_base v3 > "$CH_DIR/shared/Base.java"
+expect_chain "/api/v3,/api/v3/things GET /api/v3/things service: host-v3" "after creating it again in another directory"
+echo -e "${GREEN}✓ Paths.ITEMS and Paths.URL follow the edits, the deletion and the place of Base.java${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1532,6 +1565,7 @@ echo "  ✓ Calls follow what the objects and the prototypes of other files are 
 echo "  ✓ Methods that share a name stay those of their object when it moves (#253)"
 echo "  ✓ Java routes built from the constants of a Kotlin file follow it (#274)"
 echo "  ✓ Routes built from a nested type or a superclass of another file follow it (#283, #284)"
+echo "  ✓ Routes and clients follow the third file their constants are built from (#286)"
 echo ""
 
 exit 0

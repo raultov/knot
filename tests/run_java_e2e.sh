@@ -1445,6 +1445,92 @@ scratch_expect_every_run "$NESTED_SCRATCH" "$NESTED_REPO" nested_routes \
 rm -rf "$NESTED_SCRATCH"
 echo -e "${GREEN}✓ ApiPaths.Items.ALL is /items through any import, also when its controller is indexed alone${NC}"
 
+# A constant may be built from those of a third file, or come to its type from
+# it, as the file declaring it names them (issue #286).
+echo ""
+echo "Scratch: a constant built from those of a third file has its value in every run (#286)..."
+CHAIN_SCRATCH="$(mktemp -d)"
+CHAIN_REPO="java_scratch_constant_chain_e2e_repo"
+mkdir -p "$CHAIN_SCRATCH/base" "$CHAIN_SCRATCH/paths" "$CHAIN_SCRATCH/web"
+chain_base() {
+    printf 'package qa.chain.base;\n\npublic class Base {\n    public static final String API = "%s";\n\n    public interface Items { String ALL = API + "/all"; }\n}\n' "$1" > "$CHAIN_SCRATCH/base/Base.java"
+}
+chain_base /api
+cat > "$CHAIN_SCRATCH/paths/Paths.java" <<'JAVA'
+package qa.chain.paths;
+
+import com.acme.lib.Library;
+import qa.chain.base.Base;
+
+public class Paths extends Base {
+    public static final String ITEMS = Base.API + "/items";
+    public static final String BARE = API + "/bare";
+    public static final String SETTING = "${api.base}/setting";
+    public static final String LIBRARY = Library.BASE + "/library";
+}
+JAVA
+cat > "$CHAIN_SCRATCH/paths/Routes.kt" <<'KOTLIN'
+package qa.chain.paths
+
+const val KOTLIN = "${Paths.ITEMS}/kotlin"
+
+object Routes {
+    const val DEEP = "$KOTLIN/deep"
+}
+KOTLIN
+cat > "$CHAIN_SCRATCH/web/ChainController.java" <<'JAVA'
+package qa.chain.web;
+
+import qa.chain.paths.Paths;
+import qa.chain.paths.Routes;
+
+@RestController
+public class ChainController {
+    @GetMapping(Paths.ITEMS)
+    public String items() { return ""; }
+
+    @GetMapping(Paths.BARE)
+    public String bare() { return ""; }
+
+    @GetMapping(Paths.API + "/inherited")
+    public String inherited() { return ""; }
+
+    @GetMapping(Paths.SETTING)
+    public String setting() { return ""; }
+
+    @GetMapping(Paths.LIBRARY)
+    public String library() { return ""; }
+
+    @GetMapping(Routes.DEEP)
+    public String deep() { return ""; }
+}
+
+@RestController
+class HeirController extends Paths {
+    @GetMapping(API + "/heir")
+    public String heir() { return ""; }
+
+    @GetMapping(Items.ALL)
+    public String all() { return ""; }
+}
+
+/** Not the one the other files name. */
+class Base { static final String API = "/wrong"; }
+JAVA
+chain_routes() {
+    scratch_endpoints "$CHAIN_REPO"
+}
+chain_expected() {
+    printf 'GET /<Library.BASE>/library,GET /<api.base>/setting,GET %s/all,GET %s/bare,GET %s/heir,GET %s/inherited,GET %s/items,GET %s/items/kotlin/deep' "$1" "$1" "$1" "$1" "$1" "$1"
+}
+scratch_expect_every_run "$CHAIN_SCRATCH" "$CHAIN_REPO" chain_routes "$(chain_expected /api)" \
+    web/ChainController.java paths/Paths.java paths/Routes.kt
+chain_base /v2
+scratch_index "$CHAIN_SCRATCH" "$CHAIN_REPO"
+scratch_expect "$(chain_routes)" "$(chain_expected /v2)" "the routes after editing Base.java alone"
+rm -rf "$CHAIN_SCRATCH"
+echo -e "${GREEN}✓ Paths.ITEMS has the value Base.API gives it, and follows Base.java${NC}"
+
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
 # Page with the same names; each Page.head calls the inherited title(), bare
@@ -1743,6 +1829,7 @@ echo "  ✓ Java records are classes with IMPLEMENTS and OVERRIDES edges (#75)"
 echo "  ✓ Route constants from Java static imports resolve (#80)"
 echo "  ✓ Each controller of a file names its own constants, or those it inherits (#283)"
 echo "  ✓ Route constants of a type nested in another file resolve (#284)"
+echo "  ✓ Route constants built from those of a third file resolve (#286)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"

@@ -671,6 +671,75 @@ scratch_expect_every_run "$OH_DIR" qa-oh-cli own_hosts \
 rm -rf "$OH_DIR"
 echo -e "${GREEN}✓ HOST and url are those of the client naming them, Hosts.Items.URL that of the other file${NC}"
 
+# A constant of another file is built from that of a third one: the calls were
+# lost, or reached the other service.
+echo ""
+echo "Test 410: a client built from a chain of constants calls the host the last one gives (#286)..."
+CC_DIR="$(mktemp -d)"
+for cc_server in "items /v1" "shop "; do
+    cc_repo=${cc_server%% *}
+    mkdir -p "$CC_DIR/$cc_repo/src/main/resources"
+    printf 'spring.application.name=qa-cc-%s\n' "$cc_repo" > "$CC_DIR/$cc_repo/src/main/resources/application.properties"
+    printf 'package qa.cc;\n\n@RestController\npublic class Orders {\n    @GetMapping("%s/orders")\n    public String orders() { return ""; }\n}\n' "${cc_server#* }" > "$CC_DIR/$cc_repo/Orders.java"
+    scratch_index "$CC_DIR/$cc_repo" "qa-cc-$cc_repo" --clean
+done
+mkdir -p "$CC_DIR/cli/src/main/resources"
+printf 'orders.url=http://qa-cc-items/v1\n' > "$CC_DIR/cli/src/main/resources/application.properties"
+printf 'package qa.cc;\n\npublic interface Hosts {\n    String ITEMS = "http://qa-cc-items";\n}\n' > "$CC_DIR/cli/Hosts.java"
+cat > "$CC_DIR/cli/Urls.java" <<'JAVA'
+package qa.cc;
+
+public final class Urls implements Hosts {
+    public static final String V1 = Hosts.ITEMS + "/v1";
+    public static final String ORDERS = V1 + "/orders";
+    public static final String SETTING = "${orders.url}";
+}
+JAVA
+cat > "$CC_DIR/cli/JavaClient.java" <<'JAVA'
+package qa.cc;
+
+public class JavaClient {
+    private final RestTemplate rest = new RestTemplate();
+
+    public String whole() { return rest.getForObject(Urls.ORDERS, String.class); }
+
+    public String part() { return rest.getForObject(Urls.V1 + "/orders", String.class); }
+
+    public String inherited() { return rest.getForObject(Urls.ITEMS + "/v1/orders", String.class); }
+}
+JAVA
+cat > "$CC_DIR/cli/Declared.java" <<'JAVA'
+package qa.cc;
+
+@FeignClient(name = "qa-cc-gateway", url = Urls.V1)
+interface ByConstant {
+    @GetMapping("/orders")
+    String orders();
+}
+
+@FeignClient(name = "qa-cc-gateway", url = Urls.SETTING)
+interface BySetting {
+    @GetMapping("/orders")
+    String orders();
+}
+
+@HttpExchange(Urls.V1)
+interface Exchange {
+    @GetExchange("/orders")
+    String orders();
+}
+JAVA
+printf 'package qa.cc\n\nclass KotlinClient(private val rest: RestTemplate) {\n    fun part(): String? = rest.getForObject("${Urls.V1}/orders", String::class.java)\n}\n' > "$CC_DIR/cli/KotlinClient.kt"
+cc_calls() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-cc-cli', kind: 'http_client_call'}) OPTIONAL MATCH (c)-[:HTTP_CALLS]->(e:Entity) WITH split(c.fqn, '[')[0] + ' ' + c.name + ' ' + coalesce(c.signature, '') + ' -> ' + coalesce(e.repo_name, 'none') AS call RETURN call ORDER BY call"
+}
+CC_ORDERS="GET /v1/orders service:"
+scratch_expect_every_run "$CC_DIR/cli" qa-cc-cli cc_calls \
+    "qa.cc.ByConstant.orders $CC_ORDERS qa-cc-gateway | qa-cc-items -> qa-cc-items,qa.cc.BySetting.orders $CC_ORDERS qa-cc-gateway | qa-cc-items -> qa-cc-items,qa.cc.Exchange.orders $CC_ORDERS qa-cc-items -> qa-cc-items,qa.cc.JavaClient.inherited $CC_ORDERS qa-cc-items -> qa-cc-items,qa.cc.JavaClient.part $CC_ORDERS qa-cc-items -> qa-cc-items,qa.cc.JavaClient.whole $CC_ORDERS qa-cc-items -> qa-cc-items,qa.cc.KotlinClient.part $CC_ORDERS qa-cc-items -> qa-cc-items" \
+    JavaClient.java Declared.java KotlinClient.kt Urls.java
+rm -rf "$CC_DIR"
+echo -e "${GREEN}✓ Urls.ORDERS, built from Hosts.ITEMS, leads every client to its service${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
@@ -691,6 +760,7 @@ echo "  ✓ A configuration file with an error is read once, its other documents
 echo "  ✓ A \$ that starts no template stays in the paths of clients and servers"
 echo "  ✓ A constant named by its type is never one the client declares under that name"
 echo "  ✓ The clients of a file each have constants and @Value fields of their own (#283)"
+echo "  ✓ A constant built from those of a third file has its host and its path (#286)"
 echo ""
 
 exit 0
