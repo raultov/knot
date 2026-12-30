@@ -248,16 +248,25 @@ pub(super) fn member_type<'a>(
     })
 }
 
+/// The FQNs of the types of the repository called `name` that code of `file`
+/// may mean, in declaration order.
+pub(super) fn types_of_name<'a>(
+    name: &str,
+    file: &str,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = &'a str> {
+    let named = ctx.name_to_uuids.get(name).into_iter().flatten();
+    let types =
+        named.filter(move |uuid| is_type(uuid, ctx) && ctx.is_of_callable_language(uuid, file));
+    types.filter_map(|uuid| ctx.fqn_of(uuid))
+}
+
 /// The FQNs of the local types whose path ends with `path` for `file`, each
 /// once.
 fn types_ending_with<'a>(path: &str, file: &str, ctx: &'a ResolutionContext<'_>) -> Vec<&'a str> {
     let last = path.rsplit('.').next().unwrap_or(path);
-    let named = ctx.name_to_uuids.get(last).into_iter().flatten();
     let mut fqns: Vec<&str> = Vec::new();
-    for fqn in named
-        .filter(|uuid| is_type(uuid, ctx) && ctx.is_of_callable_language(uuid, file))
-        .filter_map(|uuid| ctx.fqn_of(uuid))
-    {
+    for fqn in types_of_name(last, file, ctx) {
         let is_named = fqn
             .strip_suffix(path)
             .is_some_and(|scope| scope.is_empty() || scope.ends_with('.'));

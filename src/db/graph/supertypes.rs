@@ -7,7 +7,7 @@
 //! see. This module gives it the types the batch extends or implements, their
 //! ancestors, and the same-named methods they declare.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Context, Result};
 use neo4rs::{Row, query};
@@ -28,6 +28,14 @@ const ANCESTORS_QUERY: &str = "UNWIND $roots AS root
             a.uuid AS uuid, a.name AS name, a.fqn AS fqn, a.kind AS kind,
             a.file_path AS file_path, a.start_line AS start_line, a.signature AS signature,
             [(a)-[:EXTENDS|IMPLEMENTS]->(p:Entity) | p.uuid] AS parents";
+
+/// The declarations in C# of the types `$type_fqns`: the parts of a `partial`
+/// one, or `IStore<T>` and `IStore`, which share their FQN.
+const PARTS_QUERY: &str = "UNWIND $repo_names AS repo_name
+     UNWIND $type_fqns AS type_fqn
+     MATCH (t:Entity {repo_name: repo_name, fqn: type_fqn})
+     WHERE t.file_path ENDS WITH '.cs'
+     RETURN t.uuid AS uuid";
 
 /// The members named in `$names` of the types `$type_fqns`, looked up in
 /// every file of their repository declaring such a type (a C# partial class
@@ -77,23 +85,19 @@ impl SupertypeContextExt for GraphDb {
         if roots.is_empty() || method_names.is_empty() {
             return Ok(Vec::new());
         }
-        let roots: Vec<String> = roots.iter().map(Uuid::to_string).collect();
-        let mut rows = self
-            .graph
-            .execute(
-                query(ANCESTORS_QUERY)
-                    .param("repo_names", repo_names.to_vec())
-                    .param("roots", roots),
-            )
-            .await
-            .context("Failed to read the supertypes outside the batch")?;
-        let mut context = Vec::new();
-        while let Some(row) = rows.next().await? {
-            if let Some(mut supertype) = declaration_from_row(&row) {
-                let parents = row.get("parents").unwrap_or_default();
-                supertype.entity.relationships = parent_edges(parents);
-                context.push(supertype);
-            }
+        // An edge leads to one declaration of a C# type, and each may write
+        // supertypes of its own: those of the others are read in turn.
+        let mut context: Vec<OutsideDeclaration> = Vec::new();
+        let mut read: HashSet<Uuid> = HashSet::new();
+        let mut asked: HashSet<Uuid> = roots.iter().copied().collect();
+        let mut roots = roots.to_vec();
+        while !roots.is_empty() {
+            let mut types = self.ancestors(repo_names, &roots).await?;
+            types.retain(|found| read.insert(found.entity.uuid));
+            let parts = self.csharp_parts(repo_names, &types).await?;
+            context.extend(types);
+            roots = parts;
+            roots.retain(|part| !read.contains(part) && asked.insert(*part));
         }
         if context.is_empty() {
             return Ok(context);
@@ -114,6 +118,63 @@ impl SupertypeContextExt for GraphDb {
             context.extend(declaration_from_row(&row));
         }
         Ok(context)
+    }
+}
+
+impl GraphDb {
+    /// The types `roots` and their ancestors in the repositories `repo_names`,
+    /// following the edges of the graph.
+    async fn ancestors(
+        &self,
+        repo_names: &[String],
+        roots: &[Uuid],
+    ) -> Result<Vec<OutsideDeclaration>> {
+        let roots: Vec<String> = roots.iter().map(Uuid::to_string).collect();
+        let mut rows = self
+            .graph
+            .execute(
+                query(ANCESTORS_QUERY)
+                    .param("repo_names", repo_names.to_vec())
+                    .param("roots", roots),
+            )
+            .await
+            .context("Failed to read the supertypes outside the batch")?;
+        let mut types = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Some(mut found) = declaration_from_row(&row) {
+                let parents = row.get("parents").unwrap_or_default();
+                found.entity.relationships = parent_edges(parents);
+                types.push(found);
+            }
+        }
+        Ok(types)
+    }
+
+    /// Every declaration in the repositories `repo_names` of those of `types`
+    /// that are written in C#.
+    async fn csharp_parts(
+        &self,
+        repo_names: &[String],
+        types: &[OutsideDeclaration],
+    ) -> Result<Vec<Uuid>> {
+        let is_csharp = |found: &&OutsideDeclaration| found.entity.file_path.ends_with(".cs");
+        let fqns: BTreeSet<&str> = types
+            .iter()
+            .filter(is_csharp)
+            .map(|found| found.entity.fqn.as_str())
+            .collect();
+        if fqns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parts = query(PARTS_QUERY)
+            .param("repo_names", repo_names.to_vec())
+            .param("type_fqns", fqns.into_iter().collect::<Vec<_>>());
+        let context = "Failed to read the parts of the supertypes outside the batch";
+        let uuids = self.column_strings(parts, "uuid", context).await?;
+        Ok(uuids
+            .iter()
+            .filter_map(|uuid| Uuid::parse_str(uuid).ok())
+            .collect())
     }
 }
 
@@ -183,6 +244,13 @@ mod tests {
         assert!(ANCESTORS_QUERY.contains("WHERE r.repo_name IN $repo_names"));
         assert!(ANCESTORS_QUERY.contains("WHERE a.repo_name IN $repo_names"));
         assert!(ANCESTORS_QUERY.contains("[:EXTENDS|IMPLEMENTS*0..32]"));
+    }
+
+    #[test]
+    fn parts_query_reads_the_declarations_in_csharp_alone() {
+        // Both properties of the composite index `entity_repo_fqn`.
+        assert!(PARTS_QUERY.contains("(t:Entity {repo_name: repo_name, fqn: type_fqn})"));
+        assert!(PARTS_QUERY.contains("t.file_path ENDS WITH '.cs'"));
     }
 
     #[test]

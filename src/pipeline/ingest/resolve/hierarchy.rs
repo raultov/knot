@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::calls::{CallerScope, Language, lookup_in_type_hierarchy};
 use super::context::{ResolutionContext, simple_type_name};
-use super::named_types::is_type;
+use super::named_types::{is_type, types_of_name};
 use super::projects::SeenType;
 use crate::models::{EntityKind, LanguageFamily};
 
@@ -24,13 +24,22 @@ pub(super) enum Relation {
 /// name. The FQN of an indexed type is exact: one that is not known has no
 /// parents, whatever a same-named type of another package extends (issue
 /// #118). Those of a type several projects declare are read from the
-/// declarations meant, whose files tell which types they name (issue #289).
+/// declarations meant, whose files tell which types they name (issue #289). A
+/// name that several types have stands for the first of them with supertypes,
+/// whatever files the run re-indexes.
 pub(super) fn supertypes_of<'a>(
     class: SeenType<'a>,
     relation: Relation,
     ctx: &'a ResolutionContext<'_>,
 ) -> Vec<SeenType<'a>> {
+    let known = match relation {
+        Relation::Extends => ctx.extends_map,
+        Relation::Implements => ctx.implements_map,
+    };
+    let simple = simple_type_name(class.fqn);
+    let is_exact = simple != class.fqn && ctx.fqn_to_uuid.contains_key(class.fqn);
     let mut from = class.from;
+    let mut of_name = None;
     if LanguageFamily::has_types_by_project(from) {
         let declared = ctx.declared_as(class.fqn, from);
         let declared: Vec<Uuid> = declared.filter(|uuid| is_type(uuid, ctx)).collect();
@@ -39,17 +48,14 @@ pub(super) fn supertypes_of<'a>(
                 return of_declarations(&declared, relation, ctx);
             }
             from = ctx.file_of(first).unwrap_or(from);
+        } else if !is_exact {
+            let mut types = types_of_name(simple, from, ctx);
+            of_name = types.find_map(|fqn| known.get(fqn).filter(|of_type| !of_type.is_empty()));
         }
     }
-    let known = match relation {
-        Relation::Extends => ctx.extends_map,
-        Relation::Implements => ctx.implements_map,
-    };
-    let simple = simple_type_name(class.fqn);
-    let named = known.get(class.fqn).or_else(|| {
-        let is_exact = simple != class.fqn && ctx.fqn_to_uuid.contains_key(class.fqn);
-        (!is_exact).then(|| known.get(simple)).flatten()
-    });
+    let named = of_name
+        .or_else(|| known.get(class.fqn))
+        .or_else(|| known.get(simple).filter(|_| !is_exact));
     let named = named.into_iter().flatten();
     named.map(|fqn| SeenType { fqn, from }).collect()
 }

@@ -2516,6 +2516,49 @@ mod tests {
         );
     }
 
+    /// Nothing tells which `Builder` the caller means: it has the supertypes of
+    /// the first, in a run that reads both from the graph as in a full one.
+    #[test]
+    fn test_ambiguous_type_has_the_supertypes_of_the_first_outside_the_batch() {
+        use crate::pipeline::ingest::resolve::resolve_reference_intents_with_mappings;
+
+        let class = EntityKind::CSharpClass;
+        let method = EntityKind::CSharpMethod;
+        let (mut mappings, uuids) = stored_mappings(&[
+            ("Builder", "Qa.A.Builder", "src/A.cs", class.clone()),
+            ("Maker", "Qa.A.Maker", "src/A.cs", class.clone()),
+            ("MakeA", "Qa.A.Maker.MakeA", "src/A.cs", method.clone()),
+            ("Builder", "Qa.B.Builder", "src/B.cs", class.clone()),
+            ("Maker", "Qa.B.Maker", "src/B.cs", class),
+            ("MakeB", "Qa.B.Maker.MakeB", "src/B.cs", method.clone()),
+            ("MakeA", "Qa.Other.MakeA", "src/Other.cs", method.clone()),
+            ("MakeB", "Qa.Other.MakeB", "src/Other.cs", method),
+        ]);
+        for (name, parents) in [
+            ("Qa.A.Builder", vec!["Qa.A.Maker"]),
+            ("Qa.B.Builder", vec!["Qa.B.Maker"]),
+            // The graph gives those of every type of that name.
+            ("Builder", vec!["Qa.B.Maker", "Qa.A.Maker"]),
+        ] {
+            let parents = parents.into_iter().map(str::to_string).collect();
+            mappings.extends_map.insert(name.to_string(), parents);
+        }
+        let mut run = mock_resolution_entity_at("Run", "App.Use.Run", Some("App.Use"), "Use.cs");
+        run.import_scope = Some(imports(&[]));
+        run.reference_intents = vec![
+            receiver_call("MakeA", "Builder"),
+            receiver_call("MakeB", "Builder"),
+        ];
+
+        let mut entities = vec![run];
+        resolve_reference_intents_with_mappings(&mut entities, mappings);
+
+        assert_eq!(
+            entities[0].relationships,
+            vec![(uuids[2], RelationshipType::Calls)]
+        );
+    }
+
     /// Overloads span the class hierarchy only in Java, Kotlin, Groovy and C#.
     /// In TypeScript a subclass method replaces the inherited one whatever
     /// its arity, so the receiver's own method is kept (issue #38).
