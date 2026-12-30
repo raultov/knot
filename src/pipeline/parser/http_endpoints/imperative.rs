@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::annotation::{
     JvmLanguage, LiteralPart, StringConstants, group_end, is_qualified_name, literal_parts,
-    lookup_constant, mask_comments, parse_annotation, split_top_level, unmatched,
+    mask_comments, parse_annotation, split_top_level, unmatched,
 };
 use super::clients::{CallSite, RawClient, client_call_entity};
 use super::{Route, normalize_path, owner_type};
@@ -699,13 +699,17 @@ fn term_pieces(term: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
             })
             .collect();
     }
-    let name = term.strip_prefix("this.").unwrap_or(term);
+    let name = match term.rsplit_once('.') {
+        // `this.HOST`, `Client.this.HOST`, `super.HOST`
+        Some((receiver, name)) if matches!(last_segment(receiver), "this" | "super") => name,
+        _ => term.strip_prefix("this.").unwrap_or(term),
+    };
     if is_qualified_name(name) {
         if let Some(value) = ctx.values.get(name) {
             return vec![Piece::Text(value.clone())];
         }
-        if let Some(value) = lookup_constant(name, ctx.constants) {
-            return vec![Piece::Text(value)];
+        if let Some(value) = ctx.constants.get(name) {
+            return value_pieces(value);
         }
         if name == term && may_be_constant(name) {
             return vec![Piece::Constant(name.to_string())];
@@ -713,6 +717,22 @@ fn term_pieces(term: &str, ctx: &UrlContext<'_>) -> Vec<Piece> {
         return vec![Piece::Hole(last_segment(name).to_string())];
     }
     vec![Piece::Hole("var".to_string())]
+}
+
+/// The pieces of the value of a constant of the file, with those of other
+/// files it is built from: `<Api.HOST>/items`.
+fn value_pieces(value: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut rest = value;
+    while let Some((text, after)) = rest.split_once('<')
+        && let Some((name, after)) = after.split_once('>')
+    {
+        pieces.push(Piece::Text(text.to_string()));
+        pieces.push(Piece::Constant(name.to_string()));
+        rest = after;
+    }
+    pieces.push(Piece::Text(rest.to_string()));
+    pieces
 }
 
 /// Whether `name`, which the file declares no constant under, looks like one

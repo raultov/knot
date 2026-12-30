@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::str::Chars;
 
-/// Compile-time string constants: `NAME` and `Owner.NAME` → value.
+/// Compile-time string constants: `NAME`, `Owner.NAME`, `pkg.Owner.NAME` → value.
 pub(crate) type StringConstants = HashMap<String, String>;
 
 /// The language a text is written in, which tells what its strings and its
@@ -302,7 +302,11 @@ pub(crate) fn eval_concatenation(
 
 /// [`eval_concatenation`] with the properties of the configuration as they are
 /// written.
-fn concatenate(expr: &str, language: JvmLanguage, constants: &StringConstants) -> String {
+pub(super) fn concatenate(
+    expr: &str,
+    language: JvmLanguage,
+    constants: &StringConstants,
+) -> String {
     split_top_level(expr, '+')
         .into_iter()
         .map(|term| eval_term(term.trim(), language, constants))
@@ -319,10 +323,10 @@ fn eval_term(term: &str, language: JvmLanguage, constants: &StringConstants) -> 
             })
             .collect();
     }
-    if is_qualified_name(term) {
-        return lookup_constant(term, constants).unwrap_or_else(|| format!("<{term}>"));
+    match constants.get(term) {
+        Some(value) => value.clone(),
+        None => format!("<{term}>"),
     }
-    format!("<{term}>")
 }
 
 /// A part of a string.
@@ -414,18 +418,6 @@ pub(super) fn is_qualified_name(term: &str) -> bool {
         && term
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
-}
-
-/// A constant by its last two segments (`Owner.NAME`), then by name.
-pub(super) fn lookup_constant(name: &str, constants: &StringConstants) -> Option<String> {
-    let mut segments = name.rsplit('.');
-    let last = segments.next()?;
-    if let Some(owner) = segments.next()
-        && let Some(value) = constants.get(&format!("{owner}.{last}"))
-    {
-        return Some(value.clone());
-    }
-    constants.get(last).cloned()
 }
 
 /// Last segment of every element: `RequestMethod.GET` → `GET`,

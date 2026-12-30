@@ -30,7 +30,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::clients::{names_foreign_constants, with_foreign_constants};
-use super::constants::{FileConstants, extract_file_constants, file_class};
+use super::constants::{FileConstants, extract_file_constants, file_class, member_of};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
@@ -218,10 +218,9 @@ impl OwnerLookup<'_> {
     /// the other files declaring its package, else in the Kotlin files
     /// declaring the constant outside any type.
     fn member_constant(&mut self, owner: &str, name: &str) -> Option<String> {
-        let owner_simple = owner.rsplit('.').next()?;
-        let key = format!("{owner_simple}.{name}");
         let owner_fqns = self.owner_fqns(owner);
         let value = owner_fqns.iter().find_map(|fqn| {
+            let key = member_of(fqn, name);
             let owner_files = self.owner_files(fqn);
             self.member_in(&owner_files, &key)
                 .or_else(|| self.member_in(&self.package_files(fqn, &owner_files), &key))
@@ -235,8 +234,8 @@ impl OwnerLookup<'_> {
         value
     }
 
-    /// The value of the constant `key` (`Owner.NAME`) in the first of `files`
-    /// that has one.
+    /// The value of the constant `key` (`pkg.Owner.NAME`) in the first of
+    /// `files` that has one.
     fn member_in(&mut self, files: &[String], key: &str) -> Option<String> {
         files
             .iter()
@@ -434,15 +433,6 @@ fn split_package(fqn: &str) -> (&str, &str) {
     fqn.rsplit_once('.').unwrap_or(("", fqn))
 }
 
-/// The FQN of what `package` declares as `name`.
-fn member_of(package: &str, name: &str) -> String {
-    if package.is_empty() {
-        name.to_string()
-    } else {
-        format!("{package}.{name}")
-    }
-}
-
 /// `src/main/java` for `src/main/java/com/x/Api.java` in package `com.x`.
 fn source_root(file_path: &str, scope: Option<&ImportScope>) -> Option<String> {
     let package_dir = scope?.package.as_deref()?.replace('.', "/");
@@ -491,8 +481,9 @@ fn read_constants(path: &Path) -> Option<FileConstants> {
     let mut constants = extract_file_constants(tree.root_node(), source.as_bytes(), lang_name);
     if lang_name == "kotlin" {
         let class = file_class(tree.root_node(), source.as_bytes(), path);
+        let class = member_of(&constants.package, &class);
         let top_level = constants.top_level.iter();
-        let members = top_level.map(|(name, value)| (format!("{class}.{name}"), value.clone()));
+        let members = top_level.map(|(name, value)| (member_of(&class, name), value.clone()));
         constants.values.extend(members);
     }
     Some(constants)

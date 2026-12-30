@@ -67,6 +67,7 @@ fn test_eval_strings_arrays_concatenation_and_constants() {
     let constants: StringConstants = [
         ("BASE".to_string(), "/api".to_string()),
         ("Paths.ITEMS".to_string(), "/items".to_string()),
+        ("com.x.Paths.ITEMS".to_string(), "/items".to_string()),
     ]
     .into_iter()
     .collect();
@@ -86,8 +87,8 @@ fn test_eval_strings_arrays_concatenation_and_constants() {
         vec!["/items"]
     );
     assert_eq!(
-        eval_strings("Other.MISSING", &constants),
-        vec!["<Other.MISSING>"]
+        eval_strings("[Other.MISSING, Other.BASE, com.y.Paths.ITEMS]", &constants),
+        vec!["<Other.MISSING>", "<Other.BASE>", "<com.y.Paths.ITEMS>"]
     );
 }
 
@@ -876,6 +877,345 @@ fn test_java_route_constants_from_kotlin_files() {
             let files = &dependencies[controller];
             assert!(files.contains(constants), "{controller}: {files:?}");
         }
+    }
+}
+
+const FOREIGN_API: (&str, &str) = (
+    "src/main/java/com/qa/Api.java",
+    r#"package com.qa;
+public final class Api {
+    public static final String SERVICE = "items-service";
+    public static final String HOST = "http://items-host/v1";
+    public static final String BASE = "/api";
+    public static final String ITEMS = "/api-items";
+}
+"#,
+);
+
+/// Declares the names of `Api` too, but under other types.
+const FOREIGN_JAVA: (&str, &str) = (
+    "src/main/java/com/qa/ItemController.java",
+    r#"package com.qa;
+@RestController
+@RequestMapping(Api.BASE)
+public class ItemController extends Base {
+    static final String BASE = "/own";
+    static final String ROOT = Api.BASE + "/root";
+    static final String DEEP = ROOT + "/deep";
+    static final class Headers { static final String ITEMS = "X-Items"; }
+    @GetMapping(Api.BASE + "/a") void a() {}
+    @GetMapping(com.qa.Api.BASE + "/b") void b() {}
+    @GetMapping(Api.ITEMS + "/c") void c() {}
+    @GetMapping(ROOT) void d() {}
+    @GetMapping(ItemController.DEEP) void e() {}
+    @GetMapping(BASE + "/f") void f() {}
+    @GetMapping(com.qa.ItemController.BASE + "/g") void g() {}
+    @GetMapping(ItemController.Headers.ITEMS + "/h") void h() {}
+    @GetMapping(ItemController.THINGS + Routes.NOTED + "/i") void i() {}
+    @GetMapping(ItemController.ITEMS + "/j") void j() {}
+}
+interface Paths { String THINGS = "/things"; }
+class Base implements Paths {}
+@interface Routes { String NOTED = "/noted"; }
+"#,
+);
+
+const FOREIGN_KOTLIN: (&str, &str) = (
+    "src/main/kotlin/com/qa/KotlinController.kt",
+    r#"package com.qa
+import com.qa.Api as Renamed
+const val TOP = "/top"
+@RestController
+@RequestMapping("/kotlin")
+class KotlinController {
+    @GetMapping(Api.BASE + "/a") fun a() {}
+    @GetMapping("${com.qa.Api.BASE}/b") fun b() {}
+    @GetMapping(Renamed.BASE + "/c") fun c() {}
+    @GetMapping("$ROOT/d") fun d() {}
+    @GetMapping(Companion.BASE + "/e") fun e() {}
+    @GetMapping(KotlinController.Companion.BASE + "/f") fun f() {}
+    @GetMapping(Named.Paths.NAMED + "/g") fun g() {}
+    @GetMapping(com.qa.TOP + "/h") fun h() {}
+    companion object {
+        const val BASE = "/own"
+        const val ROOT = "${Api.BASE}/root"
+    }
+}
+class Named { companion object Paths { const val NAMED = "/named" } }
+"#,
+);
+
+/// Types of the file have the name of the other, or that of one another.
+const FOREIGN_NESTED: (&str, &str) = (
+    "src/main/java/com/qa/web/NestedController.java",
+    r#"package com.qa.web;
+@RestController
+@RequestMapping("/nested")
+public class NestedController {
+    static final class Api { static final String BASE = "/own"; }
+    static final class V1 { static final class Paths { static final String BASE = "/v1"; } }
+    static final class V2 { static final class Paths { static final String BASE = "/v2"; } }
+    @GetMapping(com.qa.Api.BASE + "/a") void a() {}
+    @GetMapping(Api.BASE + "/b") void b() {}
+    @GetMapping(NestedController.Api.BASE + "/c") void c() {}
+    @GetMapping(com.qa.web.NestedController.Api.BASE + "/d") void d() {}
+    @GetMapping(V1.Paths.BASE + "/e") void e() {}
+    @GetMapping(V2.Paths.BASE + "/f") void f() {}
+}
+"#,
+);
+
+/// Another file whose constant is built from that of a third one.
+const FOREIGN_CHAIN: [(&str, &str); 2] = [
+    (
+        "src/main/java/com/qa/Chained.java",
+        r#"package com.qa;
+public final class Chained {
+    static final String BASE = "/chained";
+    static final String ITEMS = Api.BASE + "/items";
+}
+"#,
+    ),
+    (
+        "src/main/java/com/qa/ChainController.java",
+        r#"package com.qa;
+@RestController
+@RequestMapping("/chain")
+public class ChainController {
+    @GetMapping(Chained.ITEMS) void a() {}
+    @GetMapping(Chained.BASE) void b() {}
+}
+"#,
+    ),
+];
+
+/// Issue #279: a constant named by its type is never one of another type of
+/// the file, whatever the name of that type is written with. It is looked for
+/// in the other files, for what a constant of the file is built from too, as
+/// it is when the file has no constant of that name.
+#[test]
+fn test_constants_named_by_a_type_of_another_file() {
+    let controllers = [FOREIGN_JAVA, FOREIGN_KOTLIN, FOREIGN_NESTED];
+    let files = [&[FOREIGN_API], &controllers[..], &FOREIGN_CHAIN].concat();
+    let paths = |files: &[(&'static str, &str)]| files.iter().map(|f| f.0).collect::<Vec<_>>();
+    let mut alone = paths(&controllers);
+    alone.push(FOREIGN_CHAIN[1].0);
+    for parse in [paths(&files), alone] {
+        let (names, dependencies) = parse_with_dependencies(&files, &parse);
+        assert_eq!(
+            names,
+            [
+                "GET /api/<ItemController.ITEMS>/j",
+                "GET /api/X-Items/h",
+                "GET /api/api-items/c",
+                "GET /api/api/a",
+                "GET /api/api/b",
+                "GET /api/api/root",
+                "GET /api/api/root/deep",
+                "GET /api/own/f",
+                "GET /api/own/g",
+                "GET /api/things/noted/i",
+                "GET /chain/<Chained.ITEMS>",
+                "GET /chain/chained",
+                "GET /kotlin/api/a",
+                "GET /kotlin/api/b",
+                "GET /kotlin/api/c",
+                "GET /kotlin/api/root/d",
+                "GET /kotlin/named/g",
+                "GET /kotlin/own/e",
+                "GET /kotlin/own/f",
+                "GET /kotlin/top/h",
+                "GET /nested/api/a",
+                "GET /nested/own/b",
+                "GET /nested/own/c",
+                "GET /nested/own/d",
+                "GET /nested/v1/e",
+                "GET /nested/v2/f",
+            ],
+            "parsing {parse:?}"
+        );
+        for (controller, _) in controllers {
+            let files = &dependencies[controller];
+            assert!(files.contains(FOREIGN_API.0), "{controller}: {files:?}");
+        }
+    }
+}
+
+/// Two types of the other file may have one name: the import tells which.
+#[test]
+fn test_constants_of_types_nested_in_another_file() {
+    let files = [
+        (
+            "src/main/java/com/qa/Paths.java",
+            r#"package com.qa;
+public final class Paths {
+    static class Health { static final String LIVE = "/live"; }
+    static final class V1 {
+        static final class Items extends Health { static final String ALL = "/v1/items"; }
+    }
+    static final class V2 {
+        static final class Items { static final String ALL = "/v2/items"; }
+    }
+}
+"#,
+        ),
+        (
+            "src/main/java/com/qa/First.java",
+            r#"package com.qa;
+import com.qa.Paths.V1.Items;
+@RestController
+public class First {
+    @GetMapping(Items.ALL) void a() {}
+    @GetMapping(Items.LIVE) void b() {}
+}
+"#,
+        ),
+        (
+            "src/main/java/com/qa/Second.java",
+            r#"package com.qa;
+import static com.qa.Paths.V2.Items.ALL;
+@RestController
+public class Second {
+    @GetMapping(ALL + "/second") void a() {}
+}
+"#,
+        ),
+    ];
+    let all: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+    assert_eq!(
+        parsed_endpoint_names(&files, &all),
+        ["GET /live", "GET /v1/items", "GET /v2/items/second"]
+    );
+}
+
+/// What is built from a constant of another file is told by it. What is not a
+/// constant stays unknown, as does which of two constants a bare name is.
+#[test]
+fn test_constants_built_from_those_of_another_file() {
+    let members = r#"
+    static final String SETTING = "${api.base}/set";
+    static final String READ = System.getenv("ROOT") + "/read";
+    static final String FROM_READ = READ + "/from";
+    static final String STATIC = IMPORTED + "/static";
+    static final String TWICE = Api.BASE + "/first";
+    static final class Other { static final String TWICE = Api.BASE + "/second"; }
+    @GetMapping(SETTING) void a() {}
+    @GetMapping(READ) void b() {}
+    @GetMapping(FROM_READ) void c() {}
+    @GetMapping(STATIC) void d() {}
+    @GetMapping(TWICE) void e() {}
+    @GetMapping(Other.TWICE) void f() {}
+"#;
+    assert_eq!(
+        routes_of("java", "", members),
+        [
+            "GET /<api.base>/set",
+            "GET /<READ>",
+            "GET /<FROM_READ>",
+            "GET /<IMPORTED>/static",
+            "GET /<TWICE>",
+            "GET /<Api.BASE>/second",
+        ]
+    );
+}
+
+const FOREIGN_CLIENTS: &[(&str, &str)] = &[
+    (
+        "src/main/java/com/qa/ItemsRest.java",
+        r#"package com.qa;
+class Hosts { static final String ROOT = "http://root-host"; }
+public class ItemsRest extends Hosts {
+    private static final String HOST = "http://own-host";
+    private static final String ITEMS = Api.HOST + "/items";
+    static final String url = "http://wrong-host";
+    private RestTemplate rest;
+    void a() { rest.getForObject(Api.HOST + "/a", String.class); }
+    void b() { rest.getForObject(com.qa.Api.HOST + "/b", String.class); }
+    void c() { rest.getForObject(ITEMS + "/c", String.class); }
+    void d() { rest.getForObject(HOST + "/d", String.class); }
+    void e() { rest.getForObject(this.HOST + "/e", String.class); }
+    void f() { rest.getForObject(super.ROOT + "/f", String.class); }
+    void g() { rest.getForObject(ItemsRest.this.HOST + "/g", String.class); }
+    void h(Settings settings) { rest.getForObject(settings.url + "/h", String.class); }
+}
+"#,
+    ),
+    (
+        "src/main/java/com/qa/ItemsFeign.java",
+        r#"package com.qa;
+@FeignClient(name = Api.SERVICE, path = Api.BASE)
+public interface ItemsFeign {
+    String SERVICE = "own-service";
+    String BASE = "/own";
+    @GetMapping(Api.ITEMS) String a();
+}
+"#,
+    ),
+    (
+        "src/main/java/com/qa/ItemsExchange.java",
+        r#"package com.qa;
+@HttpExchange(Api.HOST)
+public interface ItemsExchange {
+    String HOST = "http://own-host";
+    @GetExchange("/a") String a();
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/KotlinRest.kt",
+        r#"package com.qa
+class KotlinRest(private val rest: RestTemplate, builder: WebClient.Builder) {
+    private val client = builder.baseUrl(BASE).build()
+    fun a() = rest.getForObject("${Api.HOST}/a", String::class.java)
+    fun b() = rest.getForObject("${Companion.HOST}/b", String::class.java)
+    fun c() = client.get().uri("/c").retrieve()
+    companion object {
+        private const val HOST = "http://own-host"
+        private const val BASE = Api.HOST + "/base"
+    }
+}
+"#,
+    ),
+];
+
+/// Issue #279: the clients name constants by the same rules.
+#[test]
+fn test_client_constants_named_by_a_type_of_another_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[FOREIGN_API]);
+    write_files(root.path(), FOREIGN_CLIENTS);
+    let clients: Vec<&str> = FOREIGN_CLIENTS.iter().map(|(path, _)| *path).collect();
+    let all = [&clients[..], &[FOREIGN_API.0]].concat();
+    for parse in [all, clients] {
+        let (entities, _) = parse_entities_in(root.path(), &parse);
+        let mut calls: Vec<_> = entities
+            .iter()
+            .filter(|e| e.kind == EntityKind::HttpClientCall)
+            .map(|e| {
+                let service = e.signature.as_deref().unwrap_or_default();
+                format!("{} {service}", e.fqn.replace("[client", ""))
+            })
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                "com.qa.ItemsExchange.a GET /v1/a] service: items-host",
+                "com.qa.ItemsFeign.a GET /api/api-items] service: items-service",
+                "com.qa.ItemsRest.a GET /v1/a] service: items-host",
+                "com.qa.ItemsRest.b GET /v1/b] service: items-host",
+                "com.qa.ItemsRest.c GET /v1/items/c] service: items-host",
+                "com.qa.ItemsRest.d GET /d] service: own-host",
+                "com.qa.ItemsRest.e GET /e] service: own-host",
+                "com.qa.ItemsRest.f GET /f] service: root-host",
+                "com.qa.ItemsRest.g GET /g] service: own-host",
+                "com.qa.ItemsRest.h GET /h] ",
+                "com.qa.KotlinRest.a GET /v1/a] service: items-host",
+                "com.qa.KotlinRest.b GET /b] service: own-host",
+                "com.qa.KotlinRest.c GET /v1/base/c] service: items-host",
+            ],
+            "parsing {parse:?}"
+        );
     }
 }
 

@@ -47,7 +47,7 @@ pub(super) const DIALECT: Dialect = Dialect {
 
 /// Those of a class, of an interface or of the class of an object
 /// (`new Base() { … }`).
-fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
+pub(crate) fn supertypes(declaration: Node<'_>, source: &[u8]) -> Vec<String> {
     let created = declaration.child_by_field_name("type");
     let mut named: Vec<Node<'_>> = created.into_iter().collect();
     let mut cursor = declaration.walk();
