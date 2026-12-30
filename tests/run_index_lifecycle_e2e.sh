@@ -377,6 +377,9 @@ many_files() {
 index_and_meanwhile() {
     local dir=$1 name=$2
     shift 2
+    # On a busy machine the loop may look before the run has emptied the log,
+    # which would then tell of the run before.
+    : > "$INDEX_LOG"
     RUST_LOG=info KNOT_BATCH_SIZE=32 KNOT_REPO_PATH="$dir" KNOT_REPO_NAME="$name" \
         "$KNOT_INDEXER_BIN" --clean > "$INDEX_LOG" 2>&1 &
     local pid=$! acted=0
