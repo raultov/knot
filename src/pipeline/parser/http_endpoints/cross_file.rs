@@ -37,13 +37,13 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::annotation::{JvmLanguage, properties_as_unknown};
+use super::annotation::JvmLanguage;
 use super::clients::{names_foreign_constants, with_foreign_constants};
 use super::constants::{
     FileConstants, MAX_VALUE_BYTES, extract_string_constants, file_class, member_of, split_package,
 };
-use super::imperative::{Piece, value_pieces};
 use super::repo_files::RepoFiles;
+use super::value::{Piece, joined, properties_as_unknown, substitute_placeholders, written};
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
 use crate::pipeline::files::read_source;
@@ -55,9 +55,9 @@ use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 type ConstantsCache = HashMap<String, Option<Rc<FileConstants>>>;
 
 /// The value of a constant found in a file, with the names of those found
-/// nowhere it is built from: `<Library.BASE>/items`. `None` when it is built
-/// from what is no constant: no other one of that name stands for it.
-type Found = Option<String>;
+/// nowhere it is built from: `Library.BASE` and `/items`. `None` when it is
+/// built from what is no constant: no other one of that name stands for it.
+type Found = Option<Vec<Piece>>;
 
 /// How many constants, each built from the next one, and types, each
 /// inheriting from the next one, are followed from file to file: a quarter of
@@ -115,30 +115,17 @@ pub(crate) fn resolve_cross_file_constants(
 /// replaced.
 fn resolved_endpoint(
     endpoint: &ParsedEntity,
-    mut constant: impl FnMut(&str) -> Option<String>,
+    mut constant: impl FnMut(&str) -> Option<Vec<Piece>>,
 ) -> ParsedEntity {
     let Some((verb, path)) = endpoint.name.split_once(' ') else {
         return endpoint.clone();
     };
-    let constant = |expr: &str| Some(properties_as_unknown(&constant(expr)?));
+    let constant = |expr: &str| Some(properties_as_unknown(&written(&constant(expr)?)));
     let resolved = normalize_path(&substitute_placeholders(path, constant));
     if resolved == path {
         return endpoint.clone();
     }
     rename_endpoint(endpoint, &format!("{verb} {resolved}"))
-}
-
-/// `value` with each constant of another file that it names replaced with
-/// what `resolve` finds.
-pub(super) fn substitute_placeholders(
-    value: &str,
-    mut resolve: impl FnMut(&str) -> Option<String>,
-) -> String {
-    let pieces = value_pieces(value).into_iter().map(|piece| match piece {
-        Piece::Constant(name) => resolve(&name).unwrap_or_else(|| format!("<{name}>")),
-        Piece::Text(text) | Piece::Hole(text) => text,
-    });
-    pieces.collect()
 }
 
 /// Where a name is written, which tells what it stands for.
@@ -257,8 +244,28 @@ struct OwnerLookup<'a> {
 
 impl OwnerLookup<'_> {
     /// The value of the constant `expr` names.
-    fn constant(&mut self, expr: &str) -> Option<String> {
+    fn constant(&mut self, expr: &str) -> Option<Vec<Piece>> {
         self.named(expr).flatten()
+    }
+
+    /// `value` with that of each constant it names. `None` when it is too
+    /// long, which is told before it is whole.
+    fn completed(&mut self, value: &[Piece]) -> Option<Vec<Piece>> {
+        let mut pieces = Vec::new();
+        let mut length = 0;
+        for piece in value {
+            let found = match piece {
+                Piece::Constant(name) => self.constant(name),
+                Piece::Text(_) | Piece::Hole(_) => None,
+            };
+            let found = found.unwrap_or_else(|| vec![piece.clone()]);
+            length += found.iter().map(Piece::length).sum::<usize>();
+            if length > MAX_VALUE_BYTES {
+                return None;
+            }
+            pieces.extend(found);
+        }
+        Some(joined(pieces))
     }
 
     /// The constant `expr` names, looked for once in each place. It is none
@@ -439,12 +446,9 @@ impl OwnerLookup<'_> {
             };
         };
         let place = Place::in_type(constants.type_of(constant), file, &constants);
-        let value = constant.value.as_deref().map(|value| {
-            self.written_in(place, |lookup| {
-                substitute_placeholders(value, |expr| lookup.constant(expr))
-            })
-        });
-        Told::Constant(Some(value.filter(|value| value.len() <= MAX_VALUE_BYTES)))
+        let value = constant.value.as_deref();
+        let found = value.and_then(|v| self.written_in(place, |lookup| lookup.completed(v)));
+        Told::Constant(Some(found))
     }
 
     /// Candidate FQNs of `owner` in Java/Kotlin precedence order: `Api` and

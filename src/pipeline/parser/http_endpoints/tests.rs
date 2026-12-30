@@ -2083,6 +2083,89 @@ public class Base { public static final String END = "/end"; }
     }
 }
 
+/// Issue #294: a pattern may hold what looks like the name of a constant, for
+/// which another file has a value. It is text, in the constants of the file, of
+/// another one and of a third one, whatever names they are built from too.
+#[test]
+fn test_patterns_name_no_constant() {
+    let files = [
+        (
+            "src/main/java/com/qa/Rest.java",
+            r#"package com.qa;
+@Path("/j")
+class Rest {
+    private static final String OWN = "/{own: [<Canary.A>]+}" + Canary.B;
+    private RestTemplate rest;
+    @GET @Path(P.ID) void a() {}
+    @GET @Path(P.BUILT) void b() {}
+    @GET @Path(OWN) void c() {}
+    void d() { rest.getForObject(P.HOST + P.BUILT, String.class); }
+    void e() { rest.getForObject(P.HOST + OWN, String.class); }
+}
+"#,
+        ),
+        (
+            "src/main/kotlin/com/qa/KotlinRest.kt",
+            r#"package com.qa
+@Path("/k")
+class KotlinRest { @GET @Path("${P.ID}$TOP") fun a() {} }
+"#,
+        ),
+        (
+            "src/main/java/com/qa/P.java",
+            r#"package com.qa;
+final class P {
+    static final String HOST = "http://of";
+    static final String ID = "/{sel: [<Canary.A>]+}/of";
+    static final String BUILT = ID + Canary.B + Third.ID;
+}
+"#,
+        ),
+        (
+            "src/main/java/com/qa/Third.java",
+            r#"package com.qa;
+final class Third { static final String ID = "/{third: [<Canary.A>]+}" + Canary.B; }
+"#,
+        ),
+        (
+            "src/main/kotlin/com/qa/Top.kt",
+            r#"package com.qa
+const val TOP = "/{top: [<Canary.A>]+}${Canary.B}"
+"#,
+        ),
+        (
+            "src/main/java/com/qa/Canary.java",
+            r#"package com.qa;
+final class Canary {
+    static final String A = "}/leak";
+    static final String B = "/b";
+}
+"#,
+        ),
+    ];
+    let all = files.map(|(file, _)| file);
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &files);
+    for parse in [&all[..], &all[..2]] {
+        let expected = [
+            "GET /j/{own}/b",
+            "GET /j/{sel}/of",
+            "GET /j/{sel}/of/b/{third}/b",
+            "GET /k/{sel}/of/{top}/b",
+        ];
+        let (names, _) = parse_in(root.path(), parse);
+        assert_eq!(names, expected, "parsing {parse:?}");
+        assert_eq!(
+            client_calls_in(root.path(), parse),
+            [
+                "com.qa.Rest.d GET /{sel}/of/b/{third}/b] service: of",
+                "com.qa.Rest.e GET /{own}/b] service: of",
+            ],
+            "parsing {parse:?}"
+        );
+    }
+}
+
 /// A constant built from itself, which no compiler accepts, and one built from
 /// two times the one before, soon too long, take no longer to read.
 #[test]

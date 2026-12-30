@@ -30,6 +30,7 @@ use super::annotation::{
 };
 use super::clients::{CallSite, RawClient, client_call_entity};
 use super::constants::{FileConstants, Scope};
+use super::value::Piece;
 use super::{Route, normalize_path, owner_type, strip_variable_patterns};
 use crate::cli_tools::search_hybrid_context::rank::is_test_path;
 use crate::models::{EntityKind, ParsedEntity};
@@ -166,7 +167,7 @@ impl PendingUrl {
     /// an unknown part; `None` when the path has no literal segment.
     pub(super) fn evaluate(
         &self,
-        constant: &mut dyn FnMut(&str) -> Option<String>,
+        constant: &mut dyn FnMut(&str) -> Option<Vec<Piece>>,
     ) -> Option<CallUrl> {
         let (base, path) = split_base(&with_constants(&self.pieces, constant))?;
         let base = match base {
@@ -189,15 +190,14 @@ impl PendingUrl {
 /// an unknown part named after it.
 fn with_constants(
     pieces: &[Piece],
-    constant: &mut dyn FnMut(&str) -> Option<String>,
+    constant: &mut dyn FnMut(&str) -> Option<Vec<Piece>>,
 ) -> Vec<Piece> {
     pieces
         .iter()
         .flat_map(|piece| match piece {
-            Piece::Constant(name) => match constant(name) {
-                Some(value) => value_pieces(&value),
-                None => vec![Piece::Hole(last_segment(name).to_string())],
-            },
+            Piece::Constant(name) => {
+                constant(name).unwrap_or_else(|| vec![Piece::Hole(last_segment(name).to_string())])
+            }
             piece => vec![piece.clone()],
         })
         .collect()
@@ -530,16 +530,6 @@ fn single_base(bases: &[Option<String>]) -> Option<String> {
         .then(|| first.clone())
 }
 
-/// One part of an evaluated URL, or of the value of a constant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Piece {
-    Text(String),
-    /// An unknown part, named after its expression when it is a name.
-    Hole(String),
-    /// A name another file may declare a constant under.
-    Constant(String),
-}
-
 /// The text of `pieces` when every part is known.
 fn known_text(pieces: &[Piece]) -> Option<String> {
     pieces
@@ -694,31 +684,10 @@ fn term_pieces(term: &str, scope: Scope<'_>) -> Vec<Piece> {
         return vec![Piece::Hole("var".to_string())];
     }
     match constant.map(|constant| constant.value.as_deref()) {
-        Some(Some(value)) => value_pieces(value),
+        Some(Some(value)) => value.to_vec(),
         None if name == term && may_be_constant(name) => vec![Piece::Constant(name.to_string())],
         _ => vec![Piece::Hole(last_segment(name).to_string())],
     }
-}
-
-/// The pieces of the value of a constant, with those of other files it is
-/// built from: `<Api.HOST>/items`. A `<` of its text starts none, as those of
-/// regular expressions: `{path: (?<=/).*}`, `{id: (?<number>[0-9]+)}` (issue
-/// #288).
-pub(super) fn value_pieces(value: &str) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    let mut text = 0;
-    for (open, _) in value.match_indices('<') {
-        if let Some((name, after)) = value[open + 1..].split_once('>')
-            && is_qualified_name(name)
-            && !value[..open].ends_with("(?")
-        {
-            pieces.push(Piece::Text(value[text..open].to_string()));
-            pieces.push(Piece::Constant(name.to_string()));
-            text = value.len() - after.len();
-        }
-    }
-    pieces.push(Piece::Text(value[text..].to_string()));
-    pieces
 }
 
 /// Whether `name`, which the file declares no constant under, looks like one

@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::str::Chars;
 
 use super::constants::Scope;
+use super::value::{Piece, joined, properties_as_unknown, written};
 
 /// The language a text is written in, which tells what its strings and its
 /// comments hold.
@@ -51,7 +52,7 @@ impl Annotation<'_> {
     /// The first string of an attribute that may name properties of the
     /// configuration (`url = "${billing.url}"`), which are kept as they are
     /// written, to be read from it.
-    pub fn property(&self, keys: &[&str]) -> Option<String> {
+    pub fn property(&self, keys: &[&str]) -> Option<Vec<Piece>> {
         let element = array_elements(self.arg(keys)?).into_iter().next()?;
         Some(concatenate(element, self.scope.language, &|name| {
             self.scope.value(name)
@@ -285,48 +286,36 @@ fn array_elements(expr: &str) -> Vec<&str> {
 /// `"/a" + BASE + "/b"` → the concatenated value. What cannot be evaluated,
 /// a property of the configuration included, is `<expression>`.
 fn eval_concatenation(expr: &str, scope: Scope<'_>) -> String {
-    properties_as_unknown(&concatenate(expr, scope.language, &|name| {
+    properties_as_unknown(&written(&concatenate(expr, scope.language, &|name| {
         scope.value(name)
-    }))
-}
-
-/// `value` with the properties of the configuration it is built from as
-/// `<expression>`s: `<api.base>/items` for `${api.base}/items`.
-pub(super) fn properties_as_unknown(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some((before, inner)) = rest.split_once("${")
-        && let Some((property, after)) = inner.split_once('}')
-    {
-        out.extend([before, "<", property, ">"]);
-        rest = after;
-    }
-    out + rest
+    })))
 }
 
 /// The value of the constant a name stands for, when it is told.
-type Values<'v> = dyn Fn(&str) -> Option<&'v str> + 'v;
+type Values<'v> = dyn Fn(&str) -> Option<&'v [Piece]> + 'v;
 
-/// [`eval_concatenation`] with the properties of the configuration as they are
+/// The value of `expr`, with the properties of the configuration as they are
 /// written.
-pub(super) fn concatenate(expr: &str, language: JvmLanguage, values: &Values<'_>) -> String {
-    split_top_level(expr, '+')
-        .into_iter()
-        .map(|term| eval_term(term.trim(), language, values))
-        .collect()
+pub(super) fn concatenate(expr: &str, language: JvmLanguage, values: &Values<'_>) -> Vec<Piece> {
+    let terms = split_top_level(expr, '+').into_iter();
+    joined(terms.flat_map(|term| eval_term(term.trim(), language, values)))
 }
 
-fn eval_term(term: &str, language: JvmLanguage, values: &Values<'_>) -> String {
+fn eval_term(term: &str, language: JvmLanguage, values: &Values<'_>) -> Vec<Piece> {
     if let Some(parts) = literal_parts(term, language) {
         return parts
             .into_iter()
-            .map(|part| match part {
-                LiteralPart::Text(text) => text,
+            .flat_map(|part| match part {
+                LiteralPart::Text(text) => vec![Piece::Text(text)],
                 LiteralPart::Template(expr) => concatenate(expr, language, values),
             })
             .collect();
     }
-    values(term).map_or_else(|| format!("<{term}>"), str::to_string)
+    match values(term) {
+        Some(value) => value.to_vec(),
+        None if is_qualified_name(term) => vec![Piece::Constant(term.to_string())],
+        None => vec![Piece::Hole(term.to_string())],
+    }
 }
 
 /// A part of a string.

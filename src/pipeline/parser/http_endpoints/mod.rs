@@ -20,6 +20,7 @@ mod imperative;
 mod repo_files;
 #[cfg(test)]
 mod tests;
+mod value;
 
 pub(crate) use clients::{extract_http_client_calls, resolve_http_client_calls};
 pub(crate) use config::{AppConfig, is_app_config_file};

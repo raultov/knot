@@ -19,6 +19,7 @@ use tree_sitter::Node;
 use super::annotation::{
     JvmLanguage, concatenate, is_qualified_name, mask_comments, parse_annotation,
 };
+use super::value::{Piece, written};
 use crate::models::ImportScope;
 use crate::pipeline::parser::declared_types::java::supertypes;
 use crate::pipeline::parser::languages::{java, kotlin};
@@ -82,9 +83,9 @@ pub(super) struct Constant {
     /// Its text, comments aside.
     initializer: String,
     /// Its value, with the names of the constants of other files it is built
-    /// from: `<Api.BASE>/items`. `None` when it is built from anything else
-    /// the file does not tell (`System.getenv("ROOT")`), or is too long.
-    pub(super) value: Option<String>,
+    /// from: `Api.BASE` and `/items`. `None` when it is built from anything
+    /// else the file does not tell (`System.getenv("ROOT")`), or is too long.
+    pub(super) value: Option<Vec<Piece>>,
 }
 
 /// The string constants of one file: Java `static final` fields and interface
@@ -201,7 +202,7 @@ impl FileConstants {
     /// Gives the constant `name` of the type around `byte` a `value` told by
     /// `@Value`. Several of one name are the parameters of several methods:
     /// which of them is meant is not told.
-    pub(super) fn add_value(&mut self, byte: usize, name: &str, value: String) {
+    pub(super) fn add_value(&mut self, byte: usize, name: &str, value: Vec<Piece>) {
         let place = self.type_at(byte);
         match self.types[place].constants.get(name) {
             Some(&index) => {
@@ -396,7 +397,7 @@ impl FileConstants {
 
     /// The value of `constant`, unless it is built from one of the file not
     /// known yet or from what is no constant.
-    fn evaluated(&self, constant: &Constant, language: JvmLanguage) -> Option<String> {
+    fn evaluated(&self, constant: &Constant, language: JvmLanguage) -> Option<Vec<Piece>> {
         let scope = self.scope(constant.declared_in, language);
         let is_told = Cell::new(true);
         let value = concatenate(&constant.initializer, language, &|name| {
@@ -406,7 +407,8 @@ impl FileConstants {
             is_told.set(is_told.get() && (value.is_some() || is_foreign));
             value
         });
-        (is_told.get() && value.len() <= MAX_VALUE_BYTES).then_some(value)
+        let length: usize = value.iter().map(Piece::length).sum();
+        (is_told.get() && length <= MAX_VALUE_BYTES).then_some(value)
     }
 }
 
@@ -453,7 +455,7 @@ impl<'a> Scope<'a> {
     }
 
     /// The value of the constant `path` names, when the file tells it.
-    pub(super) fn value(self, path: &str) -> Option<&'a str> {
+    pub(super) fn value(self, path: &str) -> Option<&'a [Piece]> {
         self.constant(path)?.value.as_deref()
     }
 
@@ -648,7 +650,7 @@ pub(crate) fn file_class(root: Node<'_>, source: &[u8], path: &Path) -> String {
         .find(|annotation| annotation.name == "JvmName")
         .and_then(|annotation| annotation.property(&["value", "name"]));
     if let Some(name) = given {
-        return name;
+        return written(&name);
     }
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     let name = stem

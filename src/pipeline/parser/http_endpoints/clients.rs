@@ -14,11 +14,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::annotation::{Annotation, properties_as_unknown};
+use super::annotation::Annotation;
 use super::config::{AppConfig, placeholder_len};
 use super::constants::FileConstants;
-use super::cross_file::substitute_placeholders;
 use super::imperative::{CallUrl, PendingUrl};
+use super::value::{Piece, properties_as_unknown, substitute_placeholders, written};
 use super::{
     ANY_METHOD, AnnotatedMethod, Route, annotated_methods, combine, normalize_path, routes,
 };
@@ -163,7 +163,8 @@ pub(crate) fn extract_http_client_calls(
 fn client_routes(annotated: &AnnotatedMethod<'_>) -> Option<(RawClient, Vec<Route>)> {
     let class_annotation = |name: &str| annotated.class_annotations.iter().find(|a| a.name == name);
     let attribute = |annotation: &Annotation<'_>, keys: &[&str]| {
-        annotation.property(keys).filter(|value| !value.is_empty())
+        let value = written(&annotation.property(keys)?);
+        (!value.is_empty()).then_some(value)
     };
     let interface = annotated.owner.map(|owner| owner.fqn.clone());
     if let Some(feign) = class_annotation("FeignClient") {
@@ -322,7 +323,7 @@ pub(super) fn names_foreign_constants(entity: &ParsedEntity) -> bool {
 /// call whose path has no literal segment, which is not one to index.
 pub(super) fn with_foreign_constants(
     call: &ParsedEntity,
-    constant: &mut dyn FnMut(&str) -> Option<String>,
+    constant: &mut dyn FnMut(&str) -> Option<Vec<Piece>>,
 ) -> Option<ParsedEntity> {
     let mut client = RawClient::of(call)?;
     let (verb, path) = call.name.split_once(' ').unwrap_or((ANY_METHOD, "/"));
@@ -331,8 +332,9 @@ pub(super) fn with_foreign_constants(
         client.url = base;
         path
     } else {
+        let mut constant = |name: &str| constant(name).map(|value| written(&value));
         for value in client.attributes().into_iter().flatten() {
-            *value = substitute_placeholders(value, &mut *constant);
+            *value = substitute_placeholders(value, &mut constant);
         }
         let path = substitute_placeholders(path, constant);
         let end = url_end(path.trim_start_matches('/'), client.kind);
