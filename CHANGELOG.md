@@ -5,6 +5,16 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.39.4
+
+- **Fixed(endpoints)**: A constant built from those of a third file had no value in another one (#286). With `ITEMS = Base.API + "/items"` in `Paths`, `@GetMapping(Paths.ITEMS)` was listed as `/<Paths.ITEMS>`, and an HTTP client call was missing from the index or linked to another service. Each name is now looked for from the file that writes it, through as many files as it takes, what `Paths` inherits from a class of another file included. A property of the configuration that such a constant holds is read too: a route shows it as `<api.base>`, and a declarative client takes its URL from it.
+- **Fixed(endpoints)**: When two modules of a repository declare a class of the same package and name, a route took its constants from the first of them by path (#287). `orders` could be listed under the paths of `billing`, and its HTTP clients linked to that service. A route or a client now has the constants of its own module, else those of the nearest one, in Java and in Kotlin, whatever files the run indexes.
+- **Fixed(endpoints)**: A constant whose regular expression has a `<`, as in `{path: (?<=/).*}`, had no value (#288). Its route was listed as `/<BrowseResource.URI>`, and its HTTP client calls were lost. It has its path, without the patterns.
+- **Test**: `run_java_e2e.sh` has a case for each of the three, `run_http_clients_e2e.sh` Tests 410 and 411 for the clients, and `run_incremental_e2e.sh` Tests 42 and 43 for the edits of the other files. `run_index_lifecycle_e2e.sh` Test 7 no longer reads the log of the run before, which made it fail at times on a busy machine.
+- **Upgrade**: Index with `--clean` the Java and Kotlin repositories whose routes or HTTP clients are built from constants. An incremental run gives the fixes to the files it re-indexes only.
+
+---
+
 ## v1.39.3
 
 - **Fixed(endpoints)**: A route built from a constant of another type, `Api.BASE`, had the value of the `BASE` that its own file declares (#279). It has that of `Api`, however `Api` is named: alone, with its package or by an import under another name. What the file builds from it follows, `ROOT = Api.BASE + "/root"`, and so do HTTP clients, which could get the host of another service.

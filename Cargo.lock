@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "knot"
-version = "1.39.3"
+version = "1.39.4"
 dependencies = [
  "anyhow",
  "async-trait",
