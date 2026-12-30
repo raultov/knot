@@ -204,15 +204,20 @@ impl IndexState {
         clean: bool,
     ) -> Result<Self> {
         let state = Self::load(repo_path)?;
+        if !clean {
+            state.ensure_built_with(configured_embed_model)?;
+        }
+        Ok(state)
+    }
 
-        // Belt-and-braces defense: the persisted model is not authoritative
-        // (the Neo4j `:Repository` marker is), but if the on-disk state was
-        // written under a different model and the run is not a clean
-        // re-index, the vectors recorded here would be mixed with new-model
-        // ones on an incremental run.
-        if let Some(model) = &state.embed_model
+    /// Belt-and-braces defense: the persisted model is not authoritative (the
+    /// Neo4j `:Repository` marker is), but if the on-disk state was written
+    /// under a different model and the run is not a clean re-index, the
+    /// vectors recorded here would be mixed with new-model ones on an
+    /// incremental run.
+    fn ensure_built_with(&self, configured_embed_model: &str) -> Result<()> {
+        if let Some(model) = &self.embed_model
             && model != configured_embed_model
-            && !clean
         {
             anyhow::bail!(
                 "The persisted index state was built with embedding model '{model}' \
@@ -220,21 +225,54 @@ impl IndexState {
                  Run `knot-indexer --clean` to rebuild this repository with '{configured_embed_model}'."
             );
         }
+        Ok(())
+    }
 
-        Ok(state)
+    /// Takes the state file in place of `self`, which was read before the run
+    /// waited for the others of its directory (issue #290). The file is right:
+    /// every run ends by saving it, and one that wipes the repository starts by
+    /// deleting it.
+    pub(crate) fn read_again(
+        &mut self,
+        repo_path: &str,
+        configured_embed_model: &str,
+    ) -> Result<()> {
+        let saved = Self::read(repo_path)?.unwrap_or_default();
+        saved.ensure_built_with(configured_embed_model)?;
+        if saved.file_hashes != self.file_hashes {
+            info!(
+                "Another run changed the index state meanwhile: it tracks {} files",
+                saved.file_hashes.len()
+            );
+        }
+        *self = saved;
+        Ok(())
     }
 
     /// Load the index state from disk, or return empty state if not found.
-    ///
-    /// A state file that is not valid JSON (truncated, corrupt) is treated
-    /// like a missing one: the run indexes every file, which wipes the
-    /// repository first, and saves a new state (issue #70).
     fn load(repo_path: &str) -> Result<Self> {
+        let Some(state) = Self::read(repo_path)? else {
+            info!("No existing index state found — will perform full indexing");
+            return Ok(Self::default());
+        };
+        info!(
+            "Loaded index state v{} with {} tracked files",
+            state.version,
+            state.file_hashes.len()
+        );
+        Ok(state)
+    }
+
+    /// The state file, `None` when there is none.
+    ///
+    /// One that is not valid JSON (truncated, corrupt) is treated like a
+    /// missing one: the run indexes every file, which wipes the repository
+    /// first, and saves a new state (issue #70).
+    fn read(repo_path: &str) -> Result<Option<Self>> {
         let state_path = Self::state_file_path(repo_path);
 
         if !state_path.exists() {
-            info!("No existing index state found — will perform full indexing");
-            return Ok(Self::default());
+            return Ok(None);
         }
 
         let content = fs::read(&state_path)
@@ -248,7 +286,7 @@ impl IndexState {
                      every file",
                     state_path.display()
                 );
-                return Ok(Self::default());
+                return Ok(None);
             }
         };
 
@@ -273,13 +311,7 @@ impl IndexState {
             );
         }
 
-        info!(
-            "Loaded index state v{} with {} tracked files",
-            state.version,
-            state.file_hashes.len()
-        );
-
-        Ok(state)
+        Ok(Some(state))
     }
 
     /// Save the index state to disk.
@@ -1594,6 +1626,32 @@ mod tests {
         assert!(IndexState::load(repo_path).unwrap().file_hashes.is_empty());
         // Nothing left to delete is not an error.
         IndexState::discard(repo_path).unwrap();
+    }
+
+    /// Issue #290: a run that waited for another one, or a watcher idle while
+    /// one went on, goes by the state that one saved, or by none when it was
+    /// stopped after the wipe it deletes the file for.
+    #[test]
+    fn test_read_again_takes_what_another_run_left() {
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        let state_of = |file: &str| {
+            let mut state = IndexState::default();
+            state.file_hashes.insert(file.into(), "h".into());
+            state.embed_model = Some("AllMiniLML6V2".into());
+            state
+        };
+        let mut read_before = state_of("a.py");
+        state_of("b.py").save(repo_path).unwrap();
+        read_before.read_again(repo_path, "AllMiniLML6V2").unwrap();
+        assert!(read_before.file_hashes.keys().eq(["b.py"]));
+
+        let other_model = read_before.read_again(repo_path, "BGEBaseENV15");
+        assert!(other_model.unwrap_err().to_string().contains("--clean"));
+
+        IndexState::discard(repo_path).unwrap();
+        read_before.read_again(repo_path, "AllMiniLML6V2").unwrap();
+        assert!(read_before.file_hashes.is_empty());
     }
 
     #[test]

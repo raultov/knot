@@ -39,6 +39,7 @@ use crate::pipeline::{
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressEvent, ProgressTracker},
     rebind::{DeclaredBefore, UnchangedFiles, keep_new_edges},
+    run_lock::RunLock,
     state::{FileDependencies, IndexState, ReadHashes},
 };
 use crate::startup_guard::RepoEmbedMarker;
@@ -65,6 +66,10 @@ pub async fn run_indexing_pipeline(
 /// New entry point for callers that want to observe progress (knot-server).
 /// The caller keeps a clone of `progress` and polls `snapshot()` from
 /// another task/thread while this future runs.
+///
+/// The run waits for any other one going on in the directory to end (issue
+/// #290). Without `cfg.clean`, `index_state` is then the state file, whatever
+/// the caller read before.
 pub async fn run_indexing_pipeline_with_progress(
     cfg: &Config,
     vector_db: &Arc<VectorDb>,
@@ -103,6 +108,11 @@ async fn run_pipeline_inner(
     progress: &Arc<ProgressTracker>,
 ) -> Result<RunMetrics> {
     ensure_run_limits_in_range(cfg)?;
+    // Held until the state is saved.
+    let _lock = RunLock::acquire(&cfg.repo_path).await;
+    if !cfg.clean {
+        index_state.read_again(&cfg.repo_path, &cfg.embed_model)?;
+    }
     let state_dropped = forget_foreign_state(vector_db, graph_db, cfg, index_state).await?;
 
     let PipelineInputs {
