@@ -4,6 +4,14 @@ use tracing::info;
 
 use super::GraphDb;
 
+/// What a node may hold in the properties of a RANGE index, all together:
+/// Neo4j 5 refuses more than 8,161 bytes in two of them (issue #291).
+pub(crate) const MAX_RANGE_KEY_BYTES: usize = 8_000;
+
+/// What a node may hold in the property of a TEXT index: Neo4j refuses more
+/// than 32,766 bytes.
+pub(crate) const MAX_TEXT_KEY_BYTES: usize = 32_000;
+
 /// Extension trait for connection and initialization operations.
 #[expect(
     async_fn_in_trait,

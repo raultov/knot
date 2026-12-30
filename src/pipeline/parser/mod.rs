@@ -38,6 +38,7 @@ pub(crate) use http_endpoints::{
 pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;
 mod lines;
+mod long_names;
 mod orphans;
 pub(crate) mod passed;
 mod run_files;
@@ -196,6 +197,7 @@ pub fn parse_files_stream(
     }
     http_endpoints::resolve_http_client_calls(&mut entities, &parse_cfg.repo_root);
     disambiguate_entity_uuids(&mut entities);
+    long_names::shorten_long_names(&mut entities);
 
     // Publish the entity total BEFORE the first blocking_send. This is the
     // exact handoff point the progress observer relies on: parse band ends
