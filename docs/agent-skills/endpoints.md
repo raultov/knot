@@ -25,7 +25,8 @@ serves `GET /api/owners/42`?".
   file or in another file of the repository (found through the imports and
   the package; from Java, a Kotlin top-level one by the class of its file,
   `RoutesKt.ITEMS`). `Api.BASE` is the constant of `Api`, whatever `BASE` the
-  file declares itself.
+  file declares itself, and a bare `BASE` the one the compiler takes: each
+  controller of a file may have its own, or inherit it from another file.
 - A `$` that starts no Kotlin template stays in the path, and comments in an
   annotation are left out. Quote such a path, or the shell takes the `$` for
   a variable: `knot endpoints --path '/$metadata'`.
@@ -43,8 +44,9 @@ serves `GET /api/owners/42`?".
   OpenAPI generator) are not in the source tree, so their implementations
   carry no routing annotations to index.
 - A constant that cannot be resolved stays visible as `<expression>`
-  (`GET /api/<Routes.BASE>/items`), and so does a property of the
-  configuration (`"${api.base}/items"` → `GET /<api.base>/items`).
+  (`GET /api/<Routes.BASE>/items`): one of another file built from a constant
+  of a third file, for example. So does a property of the configuration
+  (`"${api.base}/items"` → `GET /<api.base>/items`).
 
 ## Parameters
 
