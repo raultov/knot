@@ -600,6 +600,77 @@ scratch_expect_every_run "$HO_DIR/cli" qa-ho-cli ho_links \
 rm -rf "$HO_DIR"
 echo -e "${GREEN}✓ Api.HOST and Api.SERVICE lead to their service, the HOST of the client to its own${NC}"
 
+# Two clients of a file give one name to different hosts: both called that of
+# the last one.
+echo ""
+echo "Test 409: the clients of a file each call their own HOST and url (#283, #284)..."
+OH_DIR="$(mktemp -d)"
+mkdir -p "$OH_DIR/src/main/resources"
+printf 'items.url=http://qa-oh-items\norders.url=http://qa-oh-orders\n' > "$OH_DIR/src/main/resources/application.properties"
+cat > "$OH_DIR/Hosts.java" <<'JAVA'
+package qa.oh;
+
+public final class Hosts {
+    public static final class Items {
+        public static final String URL = "http://qa-oh-items/v1";
+    }
+}
+JAVA
+cat > "$OH_DIR/Clients.java" <<'JAVA'
+package qa.oh;
+
+class ItemsClient {
+    private static final String HOST = "http://qa-oh-items";
+    @Value("${items.url}")
+    private String url;
+    private RestTemplate rest;
+
+    public String byHost() { return rest.getForObject(HOST + "/items", String.class); }
+
+    public String byUrl() { return rest.getForObject(url + "/items", String.class); }
+
+    public String nested() { return rest.getForObject(Hosts.Items.URL + "/items", String.class); }
+}
+
+class OrdersClient {
+    private static final String HOST = "http://qa-oh-orders";
+    @Value("${orders.url}")
+    private String url;
+    private RestTemplate rest;
+
+    public String byHost() { return rest.getForObject(HOST + "/orders", String.class); }
+
+    public String byUrl() { return rest.getForObject(url + "/orders", String.class); }
+}
+JAVA
+cat > "$OH_DIR/Clients.kt" <<'KOTLIN'
+package qa.oh.kt
+
+class ItemsClient(private val rest: RestTemplate) {
+    fun byHost(): String? = rest.getForObject("$HOST/items", String::class.java)
+
+    companion object {
+        private const val HOST = "http://qa-oh-items"
+    }
+}
+
+class OrdersClient(private val rest: RestTemplate) {
+    fun byHost(): String? = rest.getForObject("$HOST/orders", String::class.java)
+
+    companion object {
+        private const val HOST = "http://qa-oh-orders"
+    }
+}
+KOTLIN
+own_hosts() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-oh-cli', kind: 'http_client_call'}) WITH split(c.fqn, '[')[0] + ' ' + c.name + ' ' + coalesce(c.signature, '') AS call RETURN call ORDER BY call"
+}
+scratch_expect_every_run "$OH_DIR" qa-oh-cli own_hosts \
+    "qa.oh.ItemsClient.byHost GET /items service: qa-oh-items,qa.oh.ItemsClient.byUrl GET /items service: qa-oh-items,qa.oh.ItemsClient.nested GET /v1/items service: qa-oh-items,qa.oh.OrdersClient.byHost GET /orders service: qa-oh-orders,qa.oh.OrdersClient.byUrl GET /orders service: qa-oh-orders,qa.oh.kt.ItemsClient.byHost GET /items service: qa-oh-items,qa.oh.kt.OrdersClient.byHost GET /orders service: qa-oh-orders" \
+    Clients.java Clients.kt
+rm -rf "$OH_DIR"
+echo -e "${GREEN}✓ HOST and url are those of the client naming them, Hosts.Items.URL that of the other file${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
@@ -619,6 +690,7 @@ echo "  ✓ Paths built from constants of other files resolve and follow them"
 echo "  ✓ A configuration file with an error is read once, its other documents kept"
 echo "  ✓ A \$ that starts no template stays in the paths of clients and servers"
 echo "  ✓ A constant named by its type is never one the client declares under that name"
+echo "  ✓ The clients of a file each have constants and @Value fields of their own (#283)"
 echo ""
 
 exit 0

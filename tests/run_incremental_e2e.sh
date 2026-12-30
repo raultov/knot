@@ -61,6 +61,8 @@
 #     (issue #203)
 # 40. Java routes built from the constants of a Kotlin file follow its edits,
 #     the name it gives its class and the directory it is in (issue #274)
+# 41. Same for the constants of a type nested in another file, and for those
+#     inherited from it (issues #283 and #284)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1460,6 +1462,33 @@ expect_file_constants "/items/v3,/orders/v3" "after moving the constants to a fi
 echo -e "${GREEN}✓ RoutesKt.ITEMS, and ORDERS imported from it, follow the edits, the name and the place of the file${NC}"
 
 echo ""
+echo "Test 41: routes built from a nested type or a superclass of another file follow it (#283, #284)..."
+NC_DIR="$WORK_DIR/nested_constants"
+NC_REPO="incremental_nested_constants_e2e_repo"
+NC_JAVA="$NC_DIR/src/main/java/com/qa/nc"
+mkdir -p "$NC_DIR/shared" "$NC_JAVA/web"
+nested_constants() {
+    printf 'package com.qa.nc;\n\npublic class ApiPaths {\n    protected static final String ROOT = "/root/%s";\n\n    public static final class Items {\n        public static final String ALL = "/items/%s";\n    }\n}\n' "$1" "$1"
+}
+expect_nested_constants() {
+    index_repo "$NC_DIR" "$NC_REPO"
+    [ "$(repo_paths "$NC_REPO")" = "$1" ] || fail "$2: expected [$1], got [$(repo_paths "$NC_REPO")]"
+}
+printf 'package com.qa.nc.web;\n\nimport com.qa.nc.ApiPaths;\n\n@RestController\npublic class ItemController extends ApiPaths {\n    @GetMapping(ROOT)\n    public String root() {\n        return "";\n    }\n\n    @GetMapping(ApiPaths.Items.ALL)\n    public String all() {\n        return "";\n    }\n}\n' > "$NC_JAVA/web/ItemController.java"
+expect_nested_constants "/<ApiPaths.Items.ALL>,/<ROOT>" "without ApiPaths.java"
+nested_constants v1 > "$NC_JAVA/ApiPaths.java"
+expect_nested_constants "/items/v1,/root/v1" "after adding ApiPaths.java"
+nested_constants v2 > "$NC_JAVA/ApiPaths.java"
+expect_nested_constants "/items/v2,/root/v2" "after editing ApiPaths.java alone"
+printf '// edited\n' >> "$NC_JAVA/web/ItemController.java"
+expect_nested_constants "/items/v2,/root/v2" "after editing the controller alone"
+rm "$NC_JAVA/ApiPaths.java"
+expect_nested_constants "/<ApiPaths.Items.ALL>,/<ROOT>" "after deleting ApiPaths.java"
+nested_constants v3 > "$NC_DIR/shared/ApiPaths.java"
+expect_nested_constants "/items/v3,/root/v3" "after creating it again in another directory"
+echo -e "${GREEN}✓ ApiPaths.Items.ALL, and ROOT inherited from ApiPaths, follow the edits, the deletion and the place of the file${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1502,6 +1531,7 @@ echo "  ✓ Calls follow the types and the typedefs other files write (#235, #24
 echo "  ✓ Calls follow what the objects and the prototypes of other files are made of (#246)"
 echo "  ✓ Methods that share a name stay those of their object when it moves (#253)"
 echo "  ✓ Java routes built from the constants of a Kotlin file follow it (#274)"
+echo "  ✓ Routes built from a nested type or a superclass of another file follow it (#283, #284)"
 echo ""
 
 exit 0

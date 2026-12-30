@@ -1291,6 +1291,160 @@ scratch_expect "$(homonym_routes)" \
 rm -rf "$HOMONYM_SCRATCH"
 echo -e "${GREEN}✓ Api.BASE is /api in every route, also after an edit of Api.java alone${NC}"
 
+# A type names the constants it declares, or inherits from another file, and
+# its annotations those of the file (issue #283).
+echo ""
+echo "Scratch: each controller of a file takes its own BASE, or the one it inherits (#283)..."
+SCOPE_SCRATCH="$(mktemp -d)"
+SCOPE_REPO="java_scratch_scoped_constants_e2e_repo"
+scope_common() {
+    printf 'package qa.scope;\n\npublic class Common {\n    protected static final String BASE = "%s";\n}\n' "$1" > "$SCOPE_SCRATCH/Common.java"
+}
+scope_common /common
+printf 'package qa.scope.api;\n\npublic final class Api {\n    public static final String BASE = "/api";\n    public static final String ITEMS = "/api-items";\n}\n' > "$SCOPE_SCRATCH/Api.java"
+cat > "$SCOPE_SCRATCH/Controllers.java" <<'JAVA'
+package qa.scope;
+
+import static qa.scope.api.Api.BASE;
+import static qa.scope.api.Api.ITEMS;
+
+@RestController
+class First {
+    static final String BASE = "/first";
+
+    @GetMapping(BASE)
+    public String first() { return ""; }
+}
+
+@RestController
+class Second {
+    static final String BASE = "/second";
+
+    @GetMapping(BASE)
+    public String second() { return ""; }
+}
+
+@RestController
+@RequestMapping(BASE)
+class Third {
+    static final String BASE = "/third";
+    static class Headers { static final String ITEMS = "X-Items"; }
+
+    @GetMapping(BASE)
+    public String third() { return ""; }
+
+    @GetMapping(ITEMS)
+    public String items() { return ""; }
+}
+JAVA
+cat > "$SCOPE_SCRATCH/Heir.java" <<'JAVA'
+package qa.scope;
+
+@RestController
+class Heir extends Common {
+    @GetMapping(BASE + "/heir")
+    public String heir() { return ""; }
+}
+
+class Unrelated { static final String BASE = "/unrelated"; }
+JAVA
+cat > "$SCOPE_SCRATCH/Controllers.kt" <<'KOTLIN'
+package qa.scope.kt
+
+@RestController
+class First {
+    @GetMapping(BASE)
+    fun first(): String = ""
+
+    companion object { const val BASE = "/kt-first" }
+}
+
+@RestController
+class Second {
+    @GetMapping("$BASE/x")
+    fun second(): String = ""
+
+    companion object { const val BASE = "/kt-second" }
+}
+KOTLIN
+scope_routes() {
+    scratch_endpoints "$SCOPE_REPO"
+}
+SCOPE_OWN="GET /first,GET /kt-first,GET /kt-second/x,GET /second"
+scratch_expect_every_run "$SCOPE_SCRATCH" "$SCOPE_REPO" scope_routes \
+    "GET /api/api-items,GET /api/third,GET /common/heir,$SCOPE_OWN" \
+    Controllers.java Heir.java Controllers.kt
+scope_common /c2
+scratch_index "$SCOPE_SCRATCH" "$SCOPE_REPO"
+scratch_expect "$(scope_routes)" "GET /api/api-items,GET /api/third,GET /c2/heir,$SCOPE_OWN" \
+    "the routes after editing Common.java alone"
+rm -rf "$SCOPE_SCRATCH"
+echo -e "${GREEN}✓ BASE is that of each controller, of its superclass, or the imported one${NC}"
+
+# A type nested in another is in the file of that one, however it is named
+# (issue #284).
+echo ""
+echo "Scratch: a constant of a type nested in another file is found in every run (#284)..."
+NESTED_SCRATCH="$(mktemp -d)"
+NESTED_REPO="java_scratch_nested_constants_e2e_repo"
+NESTED_JAVA="src/main/java/qa/nested"
+NESTED_KOTLIN="src/main/kotlin/qa/nested"
+mkdir -p "$NESTED_SCRATCH/$NESTED_JAVA/api" "$NESTED_SCRATCH/$NESTED_KOTLIN/api"
+printf 'package qa.nested.api;\n\npublic final class ApiPaths {\n    public static final class Items {\n        public static final String ALL = "/items";\n    }\n}\n' > "$NESTED_SCRATCH/$NESTED_JAVA/api/ApiPaths.java"
+printf 'package qa.nested.api\n\nobject Routes {\n    object Orders {\n        const val ALL = "/orders"\n    }\n}\n' > "$NESTED_SCRATCH/$NESTED_KOTLIN/api/Routes.kt"
+cat > "$NESTED_SCRATCH/$NESTED_JAVA/ItemController.java" <<'JAVA'
+package qa.nested;
+
+import qa.nested.api.ApiPaths;
+import qa.nested.api.ApiPaths.Items;
+
+@RestController
+public class ItemController {
+    @GetMapping(Items.ALL + "/imported")
+    public String imported() { return ""; }
+
+    @GetMapping(ApiPaths.Items.ALL + "/path")
+    public String path() { return ""; }
+
+    @GetMapping(qa.nested.api.ApiPaths.Items.ALL + "/packaged")
+    public String packaged() { return ""; }
+}
+JAVA
+cat > "$NESTED_SCRATCH/$NESTED_JAVA/StaticController.java" <<'JAVA'
+package qa.nested;
+
+import static qa.nested.api.ApiPaths.Items.ALL;
+
+@RestController
+public class StaticController {
+    @GetMapping(ALL + "/static")
+    public String all() { return ""; }
+}
+JAVA
+cat > "$NESTED_SCRATCH/$NESTED_KOTLIN/OrderController.kt" <<'KOTLIN'
+package qa.nested
+
+import qa.nested.api.Routes
+import qa.nested.api.Routes.Orders
+
+@RestController
+class OrderController {
+    @GetMapping("${Routes.Orders.ALL}/path")
+    fun path(): String = ""
+
+    @GetMapping(Orders.ALL + "/imported")
+    fun imported(): String = ""
+}
+KOTLIN
+nested_routes() {
+    scratch_endpoints "$NESTED_REPO"
+}
+scratch_expect_every_run "$NESTED_SCRATCH" "$NESTED_REPO" nested_routes \
+    "GET /items/imported,GET /items/packaged,GET /items/path,GET /items/static,GET /orders/imported,GET /orders/path" \
+    "$NESTED_JAVA/ItemController.java" "$NESTED_JAVA/StaticController.java" "$NESTED_KOTLIN/OrderController.kt"
+rm -rf "$NESTED_SCRATCH"
+echo -e "${GREEN}✓ ApiPaths.Items.ALL is /items through any import, also when its controller is indexed alone${NC}"
+
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
 # Page with the same names; each Page.head calls the inherited title(), bare
@@ -1587,6 +1741,8 @@ echo "  ✓ Java method signature search (registerUser(String...))"
 echo "  ✓ Java class IMPLEMENTS interface (LoggingHandler → MessageHandler)"
 echo "  ✓ Java records are classes with IMPLEMENTS and OVERRIDES edges (#75)"
 echo "  ✓ Route constants from Java static imports resolve (#80)"
+echo "  ✓ Each controller of a file names its own constants, or those it inherits (#283)"
+echo "  ✓ Route constants of a type nested in another file resolve (#284)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"
