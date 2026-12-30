@@ -5,6 +5,20 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.39.3
+
+- **Fixed(endpoints)**: A route built from a constant of another type, `Api.BASE`, had the value of the `BASE` that its own file declares (#279). It has that of `Api`, however `Api` is named: alone, with its package or by an import under another name. What the file builds from it follows, `ROOT = Api.BASE + "/root"`, and so do HTTP clients, which could get the host of another service.
+- **Fixed(endpoints)**: Two controllers of a file, each with a `BASE` of its own, were listed under the same path (#283). A constant is now the one `javac` and `kotlinc` take: that of the type naming it, or one it inherits, from another file too, else that of a type around it, else the imported one. The clients of a file each have their own as well, `@Value` fields included.
+- **Fixed(endpoints)**: A constant of a type nested in another file was never found through its outer type, `ApiPaths.Items.ALL`, and was lost when its controller was re-indexed alone (#284). It has its value in every run, through any import.
+- **Fixed(build)**: A `<PackageReference>` with a `VersionOverride` was indexed with the central version (#280, #281, thanks to @DBrotkatze). It has its own, and an empty version counts as none, as in MSBuild.
+- **Fixed(endpoints)**: A few constants, each twice the one before, filled the memory of the indexer. One longer than a class file holds has no value.
+- **Chore(deps)**: The grouped Dependabot update (#282): tokio 1.55, qdrant-client 1.21, uuid 1.30 and async-trait 0.1.95.
+- **Test**: `run_java_e2e.sh` has a case for each of the forms of a constant, `run_http_clients_e2e.sh` Tests 408 and 409 for the clients, `run_incremental_e2e.sh` Test 41 for the edits of the other file, and `run_build_systems_e2e.sh` Test 27 for `VersionOverride`.
+- **Upgrade**: Index with `--clean` the Java and Kotlin repositories whose routes or HTTP clients are built from constants, and those with a `VersionOverride`. An incremental run gives the fixes to the files it re-indexes only.
+- **Library**: New `ImportScope::imported_member`.
+
+---
+
 ## v1.39.2
 
 - **Fixed(deps)**: A Maven dependency written `${project.groupId}:core` was linked to nothing (#270). An expression naming the project (`${project.groupId}`, `${project.version}`), its parent (`${project.parent.version}`) or a property of the same `pom.xml` has its value in the coordinates of the project, of its dependencies and of its plugins: `checkstyle:12.3.1` where it was `checkstyle:${checkstyle.version}`. A property that only a parent POM declares stays as it is written.
