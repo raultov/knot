@@ -740,6 +740,29 @@ scratch_expect_every_run "$CC_DIR/cli" qa-cc-cli cc_calls \
 rm -rf "$CC_DIR"
 echo -e "${GREEN}✓ Urls.ORDERS, built from Hosts.ITEMS, leads every client to its service${NC}"
 
+# Each module of the clients has a Hosts of its own.
+echo ""
+echo "Test 411: a client calls the host its own module declares (#287)..."
+MH_DIR="$(mktemp -d)"
+for mh_server in billing orders; do
+    mkdir -p "$MH_DIR/$mh_server/src/main/resources"
+    printf 'spring.application.name=qa-mh-%s\n' "$mh_server" > "$MH_DIR/$mh_server/src/main/resources/application.properties"
+    printf 'package qa.mh;\n\n@RestController\npublic class Server {\n    @GetMapping("/v1/list")\n    public String list() { return ""; }\n}\n' > "$MH_DIR/$mh_server/Server.java"
+    scratch_index "$MH_DIR/$mh_server" "qa-mh-$mh_server" --clean
+    mh_src="$MH_DIR/cli/$mh_server/src/main/java/qa/mh"
+    mkdir -p "$mh_src"
+    printf 'package qa.mh;\n\npublic final class Hosts {\n    public static final String LIST = "http://qa-mh-%s/v1/list";\n}\n' "$mh_server" > "$mh_src/Hosts.java"
+    printf 'package qa.mh;\n\npublic class Client {\n    private RestTemplate rest;\n\n    public String list() { return rest.getForObject(Hosts.LIST, String.class); }\n}\n' > "$mh_src/Client.java"
+done
+mh_links() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-mh-cli', kind: 'http_client_call'}) OPTIONAL MATCH (c)-[:HTTP_CALLS]->(e:Entity) WITH split(c.file_path, '/')[0] + ' ' + c.name + ' -> ' + coalesce(e.repo_name, 'none') AS call RETURN call ORDER BY call"
+}
+scratch_expect_every_run "$MH_DIR/cli" qa-mh-cli mh_links \
+    "billing GET /v1/list -> qa-mh-billing,orders GET /v1/list -> qa-mh-orders" \
+    orders/src/main/java/qa/mh/Client.java billing/src/main/java/qa/mh/Hosts.java
+rm -rf "$MH_DIR"
+echo -e "${GREEN}✓ Hosts.LIST is that of the module of the client${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
@@ -761,6 +784,7 @@ echo "  ✓ A \$ that starts no template stays in the paths of clients and serve
 echo "  ✓ A constant named by its type is never one the client declares under that name"
 echo "  ✓ The clients of a file each have constants and @Value fields of their own (#283)"
 echo "  ✓ A constant built from those of a third file has its host and its path (#286)"
+echo "  ✓ A client calls the host its own module declares (#287)"
 echo ""
 
 exit 0

@@ -63,6 +63,9 @@
 #     the name it gives its class and the directory it is in (issue #274)
 # 41. Same for the constants of a type nested in another file, and for those
 #     inherited from it (issues #283 and #284)
+# 42. Same for those built from the constants of a third file (issue #286)
+# 43. A route follows the constants its own module declares, added after those
+#     of another one or edited with them (issue #287)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1522,6 +1525,37 @@ expect_chain "/api/v3,/api/v3/things GET /api/v3/things service: host-v3" "after
 echo -e "${GREEN}✓ Paths.ITEMS and Paths.URL follow the edits, the deletion and the place of Base.java${NC}"
 
 echo ""
+echo "Test 43: a route follows the constants of its own module, and those of the nearest while it has none (#287)..."
+MD_DIR="$WORK_DIR/modules"
+MD_REPO="incremental_modules_e2e_repo"
+MD_ORDERS="$MD_DIR/shop/orders/src/main"
+mkdir -p "$MD_ORDERS/java/com/qa/md/web" "$MD_ORDERS/kotlin/com/qa/md"
+module_constants() { # <module> <value>
+    mkdir -p "$MD_DIR/$1/src/main/java/com/qa/md" "$MD_DIR/$1/src/main/kotlin/com/qa/md"
+    printf 'package com.qa.md;\n\npublic final class Api {\n    public static final String ITEMS = "/%s/items";\n}\n' "$2" > "$MD_DIR/$1/src/main/java/com/qa/md/Api.java"
+    printf 'package com.qa.md\n\nconst val TOP = "/%s/top"\n' "$2" > "$MD_DIR/$1/src/main/kotlin/com/qa/md/Top.kt"
+}
+expect_module() {
+    index_repo "$MD_DIR" "$MD_REPO"
+    [ "$(repo_paths "$MD_REPO")" = "$1" ] || fail "$2: expected [$1], got [$(repo_paths "$MD_REPO")]"
+}
+printf 'package com.qa.md.web;\n\nimport com.qa.md.Api;\n\n@RestController\npublic class ItemController {\n    @GetMapping(Api.ITEMS)\n    public String items() {\n        return "";\n    }\n}\n' > "$MD_ORDERS/java/com/qa/md/web/ItemController.java"
+printf 'package com.qa.md\n\n@RestController\nclass TopController {\n    @GetMapping(TOP)\n    fun top() = ""\n}\n' > "$MD_ORDERS/kotlin/com/qa/md/TopController.kt"
+module_constants billing billing
+module_constants shop/api api
+expect_module "/api/items,/api/top" "while orders has no constants, which the module beside it has"
+module_constants shop/orders orders
+expect_module "/orders/items,/orders/top" "after adding those of orders"
+module_constants billing v2
+expect_module "/orders/items,/orders/top" "after editing those of billing alone"
+module_constants billing v3
+printf '// edited\n' | tee -a "$MD_ORDERS/java/com/qa/md/web/ItemController.java" >> "$MD_ORDERS/kotlin/com/qa/md/TopController.kt"
+expect_module "/orders/items,/orders/top" "after editing those of billing and the controllers"
+rm "$MD_ORDERS/java/com/qa/md/Api.java" "$MD_ORDERS/kotlin/com/qa/md/Top.kt"
+expect_module "/api/items,/api/top" "after deleting those of orders"
+echo -e "${GREEN}✓ Api.ITEMS and TOP are those of orders as soon as it declares them${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1566,6 +1600,7 @@ echo "  ✓ Methods that share a name stay those of their object when it moves (
 echo "  ✓ Java routes built from the constants of a Kotlin file follow it (#274)"
 echo "  ✓ Routes built from a nested type or a superclass of another file follow it (#283, #284)"
 echo "  ✓ Routes and clients follow the third file their constants are built from (#286)"
+echo "  ✓ Routes follow the constants of their own module (#287)"
 echo ""
 
 exit 0

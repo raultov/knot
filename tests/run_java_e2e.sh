@@ -1531,6 +1531,133 @@ scratch_expect "$(chain_routes)" "$(chain_expected /v2)" "the routes after editi
 rm -rf "$CHAIN_SCRATCH"
 echo -e "${GREEN}✓ Paths.ITEMS has the value Base.API gives it, and follows Base.java${NC}"
 
+# Modules may each declare a class of the same name: a route takes the
+# constants of its own (issue #287).
+echo ""
+echo "Scratch: a route takes the constants of its own module (#287)..."
+MODULES_SCRATCH="$(mktemp -d)"
+MODULES_REPO="java_scratch_modules_e2e_repo"
+for module in billing orders; do
+    module_src="$MODULES_SCRATCH/$module/src/main"
+    mkdir -p "$module_src/java/qa/app/web" "$module_src/kotlin/qa/app/web"
+    printf 'package qa.app;\n\npublic class Api {\n    public static final String ITEMS = "/%s/items";\n\n    public static final class Nested {\n        public static final String ALL = ITEMS + "/all";\n    }\n}\n' "$module" > "$module_src/java/qa/app/Api.java"
+    # In no file of their name.
+    printf 'package qa.app\n\nconst val TOP = "/%s/top"\n\nobject Shared {\n    const val DEEP = "$TOP/deep"\n}\n' "$module" > "$module_src/kotlin/qa/app/Constants.kt"
+    cat > "$module_src/java/qa/app/web/JavaController.java" <<'JAVA'
+package qa.app.web;
+
+import qa.app.Api;
+import qa.app.ConstantsKt;
+import qa.app.Shared;
+
+@RestController
+@RequestMapping("/java")
+public class JavaController {
+    @GetMapping(Api.ITEMS)
+    public String items() { return ""; }
+
+    @GetMapping(Api.Nested.ALL)
+    public String all() { return ""; }
+
+    @GetMapping(ConstantsKt.TOP)
+    public String top() { return ""; }
+
+    @GetMapping(Shared.DEEP)
+    public String deep() { return ""; }
+}
+
+@RestController
+@RequestMapping("/heir")
+class HeirController extends Api {
+    @GetMapping(ITEMS)
+    public String items() { return ""; }
+}
+JAVA
+    cat > "$module_src/kotlin/qa/app/web/KotlinController.kt" <<'KOTLIN'
+package qa.app.web
+
+import qa.app.Api
+import qa.app.Shared
+import qa.app.TOP
+
+@RestController
+@RequestMapping("/kotlin")
+class KotlinController {
+    @GetMapping("${Api.ITEMS}/a")
+    fun items() = ""
+
+    @GetMapping(TOP)
+    fun top() = ""
+
+    @GetMapping(Shared.DEEP)
+    fun deep() = ""
+}
+KOTLIN
+done
+module_routes() {
+    scratch_rows "MATCH (e:Entity {repo_name: '$MODULES_REPO', kind: 'http_endpoint'}) WITH split(e.file_path, '/')[0] + ' ' + split(e.name, ' ')[1] AS route RETURN route ORDER BY route"
+}
+modules_expected() {
+    local module
+    for module in "$@"; do
+        printf '%s /heir/%s/items,%s /java/%s/items,%s /java/%s/items/all,%s /java/%s/top,%s /java/%s/top/deep,%s /kotlin/%s/items/a,%s /kotlin/%s/top,%s /kotlin/%s/top/deep\n' \
+            $(for _ in 1 2 3 4 5 6 7 8; do echo "$module $module"; done)
+    done | paste -sd, -
+}
+MODULES_EXPECTED="$(modules_expected billing orders)"
+scratch_expect_every_run "$MODULES_SCRATCH" "$MODULES_REPO" module_routes "$MODULES_EXPECTED" \
+    orders/src/main/java/qa/app/web/JavaController.java orders/src/main/kotlin/qa/app/web/KotlinController.kt \
+    billing/src/main/java/qa/app/Api.java billing/src/main/kotlin/qa/app/Constants.kt
+# The constants of a module are in the same run as the routes of the other.
+for file in billing/src/main/java/qa/app/Api.java billing/src/main/kotlin/qa/app/Constants.kt \
+    orders/src/main/java/qa/app/web/JavaController.java orders/src/main/kotlin/qa/app/web/KotlinController.kt; do
+    printf '// edited\n' >> "$MODULES_SCRATCH/$file"
+done
+scratch_index "$MODULES_SCRATCH" "$MODULES_REPO"
+scratch_expect "$(module_routes)" "$MODULES_EXPECTED" "the routes after editing the constants of a module and the controllers of the other"
+rm -rf "$MODULES_SCRATCH"
+echo -e "${GREEN}✓ Api.ITEMS, Shared.DEEP and TOP are those of the module of the route${NC}"
+
+# The `<` of a regular expression starts no unknown part of a constant (issue
+# #288).
+echo ""
+echo "Scratch: a route is built from a constant holding a regular expression (#288)..."
+REGEX_SCRATCH="$(mktemp -d)"
+REGEX_REPO="java_scratch_regex_e2e_repo"
+cat > "$REGEX_SCRATCH/Paths.java" <<'JAVA'
+package qa.regex;
+
+public final class Paths {
+    public static final String FILE = "/files/{path: ((?<=/).*)?}";
+    public static final String NUMBER = "/numbers/{id: (?<number>[0-9]+)}" + FILE;
+}
+JAVA
+cat > "$REGEX_SCRATCH/BrowseResource.java" <<'JAVA'
+package qa.regex;
+
+@Path(BrowseResource.URI)
+public class BrowseResource {
+    private static final String SEGMENT = "{noop: (/)?}{path: ((?<!/).*)?}";
+    public static final String URI = "/browse/{name}" + SEGMENT;
+
+    @GET
+    public String own() { return ""; }
+
+    @GET
+    @Path(Paths.NUMBER + "/of")
+    public String foreign() { return ""; }
+}
+JAVA
+printf 'package qa.regex\n\nconst val TAIL = "{tail: (?<=/)[^<>]+}"\n\n@Path("/kotlin/" + TAIL + Paths.FILE)\nclass KotlinResource {\n    @GET\n    fun get() = ""\n}\n' > "$REGEX_SCRATCH/KotlinResource.kt"
+regex_routes() {
+    scratch_endpoints "$REGEX_REPO"
+}
+scratch_expect_every_run "$REGEX_SCRATCH" "$REGEX_REPO" regex_routes \
+    "GET /browse/{name}{noop}{path},GET /browse/{name}{noop}{path}/numbers/{id}/files/{path}/of,GET /kotlin/{tail}/files/{path}" \
+    BrowseResource.java KotlinResource.kt
+rm -rf "$REGEX_SCRATCH"
+echo -e "${GREEN}✓ A constant with (?<=/) or (?<number>...) gives the route its path${NC}"
+
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
 # Page with the same names; each Page.head calls the inherited title(), bare
@@ -1830,6 +1957,8 @@ echo "  ✓ Route constants from Java static imports resolve (#80)"
 echo "  ✓ Each controller of a file names its own constants, or those it inherits (#283)"
 echo "  ✓ Route constants of a type nested in another file resolve (#284)"
 echo "  ✓ Route constants built from those of a third file resolve (#286)"
+echo "  ✓ A route takes the constants of its own module (#287)"
+echo "  ✓ Route constants holding a regular expression resolve (#288)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"
