@@ -1,10 +1,15 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::context::{ResolutionContext, simple_type_name};
-use super::hierarchy::{class_member, inherited_member, own_class, parents_of, type_hierarchy};
+use super::hierarchy::{
+    Relation, class_member, inherited_member, own_class, superclasses, supertypes_of,
+    type_hierarchy,
+};
 use super::modules::is_of_modules;
-use super::named_types::{NamedType, named_type, type_of_fqn};
+use super::named_types::{NamedType, enclosing_types, named_type, type_of_fqn};
+use super::projects::SeenType;
 use super::{bare_calls, cpp, receivers};
 use crate::models::{
     ATTRIBUTE_RECEIVER, CREATION_RECEIVER, CallIntent, EntityKind, IMPLICIT_OBJECT_RECEIVER,
@@ -18,17 +23,31 @@ use crate::models::{
 /// arbitrary overload (issue #35). The candidates are, in order:
 ///
 /// 1. an overload sharing `fqn_uuid`'s FQN (same class, same name) with
-///    exactly the call's arity;
+///    exactly the call's arity, the nearest to its file first;
 /// 2. when `fqn_uuid`'s declared arity contradicts the call, an overload of
 ///    that FQN with variable arity (varargs, default parameters);
 /// 3. same-named methods of that class's supertypes with the call's arity,
 ///    nearest first — only in languages where overloads span the class
 ///    hierarchy (Java, Kotlin, Groovy, C#); elsewhere a subclass method
-///    replaces the inherited one whatever its arity.
+///    replaces the inherited one whatever its arity. A method of unknown
+///    arity (default parameters, a Groovy accessor) may be the one
+///    implementing that of an interface, which is then no other overload.
 ///
 /// Otherwise `fqn_uuid` is kept: a same-name/same-arity method of an
 /// unrelated class is never a better answer than the receiver's own method.
 pub(crate) fn disambiguate_overload(
+    fqn_uuid: Uuid,
+    intent: &CallIntent,
+    ctx: &ResolutionContext,
+) -> Uuid {
+    let from = ctx.file_of(&fqn_uuid).unwrap_or("");
+    overload_seen_from(from, fqn_uuid, intent, ctx)
+}
+
+/// [`disambiguate_overload`] among the declarations code of the file `from`
+/// sees.
+fn overload_seen_from(
+    from: &str,
     fqn_uuid: Uuid,
     intent: &CallIntent,
     ctx: &ResolutionContext,
@@ -46,11 +65,14 @@ pub(crate) fn disambiguate_overload(
     let file = ctx.file_of(&fqn_uuid);
     // The same FQN in another file of these languages is another function.
     let is_of_file = file.is_some_and(is_of_modules);
+    let declared = overloads_of(fqn, &fqn_uuid, ctx);
+    let declared = ctx.projects.seen_from(Cow::Borrowed(declared), from);
+    let declared = ctx.nearest_first(declared, from);
     let overloads = || {
-        overloads_of(fqn, &fqn_uuid, ctx)
+        declared
             .iter()
             .copied()
-            .filter(move |uuid| !is_of_file || ctx.file_of(uuid) == file)
+            .filter(|uuid| !is_of_file || ctx.file_of(uuid) == file)
     };
 
     if let Some(overload) = overloads().find(matches_arity) {
@@ -61,7 +83,7 @@ pub(crate) fn disambiguate_overload(
     if is_value(&fqn_uuid)
         && let Some(function) = overloads().find(|uuid| !is_value(uuid))
     {
-        return disambiguate_overload(function, intent, ctx);
+        return overload_seen_from(from, function, intent, ctx);
     }
     if ac_map.contains_key(&fqn_uuid)
         && let Some(variable) = overloads().find(|u| !ac_map.contains_key(u) && !is_value(u))
@@ -72,7 +94,24 @@ pub(crate) fn disambiguate_overload(
     if !overloads_span_hierarchy {
         return fqn_uuid;
     }
-    inherited_overload(fqn, &intent.method, matches_arity, ctx).unwrap_or(fqn_uuid)
+    let class = fqn.strip_suffix(intent.method.as_str());
+    let class = class.and_then(|class| SeenType::indexed(class.strip_suffix('.')?, from, ctx));
+    let Some(class) = class else {
+        return fqn_uuid;
+    };
+    let inherited = |supertype: SeenType<'_>| {
+        let method = format!("{}.{}", supertype.fqn, intent.method);
+        let mut fitting = ctx
+            .declared_as(&method, supertype.from)
+            .filter(matches_arity);
+        fitting.find(|uuid| !ctx.is_shadowed_dependency(uuid, supertype.fqn))
+    };
+    let found = if ac_map.contains_key(&fqn_uuid) {
+        type_hierarchy(class, ctx).skip(1).find_map(inherited)
+    } else {
+        superclasses(class, ctx).skip(1).find_map(inherited)
+    };
+    found.unwrap_or(fqn_uuid)
 }
 
 /// Every declaration of `fqn` — all of its overloads, by file then line, or
@@ -89,70 +128,15 @@ pub(crate) fn overloads_of<'a>(
 
 /// The first declaration of `fqn` that code of `caller_file` can call: the
 /// maps by FQN hold a single one, that of another language perhaps (issue
-/// #205).
+/// #205), or of another project.
 pub(super) fn first_callable(
     fqn: &str,
     uuid: &Uuid,
     caller_file: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    overloads_of(fqn, uuid, ctx)
-        .iter()
-        .find(|uuid| ctx.is_callable_from(uuid, caller_file))
-        .copied()
-}
-
-/// Breadth-first over the supertypes of the class declaring `method_fqn`:
-/// the nearest supertype declaring `method` with a matching overload wins.
-/// Several same-named supertypes (in different packages) are ranked by
-/// [`pick_deterministic_candidate`].
-fn inherited_overload(
-    method_fqn: &str,
-    method: &str,
-    matches_arity: impl Fn(&Uuid) -> bool,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let class_fqn = method_fqn
-        .strip_suffix(method)?
-        .trim_end_matches(['.', ':']);
-    let class_name = simple_type_name(class_fqn);
-
-    let mut visited: HashSet<String> = HashSet::from([class_name.to_string()]);
-    let mut queue: VecDeque<String> = VecDeque::from([class_name.to_string()]);
-    while let Some(class) = queue.pop_front() {
-        let Some(parents) = ctx.extends_map.get(&class) else {
-            continue;
-        };
-        for parent in parents.iter().map(|p| simple_type_name(p)) {
-            if !visited.insert(parent.to_string()) {
-                continue;
-            }
-            let suffix_dot = format!(".{parent}.{method}");
-            let suffix_colon = format!("::{parent}::{method}");
-            let candidates: Vec<(&str, Uuid)> = ctx
-                .class_member_index
-                .get(&format!("{parent}.{method}"))
-                .into_iter()
-                .flatten()
-                .filter(|(fqn, _)| {
-                    fqn == &format!("{parent}.{method}")
-                        || fqn.ends_with(&suffix_dot)
-                        || fqn.ends_with(&suffix_colon)
-                })
-                .flat_map(|(fqn, uuid)| {
-                    overloads_of(fqn, uuid, ctx)
-                        .iter()
-                        .filter(|u| matches_arity(u) && !ctx.is_shadowed_dependency(u, parent))
-                        .map(move |u| (fqn.as_str(), *u))
-                })
-                .collect();
-            if let Some(uuid) = pick_deterministic_candidate(&candidates, None) {
-                return Some(uuid);
-            }
-            queue.push_back(parent.to_string());
-        }
-    }
-    None
+    let declared = ctx.callable_from(overloads_of(fqn, uuid, ctx), caller_file);
+    ctx.nearest_first(declared, caller_file).first().copied()
 }
 
 /// Disambiguate candidates by scoring each one's FQN against the segments of a
@@ -269,6 +253,7 @@ fn lookup_local_fqn(
         Some((fqn, uuid))
     })?;
     let declared = ctx.callable_from(overloads_of(&fqn, &first, ctx), caller_file_path);
+    let declared = ctx.nearest_first(declared, caller_file_path);
     find_entity_in_same_file(&declared, caller_file_path, ctx.uuid_to_file)
         .or_else(|| declared.first().copied())
         .filter(|uuid| !ctx.is_shadowed_dependency(uuid, class))
@@ -400,8 +385,9 @@ pub(crate) fn redirect_class_call_to_constructor(
     let class = ctx
         .fqn_of(&uuid)
         .or_else(|| ctx.uuid_to_name?.get(&uuid).map(String::as_str));
+    let from = caller_file_path;
     class
-        .and_then(|class| lookup_in_type_hierarchy(class, CONSTRUCTOR, caller_file_path, ctx))
+        .and_then(|fqn| lookup_in_type_hierarchy(SeenType { fqn, from }, CONSTRUCTOR, ctx))
         .unwrap_or(uuid)
 }
 
@@ -477,7 +463,8 @@ pub(super) fn resolve_homonym_fallback(
         return Some(u);
     }
     if declared_once {
-        return candidates.first().copied().filter(|uuid| {
+        let nearest = ctx.nearest_first(Cow::Owned(candidates), caller_file_path);
+        return nearest.first().copied().filter(|uuid| {
             receiver.is_none() || visible_from_jvm_caller(uuid, caller_file_path, ctx)
         });
     }
@@ -605,20 +592,17 @@ fn resolve_super_call(
         }
         None => innermost?,
     };
-    let parents = parents_of(class, ctx);
-    let of_superclass = parents
-        .iter()
-        .find_map(|parent| resolve_on_named_type(parent, intent, caller, ctx));
+    let class = caller.sees(class);
+    let on_supertype = |supertype| resolve_on_type(supertype, intent, caller, ctx);
+    let is_known = |supertype: &SeenType<'_>| ctx.fqn_to_uuid.contains_key(supertype.fqn);
+    let parents = supertypes_of(class, Relation::Extends, ctx);
+    let of_superclass = parents.iter().copied().find_map(on_supertype);
     // Kotlin writes `super` for the only supertype having an `m`, one of its
     // interfaces perhaps. A superclass outside the index may have it as well.
-    let is_known = |parent: &String| ctx.fqn_to_uuid.contains_key(parent);
     of_superclass.or_else(|| {
         let has_interfaces = caller.language == Language::Kotlin && parents.iter().all(is_known);
-        ctx.implements_map
-            .get(class)
-            .filter(|_| has_interfaces)?
-            .iter()
-            .find_map(|interface| resolve_on_named_type(interface, intent, caller, ctx))
+        let interfaces = has_interfaces.then(|| supertypes_of(class, Relation::Implements, ctx));
+        interfaces?.into_iter().find_map(on_supertype)
     })
 }
 
@@ -705,6 +689,12 @@ impl<'a> CallerScope<'a> {
         }
     }
 
+    /// The type `fqn`, or the one of that name, as the caller sees it.
+    pub(super) fn sees(&self, fqn: &'a str) -> SeenType<'a> {
+        let from = self.file_path;
+        SeenType { fqn, from }
+    }
+
     /// Whether `receiver` is the object the caller is a method of, or its
     /// class (`cls`).
     pub(super) fn is_this(&self, receiver: &str) -> bool {
@@ -767,6 +757,16 @@ pub(super) fn resolve_implicit_this_call(
         Some(_) => return None,
     };
 
+    // Where several projects may declare the enclosing type, it is the one of
+    // the caller's file, and the method is one of that type or of none.
+    let enclosing = LanguageFamily::has_types_by_project(caller.file_path)
+        .then(|| enclosing_types(caller, ctx).next())
+        .flatten()
+        .filter(|class| Some(class.fqn) == caller.enclosing_class_fqn);
+    if let Some(class) = enclosing {
+        return resolve_in_type_hierarchy(class, intent, ctx);
+    }
+
     // The fully qualified enclosing type is exact: it never collides with a
     // same-named type in another module (Rust FQNs are crate-anchored, so the
     // short-name probe below cannot match them).
@@ -791,7 +791,7 @@ pub(super) fn resolve_implicit_this_call(
     // never a method of the enclosing type.
     if explicit_receiver || caller.language.has_implicit_this() {
         let root = hierarchy_root(caller, ctx).unwrap_or(enclosing_class);
-        return resolve_in_type_hierarchy(root, intent, caller.file_path, ctx);
+        return resolve_in_type_hierarchy(caller.sees(root), intent, ctx);
     }
     None
 }
@@ -846,46 +846,65 @@ fn resolve_static_receiver_call(
 }
 
 /// The method called on the type the caller's file names `type_name`, or on
-/// one of its supertypes. The FQN of a type names no other.
+/// one of its supertypes.
 fn resolve_on_named_type(
     type_name: &str,
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    let is_fqn = type_name.contains('.') && type_of_fqn(type_name, caller.file_path, ctx).is_some();
-    let named = named_type(type_name, caller, ctx).filter(|_| !is_fqn);
-    let class = match &named {
-        Some(NamedType::Indexed(fqn)) => fqn,
+    resolve_on_type(caller.sees(type_name), intent, caller, ctx)
+}
+
+/// The same of the type `class`, whose FQN names no other, or of the one the
+/// caller's file names so.
+fn resolve_on_type(
+    class: SeenType<'_>,
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext,
+) -> Option<Uuid> {
+    let is_fqn = class.fqn.contains('.') && type_of_fqn(class.fqn, class.from, ctx).is_some();
+    let class = match named_type(class.fqn, caller, ctx).filter(|_| !is_fqn) {
+        Some(NamedType::Indexed(named)) => named,
         Some(_) => return None,
-        None => type_name,
+        None => class,
     };
-    resolve_in_type_hierarchy(class, intent, caller.file_path, ctx)
+    resolve_in_type_hierarchy(class, intent, ctx)
 }
 
 /// The method called of the type `class` or of the nearest of its supertypes
 /// declaring one, the overload taking its arguments.
-fn resolve_in_type_hierarchy(
-    class: &str,
+pub(super) fn resolve_in_type_hierarchy(
+    class: SeenType<'_>,
     intent: &CallIntent,
-    caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    lookup_in_type_hierarchy(class, &intent.method, caller_file_path, ctx)
-        .map(|uuid| disambiguate_overload(uuid, intent, ctx))
+    let (uuid, from) = found_in_type_hierarchy(class, &intent.method, ctx)?;
+    Some(overload_seen_from(from, uuid, intent, ctx))
 }
 
 /// The `method` of the type `class`, or of the nearest of its supertypes
 /// declaring one ([`type_hierarchy`]): a sub-interface has the methods of its
 /// super-interface.
 pub(super) fn lookup_in_type_hierarchy(
-    class: &str,
+    class: SeenType<'_>,
     method: &str,
-    caller_file_path: &str,
     ctx: &ResolutionContext,
 ) -> Option<Uuid> {
-    type_hierarchy(class, ctx)
-        .find_map(|class| lookup_method_by_class_and_name(class, method, caller_file_path, ctx))
+    found_in_type_hierarchy(class, method, ctx).map(|(uuid, _)| uuid)
+}
+
+/// The same with the file whose code sees the type declaring it.
+fn found_in_type_hierarchy<'a>(
+    class: SeenType<'a>,
+    method: &str,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<(Uuid, &'a str)> {
+    type_hierarchy(class, ctx).find_map(|class| {
+        let found = lookup_method_by_class_and_name(class.fqn, method, class.from, ctx)?;
+        Some((found, class.from))
+    })
 }
 
 /// The type names a receiver expression may denote: its last dotted segment

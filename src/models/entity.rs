@@ -354,6 +354,12 @@ impl EntityKind {
             .map(|(kind, _)| kind.clone())
     }
 
+    /// Whether this is the kind of a namespace, which several files may declare
+    /// under one FQN.
+    pub fn is_namespace(&self) -> bool {
+        matches!(self, Self::CSharpNamespace | Self::CppNamespace)
+    }
+
     /// Whether an entity of this kind holds a value: a property, a field or a
     /// constant.
     pub fn is_value(&self) -> bool {

@@ -494,6 +494,53 @@ fun Response.wrap(): Int = 2
     );
 }
 
+/// Kotlin: a value named like a type that has no such method is of another one,
+/// which the only function of that name in sight extends.
+#[test]
+fn a_value_named_after_another_type_takes_an_extension() {
+    let tree = "
+=== qa/client/HttpResponse.kt
+package qa.client
+class HttpResponse
+fun HttpResponse.bodyAsText(): String = \"\"
+fun HttpResponse.hidden(): String = \"\"
+fun HttpResponse.close() {}
+class Fixture { fun HttpResponse.dump() {} }
+=== qa/api/Response.kt
+package qa.api
+class Response { fun code(): Int = 1 }
+=== qa/test/PageTest.kt
+package qa.test
+import qa.api.*
+import qa.client.*
+class PageTest {
+    fun load() {
+        val response = client.get(\"/\")
+        response.bodyAsText()
+        response.code()
+        response.close()
+        response.dump()
+    }
+}
+=== qa/test/OtherTest.kt
+package qa.test
+import qa.api.*
+class OtherTest {
+    fun load() {
+        val response = client.get(\"/\")
+        response.hidden()
+    }
+}
+";
+    assert_eq!(
+        calls(tree),
+        [
+            "qa.test.PageTest.load -> qa.api.Response.code",
+            "qa.test.PageTest.load -> qa.client.bodyAsText",
+        ]
+    );
+}
+
 /// What a file declares says what its values are where few types have the
 /// method, or where types are written, and never of a name of the standard
 /// library nor of what a call gives.

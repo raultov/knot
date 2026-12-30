@@ -18,6 +18,19 @@ impl GraphDb {
         let mut rows = self.graph.execute(q).await.context(context)?;
         Ok(collect_column_strings(&mut rows, column).await)
     }
+
+    /// The same with two `columns`, as pairs, failing if a row cannot be read.
+    pub(super) async fn column_pairs(
+        &self,
+        q: neo4rs::Query,
+        columns: [&str; 2],
+        context: &'static str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut rows = self.graph.execute(q).await.context(context)?;
+        collect_column_pairs(&mut rows, columns)
+            .await
+            .context(context)
+    }
 }
 
 async fn collect_column_strings(rows: &mut DetachedRowStream, column: &str) -> Vec<String> {
@@ -32,16 +45,15 @@ async fn collect_column_strings(rows: &mut DetachedRowStream, column: &str) -> V
 
 async fn collect_column_pairs(
     rows: &mut DetachedRowStream,
-    column_a: &str,
-    column_b: &str,
-) -> Vec<(String, String)> {
+    [a, b]: [&str; 2],
+) -> Result<Vec<(String, String)>> {
     let mut result = Vec::new();
-    while let Ok(Some(row)) = rows.next().await {
-        if let (Ok(a), Ok(b)) = (row.get::<String>(column_a), row.get::<String>(column_b)) {
+    while let Some(row) = rows.next().await? {
+        if let (Ok(a), Ok(b)) = (row.get::<String>(a), row.get::<String>(b)) {
             result.push((a, b));
         }
     }
-    result
+    Ok(result)
 }
 
 /// The `dep_name` and `language` columns of `row`.
@@ -458,7 +470,7 @@ impl RepoQueryExt for GraphDb {
                     }
                 )
             })?;
-        Ok(collect_column_pairs(&mut rows, "parent", "child").await)
+        collect_column_pairs(&mut rows, ["parent", "child"]).await
     }
 
     /// List all indexed repositories with their entity count, file count, build

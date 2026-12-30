@@ -20,10 +20,12 @@ use super::calls::{CallerScope, overloads_of, snake_to_camel};
 use super::context::ResolutionContext;
 use super::hierarchy::type_hierarchy;
 use super::named_types::NamedType;
+use super::projects::SeenType;
 use super::receivers::owner_of;
 use crate::models::{
     CREATION_RECEIVER, CallIntent, EntityKind, GLOBAL_RECEIVER, ImportScope, MACRO_RECEIVER,
 };
+use crate::pipeline::files::shared_directories;
 use crate::pipeline::parser::languages::cpp::objc::property_set_by;
 
 /// What the name of a type pointing to another ends with: `RepoPtr`.
@@ -96,11 +98,11 @@ pub(super) fn is_named(receiver: Option<&str>) -> bool {
 /// The type `path` starts with, and what is read from it: `eng::Motor`,
 /// `Motor.pump`. `None` for the name of a value. `MotorPtr`, which no scope
 /// declares, is an alias of a header: a pointer to a `Motor`.
-pub(super) fn cpp_type(
+pub(super) fn cpp_type<'a>(
     path: &str,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<NamedType> {
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<NamedType<'a>> {
     let names = Names::of(caller, ctx);
     let mut read = path.split('.');
     let name = read.next()?;
@@ -111,6 +113,7 @@ pub(super) fn cpp_type(
         let is_type = last.starts_with(char::is_uppercase) && !ctx.name_to_uuids.contains_key(last);
         return (is_type || name.starts_with("std::")).then_some(NamedType::External);
     };
+    let owner = SeenType::indexed(&owner, caller.file_path, ctx)?;
     let members: Vec<String> = read.map(str::to_string).collect();
     Some(if members.is_empty() {
         NamedType::Indexed(owner)
@@ -134,11 +137,15 @@ pub(super) fn referenced_cpp_type(
     names.nearest_type(&names.type_named(path).or_else(around)?)
 }
 
-/// The class around `caller`, by its FQN.
-pub(super) fn own_class(caller: &CallerScope<'_>, ctx: &ResolutionContext<'_>) -> Option<String> {
+/// The class around `caller`.
+pub(super) fn own_class<'a>(
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<SeenType<'a>> {
     let names = Names::of(caller, ctx);
     let class = names.scopes().into_iter().next()?;
-    names.has(&class, Declares::Type).then_some(class)
+    let is_type = names.has(&class, Declares::Type);
+    SeenType::indexed(&class, caller.file_path, ctx).filter(|_| is_type)
 }
 
 /// The method `intent` calls on a value of the type `fqn`, its own or an
@@ -160,8 +167,8 @@ pub(super) fn member_of_supertypes(
 ) -> Option<Uuid> {
     let names = Names::of(caller, ctx);
     let class = names.scopes().into_iter().next()?;
-    let mut supertypes = type_hierarchy(&class, ctx).skip(1);
-    supertypes.find_map(|class| names.message_to(class, &intent.method))
+    let mut supertypes = type_hierarchy(caller.sees(&class), ctx).skip(1);
+    supertypes.find_map(|class| names.message_to(class.fqn, &intent.method))
 }
 
 /// The method of the type a value is named after. No import tells that it is
@@ -219,7 +226,10 @@ fn types_named_as(name: &str) -> Vec<String> {
 
 /// Those of `methods` that all of them are, or override.
 pub(super) fn overridden_by_all(methods: &[Uuid], ctx: &ResolutionContext<'_>) -> Vec<Uuid> {
-    let extends = |class: &str, base: &str| type_hierarchy(class, ctx).any(|class| class == base);
+    let extends = |fqn: &str, base: &str| {
+        let class = SeenType { fqn, from: "" };
+        type_hierarchy(class, ctx).any(|class| class.fqn == base)
+    };
     let is_base = |uuid: &&Uuid| {
         owner_of(uuid, ctx).is_some_and(|base| {
             let mut owners = methods.iter().map(|other| owner_of(other, ctx));
@@ -305,8 +315,8 @@ impl<'a, 'c> Names<'a, 'c> {
         let scopes = self.scopes();
         let mut places = Vec::new();
         for scope in &scopes {
-            let classes = type_hierarchy(scope, self.ctx);
-            places.extend(classes.map(|class| within(class, path)));
+            let classes = type_hierarchy(self.caller.sees(scope), self.ctx);
+            places.extend(classes.map(|class| within(class.fqn, path)));
         }
         // What the file uses is named from any scope around it.
         if let Some(used) = self.used {
@@ -486,15 +496,10 @@ impl<'a, 'c> Names<'a, 'c> {
     /// supertypes having one. One taking other arguments does when no other is
     /// found, if it `may_differ`.
     fn member(&self, class: &str, intent: &CallIntent, may_differ: bool) -> Option<Uuid> {
-        let declared = || {
-            let classes = type_hierarchy(class, self.ctx);
-            classes.map(|class| format!("{class}::{}", intent.method))
-        };
+        let hierarchy = || type_hierarchy(self.caller.sees(class), self.ctx);
+        let declared = || hierarchy().map(|class| format!("{}::{}", class.fqn, intent.method));
         let fitting = declared().find_map(|fqn| self.function_at(&fqn, intent));
-        let sent = || {
-            let mut classes = type_hierarchy(class, self.ctx);
-            classes.find_map(|class| self.message_to(class, &intent.method))
-        };
+        let sent = || hierarchy().find_map(|class| self.message_to(class.fqn, &intent.method));
         fitting.or_else(sent).or_else(|| {
             let mut any = declared().filter(|_| may_differ);
             any.find_map(|fqn| self.nearest(&self.declared(&fqn, Declares::Function)))
@@ -631,33 +636,9 @@ fn within(scope: &str, path: &str) -> String {
     }
 }
 
-/// How many directories the paths `a` and `b` share, from the root.
-fn shared_directories(a: &str, b: &str) -> usize {
-    fn directories(path: &str) -> impl Iterator<Item = &str> {
-        let directories = path.rsplit_once('/').map(|(directories, _)| directories);
-        directories.into_iter().flat_map(|path| path.split('/'))
-    }
-    let shared = directories(a).zip(directories(b));
-    shared.take_while(|(a, b)| a == b).count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn directories_are_shared_from_the_root() {
-        for (a, b, shared) in [
-            ("src/a.c", "src/b.c", 1),
-            ("src/a/a.c", "src/a/b.c", 2),
-            ("src/a/a.c", "src/b/b.c", 1),
-            ("a.c", "b.c", 0),
-            ("a.c", "src/b.c", 0),
-            ("srcs/a.c", "src/b.c", 0),
-        ] {
-            assert_eq!(shared_directories(a, b), shared, "{a} {b}");
-        }
-    }
 
     #[test]
     fn a_value_is_named_after_its_type() {

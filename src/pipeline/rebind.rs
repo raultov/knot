@@ -116,6 +116,19 @@ impl DeclaredBefore {
         })
     }
 
+    /// Whether the run, whose entities are `reindexed`, added a project of C#
+    /// or removed one: a name of any C# file may stand for the type of another
+    /// one, as one declared by several of them (issue #289).
+    pub(crate) fn has_other_csharp_projects(&self, reindexed: &[ResolutionEntity]) -> bool {
+        fn projects<'a>(files: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
+            let files = files.map(String::as_str);
+            files.filter(|file| file.ends_with(".csproj")).collect()
+        }
+        let before = projects(self.declarations.iter().map(|found| &found.file_path));
+        let after = projects(reindexed.iter().map(|entity| &entity.file_path));
+        before != after || (self.after_unfinished_run && !after.is_empty())
+    }
+
     /// The entities of the `unchanged` files to bind again, `reindexed` being
     /// those the run indexed.
     pub(crate) async fn rebind(
@@ -146,6 +159,7 @@ impl DeclaredBefore {
         repo_name: &str,
         graph_db: &GraphDb,
     ) -> Result<ChangedDeclarations> {
+        let has_other_csharp_projects = self.has_other_csharp_projects(reindexed);
         let after: BTreeSet<Declaration> =
             with_owners(reindexed.iter().map(Placed::from).collect());
         let before = if self.after_unfinished_run {
@@ -154,6 +168,7 @@ impl DeclaredBefore {
             self.declarations
         };
         let mut changed = ChangedDeclarations::between(&before, &after);
+        changed.csharp_projects = has_other_csharp_projects;
         let told: Vec<ToldTypes> = reindexed.iter().filter_map(ToldTypes::of).collect();
         if self.after_unfinished_run {
             changed.add_told_types(&self.told_types, &[]);
@@ -307,6 +322,9 @@ pub(crate) struct ChangedDeclarations {
     /// than before, or that were: they can call other `static` functions
     /// (issue #200).
     compiled: BTreeSet<String>,
+    /// Whether the C# files are divided into other projects than before
+    /// ([`DeclaredBefore::has_other_csharp_projects`]).
+    csharp_projects: bool,
 }
 
 impl ChangedDeclarations {
@@ -515,6 +533,7 @@ impl ChangedDeclarations {
             && self.changed_modules.is_empty()
             && self.packages.is_empty()
             && self.compiled.is_empty()
+            && !self.csharp_projects
     }
 }
 
@@ -645,6 +664,7 @@ struct Mentions<'a> {
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
     compiled: &'a BTreeSet<String>,
+    csharp_projects: bool,
 }
 
 impl<'a> Mentions<'a> {
@@ -664,14 +684,17 @@ impl<'a> Mentions<'a> {
             symbols,
             modules: &changed.mentioned.modules,
             compiled: &changed.compiled,
+            csharp_projects: changed.csharp_projects,
         }
     }
 
     /// Whether `text`, the content of `file` (repo-relative), mentions a
     /// changed name or imports a changed module, or is compiled with other
-    /// files.
+    /// files, or is one of C# when its projects changed.
     fn found_in(&self, text: &str, file: &str) -> bool {
         self.compiled.contains(file_name(file))
+            || (self.csharp_projects
+                && LanguageFamily::of_file(file) == Some(LanguageFamily::CSharp))
             || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
             || (!self.modules.is_empty() && self.imported_by(text, file))
@@ -1183,6 +1206,48 @@ mod tests {
         let changed = changed(&before, &[unity(&["rt.c", "dl.c"])]);
         for (file, expected) in [("src/rt.c", true), ("dl.c", true), ("src/other.c", false)] {
             assert_eq!(mentions(&changed, file, "int x;"), expected, "{file}");
+        }
+    }
+
+    /// Issue #289: a project of C# added or removed divides the files among
+    /// others than before, whatever they mention; one edited does not.
+    #[test]
+    fn the_projects_of_csharp_bind_its_files_again() {
+        let project = |file: &str, version: &str| {
+            declaration(file, "Qa", "project_identity", &format!("nuget::{version}"))
+        };
+        let run = |before: &[Declaration], after: &[(&str, &str)], after_unfinished_run| {
+            let files: Vec<(&str, &str)> = after.to_vec();
+            let reindexed = parse_repo(&files);
+            let reindexed: Vec<_> = reindexed.iter().map(ResolutionEntity::from).collect();
+            let before = DeclaredBefore {
+                declarations: before.iter().cloned().collect(),
+                supertypes: Supertypes::new(),
+                told_types: Vec::new(),
+                after_unfinished_run,
+            };
+            before.has_other_csharp_projects(&reindexed)
+        };
+        let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>";
+        let app = [("src/App/App.csproj", csproj)];
+        let page = [("src/App/Page.cs", "class Page { }")];
+        let of_app = [project("src/App/App.csproj", "1.0")];
+        assert!(run(&[], &app, false));
+        assert!(run(&of_app, &[], false));
+        assert!(run(&of_app, &page, false));
+        assert!(!run(&of_app, &app, false));
+        assert!(!run(&[], &page, false));
+        // What the run before this one did is not known.
+        assert!(run(&of_app, &app, true));
+        assert!(!run(&[], &page, true));
+
+        let changed = ChangedDeclarations {
+            csharp_projects: true,
+            ..ChangedDeclarations::default()
+        };
+        assert!(!changed.is_empty());
+        for (file, expected) in [("src/App/Page.cs", true), ("src/App/Page.kt", false)] {
+            assert_eq!(mentions(&changed, file, "class Page"), expected, "{file}");
         }
     }
 

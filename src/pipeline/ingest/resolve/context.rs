@@ -6,8 +6,10 @@ use uuid::Uuid;
 
 use super::calls::overloads_of;
 use super::modules::ModuleIndex;
+use super::projects::Projects;
 use super::rust_calls::RustIndex;
 use super::told::ValueTypes;
+use crate::db::graph::DeclaredSupertypes;
 use crate::models::{EntityKind, ImportScope, LanguageFamily, RustFileFacts};
 
 pub struct RunMetrics {
@@ -55,6 +57,10 @@ pub struct ResolutionContext<'a> {
     /// The interfaces each type implements, as `extends_map` holds what it
     /// extends. Not for Rust.
     pub implements_map: &'a HashMap<String, Vec<String>>,
+    /// The projects of the repository, for the types several of them declare,
+    /// and what each declaration of such a type extends and implements.
+    pub(crate) projects: &'a Projects,
+    pub supertypes: &'a HashMap<Uuid, DeclaredSupertypes>,
     pub uuid_to_arg_count: Option<&'a HashMap<Uuid, usize>>,
     pub uuid_to_fqn: Option<&'a HashMap<Uuid, String>>,
     pub uuid_to_kind: Option<&'a HashMap<Uuid, EntityKind>>,
@@ -220,14 +226,29 @@ impl ResolutionContext<'_> {
         self.uuid_to_kind.and_then(|kinds| kinds.get(uuid))
     }
 
-    /// The entities declared as `fqn` in a language code of `file` can name.
-    /// The FQN of one in no package, namespace or module is its name, which
-    /// other languages may declare too (issue #245).
+    /// The entities code of `file` means by `fqn`, the nearest ones first
+    /// ([`Projects`]). The FQN of one in no package, namespace or module is
+    /// its name, which other languages may declare too (issue #245).
     pub(crate) fn declared_as(&self, fqn: &str, file: &str) -> impl Iterator<Item = Uuid> {
         let first = self.fqn_to_uuid.get(fqn);
-        let declared = first.map(|first| overloads_of(fqn, first, self));
-        let declared = declared.into_iter().flatten().copied();
+        let declared = first.map_or(&[][..], |first| overloads_of(fqn, first, self));
+        let declared = self.projects.seen_from(Cow::Borrowed(declared), file);
+        let declared = self.nearest_first(declared, file);
+        let declared = (0..declared.len()).map(move |place| declared[place]);
         declared.filter(move |uuid| self.is_of_callable_language(uuid, file))
+    }
+
+    /// Those of `uuids` that code of `file` means when it names them, the
+    /// nearest first.
+    pub(crate) fn seen_from(&self, uuids: Vec<Uuid>, file: &str) -> Vec<Uuid> {
+        let seen = self.projects.seen_from(Cow::Owned(uuids), file);
+        self.nearest_first(seen, file).into_owned()
+    }
+
+    /// `uuids`, those declared the nearest to `file` first.
+    pub(crate) fn nearest_first<'u>(&self, uuids: Cow<'u, [Uuid]>, file: &str) -> Cow<'u, [Uuid]> {
+        let file_of = |uuid: &Uuid| self.file_of(uuid);
+        self.projects.nearest_first(uuids, file, file_of)
     }
 
     /// The kind of the first of them.
@@ -322,18 +343,20 @@ impl ResolutionContext<'_> {
                 .any(|(file, sources)| compiles(file, sources, a) && compiles(file, sources, b))
     }
 
-    /// Those of `uuids` that code of `caller_file` can call.
+    /// Those of `uuids` that code of `caller_file` can call, and means when it
+    /// names them ([`Projects`]).
     pub(crate) fn callable_from<'u>(
         &self,
         uuids: &'u [Uuid],
         caller_file: &str,
     ) -> Cow<'u, [Uuid]> {
         let is_callable = |uuid: &Uuid| self.is_callable_from(uuid, caller_file);
-        if uuids.iter().all(is_callable) {
+        let callable = if uuids.iter().all(is_callable) {
             Cow::Borrowed(uuids)
         } else {
             uuids.iter().copied().filter(is_callable).collect()
-        }
+        };
+        self.projects.seen_from(callable, caller_file)
     }
 }
 

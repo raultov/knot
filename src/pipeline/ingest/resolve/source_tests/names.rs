@@ -320,6 +320,37 @@ export function shade(tone: Tone) { return Tone.Dark; }
     assert_eq!(calls(typescript), ["read -> Repo.find"]);
 }
 
+/// Kotlin: a function and a property may share a path, and the name read is the
+/// property, wherever each is declared.
+#[test]
+fn a_name_that_is_read_is_no_function() {
+    let kotlin = "
+=== qa/Builders.kt
+package qa
+class Config { fun install(plugin: Any) {} }
+fun Config.SSE(show: Boolean) { install(SSE) }
+fun setUp(config: Config) { config.install(SSE) }
+=== qa/Sse.kt
+package qa
+val SSE = \"sse\"
+=== jvm/System.kt
+package qa
+val Files.SYSTEM: Int get() = SYSTEM
+=== native/System.kt
+package qa
+val Files.SYSTEM: Int get() = SYSTEM
+";
+    assert_eq!(
+        located_edges_of_tree(kotlin, &RelationshipType::References),
+        [
+            "qa/Builders.kt#qa.SSE -> qa/Builders.kt#qa.Config",
+            "qa/Builders.kt#qa.SSE -> qa/Sse.kt#qa.SSE",
+            "qa/Builders.kt#qa.setUp -> qa/Builders.kt#qa.Config",
+            "qa/Builders.kt#qa.setUp -> qa/Sse.kt#qa.SSE",
+        ]
+    );
+}
+
 /// A class does not refer to itself, while a function, a method or a property
 /// named after a type refers to it.
 #[test]

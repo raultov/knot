@@ -15,6 +15,7 @@ pub(crate) use resolve::module_paths::{
 pub(crate) use resolve::overrides::{
     AddressMatch, extended_type, overload_params, params_address, same_parameter_types,
 };
+pub(crate) use resolve::projects::Projects;
 pub(crate) use resolve::python_modules::relative_start;
 pub use resolve::{
     RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,

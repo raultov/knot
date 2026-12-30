@@ -13,6 +13,7 @@
 //! so it has methods and no functions, and it is not an instance of the class
 //! around the call for having a method of the same name.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -20,8 +21,8 @@ use uuid::Uuid;
 
 use super::calls::{
     CallerScope, Language, disambiguate_by_receiver_chain, disambiguate_overload,
-    is_single_declaration, lookup_in_type_hierarchy, overloads_of, receiver_type_names,
-    receiver_type_paths, resolve_implicit_this_call, snake_to_camel, visible_from_jvm_caller,
+    is_single_declaration, overloads_of, receiver_type_names, receiver_type_paths,
+    resolve_implicit_this_call, resolve_in_type_hierarchy, snake_to_camel, visible_from_jvm_caller,
 };
 use super::context::{ResolutionContext, simple_type_name};
 use super::cpp;
@@ -30,7 +31,8 @@ use super::hierarchy::{
     own_class, type_hierarchy,
 };
 use super::modules::{Denoted, Followed, Module, Part, Used};
-use super::named_types::{NamedType, enclosing_types, imported_member, named_type};
+use super::named_types::{NamedType, enclosing_types, imported_member, named_type, type_of_fqn};
+use super::projects::SeenType;
 use super::standard_methods::{is_of_foundation, is_standard};
 use super::told::{ValueType, class_of, type_of_value};
 use crate::models::{
@@ -117,15 +119,11 @@ pub(super) fn is_method(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
     }
 }
 
-/// Whether `read` from the type `owner` of `file` is an object of that type:
-/// a constant of an enum, a companion object.
-pub(super) fn is_instance_of(
-    owner: &str,
-    read: &str,
-    file: &str,
-    ctx: &ResolutionContext<'_>,
-) -> bool {
-    let is_enum = ctx.kind_of_fqn(owner, file).is_some_and(|kind| {
+/// Whether `read` from the type `owner` is an object of that type: a constant
+/// of an enum, a companion object.
+pub(super) fn is_instance_of(owner: SeenType<'_>, read: &str, ctx: &ResolutionContext<'_>) -> bool {
+    let SeenType { fqn, from } = owner;
+    let is_enum = ctx.kind_of_fqn(fqn, from).is_some_and(|kind| {
         matches!(
             kind,
             EntityKind::Enum
@@ -134,7 +132,7 @@ pub(super) fn is_instance_of(
                 | EntityKind::CSharpEnum
         )
     });
-    let read = ctx.kind_of_fqn(&format!("{owner}.{read}"), file);
+    let read = ctx.kind_of_fqn(&format!("{fqn}.{read}"), from);
     is_enum || read == Some(&EntityKind::KotlinCompanionObject)
 }
 
@@ -227,7 +225,7 @@ impl<'a, 'c> Call<'a, 'c> {
             return self.on_this();
         }
         if self.receiver.starts_with(BUILTIN_RECEIVER) {
-            return self.extension(Some(BUILTIN_RECEIVER));
+            return self.extension(Some(self.caller.sees(BUILTIN_RECEIVER)));
         }
         if self.receiver.starts_with(UNKNOWN_RECEIVER) {
             return self.on_value();
@@ -252,7 +250,7 @@ impl<'a, 'c> Call<'a, 'c> {
         let mut expressions = self.maker.into_iter().chain(read);
         let told = expressions.find_map(|expression| type_of_value(expression, caller, ctx));
         match told? {
-            ValueType::Indexed(fqn) => Some(self.member_or_extension(&fqn)),
+            ValueType::Indexed(class) => Some(self.member_or_extension(class)),
             ValueType::Class(class) if ctx.kind_of(&class) == Some(&EntityKind::Function) => {
                 Some(self.on_declared(class))
             }
@@ -270,10 +268,10 @@ impl<'a, 'c> Call<'a, 'c> {
                 Language::JavaScript | Language::Python if name == BUILTIN_RECEIVER => None,
                 Language::JavaScript | Language::Python => self.of_dependency(),
                 Language::Groovy => {
-                    let extension = self.extension(Some(&name));
+                    let extension = self.extension(Some(caller.sees(&name)));
                     extension.or_else(|| self.extension_of_groovy())
                 }
-                _ => self.extension(Some(&name)),
+                _ => self.extension(Some(caller.sees(&name))),
             }),
         }
     }
@@ -405,23 +403,22 @@ impl<'a, 'c> Call<'a, 'c> {
         disambiguate_overload(uuid, self.intent, self.ctx)
     }
 
-    /// The method the type `fqn` has, its own or an inherited one.
-    fn member_of(&self, fqn: &str) -> Option<Uuid> {
+    /// The method the type `class` has, its own or an inherited one.
+    fn member_of(&self, class: SeenType<'_>) -> Option<Uuid> {
         if self.caller.language == Language::Cpp {
-            return cpp::member_of_type(fqn, self.intent, self.caller, self.ctx);
+            return cpp::member_of_type(class.fqn, self.intent, self.caller, self.ctx);
         }
-        lookup_in_type_hierarchy(fqn, &self.intent.method, self.caller.file_path, self.ctx)
-            .map(|uuid| self.overload(uuid))
+        resolve_in_type_hierarchy(class, self.intent, self.ctx)
     }
 
-    /// The method the type `fqn` has, or a function extending it: one taking
+    /// The method the type `class` has, or a function extending it: one taking
     /// the arguments of the call where no method does.
-    fn member_or_extension(&self, fqn: &str) -> Option<Uuid> {
-        let member = self.member_of(fqn);
+    fn member_or_extension(&self, class: SeenType<'_>) -> Option<Uuid> {
+        let member = self.member_of(class);
         if member.is_some_and(|uuid| self.has_arity(&uuid)) {
             return member;
         }
-        let extension = self.extension(Some(fqn));
+        let extension = self.extension(Some(class));
         extension
             .filter(|uuid| member.is_none() || self.has_arity(uuid))
             .or(member)
@@ -441,21 +438,26 @@ impl<'a, 'c> Call<'a, 'c> {
         if !is_single_declaration(uuids, self.ctx) {
             return None;
         }
-        uuids.iter().copied().find(|uuid| self.has_arity(uuid))
+        let nearest = self.nearest_first(uuids);
+        nearest.iter().copied().find(|uuid| self.has_arity(uuid))
+    }
+
+    fn nearest_first<'u>(&self, uuids: &'u [Uuid]) -> Cow<'u, [Uuid]> {
+        let uuids = Cow::Borrowed(uuids);
+        self.ctx.nearest_first(uuids, self.caller.file_path)
     }
 
     /// The functions of the name called extending a type the receiver may be
     /// of, with that type: `None` for a receiver of a type the file does not
     /// tell. A value of a type no loaded repository declares is none of one
     /// that is.
-    fn extensions(&self, receiver_type: Option<&str>) -> Vec<(Uuid, &'a str)> {
+    fn extensions(&self, receiver_type: Option<SeenType<'_>>) -> Vec<(Uuid, &'a str)> {
         let ctx = self.ctx;
-        let receiver_type = receiver_type.map(simple_type_name);
-        let is_declared = |name: &str| ctx.local_type_names.contains(name);
+        let is_declared = |name: &str| ctx.local_type_names.contains(simple_type_name(name));
         let is_extended = |extended: &str| {
             receiver_type.is_none_or(|receiver_type| {
                 !is_declared(extended)
-                    || is_declared(receiver_type) && is_or_extends(receiver_type, extended, ctx)
+                    || is_declared(receiver_type.fqn) && is_or_extends(receiver_type, extended, ctx)
             })
         };
         self.candidates()
@@ -474,6 +476,7 @@ impl<'a, 'c> Call<'a, 'c> {
         let (caller, ctx) = (self.caller, self.ctx);
         let owners: HashSet<&str> = enclosing_types(caller, ctx)
             .flat_map(|class| type_hierarchy(class, ctx))
+            .map(|class| class.fqn)
             .collect();
         let method = self.intent.method.as_str();
         let scope = ctx.import_scopes.get(caller.file_path);
@@ -482,14 +485,11 @@ impl<'a, 'c> Call<'a, 'c> {
             imported.is_some_and(|(fqn, first)| overloads_of(fqn, first, ctx).contains(uuid))
         };
         let of = |is_of_scope: &dyn Fn(&Uuid) -> bool| {
-            let found = || {
-                extensions
-                    .iter()
-                    .map(|(uuid, _)| uuid)
-                    .filter(|uuid| is_of_scope(uuid))
-            };
-            let fitting = found().find(|uuid| self.has_arity(uuid));
-            fitting.or_else(|| found().next()).copied()
+            let found = extensions.iter().map(|(uuid, _)| *uuid);
+            let found: Vec<Uuid> = found.filter(|uuid| is_of_scope(uuid)).collect();
+            let nearest = self.nearest_first(&found);
+            let fitting = nearest.iter().find(|uuid| self.has_arity(uuid));
+            fitting.or_else(|| nearest.first()).copied()
         };
         of(&|uuid| owner_of(uuid, ctx).is_some_and(|owner| owners.contains(owner)))
             .or_else(|| of(&is_imported))
@@ -498,14 +498,14 @@ impl<'a, 'c> Call<'a, 'c> {
     /// The function extending the type of the receiver, `None` when the file
     /// does not tell it: one named like a method most types have is called
     /// when it is in scope only.
-    fn extension(&self, receiver_type: Option<&str>) -> Option<Uuid> {
+    fn extension(&self, receiver_type: Option<SeenType<'_>>) -> Option<Uuid> {
         let mut extensions = self.extensions(receiver_type);
         if let Some(uuid) = self.extension_in_scope(&extensions) {
             return Some(uuid);
         }
         extensions
             .retain(|(uuid, _)| visible_from_jvm_caller(uuid, self.caller.file_path, self.ctx));
-        let receiver_type = receiver_type.map(simple_type_name);
+        let receiver_type = receiver_type.map(|class| simple_type_name(class.fqn));
         let of_type: Vec<Uuid> = extensions
             .iter()
             .filter(|(_, extended)| Some(*extended) == receiver_type)
@@ -515,6 +515,23 @@ impl<'a, 'c> Call<'a, 'c> {
             let all: Vec<Uuid> = extensions.iter().map(|(uuid, _)| *uuid).collect();
             let is_told_by_name = !self.is_standard();
             self.only(&all).filter(|_| is_told_by_name)
+        })
+    }
+
+    /// The function a Kotlin file has in sight under the name called, extending a
+    /// type its own code does not tell: one in scope, or the only one of the
+    /// packages it sees. That of a class is of its own code alone.
+    fn extension_in_sight(&self) -> Option<Uuid> {
+        let extensions = self.extensions(None);
+        self.extension_in_scope(&extensions).or_else(|| {
+            let (file, ctx) = (self.caller.file_path, self.ctx);
+            let of_package = |uuid: &Uuid| {
+                ctx.kind_of(uuid) == Some(&EntityKind::KotlinFunction)
+                    && visible_from_jvm_caller(uuid, file, ctx)
+            };
+            let extensions = extensions.into_iter().map(|(uuid, _)| uuid);
+            let of_packages: Vec<Uuid> = extensions.filter(of_package).collect();
+            self.only(&of_packages).filter(|_| !self.is_standard())
         })
     }
 
@@ -558,11 +575,13 @@ impl<'a, 'c> Call<'a, 'c> {
         if own.is_some() || self.is_access {
             return own;
         }
+        let own_type = caller.enclosing_class_fqn.or(caller.enclosing_class);
+        let own_type = own_type.map(|class| caller.sees(class));
         match caller.language {
-            Language::Java | Language::CSharp => self.extension(caller.enclosing_class),
+            Language::Java | Language::CSharp => self.extension(own_type),
             // `this` may also be what a lambda is called on.
             Language::Kotlin => self
-                .extension(caller.enclosing_class)
+                .extension(own_type)
                 .or_else(|| self.extension_in_scope(&self.extensions(None))),
             // One a superclass outside the index declares, or an attribute.
             Language::JavaScript | Language::Python
@@ -592,21 +611,22 @@ impl<'a, 'c> Call<'a, 'c> {
         // A function or a type written with its package.
         let exact = format!("{path}.{}", self.intent.method);
         if path.contains('.')
+            && type_of_fqn(&path, caller.file_path, ctx).is_none()
             && let Some(uuid) = ctx.declared_as(&exact, caller.file_path).next()
             && ctx.is_callable_from(&uuid, caller.file_path)
         {
             return Some(self.overload(uuid));
         }
         let of_library = match named_type(&path, caller, ctx) {
-            Some(NamedType::Indexed(fqn)) => return self.member_or_extension(&fqn),
+            Some(NamedType::Indexed(class)) => return self.member_or_extension(class),
             Some(NamedType::MemberOf { owner, members }) => {
                 let is_instance = matches!(members.as_slice(), [read] if
-                    INSTANCES.contains(&read.as_str()) || is_instance_of(&owner, read, caller.file_path, ctx));
-                let member = self.member_of(&owner).filter(|_| is_instance);
+                    INSTANCES.contains(&read.as_str()) || is_instance_of(owner, read, ctx));
+                let member = self.member_of(owner).filter(|_| is_instance);
                 return member.or_else(|| self.on_value());
             }
             Some(NamedType::External) if names_type(&path) => {
-                return self.extension(Some(&path));
+                return self.extension(Some(caller.sees(&path)));
             }
             // `request.user`, of a `request` of a library.
             Some(NamedType::External) => {
@@ -619,7 +639,7 @@ impl<'a, 'c> Call<'a, 'c> {
                 return self.on_value();
             }
             None => {
-                if let Some(uuid) = self.member_of(&path) {
+                if let Some(uuid) = self.member_of(caller.sees(&path)) {
                     return Some(uuid);
                 }
                 !self.is_declared(&path)
@@ -645,13 +665,13 @@ impl<'a, 'c> Call<'a, 'c> {
             // `Repo().save()`, `Repo::instance().save()`
             let class = if is_instance { owner } else { called };
             return match named_type(class, caller, ctx) {
-                Some(NamedType::Indexed(fqn)) => self.member_of(&fqn),
+                Some(NamedType::Indexed(class)) => self.member_of(class),
                 _ => self.on_value(),
             };
         }
         match named_type(owner, caller, ctx) {
-            Some(NamedType::Indexed(fqn)) if is_instance => {
-                self.member_of(&fqn).or_else(|| self.on_value())
+            Some(NamedType::Indexed(class)) if is_instance => {
+                self.member_of(class).or_else(|| self.on_value())
             }
             // What a value of the platform gives is another one, as far as
             // the name it is read from tells.
@@ -869,8 +889,11 @@ impl<'a, 'c> Call<'a, 'c> {
 
     /// A call on a value whose type its file does not tell.
     fn on_value(&self) -> Option<Uuid> {
+        let imports_extensions = self.caller.language == Language::Kotlin && !self.is_access;
         if !self.receiver.ends_with("()") {
             match self.named_after_type() {
+                // The name of a value is a hint, and what a file imports more.
+                NamedAfter::Type(None) if imports_extensions => return self.extension_in_sight(),
                 NamedAfter::Type(member) => return member,
                 NamedAfter::Nothing => {}
             }
@@ -926,8 +949,8 @@ impl<'a, 'c> Call<'a, 'c> {
         let scope = ctx.import_scopes.get(caller.file_path);
         let is_imported = scope.is_some_and(|scope| scope.imported(&capitalized).is_some());
         match named_type(&capitalized, caller, ctx) {
-            Some(NamedType::Indexed(fqn)) => {
-                let member = self.member_or_extension(&fqn);
+            Some(NamedType::Indexed(class)) => {
+                let member = self.member_or_extension(class);
                 return NamedAfter::Type(member);
             }
             Some(NamedType::External) if is_imported => return NamedAfter::Type(None),
@@ -939,7 +962,7 @@ impl<'a, 'c> Call<'a, 'c> {
         // in another type (`Other.Mid`, issue #132).
         let member = receiver_type_paths(&receiver)
             .chain([name, capitalized.as_str()])
-            .find_map(|path| self.member_of(path));
+            .find_map(|path| self.member_of(caller.sees(path)));
         NamedAfter::of(member)
     }
 
@@ -951,7 +974,7 @@ impl<'a, 'c> Call<'a, 'c> {
             named.filter(|uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like));
         let class = types.next().filter(|_| types.next().is_none())?;
         if ctx.file_of(class).is_none() {
-            return self.member_of(name);
+            return self.member_of(self.caller.sees(name));
         }
         class_member(*class, &self.intent.method, self.caller.file_path, ctx)
             .map(|uuid| self.overload(uuid))

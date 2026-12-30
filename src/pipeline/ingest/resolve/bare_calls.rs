@@ -4,14 +4,15 @@
 use uuid::Uuid;
 
 use super::calls::{
-    CallerScope, Language, disambiguate_overload, lookup_in_type_hierarchy, overloads_of,
-    resolve_homonym_fallback, resolve_implicit_this_call,
+    CallerScope, Language, disambiguate_overload, resolve_homonym_fallback,
+    resolve_implicit_this_call, resolve_in_type_hierarchy,
 };
 use super::context::ResolutionContext;
 use super::modules::{Denoted, Used};
 use super::named_types::{
     NamedType, enclosing_types, imported_member, is_type_identifier, named_type, type_of_fqn,
 };
+use super::projects::SeenType;
 use super::receivers::{is_method, owner_of};
 use super::standard_methods::is_standard;
 use crate::models::{CallIntent, EntityKind, ImportScope, LanguageFamily};
@@ -34,7 +35,7 @@ pub(super) fn resolve_bare_call(
                 && is_type_identifier(&intent.method);
             if is_creation {
                 match named_type(&intent.method, caller, ctx) {
-                    Some(NamedType::Indexed(fqn)) => return created(&fqn, intent, caller, ctx),
+                    Some(NamedType::Indexed(class)) => return created(class, intent, ctx),
                     Some(NamedType::External) if caller.language == Language::Java => return None,
                     _ => {}
                 }
@@ -109,16 +110,11 @@ fn functions_named(name: &str, caller_file: &str, ctx: &ResolutionContext<'_>) -
     functions
 }
 
-/// The class `fqn`, or the constructor of it taking the arguments of `intent`
+/// The class `seen`, or the constructor of it taking the arguments of `intent`
 /// where the constructors are entities (C#). A function may have the FQN of a
 /// type (Kotlin).
-fn created(
-    fqn: &str,
-    intent: &CallIntent,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<Uuid> {
-    let file = caller.file_path;
+fn created(seen: SeenType<'_>, intent: &CallIntent, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let SeenType { fqn, from: file } = seen;
     let first = ctx.declared_as(fqn, file).next()?;
     let is_type = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
     let functions: Vec<Uuid> = ctx
@@ -126,7 +122,7 @@ fn created(
         .filter(|uuid| !is_type(uuid) && has_arity(uuid, intent, ctx))
         .collect();
     match (type_of_fqn(fqn, file, ctx), functions.first()) {
-        (Some(class), _) => Some(constructor_of(class, fqn, intent, ctx).unwrap_or(class)),
+        (Some(class), _) => Some(constructor_of(class, seen, intent, ctx).unwrap_or(class)),
         (None, function) => Some(*function.unwrap_or(&first)),
     }
 }
@@ -140,25 +136,20 @@ fn has_arity(uuid: &Uuid, intent: &CallIntent, ctx: &ResolutionContext<'_>) -> b
     }
 }
 
-/// The constructor of the class `fqn` taking the arguments of `intent`.
+/// The constructor of the class `seen` taking the arguments of `intent`.
 fn constructor_of(
     class: Uuid,
-    fqn: &str,
+    seen: SeenType<'_>,
     intent: &CallIntent,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let name = fqn.rsplit('.').next()?;
-    let constructor = format!("{fqn}.{name}");
-    let first = ctx.fqn_to_uuid.get(&constructor)?;
-    let declared = overloads_of(&constructor, first, ctx);
-    let is_constructor =
-        |uuid: &&Uuid| **uuid != class && ctx.kind_of(uuid) == Some(&EntityKind::CSharpConstructor);
     intent.arg_count?;
-    declared
-        .iter()
+    let name = seen.fqn.rsplit('.').next()?;
+    let is_constructor =
+        |uuid: &Uuid| *uuid != class && ctx.kind_of(uuid) == Some(&EntityKind::CSharpConstructor);
+    ctx.declared_as(&format!("{}.{name}", seen.fqn), seen.from)
         .filter(is_constructor)
         .find(|uuid| has_arity(uuid, intent, ctx))
-        .copied()
 }
 
 /// `new Repo(…)` in C#, where a method may be named like a type: `qualifier`
@@ -175,7 +166,7 @@ pub(super) fn resolve_creation(
         format!("{qualifier}.{}", intent.method)
     };
     match named_type(&path, caller, ctx) {
-        Some(NamedType::Indexed(fqn)) => created(&fqn, intent, caller, ctx),
+        Some(NamedType::Indexed(class)) => created(class, intent, ctx),
         Some(_) => None,
         None => by_name(intent, caller, ctx),
     }
@@ -209,15 +200,11 @@ fn of_enclosing_types(
     let extended = caller
         .extended_type
         .and_then(|name| match named_type(name, caller, ctx)? {
-            NamedType::Indexed(fqn) => Some(fqn),
+            NamedType::Indexed(class) => Some(class),
             _ => None,
         });
-    let member = |class: &str| {
-        lookup_in_type_hierarchy(class, &intent.method, caller.file_path, ctx)
-            .map(|uuid| disambiguate_overload(uuid, intent, ctx))
-    };
+    let member = |class| resolve_in_type_hierarchy(class, intent, ctx);
     extended
-        .as_deref()
         .and_then(member)
         .or_else(|| enclosing_types(caller, ctx).find_map(member))
 }
@@ -232,8 +219,7 @@ fn of_static_import(
     scope
         .static_owners(&intent.method)
         .into_iter()
-        .find_map(|owner| lookup_in_type_hierarchy(owner, &intent.method, caller.file_path, ctx))
-        .map(|uuid| disambiguate_overload(uuid, intent, ctx))
+        .find_map(|owner| resolve_in_type_hierarchy(caller.sees(owner), intent, ctx))
 }
 
 /// A function the file imports or its package declares, or a method of what
@@ -247,10 +233,15 @@ fn kotlin_function(
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     let name = intent.method.as_str();
+    // One taking exactly the arguments given before one that may take them.
     let fitting = |fqn: &str| {
-        let declared = || ctx.declared_as(fqn, caller.file_path);
-        let fitting = declared().find(|uuid| has_arity(uuid, intent, ctx));
-        fitting.or_else(|| declared().next())
+        let declared: Vec<Uuid> = ctx.declared_as(fqn, caller.file_path).collect();
+        let arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|all| all.get(uuid).copied());
+        let exact = |uuid: &&Uuid| intent.arg_count.is_some() && arity(uuid) == intent.arg_count;
+        let may_fit = |uuid: &&Uuid| has_arity(uuid, intent, ctx);
+        let fitting = declared.iter().find(exact);
+        let fitting = fitting.or_else(|| declared.iter().find(may_fit));
+        fitting.or_else(|| declared.first()).copied()
     };
     if scope.imported(name).is_some() {
         return imported_member(scope, name, ctx).and_then(|(fqn, _)| fitting(fqn));
@@ -342,5 +333,7 @@ fn by_name(
     }
     let found = resolve_homonym_fallback(&callable, intent.arg_count, None, caller.file_path, ctx)?;
     let fqn = ctx.fqn_of(&found).unwrap_or("");
-    Some(constructor_of(found, fqn, intent, ctx).unwrap_or(found))
+    let from = ctx.file_of(&found).unwrap_or(caller.file_path);
+    let constructor = constructor_of(found, SeenType { fqn, from }, intent, ctx);
+    Some(constructor.unwrap_or(found))
 }

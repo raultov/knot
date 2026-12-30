@@ -4,7 +4,7 @@
 //! all stages: discovery, parsing, preparation, embedding, ingestion, and relationship resolution.
 
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
@@ -16,8 +16,9 @@ use crate::config::{
     max_rayon_threads,
 };
 use crate::db::{
-    graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::RepoQueryExt,
-    graph::RestoredEdges, graph::UpsertExt, vector::VectorDb, vector::VectorSearchExt,
+    graph::GraphDb, graph::IncomingEdge, graph::IncomingEdgeExt, graph::Member,
+    graph::RepoQueryExt, graph::RestoredEdges, graph::UpsertExt, vector::VectorDb,
+    vector::VectorSearchExt,
 };
 use crate::models::{EmbeddedEntity, ParsedEntity, ResolutionEntity};
 use crate::pipeline::{
@@ -27,7 +28,7 @@ use crate::pipeline::{
         classify_files_for_indexing, to_repo_relative, update_index_state,
     },
     ingest::{
-        RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls,
+        Projects, RunMetrics, ingest_batch, link_cross_repo_dependencies, link_http_calls,
         link_http_calls_if_facts_changed, link_trait_impls, print_run_summary,
         resolve_relationships, save_relationships,
     },
@@ -187,7 +188,8 @@ async fn run_pipeline_inner(
     )
     .await?;
 
-    link_members_of_run(&resolution_entities, wipes_repository, graph_db, cfg).await?;
+    let linked = LinkedBefore::of(declared_before.as_ref(), &resolution_entities);
+    link_members_of_run(&resolution_entities, linked, graph_db, cfg).await?;
 
     link_repositories(&resolution_entities, graph_db, cfg).await?;
 
@@ -229,27 +231,63 @@ async fn run_pipeline_inner(
     Ok(metrics)
 }
 
+/// The members of the files a run did not index, which are linked to their
+/// types already.
+enum LinkedBefore {
+    /// There are none: the run indexed every file.
+    None,
+    /// The types keep their members.
+    Unchanged,
+    /// The run added a project of C#, or removed one: the parts of a type may
+    /// no longer be of one project, or may be now (issue #289).
+    InOtherProjects,
+}
+
+impl LinkedBefore {
+    /// How the run that indexed `entities` leaves them, `before` being what
+    /// its files declared before it: `None` when it indexed every file.
+    fn of(before: Option<&DeclaredBefore>, entities: &[ResolutionEntity]) -> Self {
+        match before {
+            None => Self::None,
+            Some(before) if before.has_other_csharp_projects(entities) => Self::InOtherProjects,
+            Some(_) => Self::Unchanged,
+        }
+    }
+}
+
 /// Links the types to their members: those of `entities`, which the run
-/// indexed, and unless it indexed every file, the members in unchanged files
-/// of the types among them, whose edges went with the types' former entities
-/// (issue #195).
+/// indexed, and those that are `linked` otherwise in unchanged files. The
+/// edges into the members of a type among `entities` went with its former
+/// entity (issue #195).
 async fn link_members_of_run(
     entities: &[ResolutionEntity],
-    indexed_every_file: bool,
+    linked: LinkedBefore,
     graph_db: &GraphDb,
     cfg: &Config,
 ) -> Result<()> {
-    let mut members: BTreeSet<String> = entities
+    let mut members: Vec<(String, String)> = entities
         .iter()
         .filter(|entity| entity.enclosing_class.is_some())
-        .map(|entity| entity.uuid.to_string())
+        .map(|entity| (entity.uuid.to_string(), entity.file_path.clone()))
         .collect();
-    if !indexed_every_file {
+    if !matches!(linked, LinkedBefore::None) {
         let declared: BTreeSet<&str> = entities.iter().map(|entity| entity.fqn.as_str()).collect();
         let declared: Vec<String> = declared.into_iter().map(str::to_string).collect();
         members.extend(graph_db.members_of(&cfg.repo_name, &declared).await?);
     }
-    let members: Vec<String> = members.into_iter().collect();
+    if matches!(linked, LinkedBefore::InOtherProjects) {
+        members.extend(graph_db.unlink_csharp_members(&cfg.repo_name).await?);
+    }
+    let mut by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (uuid, file) in members {
+        by_file.entry(file).or_default().insert(uuid);
+    }
+    let identities = graph_db.find_project_identities(&cfg.repo_name).await?;
+    let projects = Projects::of_files(identities.iter().map(|project| project.file_path.as_str()));
+    let members = by_file
+        .iter()
+        .flat_map(|(file, uuids)| projects.members(file, uuids.iter().cloned()));
+    let members: Vec<Member> = members.collect();
     graph_db.link_members(&cfg.repo_name, &members).await
 }
 

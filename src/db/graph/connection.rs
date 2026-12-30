@@ -209,18 +209,8 @@ mod tests {
             .await
             .expect("ensure_indexes must succeed");
 
-        // Cipher identical to build_contains_auto_link_cypher() in upsert.rs.
         // EXPLAIN does not execute the query — it only returns the plan.
-        let cypher = "\
-            UNWIND $entity_uuids AS entity_uuid\n\
-            MATCH (m:Entity {uuid: entity_uuid})\n\
-            WHERE m.enclosing_class IS NOT NULL AND m.enclosing_class <> ''\n\
-            OPTIONAL MATCH (c1:Entity {fqn: m.enclosing_class_fqn, repo_name: $repo_name})\n\
-            WITH m, c1\n\
-            OPTIONAL MATCH (c2:Entity {name: m.enclosing_class, repo_name: $repo_name, file_path: m.file_path})\n\
-            WITH m, COALESCE(c1, c2) AS c\n\
-            WHERE c IS NOT NULL\n\
-            MERGE (c)-[:CONTAINS]->(m)";
+        let cypher = crate::db::graph::upsert::build_contains_auto_link_cipher();
         let explain = format!("EXPLAIN {cypher}");
 
         let result = graph_db
@@ -228,7 +218,7 @@ mod tests {
             .execute(
                 query(&explain)
                     .param("repo_name", "nonexistent")
-                    .param("entity_uuids", Vec::<String>::new()),
+                    .param("members", Vec::<String>::new()),
             )
             .await;
 

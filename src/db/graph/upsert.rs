@@ -34,6 +34,10 @@ pub struct EntityMappings {
     /// The interfaces of the types read, keyed as `extends_map` is. Not for
     /// Rust, whose traits are linked apart.
     pub implements_map: HashMap<String, Vec<String>>,
+    /// The supertypes of each Java, Kotlin, Groovy or C# type read of the local
+    /// repository: several projects may each declare one of its FQN (issue
+    /// #289).
+    pub supertypes: HashMap<Uuid, DeclaredSupertypes>,
     /// The classes each JavaScript, TypeScript or Python class read extends,
     /// with their FQNs: those of these languages hold no module.
     pub class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
@@ -61,6 +65,27 @@ pub struct EntityMappings {
     /// or a stylesheet from (`UpsertExt::first_entities_of_files`), keyed by
     /// repo-relative path (issue #142).
     pub file_representatives: HashMap<String, Uuid>,
+}
+
+/// What one declaration of a type extends and implements, by their FQNs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredSupertypes {
+    pub extends: Vec<String>,
+    pub implements: Vec<String>,
+}
+
+impl DeclaredSupertypes {
+    /// Adds the type `fqn`, an interface it implements or a type it extends.
+    pub(crate) fn add(&mut self, is_interface: bool, fqn: &str) {
+        let of_kind = if is_interface {
+            &mut self.implements
+        } else {
+            &mut self.extends
+        };
+        if !of_kind.iter().any(|known| known == fqn) {
+            of_kind.push(fqn.to_string());
+        }
+    }
 }
 
 impl EntityMappings {
@@ -304,6 +329,11 @@ impl EntityMappings {
             let parents = self.class_parents.entry(row.uuid).or_default();
             parents.push((row.parent_uuid, row.parent.clone()));
         }
+        let declared_in = self.local_entities.get(&row.uuid);
+        if declared_in.is_some_and(|e| LanguageFamily::has_types_by_project(&e.file_path)) {
+            let supertypes = self.supertypes.entry(row.uuid).or_default();
+            supertypes.add(row.is_interface, &row.parent);
+        }
         let supertypes = if row.is_interface {
             &mut self.implements_map
         } else {
@@ -416,21 +446,23 @@ fn group_entities_by_kind(entities: &[EmbeddedEntity]) -> HashMap<String, Vec<&E
 /// parent (class/interface/enum) and child (method/field) entities via the
 /// `CONTAINS` relationship.
 ///
-/// This helper is module-private so the query can be unit-tested without
+/// A function of its own, so that the query can be unit-tested without
 /// touching Neo4j.
 ///
 /// The query MUST be scoped to the UUIDs of the members to link
-/// (`UNWIND $entity_uuids AS entity_uuid`) to avoid a full-repo scan for
-/// every chunk of them.
+/// (`UNWIND $members AS member`) to avoid a full-repo scan for every chunk of
+/// them.
 ///
 /// The parent-class lookup (`c1`, `c2`) intentionally remains a graph-wide
 /// OPTIONAL MATCH scoped by `repo_name` because the parent class may be
-/// declared in another file.
-fn build_contains_auto_link_cipher() -> &'static str {
-    "UNWIND $entity_uuids AS entity_uuid
-     MATCH (m:Entity {uuid: entity_uuid})
+/// declared in another file, one of those the [`Member`] tells.
+pub(super) fn build_contains_auto_link_cipher() -> &'static str {
+    "UNWIND $members AS member
+     MATCH (m:Entity {uuid: member.uuid})
      WHERE m.enclosing_class IS NOT NULL AND m.enclosing_class <> ''
      OPTIONAL MATCH (c1:Entity {fqn: m.enclosing_class_fqn, repo_name: $repo_name})
+     WHERE c1.file_path STARTS WITH member.within
+       AND none(other IN member.apart WHERE c1.file_path STARTS WITH other)
      WITH m, c1
      OPTIONAL MATCH (c2:Entity {name: m.enclosing_class, repo_name: $repo_name, file_path: m.file_path})
      WITH m, COALESCE(c1, c2) AS c
@@ -440,7 +472,25 @@ fn build_contains_auto_link_cipher() -> &'static str {
 /// The members of the types declared under `$fqns`.
 const MEMBERS_QUERY: &str = "MATCH (m:Entity {repo_name: $repo_name})
      WHERE m.enclosing_class_fqn IN $fqns
-     RETURN m.uuid AS uuid";
+     RETURN m.uuid AS uuid, m.file_path AS file_path";
+
+/// The members the C# files declare, without the edges from the parts of
+/// their types that other files hold.
+const UNLINK_CSHARP_MEMBERS_QUERY: &str = "MATCH (m:Entity {repo_name: $repo_name})
+     WHERE m.file_path ENDS WITH '.cs' AND m.enclosing_class IS NOT NULL
+     OPTIONAL MATCH (c:Entity)-[r:CONTAINS]->(m) WHERE c.file_path <> m.file_path
+     DELETE r
+     RETURN DISTINCT m.uuid AS uuid, m.file_path AS file_path";
+
+/// A member to link to the type holding it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Member {
+    pub uuid: String,
+    /// The files that may declare the type: those whose paths start with it.
+    pub within: String,
+    /// Those of them that may not, whose paths start with one of these.
+    pub apart: Vec<String>,
+}
 /// Extension trait for upsert and write operations.
 #[expect(
     async_fn_in_trait,
@@ -463,14 +513,18 @@ pub trait UpsertExt {
     ) -> Result<HashMap<String, Uuid>>;
     /// Write `entities`, without the edges between them.
     async fn upsert_entities(&self, entities: &[EmbeddedEntity]) -> Result<()>;
-    /// Create the `CONTAINS` edges into the entities `member_uuids` from the
-    /// types enclosing them. Once every entity of a run is written: a member
-    /// may be written before its type, whose file may be another one (issue
-    /// #195).
-    async fn link_members(&self, repo_name: &str, member_uuids: &[String]) -> Result<()>;
+    /// Create the `CONTAINS` edges into `members` from the types enclosing
+    /// them. Once every entity of a run is written: a member may be written
+    /// before its type, whose file may be another one (issue #195).
+    async fn link_members(&self, repo_name: &str, members: &[Member]) -> Result<()>;
     /// The UUIDs of the entities enclosed by a type declared under one of
-    /// `fqns`, in any file of `repo_name`.
-    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<String>>;
+    /// `fqns`, in any file of `repo_name`, with their files.
+    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<(String, String)>>;
+    /// Every member that the C# files of `repo_name` declare, with its file,
+    /// once the `CONTAINS` edges into them from other files are deleted: those
+    /// of a type written in several parts, which the projects of the
+    /// repository tell apart (issue #289).
+    async fn unlink_csharp_members(&self, repo_name: &str) -> Result<Vec<(String, String)>>;
     async fn upsert_relationships(&self, entities: &[ResolutionEntity]) -> Result<()>;
     /// `upsert_relationships`, calling `on_chunk` after each chunk written.
     async fn upsert_relationships_with_progress(
@@ -687,26 +741,45 @@ impl UpsertExt for GraphDb {
         );
         Ok(())
     }
-    async fn link_members(&self, repo_name: &str, member_uuids: &[String]) -> Result<()> {
-        for chunk in member_uuids.chunks(RELATIONSHIP_CHUNK_SIZE) {
+    async fn link_members(&self, repo_name: &str, members: &[Member]) -> Result<()> {
+        for chunk in members.chunks(RELATIONSHIP_CHUNK_SIZE) {
+            let params: Vec<HashMap<String, BoltType>> = chunk
+                .iter()
+                .map(|member| {
+                    HashMap::from([
+                        ("uuid".to_string(), member.uuid.clone().into()),
+                        ("within".to_string(), member.within.clone().into()),
+                        ("apart".to_string(), member.apart.clone().into()),
+                    ])
+                })
+                .collect();
             self.graph
                 .run(
                     query(build_contains_auto_link_cipher())
                         .param("repo_name", repo_name)
-                        .param("entity_uuids", chunk),
+                        .param("members", params),
                 )
                 .await
                 .context("Failed to auto-link CONTAINS relationships")?;
         }
         Ok(())
     }
-    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<String>> {
-        self.column_strings(
-            query(MEMBERS_QUERY)
-                .param("repo_name", repo_name)
-                .param("fqns", fqns),
-            "uuid",
+    async fn members_of(&self, repo_name: &str, fqns: &[String]) -> Result<Vec<(String, String)>> {
+        let members = query(MEMBERS_QUERY)
+            .param("repo_name", repo_name)
+            .param("fqns", fqns);
+        self.column_pairs(
+            members,
+            ["uuid", "file_path"],
             "Failed to read the members of the re-indexed types",
+        )
+        .await
+    }
+    async fn unlink_csharp_members(&self, repo_name: &str) -> Result<Vec<(String, String)>> {
+        self.column_pairs(
+            query(UNLINK_CSHARP_MEMBERS_QUERY).param("repo_name", repo_name),
+            ["uuid", "file_path"],
+            "Failed to unlink the members of the C# types",
         )
         .await
     }
@@ -1062,15 +1135,55 @@ mod tests {
         assert!(SUPERTYPES_QUERY.contains("c.repo_name IN $repo_names"));
     }
 
+    /// Issue #289: two projects may each declare a type of one FQN, whose
+    /// supertypes are told apart by UUID.
+    #[test]
+    fn supertypes_of_one_fqn_are_known_by_declaration() {
+        use super::{DeclaredSupertypes, EntityMappings, SupertypeRow};
+        let rows = [
+            mapping_row("app", "a/src/Page.java", 1, "qa.Page"),
+            mapping_row("app", "b/src/Page.java", 1, "qa.Page"),
+            mapping_row("lib", "src/Page.java", 1, "qa.Page"),
+            mapping_row("app", "page.ts", 1, "Page"),
+        ];
+        let uuids = rows.clone().map(|row| row.uuid);
+        let mut mappings = EntityMappings::from_rows(rows.to_vec(), "app");
+        for (place, parent, is_interface) in [
+            (0, "qa.Base", false),
+            (0, "qa.Named", true),
+            (1, "qa.Other", false),
+            (2, "qa.OfLibrary", false),
+            (3, "Base", false),
+        ] {
+            mappings.add_supertype(SupertypeRow {
+                is_interface,
+                uuid: uuids[place],
+                name: "Page".to_string(),
+                fqn: rows[place].fqn.clone(),
+                parent_uuid: Uuid::new_v4(),
+                parent: parent.to_string(),
+            });
+        }
+        let declared = |extends: &str, implements: &[&str]| DeclaredSupertypes {
+            extends: vec![extends.to_string()],
+            implements: implements.iter().map(|name| name.to_string()).collect(),
+        };
+        let expected = HashMap::from([
+            (uuids[0], declared("qa.Base", &["qa.Named"])),
+            (uuids[1], declared("qa.Other", &[])),
+        ]);
+        assert_eq!(mappings.supertypes, expected);
+    }
+
     #[test]
     fn test_contains_auto_link_uses_unwind_with_uuids() {
         let cipher = super::build_contains_auto_link_cipher();
-        assert!(cipher.contains("UNWIND $entity_uuids AS entity_uuid"));
+        assert!(cipher.contains("UNWIND $members AS member"));
     }
     #[test]
     fn test_contains_auto_link_matches_by_uuid() {
         let cipher = super::build_contains_auto_link_cipher();
-        assert!(cipher.contains("MATCH (m:Entity {uuid: entity_uuid})"));
+        assert!(cipher.contains("MATCH (m:Entity {uuid: member.uuid})"));
     }
     #[test]
     fn test_contains_auto_link_does_not_scan_full_repo() {

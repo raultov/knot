@@ -46,6 +46,20 @@ pub fn is_supported_file(path: &Path, include_config_files: bool) -> bool {
     false
 }
 
+/// How many names the paths `a` and `b` start with are the same: the directories
+/// both are in, for two files.
+pub(crate) fn shared_directories(a: &str, b: &str) -> usize {
+    let both = a.split('/').zip(b.split('/'));
+    both.take_while(|(a, b)| a == b).count()
+}
+
+/// The directory called `src` that holds the sources of the module the
+/// repo-relative `file` is in, the innermost one: `orders/src`.
+pub(crate) fn sources_directory(file: &str) -> Option<&str> {
+    let mut directories = file.match_indices('/').map(|(end, _)| &file[..end]);
+    directories.rfind(|directory| *directory == "src" || directory.ends_with("/src"))
+}
+
 /// Classify files into unchanged, modified, added, and deleted categories.
 ///
 /// `repo_root` is the canonicalized repo root used by `to_repo_relative` to
@@ -222,6 +236,35 @@ pub(crate) fn decode_source(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn directories_are_shared_from_the_root() {
+        for (a, b, shared) in [
+            ("src/a.c", "src/b.c", 1),
+            ("src/a/a.c", "src/a/b.c", 2),
+            ("src/a/a.c", "src/b/b.c", 1),
+            ("a.c", "b.c", 0),
+            ("a.c", "src/b.c", 0),
+            ("srcs/a.c", "src/b.c", 0),
+        ] {
+            assert_eq!(shared_directories(a, b), shared, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn the_sources_of_a_module_are_in_its_src() {
+        for (file, sources) in [
+            ("orders/src/main/java/qa/A.java", Some("orders/src")),
+            ("src/A.java", Some("src")),
+            ("a/src/it/b/src/A.java", Some("a/src/it/b/src")),
+            ("srcs/A.java", None),
+            ("mysrc/A.java", None),
+            ("src", None),
+            ("A.java", None),
+        ] {
+            assert_eq!(sources_directory(file), sources, "{file}");
+        }
+    }
 
     #[test]
     fn test_calculate_files_to_delete() {

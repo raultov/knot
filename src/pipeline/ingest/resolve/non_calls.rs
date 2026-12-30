@@ -112,6 +112,7 @@ pub(crate) fn resolve_non_call_reference(
         let mut candidates = qualified_suffix_candidates(name, ctx.name_to_uuids, ctx.uuid_to_fqn)
             .unwrap_or_default();
         candidates.retain(|uuid| ctx.is_of_callable_language(uuid, source_file));
+        let candidates = ctx.seen_from(candidates, source_file);
         return pick_unambiguous_candidate(&candidates, source_file, ctx.uuid_to_file, metrics);
     }
 
@@ -120,7 +121,7 @@ pub(crate) fn resolve_non_call_reference(
         let is_wanted = !is_type || ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
         is_wanted && ctx.is_of_callable_language(uuid, source_file)
     };
-    let candidates: Vec<Uuid> = named.filter(is_candidate).collect();
+    let candidates = ctx.seen_from(named.filter(is_candidate).collect(), source_file);
     if let Some(enclosing) = enclosing_class.filter(|_| !candidates.is_empty())
         && find_entity_in_same_file(&candidates, source_file, ctx.uuid_to_file).is_none()
     {

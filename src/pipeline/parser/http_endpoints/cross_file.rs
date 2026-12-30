@@ -46,7 +46,7 @@ use super::repo_files::RepoFiles;
 use super::value::{Piece, joined, properties_as_unknown, substitute_placeholders, written};
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
-use crate::pipeline::files::read_source;
+use crate::pipeline::files::{read_source, shared_directories, sources_directory};
 use crate::pipeline::parser::languages::kotlin;
 use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 
@@ -387,7 +387,9 @@ impl OwnerLookup<'_> {
                 }
             }
         }
-        let module = module_depth(&self.place.file);
+        // How many directories hold its sources, none when it has no `src`.
+        let module = sources_directory(&self.place.file);
+        let module = module.map_or(0, |sources| sources.split('/').count());
         let mut files = BTreeSet::new();
         for (order, candidate) in candidates.iter().enumerate() {
             for declared in &candidate.declared {
@@ -519,20 +521,6 @@ impl OwnerLookup<'_> {
         });
         constants.clone()
     }
-}
-
-/// How many directories hold the sources of the module that the repo-relative
-/// `file` is in: 2 for `orders/src`, 0 when none is a `src`.
-fn module_depth(file: &str) -> usize {
-    let directories: Vec<&str> = file.split('/').collect();
-    let sources = directories.iter().rposition(|name| *name == "src");
-    sources.map_or(0, |at| at + 1)
-}
-
-/// How many directories the repo-relative `a` and `b` are both in.
-fn shared_directories(a: &str, b: &str) -> usize {
-    let both = a.split('/').zip(b.split('/'));
-    both.take_while(|(a, b)| a == b).count()
 }
 
 /// The FQN `fqn` of a type, then those of the types it is nested in, the

@@ -13,6 +13,7 @@ mod modules;
 mod named_types;
 pub mod non_calls;
 pub mod overrides;
+pub(crate) mod projects;
 pub(crate) mod python_modules;
 mod receivers;
 mod rust_calls;
@@ -35,8 +36,8 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::graph::{
-    DEPENDENCY_DEPTH, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt, RustType,
-    StoredEntity, SupertypeContextExt, UpsertExt,
+    DEPENDENCY_DEPTH, DeclaredSupertypes, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt,
+    RustType, StoredEntity, SupertypeContextExt, UpsertExt,
 };
 use crate::models::{
     CallIntent, EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType,
@@ -132,6 +133,9 @@ pub(crate) async fn resolve_relationships(
         );
 
         let parts = overrides::parts_outside(entities, &mappings);
+        let stored = mappings.local_entities.values().map(|e| &e.file_path);
+        let files = stored.chain(entities.iter().map(|e| &e.file_path));
+        let projects = projects::Projects::of_files(files.map(String::as_str));
         let metrics = resolve_intents(entities, mappings);
 
         // Method-level OVERRIDES, with the supertypes the batch extends or
@@ -143,7 +147,12 @@ pub(crate) async fn resolve_relationships(
         let context = graph_db
             .supertype_context(&repos_to_load, &outside.roots, &outside.method_names)
             .await?;
-        overrides::link_method_overrides_with_context(entities, &cfg.repo_name, &context);
+        overrides::link_method_overrides_with_context(
+            entities,
+            &cfg.repo_name,
+            &projects,
+            &context,
+        );
 
         Ok(metrics)
     } else {
@@ -255,6 +264,9 @@ struct BatchSupertypes {
     /// What each type extends and implements, by its FQN.
     extends: HashMap<String, Vec<String>>,
     implements: HashMap<String, Vec<String>>,
+    /// The same of each declaration, where several projects may each have one
+    /// of an FQN.
+    by_declaration: HashMap<Uuid, DeclaredSupertypes>,
     /// The classes extended by those of a language whose FQNs hold no module,
     /// and the classes extending one no loaded repository declares.
     class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
@@ -387,6 +399,8 @@ struct LookupMaps {
     uuid_to_name: HashMap<Uuid, String>,
     extends_map: HashMap<String, Vec<String>>,
     implements_map: HashMap<String, Vec<String>>,
+    projects: projects::Projects,
+    supertypes: HashMap<Uuid, DeclaredSupertypes>,
     class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
     open_classes: HashSet<Uuid>,
     extended_types: HashMap<Uuid, String>,
@@ -500,6 +514,72 @@ fn namespace_aliases(
         .collect()
 }
 
+/// What each file imports: those of the batch, and those outside it whose
+/// types are told, which hold the names of the types they write.
+fn import_scopes(
+    entities: &[ResolutionEntity],
+    value_types: &mut told::ValueTypes,
+) -> HashMap<String, Arc<ImportScope>> {
+    let mut scopes: HashMap<String, Arc<ImportScope>> = entities
+        .iter()
+        .filter_map(|e| Some((e.file_path.clone(), Arc::clone(e.import_scope.as_ref()?))))
+        .collect();
+    for (file, scope) in std::mem::take(&mut value_types.scopes) {
+        scopes.entry(file).or_insert_with(|| Arc::new(scope));
+    }
+    scopes
+}
+
+/// The entities of each FQN that several have, from those `declared` under
+/// each: overloads share one, and `fqn_to_uuid` keeps a single one of them
+/// (issue #35). A namespace is one, however many files declare it.
+fn overloads(
+    mut declared: HashMap<String, Vec<Uuid>>,
+    kinds: &HashMap<Uuid, EntityKind>,
+) -> HashMap<String, Vec<Uuid>> {
+    declared.retain(|_, uuids| {
+        let mut namespaces: Vec<&EntityKind> = Vec::new();
+        uuids.retain(|uuid| match kinds.get(uuid) {
+            Some(kind) if kind.is_namespace() => {
+                let is_first = !namespaces.contains(&kind);
+                namespaces.push(kind);
+                is_first
+            }
+            _ => true,
+        });
+        uuids.len() > 1
+    });
+    declared
+}
+
+/// The projects of the repository, and which of them declare each type that
+/// several do: `overloads` holds the entities sharing an FQN, and `extended`
+/// the types that extension methods are called on.
+fn projects_declaring(
+    overloads: &HashMap<String, Vec<Uuid>>,
+    fqns: &HashMap<Uuid, String>,
+    files: &HashMap<Uuid, String>,
+    kinds: &HashMap<Uuid, EntityKind>,
+    extended: &HashMap<Uuid, String>,
+) -> projects::Projects {
+    let file_of = |uuid: &Uuid| files.get(uuid).map(String::as_str);
+    let is_type = |uuid: &&Uuid| kinds.get(*uuid).is_some_and(named_types::is_type_kind);
+    let types = overloads.iter().map(|(fqn, declared)| {
+        let types = declared.iter().filter(is_type);
+        (fqn.as_str(), types.filter_map(file_of).collect())
+    });
+    // Code calls an extension method without naming the class holding it, but
+    // in Kotlin, where it is one of the code of that class.
+    let is_named = |uuid: &Uuid, file: &str| {
+        !extended.contains_key(uuid) || calls::Language::of_file(file) == calls::Language::Kotlin
+    };
+    let entities = fqns.iter().filter_map(|(uuid, fqn)| {
+        let file = file_of(uuid).filter(|file| is_named(uuid, file))?;
+        Some((uuid, fqn.as_str(), file))
+    });
+    projects::Projects::of_files(files.values().map(String::as_str)).with_types(types, entities)
+}
+
 impl LookupMaps {
     fn build(entities: &[ResolutionEntity], mut mappings: EntityMappings) -> Self {
         // The kinds read from the graph, then the batch's: a target outside
@@ -529,6 +609,7 @@ impl LookupMaps {
             // past a type outside the batch (issue #89).
             extends_map,
             implements_map,
+            supertypes,
             class_parents,
             extended_types,
             local_entities,
@@ -542,18 +623,15 @@ impl LookupMaps {
         } = mappings;
 
         let mut value_types = told::ValueTypes::of(entities, &local_entities);
-        let mut import_scopes: HashMap<String, Arc<ImportScope>> = entities
-            .iter()
-            .filter_map(|e| Some((e.file_path.clone(), Arc::clone(e.import_scope.as_ref()?))))
-            .collect();
-        // Those of the other files hold the names of the types they write.
-        for (file, scope) in std::mem::take(&mut value_types.scopes) {
-            import_scopes.entry(file).or_insert_with(|| Arc::new(scope));
-        }
-        // Overloads share one FQN, so `fqn_to_uuid` keeps a single one of
-        // them; this map keeps them all (issue #35).
-        let mut fqn_overloads = declared;
-        fqn_overloads.retain(|_, uuids| uuids.len() > 1);
+        let import_scopes = import_scopes(entities, &mut value_types);
+        let fqn_overloads = overloads(declared, &uuid_to_kind);
+        let projects = projects_declaring(
+            &fqn_overloads,
+            &uuid_to_fqn,
+            &uuid_to_file,
+            &uuid_to_kind,
+            &extended_types,
+        );
 
         let foreign_callers = context::foreign_callers(
             &rust_files,
@@ -588,6 +666,8 @@ impl LookupMaps {
             uuid_to_name,
             extends_map,
             implements_map,
+            projects,
+            supertypes,
             class_parents,
             open_classes: HashSet::new(),
             extended_types,
@@ -622,6 +702,7 @@ impl LookupMaps {
         declaring.sort_by_key(|e| (&e.file_path, e.start_line));
 
         let batch: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
+        self.supertypes.retain(|uuid, _| !batch.contains(uuid));
         // A part of a C# class may be outside the batch, with its supertypes.
         let is_whole = |fqn: &str| {
             let parts = self.fqn_overloads.get(fqn).into_iter().flatten();
@@ -644,7 +725,9 @@ impl LookupMaps {
         for _ in 0..MAX_INHERITED_SCOPES {
             self.know_supertypes(&declaring, &found, &stored);
             let again = self.supertypes_of(&declaring);
-            let is_settled = again.extends == found.extends && again.implements == found.implements;
+            let is_settled = again.extends == found.extends
+                && again.implements == found.implements
+                && again.by_declaration == found.by_declaration;
             found = again;
             if is_settled {
                 break;
@@ -682,6 +765,9 @@ impl LookupMaps {
                 known.insert(e.fqn.clone(), supertypes);
             }
         }
+        let by_declaration = found.by_declaration.iter();
+        self.supertypes
+            .extend(by_declaration.map(|(uuid, supertypes)| (*uuid, supertypes.clone())));
     }
 
     /// The supertypes `declaring` write. Each is the FQN of the type its edge
@@ -713,6 +799,10 @@ impl LookupMaps {
                 if !of_type.contains(&named) {
                     of_type.push(named.clone());
                 }
+                if LanguageFamily::has_types_by_project(&e.file_path) {
+                    let of_declaration = of_batch.by_declaration.entry(e.uuid).or_default();
+                    of_declaration.add(!is_extended, &named);
+                }
                 match target {
                     _ if !is_extended => {}
                     Some(parent) => {
@@ -735,6 +825,8 @@ impl LookupMaps {
             uuid_to_file: &self.uuid_to_file,
             extends_map: &self.extends_map,
             implements_map: &self.implements_map,
+            projects: &self.projects,
+            supertypes: &self.supertypes,
             class_parents: &self.class_parents,
             open_classes: &self.open_classes,
             extended_types: &self.extended_types,
@@ -1340,6 +1432,7 @@ fn type_in_enclosing_scopes(
         .filter(|uuid| ctx.is_of_callable_language(uuid, &entity.file_path))
         .copied()
         .collect();
+    let types = ctx.seen_from(types, &entity.file_path);
     let separator = if scope_fqn.contains("::") { "::" } else { "." };
     let mut scope = scope_fqn;
     while let Some((outer, _)) = scope.rsplit_once(separator) {

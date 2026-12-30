@@ -1,65 +1,120 @@
 //! The supertypes of the types, and the members they give them.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use uuid::Uuid;
 
 use super::calls::{CallerScope, Language, lookup_in_type_hierarchy};
 use super::context::{ResolutionContext, simple_type_name};
-use crate::models::EntityKind;
+use super::named_types::is_type;
+use super::projects::SeenType;
+use crate::models::{EntityKind, LanguageFamily};
 
-/// The supertypes `map` holds for `class`, looked up by the name given and,
-/// for a qualified or generic one the map does not know (`models.Base`,
-/// `Base<T>`), by its simple name. The FQN of an indexed type is exact: one
-/// the map does not know has no parents, whatever a same-named type of
-/// another package extends (issue #118).
-fn supertypes_in<'a>(
-    map: &'a HashMap<String, Vec<String>>,
-    class: &str,
-    ctx: &ResolutionContext<'_>,
-) -> &'a [String] {
-    let simple = simple_type_name(class);
-    map.get(class)
-        .or_else(|| {
-            let is_exact = simple != class && ctx.fqn_to_uuid.contains_key(class);
-            (!is_exact).then(|| map.get(simple)).flatten()
-        })
-        .map_or(&[], Vec::as_slice)
+/// How a type has its supertypes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Relation {
+    Extends,
+    Implements,
 }
 
-/// The types `class` extends.
-pub(super) fn parents_of<'a>(class: &str, ctx: &'a ResolutionContext<'_>) -> &'a [String] {
-    supertypes_in(ctx.extends_map, class, ctx)
+/// The types `class` extends, or those it implements.
+///
+/// They are looked up by its FQN or the name given and, for a qualified or
+/// generic one that is not known (`models.Base`, `Base<T>`), by its simple
+/// name. The FQN of an indexed type is exact: one that is not known has no
+/// parents, whatever a same-named type of another package extends (issue
+/// #118). Those of a type several projects declare are read from the
+/// declarations meant, whose files tell which types they name (issue #289).
+pub(super) fn supertypes_of<'a>(
+    class: SeenType<'a>,
+    relation: Relation,
+    ctx: &'a ResolutionContext<'_>,
+) -> Vec<SeenType<'a>> {
+    let mut from = class.from;
+    if LanguageFamily::has_types_by_project(from) {
+        let declared = ctx.declared_as(class.fqn, from);
+        let declared: Vec<Uuid> = declared.filter(|uuid| is_type(uuid, ctx)).collect();
+        if let Some(first) = declared.first() {
+            if ctx.projects.is_shared(first) {
+                return of_declarations(&declared, relation, ctx);
+            }
+            from = ctx.file_of(first).unwrap_or(from);
+        }
+    }
+    let known = match relation {
+        Relation::Extends => ctx.extends_map,
+        Relation::Implements => ctx.implements_map,
+    };
+    let simple = simple_type_name(class.fqn);
+    let named = known.get(class.fqn).or_else(|| {
+        let is_exact = simple != class.fqn && ctx.fqn_to_uuid.contains_key(class.fqn);
+        (!is_exact).then(|| known.get(simple)).flatten()
+    });
+    let named = named.into_iter().flatten();
+    named.map(|fqn| SeenType { fqn, from }).collect()
+}
+
+/// The supertypes the types `declared` write, each from the file writing it.
+fn of_declarations<'a>(
+    declared: &[Uuid],
+    relation: Relation,
+    ctx: &'a ResolutionContext<'_>,
+) -> Vec<SeenType<'a>> {
+    let written = declared.iter().filter_map(|uuid| {
+        let supertypes = ctx.supertypes.get(uuid)?;
+        let written = match relation {
+            Relation::Extends => &supertypes.extends,
+            Relation::Implements => &supertypes.implements,
+        };
+        Some((ctx.file_of(uuid)?, written))
+    });
+    written
+        .flat_map(|(from, written)| written.iter().map(move |fqn| SeenType { fqn, from }))
+        .collect()
 }
 
 /// `class` and its supertypes, the nearest first: the types it extends, then
 /// the interfaces all of them implement, whose default methods they have
 /// unless a superclass declares one.
 pub(super) fn type_hierarchy<'a>(
-    class: &'a str,
+    class: SeenType<'a>,
     ctx: &'a ResolutionContext<'_>,
-) -> impl Iterator<Item = &'a str> {
-    let mut seen: HashSet<&'a str> = HashSet::from([class]);
-    let mut queue: VecDeque<&'a str> = VecDeque::from([class]);
-    let mut visited: Vec<&'a str> = Vec::new();
-    let mut interfaces_added = false;
+) -> impl Iterator<Item = SeenType<'a>> {
+    walk_up(class, true, ctx)
+}
+
+/// `class` and the types it extends, the nearest first.
+pub(super) fn superclasses<'a>(
+    class: SeenType<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = SeenType<'a>> {
+    walk_up(class, false, ctx)
+}
+
+fn walk_up<'a>(
+    class: SeenType<'a>,
+    with_interfaces: bool,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = SeenType<'a>> {
+    let supertypes = move |of_class: &SeenType<'a>, relation| {
+        let supertypes = supertypes_of(*of_class, relation, ctx).into_iter();
+        supertypes.map(move |supertype| supertype.through(class.from, ctx))
+    };
+    let mut seen: HashSet<&'a str> = HashSet::from([class.fqn]);
+    let mut queue: VecDeque<SeenType<'a>> = VecDeque::from([class]);
+    let mut visited: Vec<SeenType<'a>> = Vec::new();
+    let mut interfaces_added = !with_interfaces;
     std::iter::from_fn(move || {
         if queue.is_empty() && !interfaces_added {
             interfaces_added = true;
-            for of_class in &visited {
-                for interface in supertypes_in(ctx.implements_map, of_class, ctx) {
-                    if seen.insert(interface) {
-                        queue.push_back(interface);
-                    }
-                }
-            }
+            let interfaces = visited
+                .iter()
+                .flat_map(|of_class| supertypes(of_class, Relation::Implements));
+            queue.extend(interfaces.filter(|interface| seen.insert(interface.fqn)));
         }
         let next = queue.pop_front()?;
-        for parent in parents_of(next, ctx) {
-            if seen.insert(parent) {
-                queue.push_back(parent);
-            }
-        }
+        let parents = supertypes(&next, Relation::Extends);
+        queue.extend(parents.filter(|parent| seen.insert(parent.fqn)));
         if !interfaces_added {
             visited.push(next);
         }
@@ -67,10 +122,14 @@ pub(super) fn type_hierarchy<'a>(
     })
 }
 
-/// Whether the type `name` is `ancestor`, a simple name, or one of its
+/// Whether the type `class` is `ancestor`, a simple name, or one of its
 /// subtypes.
-pub(super) fn is_or_extends(name: &str, ancestor: &str, ctx: &ResolutionContext<'_>) -> bool {
-    type_hierarchy(name, ctx).any(|class| simple_type_name(class) == ancestor)
+pub(super) fn is_or_extends(
+    class: SeenType<'_>,
+    ancestor: &str,
+    ctx: &ResolutionContext<'_>,
+) -> bool {
+    type_hierarchy(class, ctx).any(|class| simple_type_name(class.fqn) == ancestor)
 }
 
 /// The member `name` of `class`, a class of a JavaScript, TypeScript or
@@ -120,7 +179,8 @@ pub(super) fn inherited_member(
                 own_member(*parent, name, ctx)
             } else {
                 // One of a dependency, known by its FQN alone.
-                lookup_in_type_hierarchy(fqn, name, caller_file, ctx)
+                let from = caller_file;
+                lookup_in_type_hierarchy(SeenType { fqn, from }, name, ctx)
             };
             if member.is_some() {
                 return member;

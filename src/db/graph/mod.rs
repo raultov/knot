@@ -52,7 +52,8 @@ pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::{OutsideDeclaration, SupertypeContextExt};
 pub use trait_impls::{RustTypeRow, TraitImplExt, TraitImplInputs};
 pub use upsert::{
-    EntityMappings, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk, RustType, StoredEntity, UpsertExt,
+    DeclaredSupertypes, EntityMappings, Member, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk,
+    RustType, StoredEntity, UpsertExt,
 };
 
 #[cfg(test)]

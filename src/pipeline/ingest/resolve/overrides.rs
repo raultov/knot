@@ -39,6 +39,7 @@ use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
+use super::projects::Projects;
 use crate::db::graph::{EntityMappings, OutsideDeclaration};
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 
@@ -50,6 +51,7 @@ use params::{ParamList, match_params};
 use params::{declared_arity, last_param_is_array};
 
 /// A method declared by an override-capable type.
+#[derive(Clone)]
 struct MethodEntry<'a> {
     name: &'a str,
     uuid: Uuid,
@@ -230,26 +232,52 @@ fn is_constructor(method_name: &str, enclosing_type_name: &str) -> bool {
 
 const CSHARP_EXTENSIONS: &[&str] = &[".cs"];
 
-/// An entity of the batch or of its context, and its repository.
+/// Where a type is declared, among those of its FQN: in a file or, in C#, where
+/// the parts of a `partial` type are one type (issue #195), in a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Place<'a> {
+    File(&'a str),
+    /// The directory of the project, none for one of another repository, whose
+    /// projects are not told apart.
+    Project(&'a str),
+    /// The files under no project, each of which any of them may compile.
+    NoProject,
+}
+
+/// An entity of the batch or of its context, with its repository.
 #[derive(Clone, Copy)]
 struct Declared<'a> {
     repo_name: &'a str,
     entity: &'a ResolutionEntity,
+    place: Place<'a>,
 }
 
-/// What tells a type from the others: its repository, its FQN and its file,
-/// or the first two alone in C#, where the parts of a `partial` type are one
-/// type (issue #195).
-type TypeKey<'a> = (&'a str, &'a str, &'a str);
+/// What tells a type from the others: its repository, its FQN and its place.
+type TypeKey<'a> = (&'a str, &'a str, Place<'a>);
 
 impl<'a> Declared<'a> {
+    /// `entity`, of the repository `repo_name`, whose projects are `projects`
+    /// when they are known.
+    fn new(repo_name: &'a str, entity: &'a ResolutionEntity, projects: Option<&Projects>) -> Self {
+        let file = entity.file_path.as_str();
+        let place = if !has_extension(file, CSHARP_EXTENSIONS) {
+            Place::File(file)
+        } else if let Some(projects) = projects {
+            let project = projects.csharp_project_of(file);
+            project.map_or(Place::NoProject, Place::Project)
+        } else {
+            Place::Project("")
+        };
+        Self {
+            repo_name,
+            entity,
+            place,
+        }
+    }
+
     /// The key of the type `fqn`, declared where this entity is.
     fn type_key(&self, fqn: &'a str) -> TypeKey<'a> {
-        if has_extension(&self.entity.file_path, CSHARP_EXTENSIONS) {
-            (self.repo_name, fqn, "")
-        } else {
-            (self.repo_name, fqn, &self.entity.file_path)
-        }
+        (self.repo_name, fqn, self.place)
     }
 }
 
@@ -277,7 +305,7 @@ type HierarchyMaps<'a> = (
 
 fn collect_hierarchy<'a>(
     entities: &[Declared<'a>],
-    types: &HashMap<TypeKey<'_>, Uuid>,
+    types: &HashMap<TypeKey<'a>, Uuid>,
     uuid_to_index: &HashMap<Uuid, usize>,
 ) -> HierarchyMaps<'a> {
     let mut supertypes: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
@@ -350,7 +378,52 @@ fn collect_hierarchy<'a>(
                 });
         }
     }
+    add_parts_of_no_project(
+        entities,
+        types,
+        uuid_to_index,
+        &mut supertypes,
+        &mut methods_by_type,
+    );
     (supertypes, methods_by_type)
+}
+
+/// Gives each type a C# project declares what the files of no project declare
+/// of it, a `partial` type having parts in both, unless it has it too: such a
+/// file may be a copy of one of the project.
+fn add_parts_of_no_project<'a>(
+    entities: &[Declared<'a>],
+    types: &HashMap<TypeKey<'a>, Uuid>,
+    uuid_to_index: &HashMap<Uuid, usize>,
+    supertypes: &mut HashMap<Uuid, Vec<Uuid>>,
+    methods_by_type: &mut HashMap<Uuid, Vec<MethodEntry<'a>>>,
+) {
+    let fqn = |uuid: &Uuid| {
+        uuid_to_index
+            .get(uuid)
+            .map(|&idx| &entities[idx].entity.fqn)
+    };
+    let in_projects = types
+        .iter()
+        .filter(|((.., place), _)| matches!(place, Place::Project(_)));
+    for ((repo_name, type_fqn, _), whole) in in_projects {
+        let Some(part) = types.get(&(*repo_name, *type_fqn, Place::NoProject)) else {
+            continue;
+        };
+        let mut inherited = supertypes.get(part).cloned().unwrap_or_default();
+        let known = supertypes.entry(*whole).or_default();
+        inherited.retain(|added| known.iter().all(|known| fqn(known) != fqn(added)));
+        known.extend(inherited);
+
+        let mut declared = methods_by_type.get(part).cloned().unwrap_or_default();
+        let known = methods_by_type.entry(*whole).or_default();
+        declared.retain(|added| {
+            let is_same =
+                |known: &MethodEntry<'_>| known.name == added.name && known.params == added.params;
+            !known.iter().any(is_same)
+        });
+        known.extend(declared);
+    }
 }
 
 /// The declarations of type `s` that `method` can override: same name, and —
@@ -450,22 +523,25 @@ fn apply_override_edges(entities: &mut [ResolutionEntity], edges: Vec<(usize, Uu
 /// upsert. Pure in-memory, batch-local, additive: it only pushes new
 /// `RelationshipType::Overrides` tuples onto method entities' `relationships`.
 pub(crate) fn link_method_overrides(entities: &mut [ResolutionEntity]) {
-    link_method_overrides_with_context(entities, "", &[]);
+    let projects = Projects::of_files(entities.iter().map(|e| e.file_path.as_str()));
+    link_method_overrides_with_context(entities, "", &projects, &[]);
 }
 
 /// [`link_method_overrides`], with `context` standing in for the supertypes
-/// the batch of `repo_name` does not hold: an incremental run re-indexes a
-/// class without its unchanged interface (issue #61), and that of a library
-/// is in another repository (issue #224). `context` holds those types, each
-/// carrying its own supertypes as `Extends` relationships, and their
-/// methods, as read from the graph. Its entities are only declarations to
-/// link to: they gain no edge, and those also in the batch are ignored.
+/// the batch of `repo_name`, whose projects are `projects`, does not hold: an
+/// incremental run re-indexes a class without its unchanged interface (issue
+/// #61), and that of a library is in another repository (issue #224).
+/// `context` holds those types, each carrying its own supertypes as `Extends`
+/// relationships, and their methods, as read from the graph. Its entities are
+/// only declarations to link to: they gain no edge, and those also in the
+/// batch are ignored.
 pub(crate) fn link_method_overrides_with_context(
     entities: &mut [ResolutionEntity],
     repo_name: &str,
+    projects: &Projects,
     context: &[OutsideDeclaration],
 ) {
-    let edges = override_edges(entities, repo_name, context);
+    let edges = override_edges(entities, repo_name, projects, context);
     apply_override_edges(entities, edges);
 }
 
@@ -473,19 +549,20 @@ pub(crate) fn link_method_overrides_with_context(
 fn override_edges(
     batch: &[ResolutionEntity],
     repo_name: &str,
+    projects: &Projects,
     context: &[OutsideDeclaration],
 ) -> Vec<(usize, Uuid)> {
     let batch_uuids: HashSet<Uuid> = batch.iter().map(|e| e.uuid).collect();
     let outside = context
         .iter()
         .filter(|outside| !batch_uuids.contains(&outside.entity.uuid))
-        .map(|outside| Declared {
-            repo_name: &outside.repo_name,
-            entity: &outside.entity,
+        .map(|outside| {
+            let projects = (outside.repo_name == repo_name).then_some(projects);
+            Declared::new(&outside.repo_name, &outside.entity, projects)
         });
     let all: Vec<Declared<'_>> = batch
         .iter()
-        .map(|entity| Declared { repo_name, entity })
+        .map(|entity| Declared::new(repo_name, entity, Some(projects)))
         .chain(outside)
         .collect();
     let (types, uuid_to_index) = build_type_index(&all);
@@ -1634,6 +1711,13 @@ mod tests {
         t
     }
 
+    /// Links the batch of the repository `app`, `context` being what the graph
+    /// holds.
+    fn link_with_context(batch: &mut [ResolutionEntity], context: &[OutsideDeclaration]) {
+        let projects = Projects::default();
+        link_method_overrides_with_context(batch, "app", &projects, context);
+    }
+
     /// What the graph holds for the repository `repo_name`.
     fn outside<const N: usize>(
         repo_name: &str,
@@ -1685,7 +1769,7 @@ mod tests {
         for declaring_repo in ["app", "lib"] {
             let mut linked = batch.clone();
             let context = outside(declaring_repo, [&shape, &shape_area]);
-            link_method_overrides_with_context(&mut linked, "app", &context);
+            link_with_context(&mut linked, &context);
 
             assert!(has_override(&linked[1], shape_area.uuid));
             assert_eq!(override_count(&linked[1]), 1);
@@ -1727,7 +1811,7 @@ mod tests {
                 of_local_run,
             ];
             let context = outside("lib", [&lib_middle, &lib_base, &lib_run]);
-            link_method_overrides_with_context(&mut batch, "app", &context);
+            link_with_context(&mut batch, &context);
 
             assert!(has_override(&batch[3], lib_run.uuid), "{extension}");
             assert_eq!(override_count(&batch[3]), 1, "{extension}");
@@ -1749,7 +1833,7 @@ mod tests {
         let mut batch = vec![c, c_run];
         assert_eq!(outside_supertypes(&batch, Vec::new()).roots, vec![b.uuid]);
         let context = outside("app", [&a, &a_run, &b]);
-        link_method_overrides_with_context(&mut batch, "app", &context);
+        link_with_context(&mut batch, &context);
 
         assert!(has_override(&batch[1], a_run.uuid));
         assert_eq!(override_count(&batch[1]), 1);
@@ -1772,7 +1856,7 @@ mod tests {
 
         let j_f_uuid = j_f.uuid;
         let mut batch = vec![j, j_f, i, c, c_f];
-        link_method_overrides_with_context(&mut batch, "app", &outside("app", [&b, &b_f]));
+        link_with_context(&mut batch, &outside("app", [&b, &b_f]));
 
         assert!(has_override(&batch[4], b_f.uuid));
         assert!(!has_override(&batch[4], j_f_uuid));
@@ -1795,7 +1879,7 @@ mod tests {
             outside_supertypes(&batch, Vec::new()),
             OutsideSupertypes::default()
         );
-        link_method_overrides_with_context(&mut batch, "app", &context);
+        link_with_context(&mut batch, &context);
 
         assert!(has_override(&batch[3], iface_m_uuid));
         assert_eq!(override_count(&batch[3]), 1);
@@ -1866,7 +1950,7 @@ mod tests {
         assert_eq!(parts, vec![cart_a.uuid]);
         assert_eq!(outside_supertypes(&batch, parts).roots, vec![cart_a.uuid]);
         let context = outside("app", [&cart_a, &store, &store_get]);
-        link_method_overrides_with_context(&mut batch, "app", &context);
+        link_with_context(&mut batch, &context);
         assert!(has_override(&batch[1], store_get.uuid));
     }
 

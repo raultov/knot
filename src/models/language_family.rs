@@ -37,6 +37,13 @@ impl LanguageFamily {
             .map(|(_, family)| *family)
     }
 
+    /// Whether the FQN of a type leaves out the project declaring it, though it
+    /// holds its package or its namespace: several projects of a repository may
+    /// then have a type each of one FQN (issue #289).
+    pub(crate) fn has_types_by_project(path: &str) -> bool {
+        matches!(Self::of_file(path), Some(Self::Jvm | Self::CSharp))
+    }
+
     /// The family of the file at `path`, `None` when its name tells none.
     pub fn of_file(path: &str) -> Option<Self> {
         let name = path.rsplit('/').next().unwrap_or(path);

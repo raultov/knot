@@ -9,17 +9,20 @@ use super::context::ResolutionContext;
 use super::cpp;
 use super::hierarchy::{class_in, nested_class};
 use super::modules::{Denoted, Used};
+use super::projects::SeenType;
 use crate::models::{EntityKind, ImportScope};
 
 /// What a path names in a file of a language whose FQNs hold the package or
 /// the namespace: Java, Kotlin, Groovy and C#.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NamedType {
-    /// An indexed type, by its FQN.
-    Indexed(String),
+pub(crate) enum NamedType<'a> {
+    Indexed(SeenType<'a>),
     /// What `members`, in turn, name from the indexed type `owner`, none of
     /// them a type: `Color.RED`, `Dsl.INSTANCE`.
-    MemberOf { owner: String, members: Vec<String> },
+    MemberOf {
+        owner: SeenType<'a>,
+        members: Vec<String>,
+    },
     /// A type no loaded repository declares.
     External,
 }
@@ -48,12 +51,23 @@ pub(super) fn type_of_fqn(fqn: &str, file: &str, ctx: &ResolutionContext<'_>) ->
     declared.find(|uuid| is_type(uuid, ctx))
 }
 
+/// The type `fqn` as code of `file` sees it, if some loaded repository
+/// declares one.
+pub(super) fn seen_type<'a>(
+    fqn: &str,
+    file: &'a str,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<SeenType<'a>> {
+    type_of_fqn(fqn, file, ctx).and_then(|_| SeenType::indexed(fqn, file, ctx))
+}
+
 /// Whether `uuid` is a type, or may be one: its kind is not always known.
-fn is_type(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
-    ctx.kind_of(uuid).is_none_or(|kind| {
-        let is_namespace = matches!(kind, EntityKind::CSharpNamespace | EntityKind::CppNamespace);
-        kind.is_type_like() && !is_namespace
-    })
+pub(super) fn is_type(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
+    ctx.kind_of(uuid).is_none_or(is_type_kind)
+}
+
+pub(super) fn is_type_kind(kind: &EntityKind) -> bool {
+    kind.is_type_like() && !kind.is_namespace()
 }
 
 /// The function a Kotlin or Groovy file imports as `name`, by its FQN: that
@@ -79,10 +93,9 @@ pub(super) fn imported_member<'a>(
 pub(super) fn enclosing_types<'a>(
     caller: &CallerScope<'a>,
     ctx: &'a ResolutionContext<'_>,
-) -> impl Iterator<Item = &'a str> {
+) -> impl Iterator<Item = SeenType<'a>> {
     let file = caller.file_path;
-    scopes_around(caller.enclosing_class_fqn)
-        .filter(move |scope| type_of_fqn(scope, file, ctx).is_some())
+    scopes_around(caller.enclosing_class_fqn).filter_map(move |scope| seen_type(scope, file, ctx))
 }
 
 /// `a.b.C` → `a.b.C`, `a.b`, `a`.
@@ -92,11 +105,11 @@ pub(super) fn scopes_around(fqn: Option<&str>) -> impl Iterator<Item = &str> {
 
 /// The type `path` names where `caller` is. `None` when nothing tells: the
 /// name of a value, or a file whose imports are not read.
-pub(crate) fn named_type(
+pub(crate) fn named_type<'a>(
     path: &str,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<NamedType> {
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<NamedType<'a>> {
     if caller.language == Language::Cpp {
         return cpp::cpp_type(path, caller, ctx);
     }
@@ -107,11 +120,11 @@ pub(crate) fn named_type(
     }
     let is_type = is_type_identifier(names[0]);
     if is_type {
-        let member = |around: &str| member_type(around, names[0], caller.file_path, ctx);
+        let member = |around| member_type(around, names[0], ctx);
         let outer = member_of_object(names[0], caller.object_types, caller, ctx)
             .or_else(|| enclosing_types(caller, ctx).find_map(member));
         if let Some(outer) = outer {
-            return Some(read_from(outer, &names[1..], caller, ctx));
+            return Some(read_from(outer, &names[1..], ctx));
         }
     }
     let named = match caller.language {
@@ -125,7 +138,7 @@ pub(crate) fn named_type(
         // `Key key;` in the `new Table() { … }` of the caller.
         let outer = member_of_object(names[0], caller.inner_object_types, caller, ctx);
         if let Some(outer) = outer {
-            return Some(read_from(outer, &names[1..], caller, ctx));
+            return Some(read_from(outer, &names[1..], ctx));
         }
     }
     named
@@ -133,12 +146,12 @@ pub(crate) fn named_type(
 
 /// The type `name` that one of `types`, those objects of `caller` without a
 /// class of their own are made from, declares or inherits.
-fn member_of_object(
+fn member_of_object<'a>(
     name: &str,
     types: &[String],
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<String> {
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<SeenType<'a>> {
     let outside = CallerScope {
         object_types: &[],
         inner_object_types: &[],
@@ -147,29 +160,28 @@ fn member_of_object(
     types
         .iter()
         .find_map(|made_from| match named_type(made_from, &outside, ctx)? {
-            NamedType::Indexed(fqn) => member_type(&fqn, name, caller.file_path, ctx),
+            NamedType::Indexed(class) => member_type(class, name, ctx),
             _ => None,
         })
 }
 
 /// What `names` read from the type `outer`, in turn, stand for.
-fn read_from(
-    outer: String,
+fn read_from<'a>(
+    outer: SeenType<'a>,
     names: &[&str],
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> NamedType {
+    ctx: &'a ResolutionContext<'_>,
+) -> NamedType<'a> {
     let mut owner = outer;
     for (read, name) in names.iter().enumerate() {
         let rest = &names[read..];
         // The members of a companion object have the FQN of those of its type.
         let is_companion = *name == "Companion"
-            || ctx.kind_of_fqn(&format!("{owner}.{name}"), caller.file_path)
+            || ctx.kind_of_fqn(&format!("{}.{name}", owner.fqn), owner.from)
                 == Some(&EntityKind::KotlinCompanionObject);
         if is_companion && rest.len() > 1 {
             continue;
         }
-        let member = member_type(&owner, name, caller.file_path, ctx).filter(|_| !is_companion);
+        let member = member_type(owner, name, ctx).filter(|_| !is_companion);
         let Some(member) = member else {
             return NamedType::MemberOf {
                 owner,
@@ -182,51 +194,58 @@ fn read_from(
 }
 
 /// The precedence of the JVM languages: a single-type import (by name, or by
-/// the alias of Kotlin and Groovy), then a type of the caller's own package, then an on-demand import.
-/// A name found nowhere is one of the platform.
-fn jvm_type(
+/// the alias of Kotlin and Groovy), then a type of the caller's own package,
+/// then an on-demand import. No code compiles where two of these give a type of
+/// that name: the one the project of the caller declares is meant, as it may
+/// use no other. A name found nowhere is one of the platform.
+fn jvm_type<'a>(
     names: &[&str],
     scope: &ImportScope,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<NamedType> {
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<NamedType<'a>> {
     let first_type = names.iter().position(|name| is_type_identifier(name))?;
     let (name, rest) = (names[first_type], &names[first_type + 1..]);
     // Read from a value or a package: `Limits.MAX`, `holder.CACHE`.
     let is_constant = is_constant_name(name) && ctx.name_to_uuids.contains_key(name);
     let imported = scope.imported(name).filter(|_| first_type == 0);
+    let file = caller.file_path;
     let outer = if first_type > 0 {
-        let outer = names[..=first_type].join(".");
-        type_of_fqn(&outer, caller.file_path, ctx).map(|_| outer)
+        seen_type(&names[..=first_type].join("."), file, ctx)
     } else if let Some(imported) = imported {
-        type_of_fqn(imported, caller.file_path, ctx).map(|_| imported.to_string())
+        seen_type(imported, file, ctx)
     } else {
-        scope
-            .implicit_candidates(name)
-            .find(|fqn| type_of_fqn(fqn, caller.file_path, ctx).is_some())
+        let mut named = scope.implicit_candidates(name);
+        let of_package = named.next().and_then(|fqn| seen_type(&fqn, file, ctx));
+        of_package.or_else(|| {
+            let imported = named.filter_map(|fqn| seen_type(&fqn, file, ctx));
+            let imported: Vec<SeenType<'_>> = imported.collect();
+            let is_own = |class: &&SeenType<'_>| ctx.projects.declare(**class, file, ctx);
+            let own = imported.iter().find(is_own);
+            own.or_else(|| imported.first()).copied()
+        })
     };
     match outer {
-        Some(outer) => Some(read_from(outer, rest, caller, ctx)),
+        Some(outer) => Some(read_from(outer, rest, ctx)),
         None if is_constant && imported.is_none() => None,
         None => Some(NamedType::External),
     }
 }
 
-/// The FQN of the type `member` names in the type `outer`, an FQN: one that
-/// `outer` declares or inherits (issue #229).
-pub(super) fn member_type(
-    outer: &str,
+/// The type `member` names in the type `outer`: one that `outer` declares or
+/// inherits (issue #229).
+pub(super) fn member_type<'a>(
+    outer: SeenType<'a>,
     member: &str,
-    caller_file: &str,
-    ctx: &ResolutionContext<'_>,
-) -> Option<String> {
-    let declared = format!("{outer}.{member}");
-    if type_of_fqn(&declared, caller_file, ctx).is_some() {
-        return Some(declared);
-    }
-    let found = lookup_in_type_hierarchy(outer, member, caller_file, ctx)?;
-    let is_member = is_type(&found, ctx);
-    ctx.fqn_of(&found).filter(|_| is_member).map(str::to_string)
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<SeenType<'a>> {
+    let declared = format!("{}.{member}", outer.fqn);
+    seen_type(&declared, outer.from, ctx).or_else(|| {
+        let found = lookup_in_type_hierarchy(outer, member, ctx)?;
+        let fqn = ctx.fqn_of(&found).filter(|_| is_type(&found, ctx))?;
+        let from = ctx.file_of(&found)?;
+        Some(SeenType { fqn, from })
+    })
 }
 
 /// The FQNs of the local types whose path ends with `path` for `file`, each
@@ -253,12 +272,12 @@ fn types_ending_with<'a>(path: &str, file: &str, ctx: &'a ResolutionContext<'_>)
 /// the innermost first, then one of the namespaces the file uses. A project
 /// may use others for all its files: a type of another namespace is meant
 /// when it is the only one of its name.
-fn csharp_type(
+fn csharp_type<'a>(
     names: &[&str],
     scope: &ImportScope,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext<'_>,
-) -> Option<NamedType> {
+    caller: &CallerScope<'a>,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<NamedType<'a>> {
     let mut names = names.to_vec();
     if let Some(aliased) = scope.imported(names[0]) {
         names.splice(..1, aliased.split('.'));
@@ -269,7 +288,7 @@ fn csharp_type(
             .map(|around| format!("{around}.{path}"))
             .chain([path.to_string()])
             .chain(scope.wildcards.iter().map(|used| format!("{used}.{path}")))
-            .find(|fqn| type_of_fqn(fqn, caller.file_path, ctx).is_some())
+            .find_map(|fqn| seen_type(&fqn, caller.file_path, ctx))
     };
     let file = caller.file_path;
     let is_value = |name: &str| {
@@ -284,14 +303,14 @@ fn csharp_type(
         let path = names[..read].join(".");
         let named =
             in_scope(&path).or_else(|| match types_ending_with(&path, file, ctx).as_slice() {
-                [only] => Some(only.to_string()),
+                [only] => SeenType::indexed(only, file, ctx),
                 several => {
                     is_ambiguous |= !several.is_empty();
                     None
                 }
             });
         if let Some(outer) = named {
-            return Some(read_from(outer, &names[read..], caller, ctx));
+            return Some(read_from(outer, &names[read..], ctx));
         }
     }
     // A property is capitalized as a type is, and so is a namespace.
@@ -366,10 +385,10 @@ fn imported_value(
     let (owner, member) = path.rsplit_once('.')?;
     // The members of a companion object have the FQN of those of its type.
     let owner = owner.strip_suffix(".Companion").unwrap_or(owner);
-    if type_of_fqn(owner, caller.file_path, ctx).is_some() {
-        return lookup_in_type_hierarchy(owner, member, caller.file_path, ctx);
+    match seen_type(owner, caller.file_path, ctx) {
+        Some(owner) => lookup_in_type_hierarchy(owner, member, ctx),
+        None => read_as(path, caller.file_path, ctx),
     }
-    ctx.declared_as(path, caller.file_path).next()
 }
 
 /// The function or the constant that `name`, which is no type, stands for in
@@ -388,8 +407,16 @@ pub(super) fn named_value(
         Some(imported) => imported_value(imported, caller, ctx),
         None => scope
             .implicit_candidates(name)
-            .find_map(|fqn| ctx.declared_as(&fqn, caller.file_path).next()),
+            .find_map(|fqn| read_as(&fqn, caller.file_path, ctx)),
     }
+}
+
+/// What the path `fqn` that code of `file` reads stands for: a function may
+/// share the path of a property, which is the value.
+fn read_as(fqn: &str, file: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let is_value = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_value);
+    let declared = ctx.declared_as(fqn, file);
+    declared.min_by_key(|uuid| !is_value(uuid))
 }
 
 /// What `name`, used as a value in a JavaScript, TypeScript or Python file or
@@ -449,11 +476,11 @@ pub(super) fn referenced_type(
     );
     let value = || is_jvm.then(|| named_value(name, caller, ctx)).flatten();
     match named_type(name, caller, ctx) {
-        Some(NamedType::Indexed(fqn)) => Some(type_of_fqn(&fqn, caller.file_path, ctx)),
+        Some(NamedType::Indexed(class)) => Some(type_of_fqn(class.fqn, class.from, ctx)),
         // The type, when what is read from it is not indexed.
         Some(NamedType::MemberOf { owner, members }) => Some(
-            lookup_in_type_hierarchy(&owner, &members[0], caller.file_path, ctx)
-                .or_else(|| type_of_fqn(&owner, caller.file_path, ctx)),
+            lookup_in_type_hierarchy(owner, &members[0], ctx)
+                .or_else(|| type_of_fqn(owner.fqn, owner.from, ctx)),
         ),
         Some(NamedType::External) => Some(value()),
         None => value().map(Some),
