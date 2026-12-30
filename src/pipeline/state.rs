@@ -105,15 +105,17 @@ pub type ReadHashes = HashMap<PathBuf, String>;
 /// stands for the files of `dir` (not of its subdirectories) whose name ends
 /// with `.ext`, those added later included (issue #81), and `**/*.ext` for
 /// those of every directory (issue #114). A dependency
-/// `jvm-package:<package>` ([`PACKAGE_DEPENDENCY`]) stands for the Java and
-/// Kotlin files declaring that package, wherever they are (issue #105), and
-/// `rust-crate:<manifest>=<layout>` ([`RUST_CRATE_DEPENDENCY`]) for the
-/// crate a Rust file was qualified against (issue #147).
+/// `jvm-package:<package>#<name>` ([`PACKAGE_DEPENDENCY`]) stands for the Java
+/// and Kotlin files declaring that name in that package, wherever they are
+/// (issue #105), and `rust-crate:<manifest>=<layout>`
+/// ([`RUST_CRATE_DEPENDENCY`]) for the crate a Rust file was qualified against
+/// (issue #147).
 pub type FileDependencies = BTreeMap<String, BTreeSet<String>>;
 
-/// Prefix of a [`FileDependencies`] entry naming a Java/Kotlin package
-/// rather than a path: a constant resolved nowhere may be declared later by
-/// any file of its package, whatever its directory (issue #105).
+/// Prefix of a [`FileDependencies`] entry naming a type or a constant of a
+/// Java/Kotlin package rather than a path, `<package>#<name>`: any file of the
+/// package may declare it later, whatever its directory (issue #105). Up to
+/// version 1.39.3 an entry named the package only, for all its files.
 pub(crate) const PACKAGE_DEPENDENCY: &str = "jvm-package:";
 
 /// Prefix of a [`FileDependencies`] entry naming the crate a Rust file's
@@ -449,14 +451,10 @@ impl IndexState {
             .collect();
         changed_keys.extend(deleted.iter().cloned());
 
-        // The packages the changed Java/Kotlin files declare, read only
-        // when a dependency names a package (issue #105).
-        let changed_packages: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
-        let declares_package = |package: &str| {
-            changed_packages
-                .get_or_init(|| declared_packages(modified.iter().chain(&added)))
-                .contains(package)
-        };
+        let changed_names = changed_package_dependencies(
+            self.file_dependencies.values().flatten(),
+            modified.iter().chain(&added),
+        );
         // The changed manifests, read only when a Rust file depends on its
         // crate (issue #147).
         let manifest_changes: std::cell::OnceCell<HashMap<String, Option<String>>> =
@@ -474,8 +472,8 @@ impl IndexState {
                 let key = to_repo_relative(file_path, repo_root);
                 self.file_dependencies.get(&key).is_some_and(|deps| {
                     deps.iter().any(|dep| {
-                        if let Some(package) = dep.strip_prefix(PACKAGE_DEPENDENCY) {
-                            declares_package(package)
+                        if dep.starts_with(PACKAGE_DEPENDENCY) {
+                            changed_names.contains(dep.as_str())
                         } else if let Some(entry) = dep.strip_prefix(RUST_CRATE_DEPENDENCY) {
                             crate_changed(&key, entry)
                         } else {
@@ -632,17 +630,36 @@ fn manifest_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// The packages the Java and Kotlin files among `files` declare (`""`: the
-/// default package), those that cannot be read aside.
-fn declared_packages<'a>(files: impl Iterator<Item = &'a PathBuf>) -> HashSet<String> {
-    files
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| matches!(ext, "java" | "kt"))
-        })
-        .filter_map(|path| crate::pipeline::parser::declared_jvm_package(path))
-        .collect()
+/// The [`PACKAGE_DEPENDENCY`]s among `dependencies` that one of the `changed`
+/// files declares. Those files are read only when there are some.
+fn changed_package_dependencies<'a>(
+    dependencies: impl Iterator<Item = &'a String>,
+    changed: impl Iterator<Item = &'a PathBuf>,
+) -> HashSet<&'a str> {
+    let mut by_package: HashMap<&str, HashMap<&str, &'a str>> = HashMap::new();
+    for dependency in dependencies {
+        if let Some(entry) = dependency.strip_prefix(PACKAGE_DEPENDENCY) {
+            let (package, name) = entry.split_once('#').unwrap_or((entry, ""));
+            let names = by_package.entry(package).or_default();
+            names.insert(name, dependency);
+        }
+    }
+    let mut found = HashSet::new();
+    if by_package.is_empty() {
+        return found;
+    }
+    let is_jvm = |path: &&PathBuf| path.extension().is_some_and(|e| e == "java" || e == "kt");
+    for path in changed.filter(is_jvm) {
+        let package = crate::pipeline::parser::declared_jvm_package(path);
+        if let Some(names) = package.and_then(|package| by_package.get(package.as_str())) {
+            let declared = crate::pipeline::parser::declared_jvm_names(path);
+            let changed = names
+                .iter()
+                .filter(|(name, _)| name.is_empty() || declared.contains(**name));
+            found.extend(changed.map(|(_, dependency)| dependency));
+        }
+    }
+    found
 }
 
 /// Tracing macros carry a large clippy cognitive-complexity cost, so the
@@ -1071,10 +1088,11 @@ mod tests {
         assert_eq!(modified, vec![controller]);
     }
 
-    /// Issue #105: an unchanged controller whose lookup found a constant
-    /// nowhere in a package is re-parsed when a Java or Kotlin file
-    /// declaring that package is added or edited, whatever its directory;
-    /// a file of another package leaves it unchanged.
+    /// Issue #105: an unchanged controller whose lookup found a type nowhere,
+    /// or only in another directory, is re-parsed when a Java or Kotlin file
+    /// declaring it in that package is added or edited, whatever its
+    /// directory. One whose dependency names the package only, as version
+    /// 1.39.3 wrote it, is when any file of the package is.
     #[test]
     fn test_classify_files_reparses_dependents_of_packages() {
         let dir = tempdir().unwrap();
@@ -1085,33 +1103,42 @@ mod tests {
             fs::write(&path, content).unwrap();
             path
         };
-        let controller = write("src/api/Controller.kt", "package com.x\n");
+        let named = write("src/api/Named.kt", "package com.x\n");
+        let whole = write("src/api/Whole.kt", "package com.x\n");
         let mut state = IndexState::default();
-        state.file_hashes.insert(
-            "src/api/Controller.kt".to_string(),
-            IndexState::compute_file_hash(&controller).unwrap(),
+        for (file, dependency) in [(&named, "com.x#Paths"), (&whole, "com.x")] {
+            let key = to_repo_relative(file, repo_root);
+            let hash = IndexState::compute_file_hash(file).unwrap();
+            state.file_hashes.insert(key.clone(), hash);
+            let dependency = format!("{PACKAGE_DEPENDENCY}{dependency}");
+            state
+                .file_dependencies
+                .insert(key, [dependency].into_iter().collect());
+        }
+        let mut current = vec![named.clone(), whole.clone()];
+        let mut classify = |added: PathBuf| {
+            current.push(added);
+            let (unchanged, modified, added, _) =
+                state.classify_files(&current, repo_root).unwrap();
+            assert_eq!(added.len(), current.len() - 2);
+            (unchanged, modified)
+        };
+
+        let elsewhere = write("src/Other.kt", "// header\npackage com.y\nobject Paths\n");
+        let both = (vec![named.clone(), whole.clone()], vec![]);
+        assert_eq!(classify(elsewhere), both);
+        let unrelated = write("src/notes.md", "package com.x\nobject Paths\n");
+        assert_eq!(classify(unrelated), both);
+        let user = write(
+            "src/User.java",
+            "package com.x;\nclass User extends Paths {}\n",
         );
-        state.file_dependencies = [(
-            "src/api/Controller.kt".to_string(),
-            [format!("{PACKAGE_DEPENDENCY}com.x")].into_iter().collect(),
-        )]
-        .into_iter()
-        .collect();
-
-        let elsewhere = write("src/Other.kt", "// header\npackage com.y\n");
-        let unrelated = write("src/notes.md", "package com.x\n");
-        let current = [controller.clone(), elsewhere.clone(), unrelated.clone()];
-        let (unchanged, modified, added, _) = state.classify_files(&current, repo_root).unwrap();
-        assert_eq!(unchanged, vec![controller.clone()]);
-        assert!(modified.is_empty());
-        assert_eq!(added.len(), 2);
-
-        let routes = write("src/Routes.kt", "@file:JvmName(\"R\")\npackage com.x\n");
-        let current = [controller.clone(), elsewhere, unrelated, routes];
-        let (unchanged, modified, added, _) = state.classify_files(&current, repo_root).unwrap();
-        assert!(unchanged.is_empty());
-        assert_eq!(modified, vec![controller]);
-        assert_eq!(added.len(), 3);
+        assert_eq!(classify(user), (vec![named.clone()], vec![whole.clone()]));
+        let paths = write(
+            "src/R.kt",
+            "@file:JvmName(\"R\")\npackage com.x\nobject Paths\n",
+        );
+        assert_eq!(classify(paths), (vec![], vec![named, whole]));
     }
 
     /// Issue #82: a file the parser could not read is remembered while it

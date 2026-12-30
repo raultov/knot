@@ -5,36 +5,33 @@
 //!
 //! The owner type is found through the endpoint file's imports and package
 //! ([`ImportScope`]), or for a bare Java name through its static imports
-//! (issue #80), then its file among the parsed entities or, when it was not
-//! re-parsed (incremental runs), by the JVM layout convention
-//! `<source root>/<package path>/<Type>.java|.kt`, else among the files
-//! declaring its package wherever they are (issue #90). A type nested in
-//! another is in the file of that one (issue #284). A bare name is first
-//! looked for in the types of other files that the one of the endpoint
-//! inherits from (issue #283), and one that starts with a type last, since
-//! these may have it (`Items.ALL`). A Kotlin top-level
-//! constant is looked up in its package: the parsed file declaring it, else
-//! the `.kt` files of the package directory (issue #79), else the other
-//! files declaring the package. Java names it after the class its file is
-//! compiled to, which no file declares (`RoutesKt.ITEMS`, issue #274).
-//! Constants of that file are read from its
-//! source; a constant that still cannot be resolved keeps its
+//! (issue #80), then in the file declaring it ([`RepoFiles`]), whatever its
+//! directory (issue #90). Each module of the repository may declare a type of
+//! that name: the file taken is that of the endpoint's own, else the nearest
+//! one (issue #287). A type nested in another is in the file of that one
+//! (issue #284). A bare name is first looked for in the types of other files
+//! that the one of the endpoint inherits from (issue #283), and one that
+//! starts with a type last, since these may have it (`Items.ALL`). A Kotlin
+//! top-level constant is looked up in its package in the same way (issue
+//! #79). Java names it after the class its file is compiled to, which no file
+//! declares (`RoutesKt.ITEMS`, issue #274). Constants of that file are read
+//! from its source; a constant that still cannot be resolved keeps its
 //! `<expression>` placeholder. Only the files of the batch and those file
-//! discovery returns are ever read ([`RepoFiles`], issues #85, #86).
+//! discovery returns are ever read (issues #85, #86).
 //!
 //! The constant found may be built from those of a third file, or be one its
 //! type inherits from there. Their names are looked for in the same way from
 //! where they are written ([`Place`]): through the imports and the package of
 //! the file declaring the constant, not those of the endpoint (issue #286).
 //!
-//! Every file looked at, found or not, is reported as a dependency of the
-//! endpoint's file, so that a change to one of them re-parses the
-//! endpoint's file on the next incremental run (issue #74). So is a package
-//! directory listed without finding the constant, as `<dir>/*.kt`: a file
-//! added to it later may declare it (issue #81). And so is the package of a
-//! constant resolved nowhere, as `jvm-package:<package>`: a file declaring
-//! that package may bring it later from any directory (issue #105).
+//! Every file looked at is reported as a dependency of the endpoint's file, so
+//! that a change to one of them re-parses the endpoint's file on the next
+//! incremental run (issue #74). So is what is not in the directory of its
+//! package, a type or a Kotlin constant, as `jvm-package:<package>#<name>`: a
+//! file may declare it later there (issue #81) or in another directory
+//! (issue #105), even when one farther away has it.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::rc::Rc;
@@ -43,7 +40,7 @@ use std::sync::Arc;
 use super::annotation::{JvmLanguage, properties_as_unknown};
 use super::clients::{names_foreign_constants, with_foreign_constants};
 use super::constants::{
-    Constant, FileConstants, MAX_VALUE_BYTES, extract_string_constants, file_class, member_of,
+    FileConstants, MAX_VALUE_BYTES, extract_string_constants, file_class, member_of, split_package,
 };
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
@@ -61,10 +58,6 @@ type ConstantsCache = HashMap<String, Option<Rc<FileConstants>>>;
 /// from what is no constant: no other one of that name stands for it.
 type Found = Option<String>;
 
-/// The dependency pattern naming the `.kt` files of a directory (see
-/// [`FileDependencies`]).
-const KOTLIN_FILES: &str = "*.kt";
-
 /// How many constants, each built from the next one, and types, each
 /// inheriting from the next one, are followed from file to file: a quarter of
 /// what the stack of a thread holds in a debug build.
@@ -78,16 +71,8 @@ pub(crate) fn resolve_cross_file_constants(
     entities: &mut Vec<ParsedEntity>,
     repo_root: &Path,
 ) -> FileDependencies {
-    let declared = DeclaringFiles {
-        types: declaring_files(entities, |e| is_jvm_type(&e.kind)),
-        top_level_constants: declaring_files(entities, is_kotlin_top_level_property),
-    };
-    let files = RepoFiles::new(
-        repo_root,
-        entities.iter().map(|e| e.file_path.clone()).collect(),
-    );
+    let files = RepoFiles::new(repo_root, entities);
     let mut lookup = OwnerLookup {
-        declared: &declared,
         files: &files,
         cache: ConstantsCache::new(),
         answers: HashMap::new(),
@@ -142,37 +127,6 @@ fn resolved_endpoint(
     rename_endpoint(endpoint, &format!("{verb} {resolved}"))
 }
 
-/// FQN → files of the parsed entities `keep` selects, sorted.
-fn declaring_files(
-    entities: &[ParsedEntity],
-    keep: impl Fn(&ParsedEntity) -> bool,
-) -> HashMap<String, BTreeSet<String>> {
-    let mut files: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for entity in entities.iter().filter(|e| keep(e)) {
-        files
-            .entry(entity.fqn.clone())
-            .or_default()
-            .insert(entity.file_path.clone());
-    }
-    files
-}
-
-fn is_jvm_type(kind: &EntityKind) -> bool {
-    matches!(
-        kind,
-        EntityKind::Class
-            | EntityKind::Interface
-            | EntityKind::Enum
-            | EntityKind::KotlinClass
-            | EntityKind::KotlinInterface
-            | EntityKind::KotlinObject
-    )
-}
-
-fn is_kotlin_top_level_property(entity: &ParsedEntity) -> bool {
-    entity.kind == EntityKind::KotlinProperty && entity.enclosing_class.is_none()
-}
-
 /// Rewrite every `<expr>` of `path` with `resolve(expr)` when it succeeds.
 pub(super) fn substitute_placeholders(
     path: &str,
@@ -194,13 +148,6 @@ pub(super) fn substitute_placeholders(
     }
     out.push_str(rest);
     out
-}
-
-/// The files of the batch declaring types and Kotlin top-level properties,
-/// by FQN.
-struct DeclaringFiles {
-    types: HashMap<String, BTreeSet<String>>,
-    top_level_constants: HashMap<String, BTreeSet<String>>,
 }
 
 /// Where a name is written, which tells what it stands for.
@@ -242,6 +189,57 @@ impl Place {
     }
 }
 
+/// A constant that a name may stand for.
+struct Candidate {
+    /// Its FQN: `com.x.Api.Items.ALL`.
+    fqn: String,
+    /// The FQNs of what a file having it declares: one of the types it is in, or
+    /// itself for a Kotlin one outside any type.
+    declared: Vec<String>,
+}
+
+impl Candidate {
+    /// The constant `name` of the type `owner`.
+    fn member(owner: &str, name: &str) -> Self {
+        Self {
+            fqn: member_of(owner, name),
+            declared: with_types_around(owner).map(str::to_string).collect(),
+        }
+    }
+
+    /// The constant `name` of the type `owner` where Java names it: that type
+    /// may be the class a Kotlin file is compiled to, whose constants are
+    /// declared outside any type ([`file_class`], issue #274).
+    fn java_member(owner: &str, name: &str) -> Self {
+        let mut candidate = Self::member(owner, name);
+        if candidate.declared.len() == 1 {
+            let package = split_package(owner).0;
+            candidate.declared.push(member_of(package, name));
+        }
+        candidate
+    }
+
+    /// The constant `name` that a Kotlin file of `package` declares outside any
+    /// type.
+    fn top_level(package: &str, name: &str) -> Self {
+        let fqn = member_of(package, name);
+        Self {
+            declared: vec![fqn.clone()],
+            fqn,
+        }
+    }
+}
+
+/// What a file tells of a [`Candidate`].
+enum Told {
+    /// It declares neither the constant nor a type around it.
+    Nothing,
+    /// It declares a type around it, without the one it would be in.
+    NoType,
+    /// It declares the constant or the type it is in, which may not have it.
+    Constant(Option<Found>),
+}
+
 /// What a name stands for in a place, `None` when no constant has it, and the
 /// files looked at to tell.
 #[derive(Default)]
@@ -253,7 +251,6 @@ struct Answer {
 /// Where the constants named by endpoints, by client calls and by the
 /// constants of other files can be found.
 struct OwnerLookup<'a> {
-    declared: &'a DeclaringFiles,
     files: &'a RepoFiles<'a>,
     cache: ConstantsCache,
     /// By file, what holds the name in it, and the name.
@@ -262,7 +259,8 @@ struct OwnerLookup<'a> {
     place: Place,
     /// How many names led to the one looked for.
     depth: usize,
-    /// Repo-relative paths of the files looked at, found or not.
+    /// What was looked at: repo-relative paths, and names as
+    /// [`PACKAGE_DEPENDENCY`]s.
     consulted: BTreeSet<String>,
 }
 
@@ -351,62 +349,111 @@ impl OwnerLookup<'_> {
     /// demand (issue #80).
     fn statically_imported_constant(&mut self, name: &str) -> Option<Found> {
         let scope = self.place.imports.clone()?;
-        scope
-            .static_owners(name)
-            .into_iter()
-            .find_map(|owner| self.member_constant(owner, name))
+        let owners = scope.static_owners(name).into_iter();
+        let mut candidates = owners.map(|owner| Candidate::java_member(owner, name));
+        candidates.find_map(|candidate| self.first_declared(&[candidate]))
     }
 
     fn scope(&self) -> Option<&ImportScope> {
         self.place.imports.as_deref()
     }
 
-    /// The value of the constant `name` of the type `owner`: in the file
-    /// declaring it when it was parsed, else at its layout paths, else in
-    /// the other files declaring its package, those of the types around it
-    /// included, else in the Kotlin files declaring the constant outside any
-    /// type.
+    /// The value of the constant `name` of the type `owner`.
     fn member_constant(&mut self, owner: &str, name: &str) -> Option<Found> {
-        let owner_fqns = self.owner_fqns(owner);
-        let found = owner_fqns.iter().find_map(|fqn| {
-            let key = member_of(fqn, name);
-            with_types_around(fqn)
-                .find_map(|fqn| {
-                    let owner_files = self.owner_files(fqn);
-                    self.member_in(&owner_files, &key)
-                        .or_else(|| self.member_in(&self.package_files(fqn, &owner_files), &key))
-                })
-                .or_else(|| self.member_in(&self.top_level_files(fqn, name), &key))
-        });
-        if found.is_none() {
-            for fqn in owner_fqns.iter().flat_map(|fqn| with_types_around(fqn)) {
-                self.consult_package(split_package(fqn).0);
+        let candidate = match self.place.language {
+            JvmLanguage::Java => Candidate::java_member,
+            JvmLanguage::Kotlin => Candidate::member,
+        };
+        let owners = self.owner_fqns(owner).into_iter();
+        let candidates: Vec<Candidate> = owners.map(|owner| candidate(&owner, name)).collect();
+        self.first_declared(&candidates)
+    }
+
+    /// The value of the first of `candidates` that a file declares, `None` when
+    /// the type it is in does not have it.
+    ///
+    /// Each module of a repository may declare a type of the same FQN: the one
+    /// meant is in the file nearest to the place. What the module of the place
+    /// declares comes before what only others do, whatever the order of the
+    /// candidates.
+    fn first_declared(&mut self, candidates: &[Candidate]) -> Option<Found> {
+        // No file is nearer for the first one than those in the directory of
+        // its package under the same source root: the others are not read.
+        let first = candidates.first()?;
+        for declared in &first.declared {
+            if let Some(dir) = self.package_dir(split_package(declared).0) {
+                for file in self.files.declaring_in(&dir, declared) {
+                    if let Told::Constant(found) = self.told_by(&file, &first.fqn) {
+                        return found;
+                    }
+                }
             }
         }
-        found
+        let module = module_depth(&self.place.file);
+        let mut files = BTreeSet::new();
+        for (order, candidate) in candidates.iter().enumerate() {
+            for declared in &candidate.declared {
+                for file in self.declaring(declared) {
+                    let shared = shared_directories(&file, &self.place.file);
+                    files.insert((Reverse(shared.min(module)), order, Reverse(shared), file));
+                }
+            }
+        }
+        let mut told = BTreeSet::new();
+        let mut type_at = None;
+        for (nearness, order, _, file) in files {
+            // Once a type is found, those farther away are not the one meant.
+            if type_at.is_some_and(|nearer| nearer != nearness) {
+                break;
+            }
+            if told.contains(&order) {
+                continue;
+            }
+            match self.told_by(&file, &candidates[order].fqn) {
+                Told::Nothing => continue,
+                Told::NoType => {}
+                Told::Constant(None) => type_at = Some(nearness),
+                Told::Constant(found) => return found,
+            }
+            told.insert(order);
+        }
+        None
     }
 
-    /// The value of the constant `key` (`pkg.Owner.NAME`) in the first of
-    /// `files` that has it.
-    fn member_in(&mut self, files: &[String], key: &str) -> Option<Found> {
-        files.iter().find_map(|file| {
-            self.found_in(file, |c| c.member(key))
-                .or_else(|| self.inherited_in(file, key))
-        })
-    }
-
-    /// The value of the constant `key` that a type of `file` has from one of
-    /// another file: `Paths.API` with `class Paths extends Base`.
-    fn inherited_in(&mut self, file: &str, key: &str) -> Option<Found> {
-        let constants = self.constants_of(file)?;
-        self.outside_types(file, &constants, &constants.inherited_members(key))
-    }
-
-    /// Record `package` as consulted: its constant was found nowhere, and a
-    /// file declaring the package may bring it later (issue #105).
-    fn consult_package(&mut self, package: &str) {
+    /// All the files declaring `fqn`, a type or a Kotlin constant outside any,
+    /// which is recorded as consulted: another one may declare it later.
+    fn declaring(&mut self, fqn: &str) -> BTreeSet<String> {
+        let (package, name) = split_package(fqn);
         self.consulted
-            .insert(format!("{PACKAGE_DEPENDENCY}{package}"));
+            .insert(format!("{PACKAGE_DEPENDENCY}{package}#{name}"));
+        self.files.declaring(fqn)
+    }
+
+    /// What the repo-relative `file`, which is recorded as consulted, tells of
+    /// the constant `fqn`. A type may have it, or the type it is in, from one of
+    /// another file: `Paths.API` with `class Paths extends Base`.
+    fn told_by(&mut self, file: &str, fqn: &str) -> Told {
+        self.consulted.insert(file.to_string());
+        let is_own = file == self.place.file;
+        let Some(constants) = self.constants_of(file) else {
+            return Told::Nothing;
+        };
+        let Some(constant) = constants.member(fqn, is_own) else {
+            let Some((is_in_type, names)) = constants.inherited_members(fqn) else {
+                return Told::Nothing;
+            };
+            return match self.outside_types(file, &constants, &names) {
+                None if !is_in_type => Told::NoType,
+                found => Told::Constant(found),
+            };
+        };
+        let place = Place::in_type(constants.type_of(constant), file, &constants);
+        let value = constant.value.as_deref().map(|value| {
+            self.written_in(place, |lookup| {
+                substitute_placeholders(value, |expr| lookup.constant(expr))
+            })
+        });
+        Told::Constant(Some(value.filter(|value| value.len() <= MAX_VALUE_BYTES)))
     }
 
     /// Candidate FQNs of `owner` in Java/Kotlin precedence order: `Api` and
@@ -428,118 +475,26 @@ impl OwnerLookup<'_> {
         candidates.into_iter().map(|fqn| fqn + nested).collect()
     }
 
-    /// The file declaring `owner_fqn` when it was parsed, else its paths by
-    /// the JVM layout convention relative to the source root of the place's
-    /// file.
-    fn owner_files(&self, owner_fqn: &str) -> Vec<String> {
-        if let Some(files) = self.declared.types.get(owner_fqn) {
-            return files.iter().cloned().collect();
-        }
-        let Some(root) = source_root(&self.place.file, self.scope()) else {
-            return Vec::new();
-        };
-        let relative = owner_fqn.replace('.', "/");
-        ["java", "kt"]
-            .iter()
-            .map(|ext| join_relative(&root, &format!("{relative}.{ext}")))
-            .collect()
-    }
-
-    /// The files outside the batch declaring the package of `owner_fqn` and
-    /// naming its type, wherever they are, `tried` aside: a source tree
-    /// whose directories do not follow the packages (issue #90). None when
-    /// the batch declares the type.
-    fn package_files(&self, owner_fqn: &str, tried: &[String]) -> Vec<String> {
-        if self.declared.types.contains_key(owner_fqn) {
-            return Vec::new();
-        }
-        let (package, owner) = split_package(owner_fqn);
-        self.files
-            .declaring_package(package, &[".java", ".kt"], owner)
-            .into_iter()
-            .filter(|file| !tried.contains(file))
-            .collect()
-    }
-
-    /// The Kotlin files of the package of `owner_fqn` that may declare the
-    /// constant `name` outside any type. Java names it as a member of the class
-    /// its file is compiled to ([`file_class`], issue #274).
-    fn top_level_files(&self, owner_fqn: &str, name: &str) -> Vec<String> {
-        if self.place.language != JvmLanguage::Java {
-            return Vec::new();
-        }
-        let package = split_package(owner_fqn).0;
-        let parsed = self
-            .declared
-            .top_level_constants
-            .get(&member_of(package, name));
-        let others = self.files.declaring_package(package, &[".kt"], name);
-        parsed
-            .into_iter()
-            .flatten()
-            .cloned()
-            .chain(others)
-            .collect()
-    }
-
     /// The value of the Kotlin top-level constant the bare `name` denotes:
     /// the one imported under that name, else the one of the file's package,
     /// else one of a package imported on demand.
     fn top_level_constant(&mut self, name: &str) -> Option<Found> {
-        let scope = self.place.imports.clone()?;
-        if let Some(fqn) = scope.imported(name) {
+        let scope = self.scope()?;
+        let candidates = match scope.imported(name) {
             // `import com.x.NAME` (top level) or `import com.x.Routes.NAME`
             // (an object's constant); an alias renames the last segment.
-            let (container, declared_name) = fqn.rsplit_once('.').unwrap_or(("", fqn));
-            return self
-                .top_level_in_package(container, declared_name)
-                .or_else(|| self.member_constant(container, declared_name));
-        }
-        let own_package = scope.package.clone().unwrap_or_default();
-        std::iter::once(own_package)
-            .chain(scope.wildcards.iter().cloned())
-            .find_map(|package| self.top_level_in_package(&package, name))
-    }
-
-    /// The value of the top-level constant `name` of `package`: in the
-    /// parsed file declaring it, else in the `.kt` files of the package
-    /// directory, else in the other `.kt` files declaring the package
-    /// (issue #90). A directory where no file declares it is recorded as
-    /// consulted too, as `<dir>/*.kt` (issue #81), and so is the package
-    /// (issue #105).
-    fn top_level_in_package(&mut self, package: &str, name: &str) -> Option<Found> {
-        let declared = self.declared;
-        if let Some(files) = declared.top_level_constants.get(&member_of(package, name)) {
-            return files
-                .iter()
-                .find_map(|file| self.found_in(file, |c| c.top_level(name)));
-        }
-        let dir = self.package_dir(package);
-        let in_dir = dir
-            .as_deref()
-            .map(|dir| self.kotlin_files_in(dir))
-            .unwrap_or_default();
-        let found = in_dir
-            .iter()
-            .find_map(|file| self.found_in(file, |c| c.top_level(name)))
-            .or_else(|| {
-                let elsewhere: Vec<String> = self
-                    .files
-                    .declaring_package(package, &[".kt"], name)
-                    .into_iter()
-                    .filter(|file| !in_dir.contains(file))
-                    .collect();
-                elsewhere
-                    .iter()
-                    .find_map(|file| self.found_in(file, |c| c.top_level(name)))
-            });
-        if found.is_none() {
-            if let Some(dir) = dir {
-                self.consulted.insert(join_relative(&dir, KOTLIN_FILES));
+            Some(fqn) => {
+                let (container, name) = split_package(fqn);
+                let mut candidate = Candidate::member(container, name);
+                candidate.declared.push(fqn.to_string());
+                vec![candidate]
             }
-            self.consult_package(package);
-        }
-        found
+            None => std::iter::once(scope.package.as_deref().unwrap_or_default())
+                .chain(scope.wildcards.iter().map(String::as_str))
+                .map(|package| Candidate::top_level(package, name))
+                .collect(),
+        };
+        self.first_declared(&candidates)
     }
 
     /// The repo-relative directory of `package`: that of the place's file for
@@ -557,37 +512,6 @@ impl OwnerLookup<'_> {
         }
     }
 
-    /// The `.kt` files of the repo-relative `dir`, the place's own file aside
-    /// (its constants are already applied).
-    fn kotlin_files_in(&self, dir: &str) -> Vec<String> {
-        self.files
-            .files_in(dir, ".kt")
-            .into_iter()
-            .filter(|file| *file != self.place.file)
-            .collect()
-    }
-
-    /// The value of the constant `get` finds in the repo-relative `file`,
-    /// which is recorded as consulted. No other file sees a private one.
-    fn found_in(
-        &mut self,
-        file: &str,
-        get: impl Fn(&FileConstants) -> Option<&Constant>,
-    ) -> Option<Found> {
-        self.consulted.insert(file.to_string());
-        let is_own = file == self.place.file;
-        let constants = self.constants_of(file)?;
-        let constant = get(&constants).filter(|c| is_own || !c.is_private)?;
-        let Some(value) = &constant.value else {
-            return Some(None);
-        };
-        let place = Place::in_type(constants.type_of(constant), file, &constants);
-        let value = self.written_in(place, |lookup| {
-            substitute_placeholders(value, |expr| lookup.constant(expr))
-        });
-        Some(Some(value).filter(|value| value.len() <= MAX_VALUE_BYTES))
-    }
-
     /// The constants of the repo-relative `file`. One [`RepoFiles`] does not
     /// list is never read (issues #85, #86).
     fn constants_of(&mut self, file: &str) -> Option<Rc<FileConstants>> {
@@ -602,10 +526,18 @@ impl OwnerLookup<'_> {
     }
 }
 
-/// The package and the simple name of a type outside any other: (`com.x`,
-/// `Api`) for `com.x.Api`.
-fn split_package(fqn: &str) -> (&str, &str) {
-    fqn.rsplit_once('.').unwrap_or(("", fqn))
+/// How many directories hold the sources of the module that the repo-relative
+/// `file` is in: 2 for `orders/src`, 0 when none is a `src`.
+fn module_depth(file: &str) -> usize {
+    let directories: Vec<&str> = file.split('/').collect();
+    let sources = directories.iter().rposition(|name| *name == "src");
+    sources.map_or(0, |at| at + 1)
+}
+
+/// How many directories the repo-relative `a` and `b` are both in.
+fn shared_directories(a: &str, b: &str) -> usize {
+    let both = a.split('/').zip(b.split('/'));
+    both.take_while(|(a, b)| a == b).count()
 }
 
 /// The FQN `fqn` of a type, then those of the types it is nested in, the

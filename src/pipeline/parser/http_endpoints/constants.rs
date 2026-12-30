@@ -121,16 +121,11 @@ impl FileConstants {
         self.imports.package.as_deref().unwrap_or_default()
     }
 
-    /// The constant whose FQN is `fqn`, when the file declares it.
-    pub(super) fn member(&self, fqn: &str) -> Option<&Constant> {
+    /// The constant whose FQN is `fqn`, when the file declares it. No other
+    /// file, unless `is_own`, sees a private one.
+    pub(super) fn member(&self, fqn: &str, is_own: bool) -> Option<&Constant> {
         let constant = self.constant_at(FILE, self.path_of(fqn)?)?;
-        Some(&self.constants[constant])
-    }
-
-    /// The constant `name` declared outside any type: only these are visible
-    /// by their bare name from other files (Kotlin top-level `const val`).
-    pub(super) fn top_level(&self, name: &str) -> Option<&Constant> {
-        Some(&self.constants[self.constant_in(FILE, name)?])
+        Some(&self.constants[constant]).filter(|constant| is_own || !constant.is_private)
     }
 
     /// The FQN of the type declaring `constant`, one of the file.
@@ -148,12 +143,16 @@ impl FileConstants {
             .collect()
     }
 
-    /// What `fqn` may name among what the type of the file it leads to has from
-    /// types of other files: `Base.API` for `com.x.Paths.API`.
-    pub(super) fn inherited_members(&self, fqn: &str) -> Vec<String> {
+    /// What the constant `fqn` may be among what the innermost type of the file
+    /// around it, if any, has from types of other files: `Base.API` for
+    /// `com.x.Paths.API`. And whether this type is the one it is in.
+    pub(super) fn inherited_members(&self, fqn: &str) -> Option<(bool, Vec<String>)> {
         match self.place_of(fqn) {
-            (FILE, _) => Vec::new(),
-            (heir, path) => self.in_foreign_supertypes(heir, path).collect(),
+            (FILE, _) => None,
+            (heir, path) => {
+                let names = self.in_foreign_supertypes(heir, path).collect();
+                Some((!path.contains('.'), names))
+            }
         }
     }
 
@@ -489,6 +488,12 @@ pub(super) fn member_of(owner: &str, name: &str) -> String {
     } else {
         format!("{owner}.{name}")
     }
+}
+
+/// The package, or the type, that declares what has the FQN `fqn`, and its
+/// name there: (`com.x`, `Api`) for `com.x.Api`.
+pub(super) fn split_package(fqn: &str) -> (&str, &str) {
+    fqn.rsplit_once('.').unwrap_or(("", fqn))
 }
 
 /// The constants of the file `root` is the tree of.

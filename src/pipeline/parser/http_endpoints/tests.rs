@@ -537,9 +537,9 @@ fn dependency_set(files: &[&str]) -> std::collections::BTreeSet<String> {
 }
 
 /// Issue #74: each file's endpoints report the files they looked up route
-/// constants in — the one found and, for a constant found nowhere, the
-/// paths where its owner type would be and its package, which a file of
-/// any directory may declare (issue #105) — so that a change to one of
+/// constants in — the one found and, for a constant found nowhere, its owner
+/// type, or itself as a Kotlin one outside any, which a file of any directory
+/// may declare in its package (issue #105) — so that a change to one of
 /// them re-parses the endpoint's file.
 #[test]
 fn test_route_constants_report_their_files() {
@@ -548,9 +548,8 @@ fn test_route_constants_report_their_files() {
         RESOURCE_JAVA.0.to_string(),
         dependency_set(&[
             PATHS_JAVA.0,
-            "jvm-package:com.shop.web",
-            "src/main/java/com/shop/web/Missing.java",
-            "src/main/java/com/shop/web/Missing.kt",
+            "jvm-package:com.shop.web#GONE",
+            "jvm-package:com.shop.web#Missing",
         ]),
     )]
     .into_iter()
@@ -622,12 +621,12 @@ fn test_kotlin_top_level_route_constants_from_other_files() {
     }
 }
 
-/// Issue #81: a package directory listed without finding a bare Kotlin
-/// constant is a dependency (`<dir>/*.kt`), so a file added to it later
-/// re-parses the controller. A directory where the constant was found is
-/// not: its declaring file is.
+/// Issue #81: a bare Kotlin constant not found in the directory of a package
+/// is a dependency, so a file that declares it there later, or in another
+/// directory (issue #105), re-parses the controller. One that was found there
+/// is not: its declaring file is.
 #[test]
-fn test_kotlin_top_level_lookup_reports_the_directories_it_listed() {
+fn test_kotlin_top_level_lookup_reports_where_a_constant_may_be() {
     let (names, dependencies) = parse_with_dependencies(
         &[
             KOTLIN_ROUTES,
@@ -642,19 +641,10 @@ fn test_kotlin_top_level_lookup_reports_the_directories_it_listed() {
         "{names:?}"
     );
     let deps = &dependencies[KOTLIN_CONTROLLER.0];
-    // HIDDEN is declared nowhere at top level: every directory its lookup
-    // listed, the missing one of the `com.qa.other.*` import included.
-    for dir in [
-        "src/main/kotlin/com/qa/kep/*.kt",
-        "src/main/kotlin/com/qa/other/*.kt",
-        "src/main/kotlin/com/qa/shared/*.kt",
-    ] {
-        assert!(deps.contains(dir), "{dir} missing from {deps:?}");
-    }
-    // And every package it looked in: a file declaring one of them may
-    // bring the constant from another directory (issue #105).
+    // HIDDEN is declared nowhere at top level: every package its lookup
+    // looked in, that of the `com.qa.other.*` import included.
     for package in ["com.qa.kep", "com.qa.other", "com.qa.shared"] {
-        let dep = format!("jvm-package:{package}");
+        let dep = format!("jvm-package:{package}#HIDDEN");
         assert!(deps.contains(&dep), "{dep} missing from {deps:?}");
     }
 
@@ -1192,15 +1182,9 @@ class Controller { @GetMapping(Missing.Items.One.ALL) void all() {} }
     assert_eq!(
         dependencies[controller.0],
         dependency_set(&[
-            "jvm-package:com.qa.web",
-            "jvm-package:com.qa.web.Missing",
-            "jvm-package:com.qa.web.Missing.Items",
-            "src/main/java/com/qa/web/Missing.java",
-            "src/main/java/com/qa/web/Missing.kt",
-            "src/main/java/com/qa/web/Missing/Items.java",
-            "src/main/java/com/qa/web/Missing/Items.kt",
-            "src/main/java/com/qa/web/Missing/Items/One.java",
-            "src/main/java/com/qa/web/Missing/Items/One.kt",
+            "jvm-package:com.qa.web#Missing",
+            "jvm-package:com.qa.web.Missing#Items",
+            "jvm-package:com.qa.web.Missing.Items#One",
         ])
     );
 }
@@ -1686,7 +1670,7 @@ fn test_constants_built_from_those_of_a_third_file() {
                 "{file}, parsing {parse:?}"
             );
         }
-        let library = "src/main/java/com/acme/Library.java";
+        let library = "jvm-package:com.acme#Library";
         assert!(dependencies[all[0]].contains(library), "parsing {parse:?}");
     }
 }
@@ -1794,6 +1778,231 @@ fn chained_paths(constants: &[String], named: &[usize]) -> Vec<String> {
     paths
         .map(|(_, path)| path.trim_end_matches(']').to_string())
         .collect()
+}
+
+/// The routes of each file of `parse`, in the order of the files.
+fn routes_by_file(root: &std::path::Path, parse: &[&str]) -> Vec<String> {
+    let entities = parse_entities_in(root, parse).0.into_iter();
+    let endpoints = entities.filter(|entity| entity.kind == EntityKind::HttpEndpoint);
+    let mut routes: Vec<String> = endpoints
+        .map(|entity| format!("{} {}", entity.file_path, entity.name))
+        .collect();
+    routes.sort();
+    routes
+}
+
+/// The files of a module whose packages, types and constants have the names
+/// that those of any other module have.
+fn module(name: &str) -> Vec<(String, String)> {
+    let java = format!("{name}/src/main/java/com/qa");
+    let kotlin = format!("{name}/src/main/kotlin/com/qa");
+    let api = r#"package com.qa;
+public class Api {
+    public static final String ITEMS = "/NAME/items";
+    public static class Nested { public static final String ALL = ITEMS + "/all"; }
+}
+"#;
+    let constants = r#"package com.qa
+const val TOP = "/NAME/top"
+object Shared { const val DEEP = "$TOP/deep" }
+"#;
+    let java_controller = r#"package com.qa.web;
+import com.qa.*;
+@RestController
+class JavaController extends Api {
+    @GetMapping(Api.ITEMS) void a() {}
+    @GetMapping(Api.Nested.ALL) void b() {}
+    @GetMapping(ConstantsKt.TOP) void c() {}
+    @GetMapping(ITEMS + "/inherited") void d() {}
+}
+"#;
+    let kotlin_controller = r#"package com.qa.web
+import com.qa.Api
+import com.qa.Shared.DEEP
+import com.qa.TOP
+@RestController
+class KotlinController {
+    @GetMapping("${Api.ITEMS}/kotlin") fun a() {}
+    @GetMapping(TOP) fun b() {}
+    @GetMapping(DEEP) fun c() {}
+}
+"#;
+    [
+        (format!("{java}/Api.java"), api),
+        (format!("{kotlin}/Constants.kt"), constants),
+        (format!("{java}/web/JavaController.java"), java_controller),
+        (
+            format!("{kotlin}/web/KotlinController.kt"),
+            kotlin_controller,
+        ),
+    ]
+    .map(|(file, source)| (file, source.replace("NAME", name)))
+    .into()
+}
+
+/// Issue #287: the modules of a repository may each declare a type or a
+/// constant of the same FQN. A route is built from those of its own, whatever
+/// files are parsed with it.
+#[test]
+fn test_a_route_is_built_from_the_constants_of_its_module() {
+    let modules = ["billing", "orders", "shop/orders"];
+    let files: Vec<(String, String)> = modules.iter().flat_map(|name| module(name)).collect();
+    let root = tempfile::tempdir().unwrap();
+    let written: Vec<(&str, &str)> = files.iter().map(|(f, s)| (&f[..], &s[..])).collect();
+    write_files(root.path(), &written);
+    let all: Vec<&str> = written.iter().map(|(file, _)| *file).collect();
+    let expected = |file: &str| -> Vec<String> {
+        let name = &file[..file.find("/src/").unwrap()];
+        let paths: &[&str] = match file.rsplit('/').next().unwrap() {
+            "JavaController.java" => &["/items", "/items/all", "/items/inherited", "/top"],
+            "KotlinController.kt" => &["/items/kotlin", "/top", "/top/deep"],
+            _ => &[],
+        };
+        let routes = paths.iter().map(|path| format!("{file} GET /{name}{path}"));
+        routes.collect()
+    };
+    let of_module = |at: usize| all[4 * at..4 * (at + 1)].to_vec();
+    let constants_of = |at: usize| all[4 * at..4 * at + 2].to_vec();
+    let mut batches: Vec<Vec<&str>> = all.iter().map(|file| vec![*file]).collect();
+    batches.extend([all.clone(), of_module(1), of_module(2)]);
+    // The constants of a module with the routes of another.
+    batches.push([constants_of(0), all[6..8].to_vec()].concat());
+    batches.push([constants_of(1), all[10..12].to_vec()].concat());
+    for batch in batches {
+        let mut expected: Vec<String> = batch.iter().flat_map(|file| expected(file)).collect();
+        expected.sort();
+        let routes = routes_by_file(root.path(), &batch);
+        assert_eq!(routes, expected, "parsing {batch:?}");
+    }
+}
+
+/// Issue #287: what a module does not declare is taken from the nearest one
+/// that does, and may be declared nearer later.
+#[test]
+fn test_a_route_is_built_from_the_constants_of_the_nearest_module() {
+    let mut files = module("shop/orders").split_off(2);
+    for name in ["billing", "orders", "shop/api", "zoo/api"] {
+        files.extend(module(name).into_iter().take(2));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let written: Vec<(&str, &str)> = files.iter().map(|(f, s)| (&f[..], &s[..])).collect();
+    write_files(root.path(), &written);
+    let all: Vec<&str> = written.iter().map(|(file, _)| *file).collect();
+    for batch in [&all[..], &all[..2], &all[..4], &[all[0], all[1], all[6]]] {
+        let (names, dependencies) = parse_in(root.path(), batch);
+        let expected = [
+            "GET /shop/api/items",
+            "GET /shop/api/items/all",
+            "GET /shop/api/items/inherited",
+            "GET /shop/api/items/kotlin",
+            "GET /shop/api/top",
+            "GET /shop/api/top",
+            "GET /shop/api/top/deep",
+        ];
+        assert_eq!(names, expected, "parsing {batch:?}");
+        for controller in &all[..2] {
+            let dependencies = &dependencies[*controller];
+            for expected in [
+                "jvm-package:com.qa#Api",
+                "jvm-package:com.qa#TOP",
+                "shop/api/src/main/java/com/qa/Api.java",
+                "shop/api/src/main/kotlin/com/qa/Constants.kt",
+            ] {
+                assert!(dependencies.contains(expected), "{dependencies:?}");
+            }
+            let mut files = dependencies.iter().filter(|file| file.contains('/'));
+            assert!(files.all(|file| file.starts_with("shop/api/")));
+        }
+    }
+}
+
+/// Issue #287: what a module declares hides what others do. A name that may
+/// come from several packages is that of the module, and a type of the module
+/// that does not have a constant is not replaced with that of another one.
+#[test]
+fn test_what_a_module_declares_hides_what_others_do() {
+    let controllers = [
+        (
+            "app/src/main/kotlin/com/qa/web/Status.kt",
+            r#"package com.qa.web
+import com.qa.shared.*
+@RestController
+class Status {
+    @GetMapping(TOP) fun top() {}
+    @GetMapping(Paths.ITEMS) fun items() {}
+    @GetMapping(Paths.LIBRARY) fun library() {}
+}
+"#,
+        ),
+        (
+            "app/src/main/java/com/qa/web/Items.java",
+            r#"package com.qa.web;
+import com.qa.shared.*;
+import static com.qa.shared.Paths.*;
+import static com.qa.shared.Routes.*;
+@RestController
+class Items {
+    @GetMapping(Paths.ITEMS) void items() {}
+    @GetMapping(Paths.LIBRARY) void library() {}
+    @GetMapping(Nested.ALL) void nested() {}
+}
+"#,
+        ),
+    ];
+    let files = [
+        controllers[0],
+        controllers[1],
+        (
+            "app/src/main/java/com/qa/shared/Paths.java",
+            r#"package com.qa.shared;
+public class Paths extends com.acme.Library { public static final String ITEMS = "/app/items"; }
+"#,
+        ),
+        (
+            "app/src/main/kotlin/com/qa/shared/Top.kt",
+            "package com.qa.shared\nconst val TOP = \"/app/top\"\n",
+        ),
+        (
+            "api/src/main/java/com/qa/shared/Paths.java",
+            r#"package com.qa.shared;
+public class Paths { public static final String LIBRARY = "/api/library"; }
+"#,
+        ),
+        (
+            "api/src/main/java/com/qa/shared/Routes.java",
+            r#"package com.qa.shared;
+public class Routes { public static class Nested { public static final String ALL = "/api/all"; } }
+"#,
+        ),
+        (
+            "api/src/main/java/com/qa/web/Paths.java",
+            r#"package com.qa.web;
+public class Paths { public static final String ITEMS = "/api/items", LIBRARY = "/api/web"; }
+"#,
+        ),
+        (
+            "api/src/main/kotlin/com/qa/web/Top.kt",
+            "package com.qa.web\nconst val TOP = \"/api/top\"\n",
+        ),
+    ];
+    let all = files.map(|(file, _)| file);
+    for parse in [
+        &all[..],
+        &all[..2],
+        &all[..4],
+        &[all[0], all[1], all[6], all[7]],
+    ] {
+        let (names, _) = parse_with_dependencies(&files, parse);
+        let expected = [
+            "GET /<Paths.LIBRARY>",
+            "GET /<Paths.LIBRARY>",
+            "GET /api/all",
+            "GET /app/items",
+            "GET /app/items",
+            "GET /app/top",
+        ];
+        assert_eq!(names, expected, "parsing {parse:?}");
+    }
 }
 
 /// A constant built from itself, which no compiler accepts, and one built from
@@ -2366,7 +2575,7 @@ fn test_route_constants_skip_gitignored_files() {
     assert_eq!(names, vec!["GET /<ApiPaths.BASE>/x", "GET /k/<VERSION>"]);
     // The file would be read if it were not ignored: a change making it
     // indexable re-parses the controller.
-    assert!(dependencies[SECRET_ORDERS_JAVA.0].contains(SECRET_PATHS_JAVA.0));
+    assert!(dependencies[SECRET_ORDERS_JAVA.0].contains("jvm-package:com.qa.ign#ApiPaths"));
 }
 
 /// Issue #86: a constants file linked from outside the repository is never
