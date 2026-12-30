@@ -245,10 +245,12 @@ fi
 echo ""
 echo "Scenario 2: EXPLAIN plan runs successfully (no cypher error)..."
 EXPLAIN_QUERY="EXPLAIN
-      UNWIND [\"00000000-0000-0000-0000-000000000000\"] AS entity_uuid
-      MATCH (m:Entity {uuid: entity_uuid})
+      UNWIND [{uuid: \"00000000-0000-0000-0000-000000000000\", within: '', apart: []}] AS member
+      MATCH (m:Entity {uuid: member.uuid})
       WHERE m.enclosing_class IS NOT NULL AND m.enclosing_class <> ''
       OPTIONAL MATCH (c1:Entity {fqn: m.enclosing_class_fqn, repo_name: 'nonexistent'})
+      WHERE c1.file_path STARTS WITH member.within
+        AND none(other IN member.apart WHERE c1.file_path STARTS WITH other)
       WITH m, c1
       OPTIONAL MATCH (c2:Entity {name: m.enclosing_class, repo_name: 'nonexistent', file_path: m.file_path})
       WITH m, COALESCE(c1, c2) AS c

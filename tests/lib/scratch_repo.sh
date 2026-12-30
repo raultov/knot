@@ -19,6 +19,8 @@
 #   scratch_edges <repo> <types> [where]      "<from fqn> <TYPE> <to fqn>" of the edges of
 #                                             <types> (`CALLS|EXTENDS`) leaving entities of
 #                                             <repo> that match [where] (on `a`), sorted
+#   scratch_file_edges <repo> <types> [where] "<from file>#<name> <TYPE> <to file>#<name>" of the
+#                                             same edges, for one FQN declared in several files
 #   scratch_expect <actual> <expected> <what> fail unless both are equal
 #   scratch_expect_every_run <dir> <repo> <probe> <expected> [file...]
 #                                             index <dir> in full, then with each <file> alone
@@ -60,6 +62,10 @@ scratch_rows() {
 
 scratch_edges() {
     scratch_rows "MATCH (a:Entity {repo_name: '$1'})-[r:$2]->(b:Entity) WHERE ${3:-true} WITH a.fqn + ' ' + type(r) + ' ' + b.fqn AS x RETURN x ORDER BY x"
+}
+
+scratch_file_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$1'})-[r:$2]->(b:Entity) WHERE ${3:-true} WITH a.file_path + '#' + a.name + ' ' + type(r) + ' ' + b.file_path + '#' + b.name AS x RETURN x ORDER BY x"
 }
 
 scratch_expect() {

@@ -66,6 +66,9 @@
 # 42. Same for those built from the constants of a third file (issue #286)
 # 43. A route follows the constants its own module declares, added after those
 #     of another one or edited with them (issue #287)
+# 44. Calls follow the classes their own module or project declares, added
+#     after those of another one, edited and removed, and a C# project added
+#     around the part of a class (issue #289)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1556,6 +1559,62 @@ expect_module "/api/items,/api/top" "after deleting those of orders"
 echo -e "${GREEN}✓ Api.ITEMS and TOP are those of orders as soon as it declares them${NC}"
 
 echo ""
+echo "Test 44: calls follow the classes of their own module or project (#289)..."
+MC_DIR="$WORK_DIR/module_classes"
+MC_REPO="incremental_module_classes_e2e_repo"
+mkdir -p "$MC_DIR/billing/src" "$MC_DIR/orders/src"
+module_service() { # <module> <superclass of its Service>
+    printf 'package com.qa.mc;\n\npublic class %s {\n    public void refresh() { }\n}\n' "$2" > "$MC_DIR/$1/src/$2.java"
+    printf 'package com.qa.mc;\n\npublic class Service extends %s {\n    public void save() { }\n}\n' "$2" > "$MC_DIR/$1/src/Service.java"
+}
+# The targets of the calls of orders, as "<file>#<name>". Menu.java names
+# neither Service nor what it extends.
+expect_module_calls() { # <expected> <what>
+    local calls
+    index_repo "$MC_DIR" "$MC_REPO"
+    calls="$(neo4j_query_rows "MATCH (a:Entity {repo_name: '$MC_REPO'})-[:CALLS]->(b:Entity) WHERE a.file_path STARTS WITH 'orders/' WITH a.name + ' ' + b.file_path + '#' + b.name AS x RETURN x ORDER BY x" | paste -sd, -)"
+    [ "$calls" = "$1" ] || fail "$2: expected [$1], got [$calls]"
+    expect_full_index_edges "$MC_DIR" "$MC_REPO" "$2"
+}
+module_service billing BillingBase
+printf 'package com.qa.mc;\n\npublic class Page {\n    private Service service;\n\n    Service current() { return service; }\n\n    void save() { service.save(); }\n}\n' > "$MC_DIR/orders/src/Page.java"
+printf 'package com.qa.mc;\n\npublic class Menu {\n    private Page page;\n\n    void reload() { page.current().refresh(); }\n}\n' > "$MC_DIR/orders/src/Menu.java"
+printf 'package com.qa.mc\n\nclass Widget(private val service: Service) {\n    fun show() { service.save() }\n}\n' > "$MC_DIR/orders/src/Widget.kt"
+MC_CURRENT="reload orders/src/Page.java#current"
+MC_OF_BILLING="reload billing/src/BillingBase.java#refresh,$MC_CURRENT,save billing/src/Service.java#save,show billing/src/Service.java#save"
+expect_module_calls "$MC_OF_BILLING" "while orders has no Service"
+module_service orders OrdersBase
+expect_module_calls "reload orders/src/OrdersBase.java#refresh,$MC_CURRENT,save orders/src/Service.java#save,show orders/src/Service.java#save" "after adding the Service of orders"
+module_service billing BillingRoot
+expect_module_calls "reload orders/src/OrdersBase.java#refresh,$MC_CURRENT,save orders/src/Service.java#save,show orders/src/Service.java#save" "after editing that of billing"
+module_service orders OrdersRoot
+expect_module_calls "reload orders/src/OrdersRoot.java#refresh,$MC_CURRENT,save orders/src/Service.java#save,show orders/src/Service.java#save" "after giving that of orders another superclass"
+rm "$MC_DIR/orders/src/Service.java"
+expect_module_calls "${MC_OF_BILLING/BillingBase/BillingRoot}" "after deleting that of orders"
+# The parts of a C# class are one until a project holds some of them only.
+PJ_DIR="$WORK_DIR/csharp_projects"
+PJ_REPO="incremental_csharp_projects_e2e_repo"
+mkdir -p "$PJ_DIR/tools"
+expect_project_edges() { # <callers of Load> <files whose Cart holds Load> <what>
+    local holders
+    index_repo "$PJ_DIR" "$PJ_REPO"
+    expect_callers "$1" Qa.Cart.Load "$PJ_REPO" "$3"
+    holders="$(neo4j_query_rows "MATCH (c:Entity {repo_name: '$PJ_REPO', name: 'Cart'})-[:CONTAINS]->(:Entity {name: 'Load'}) WITH c.file_path AS x RETURN x ORDER BY x" | paste -sd, -)"
+    [ "$holders" = "$2" ] || fail "$3: expected Load in the Cart of [$2], got [$holders]"
+    expect_full_index_edges "$PJ_DIR" "$PJ_REPO" "$3"
+}
+printf '<Project Sdk="Microsoft.NET.Sdk"></Project>\n' > "$PJ_DIR/Shop.csproj"
+printf 'namespace Qa;\n\npublic partial class Cart\n{\n    public void Save() { }\n}\n' > "$PJ_DIR/Cart.cs"
+printf 'namespace Qa;\n\npublic partial class Cart\n{\n    public void Load() { }\n}\n' > "$PJ_DIR/tools/Cart.cs"
+printf 'namespace Qa;\n\npublic class Page\n{\n    public void Open(Cart cart) { cart.Save(); cart.Load(); }\n}\n' > "$PJ_DIR/Page.cs"
+expect_project_edges "Open" "Cart.cs,tools/Cart.cs" "in one project"
+printf '<Project Sdk="Microsoft.NET.Sdk"></Project>\n' > "$PJ_DIR/tools/Tools.csproj"
+expect_project_edges "" "tools/Cart.cs" "after adding a project around tools/Cart.cs"
+rm "$PJ_DIR/tools/Tools.csproj"
+expect_project_edges "Open" "Cart.cs,tools/Cart.cs" "after deleting that project"
+echo -e "${GREEN}✓ Every run gives the edges of a full index as modules and projects gain and lose their classes${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1601,6 +1660,7 @@ echo "  ✓ Java routes built from the constants of a Kotlin file follow it (#27
 echo "  ✓ Routes built from a nested type or a superclass of another file follow it (#283, #284)"
 echo "  ✓ Routes and clients follow the third file their constants are built from (#286)"
 echo "  ✓ Routes follow the constants of their own module (#287)"
+echo "  ✓ Calls and members follow the classes of their own module or project (#289)"
 echo ""
 
 exit 0

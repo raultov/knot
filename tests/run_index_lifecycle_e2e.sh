@@ -60,6 +60,14 @@
 # 32. A repository whose last file is gone is emptied by a run into other
 #     databases (issue #214)
 # 33. Only `knot search` needs the embedding model and Qdrant (issue #215)
+# 34. Several first runs share a new Qdrant collection (issue #241)
+# 35. The runs of a directory wait for one another, and go by the state the
+#     last one left: one stopped after its wipe loses nothing (issue #290)
+# 36. A name longer than the indexes of Neo4j hold is shortened, with a
+#     warning naming its file, and the run indexes the rest (issue #291)
+# 37. The BGE runbook works with the .env.example that the README installs
+#     (issue #292)
+# 38. RUST_LOG is read from the .env file too (issue #293)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -104,6 +112,9 @@ echo -e "${BLUE}========================================${NC}"
 echo ""
 
 WATCH_PID=""
+# The runs of Test 35, one of which it pauses.
+FIRST_PID=""
+SECOND_PID=""
 
 cleanup() {
     local exit_code=$?
@@ -111,6 +122,9 @@ cleanup() {
         kill "$WATCH_PID" 2>/dev/null || true
         wait "$WATCH_PID" 2>/dev/null || true
     fi
+    for pid in $FIRST_PID $SECOND_PID; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
     chmod -R u+rwx "$WORK_ROOT" 2>/dev/null || true
     rm -rf "$WORK_ROOT"
 
@@ -1173,8 +1187,8 @@ REPO_NAME="lifecycle_failed_revert_e2e"
 REPO="$(new_dir)"
 BLOCKED_CACHE="$(new_dir)/file"
 touch "$BLOCKED_CACHE"
-failing_run() {
-    if KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" index "$REPO" "$REPO_NAME"; then
+failing_run() { # [indexer args...]
+    if KNOT_FASTEMBED_CACHE_DIR="$BLOCKED_CACHE" index "$REPO" "$REPO_NAME" "$@"; then
         fail "a run without its model was expected to fail" "$(cat "$INDEX_LOG")"
     fi
 }
@@ -1247,6 +1261,153 @@ done
 curl -s -o /dev/null -X DELETE "$E2E_QDRANT_REST_URL/collections/$SHARED_COLLECTION"
 echo -e "${GREEN}✓ The run that creates it second uses it${NC}"
 
+echo ""
+echo "Test 35: the runs of a directory wait for one another (#290)..."
+REPO_NAME="lifecycle_overlap_e2e"
+REPO="$(new_dir)"
+FIRST_LOG="$WORK_ROOT/overlap_first.log"
+SECOND_LOG="$WORK_ROOT/overlap_second.log"
+for f in $(seq 1 40); do
+    for part in 1 2 3; do printf 'def part_%s_%s():\n    return %s\n' "$f" "$part" "$part"; done > "$REPO/m$f.py"
+done
+# start_run <log> [args...]: a run in the background, whose PID is $!.
+start_run() {
+    : > "$1"
+    RUST_LOG=info KNOT_BATCH_SIZE=16 KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+        "$KNOT_INDEXER_BIN" "${@:2}" >> "$1" 2>&1 &
+}
+# wait_for_line <pid> <log> <text>: waits until the run logs a text.
+wait_for_line() {
+    for _ in $(seq 1 1200); do
+        grep -qF "$3" "$2" && return 0
+        kill -0 "$1" 2>/dev/null || fail "the run ended before it logged '$3'" "$(cat "$2")"
+        sleep 0.05
+    done
+    fail "the run did not log '$3'" "$(cat "$2")"
+}
+# While a run is paused after its first batch, another one starts.
+for second in --clean ""; do
+    rm -f "$REPO/.knot/index_state.json"
+    start_run "$FIRST_LOG"
+    FIRST_PID=$!
+    wait_for_line "$FIRST_PID" "$FIRST_LOG" "[Progress] [$REPO_NAME] entities"
+    kill -STOP "$FIRST_PID"
+    # shellcheck disable=SC2086
+    start_run "$SECOND_LOG" $second
+    SECOND_PID=$!
+    wait_for_line "$SECOND_PID" "$SECOND_LOG" "Another run is indexing $REPO: waiting for it to end"
+    sleep 1
+    [ "$(entity_count "$REPO_NAME")" -gt 0 ] || fail "the second run did not wait for the first one" "$(cat "$SECOND_LOG")"
+    if [ -n "$second" ]; then
+        kill -KILL "$SECOND_PID"
+        wait "$SECOND_PID" 2>/dev/null || true
+    fi
+    kill -CONT "$FIRST_PID"
+    wait "$FIRST_PID" || fail "the first run failed" "$(cat "$FIRST_LOG")"
+    if [ -z "$second" ]; then
+        wait "$SECOND_PID" || fail "the second run failed" "$(cat "$SECOND_LOG")"
+        grep -q "No files changed" "$SECOND_LOG" || fail "the second run indexed the files again" "$(cat "$SECOND_LOG")"
+    fi
+    FIRST_PID=""
+    SECOND_PID=""
+    index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(cat "$INDEX_LOG")"
+    grep -q "No files changed" "$INDEX_LOG" || fail "a plain run found files to index" "$(cat "$INDEX_LOG")"
+    [ "$(entity_count "$REPO_NAME")" = "120" ] || fail "expected 120 entities, got $(entity_count "$REPO_NAME")"
+done
+# A watcher is idle while a --clean run fails after its wipe.
+WATCH_LOG="$WORK_ROOT/overlap_watch.log"
+start_run "$WATCH_LOG" --watch
+WATCH_PID=$!
+wait_for_watch_loop
+failing_run --clean
+[ "$(entity_count "$REPO_NAME")" = "0" ] || fail "the failed --clean run did not wipe the repository"
+printf 'def part_extra():\n    return 0\n' >> "$REPO/m1.py"
+for _ in $(seq 1 120); do
+    [ "$(entity_count "$REPO_NAME")" = "121" ] && break
+    sleep 0.5
+done
+[ "$(entity_count "$REPO_NAME")" = "121" ] \
+    || fail "the watcher indexed $(entity_count "$REPO_NAME") entities of 121" "$(tail -n 20 "$WATCH_LOG")"
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+echo -e "${GREEN}✓ The second run waits, then has nothing to do; stopped, it takes nothing away. A watcher sees the wipe of another run${NC}"
+
+echo ""
+echo "Test 36: a name too long for the indexes of Neo4j is shortened (#291)..."
+REPO_NAME="lifecycle_long_names_e2e"
+REPO="$(new_dir)"
+long_name() { head -c "$1" /dev/zero | tr '\0' "$2"; }
+printf "import { %s } from './generated';\n" "$(long_name 9000 g)" > "$REPO/ok.ts"
+printf 'export function ok() { return %s(); }\n' "$(long_name 9000 g)" >> "$REPO/ok.ts"
+printf 'export function %s() { return 1; }\n' "$(long_name 9000 g)" > "$REPO/generated.ts"
+printf '# %s\n' "$(long_name 9000 a)" > "$REPO/notes.md"
+printf '# %sb\n# %sc\n' "$(long_name 40000 a)" "$(long_name 40000 a)" > "$REPO/essay.md"
+printf '{"name": "%s", "version": "1.0.0"}\n' "$(long_name 9000 p)" > "$REPO/package.json"
+{
+    printf 'class Api {\n    static final String D0 = "/abc";\n'
+    for i in $(seq 0 12); do printf '    static final String D%s = D%s + D%s;\n' "$((i + 1))" "$i" "$i"; done
+    printf '    @GetMapping(D13) void a() {}\n}\n'
+} > "$REPO/Api.java"
+index "$REPO" "$REPO_NAME" || fail "a long name stops the run" "$(sed -n '/^Error/,$p' "$INDEX_LOG" | cut -c1-600)"
+for file in Api.java:16 essay.md:1 generated.ts:1 notes.md:1 package.json:1; do
+    grep -qE "WARN.* $file: name too long to index, shortened" "$INDEX_LOG" \
+        || fail "no warning names $file" "$(grep WARN "$INDEX_LOG" | cut -c1-300)"
+done
+[ "$(indexed_files "$REPO_NAME")" = "Api.java,essay.md,generated.ts,notes.md,ok.ts,package.json" ] \
+    || fail "the index lacks a file: $(indexed_files "$REPO_NAME")"
+# The two headings that differ after 40,000 characters are two.
+[ "$(entity_count "$REPO_NAME" "e.file_path = 'essay.md' AND e.kind = 'markdown_section'")" = "2" ] \
+    || fail "expected the two headings of essay.md"
+# A function is still called by its name.
+LONG_CALLERS=$(neo4j_query_value "MATCH (c:Entity {repo_name: '$REPO_NAME'})-[:CALLS]->(t {file_path: 'generated.ts'}) RETURN collect(c.name)")
+[[ "$LONG_CALLERS" == *ok* ]] || fail "expected the call of the long function, got $LONG_CALLERS"
+index "$REPO" "$REPO_NAME" || fail "the second run failed" "$(cut -c1-300 "$INDEX_LOG")"
+grep -q "No files changed" "$INDEX_LOG" || fail "the second run found files to index" "$(cut -c1-300 "$INDEX_LOG")"
+echo -e "${GREEN}✓ Every file is indexed, and a warning names those with a shortened name${NC}"
+
+# with_env_file <file> <command...>: runs a program with the settings of a
+# .env file and what the command sets, those of this script aside. The ports of
+# the databases are closed: the settings are read before they are contacted.
+with_env_file() {
+    local dir
+    dir="$(new_dir)"
+    cp "$1" "$dir/.env"
+    env -i PATH="$PATH" HOME="$HOME" KNOT_CONFIG_DIR="$dir" KNOT_REPO_PATH="$REPO" \
+        KNOT_NEO4J_URI=bolt://127.0.0.1:1 KNOT_QDRANT_URL=http://127.0.0.1:1 "${@:2}" < /dev/null > "$INDEX_LOG" 2>&1 || true
+}
+
+echo ""
+echo "Test 37: the BGE runbook works with the .env.example of the README (#292)..."
+REPO="$(new_dir)"
+printf 'def runbook():\n    return 1\n' > "$REPO/a.py"
+with_env_file "$PROJECT_ROOT/.env.example" KNOT_EMBED_MODEL=BGEBaseENV15 "$KNOT_INDEXER_BIN" --clean
+grep -qE "Qdrant +: .* / knot_entities_bge768$" "$INDEX_LOG" || fail "the runbook does not reach its collection" "$(cat "$INDEX_LOG")"
+with_env_file "$PROJECT_ROOT/.env.example" "$KNOT_INDEXER_BIN" --clean
+grep -qE "Qdrant +: .* / knot_entities$" "$INDEX_LOG" || fail "the default model does not use knot_entities" "$(cat "$INDEX_LOG")"
+echo -e "${GREEN}✓ Each model gets its own collection, with no setting to remove${NC}"
+
+echo ""
+echo "Test 38: RUST_LOG is read from the .env file (#293)..."
+ENV_FILE="$WORK_ROOT/log_level.env"
+# expect_info <yes|no> <RUST_LOG of the file> <command...>
+expect_info() {
+    local expected=$1 found=no
+    printf 'KNOT_NEO4J_PASSWORD=x\n%s\n' "$2" > "$ENV_FILE"
+    with_env_file "$ENV_FILE" "${@:3}"
+    ! grep -q " INFO" "$INDEX_LOG" || found=yes
+    [ "$found" = "$expected" ] || fail "'$2' in the file, ${*:3}: INFO lines $found, expected $expected" "$(cat "$INDEX_LOG")"
+}
+expect_info no "" "$KNOT_CLI_BIN" embed-model
+expect_info yes "RUST_LOG=info" "$KNOT_CLI_BIN" embed-model
+expect_info no "RUST_LOG=info" RUST_LOG=error "$KNOT_CLI_BIN" embed-model
+expect_info yes "" "$KNOT_INDEXER_BIN"
+grep -q "Loaded env from" "$INDEX_LOG" || fail "the .env file read is not logged" "$(cat "$INDEX_LOG")"
+expect_info no "RUST_LOG=error" "$KNOT_INDEXER_BIN"
+expect_info yes "" "$KNOT_MCP_BIN" --dry-run
+expect_info no "RUST_LOG=error" "$KNOT_MCP_BIN" --dry-run
+echo -e "${GREEN}✓ The three programs take their level from it, unless the shell sets one${NC}"
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1288,6 +1449,10 @@ echo "  ✓ What a failed run deleted is indexed again by the next one (#210)"
 echo "  ✓ The last file deleted leaves the index when the databases are others (#214)"
 echo "  ✓ knot loads the embedding model for search alone (#215)"
 echo "  ✓ Several first runs share a new Qdrant collection (#241)"
+echo "  ✓ The runs of a directory wait for one another (#290)"
+echo "  ✓ A name too long for Neo4j is shortened, the rest indexed (#291)"
+echo "  ✓ The BGE runbook works with the shipped .env.example (#292)"
+echo "  ✓ RUST_LOG is read from the .env file (#293)"
 echo ""
 
 exit 0

@@ -227,7 +227,7 @@ else
     exit 1
 fi
 
-GUIDE_EMBED=$(neo4j_query_rows "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.embed_text AS et;")
+GUIDE_EMBED=$(neo4j_query_rows "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' AND s.repo_name = '$REPO_NAME' RETURN s.embed_text AS et;")
 
 if echo "$GUIDE_EMBED" | grep -q "GIZMO_ARTIFACT_99"; then
     echo -e "${GREEN}✓ Cypher: GUIDE.md Setup embed_text contains its own body token${NC}"
@@ -296,7 +296,7 @@ echo ""
 echo "Test 5: Deep nesting and within-file FQN disambiguation..."
 # Verify both 'Examples' sections exist as distinct nodes under
 # different parents.
-EXAMPLES_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Examples' AND s.file_path ENDS WITH 'nested.md' RETURN count(s) AS cnt;")
+EXAMPLES_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Examples' AND s.file_path ENDS WITH 'nested.md' AND s.repo_name = '$REPO_NAME' RETURN count(s) AS cnt;")
 EXAMPLES_COUNT=${EXAMPLES_COUNT:-0}
 
 if [ "$EXAMPLES_COUNT" = "2" ]; then
@@ -326,7 +326,7 @@ fi
 echo ""
 echo "Test 6: Section line numbers are real, not placeholders..."
 
-PLACEHOLDER_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND (s.end_line <= 1 OR s.end_line < s.start_line) RETURN count(s) AS cnt;")
+PLACEHOLDER_COUNT=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.repo_name = '$REPO_NAME' AND (s.end_line <= 1 OR s.end_line < s.start_line) RETURN count(s) AS cnt;")
 PLACEHOLDER_COUNT=${PLACEHOLDER_COUNT:-0}
 
 if [ "$PLACEHOLDER_COUNT" = "0" ]; then
@@ -338,7 +338,7 @@ fi
 
 # Sanity check: a specific known section should have plausible line range.
 # GUIDE.md's Setup heading is on line 5; its body extends a few lines below.
-SETUP_RANGE=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' RETURN s.start_line + '-' + s.end_line AS range;")
+SETUP_RANGE=$(neo4j_query_value "MATCH (s:Entity) WHERE s.kind = 'markdown_section' AND s.name = 'Setup' AND s.file_path ENDS WITH 'GUIDE.md' AND s.repo_name = '$REPO_NAME' RETURN s.start_line + '-' + s.end_line AS range;")
 
 START=$(echo "$SETUP_RANGE" | cut -d'-' -f1)
 END=$(echo "$SETUP_RANGE" | cut -d'-' -f2)

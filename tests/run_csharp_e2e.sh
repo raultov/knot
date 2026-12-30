@@ -1097,6 +1097,72 @@ done
 rm -rf "$CS_NV"
 echo -e "${GREEN}✓ Max(int?) and Max(int) resolve one overload each${NC}"
 
+# A project is what the directory of a .csproj holds: the parts of its Cart
+# are one class, apart from the Cart of another project. An extension method is
+# called without naming its class, so StoreExtensions hides nothing (#289).
+echo ""
+echo "Scratch: a project uses the class it declares, not that of another project with its name (#289)..."
+CS_PJ="$(mktemp -d)"
+CS_PJ_REPO="csharp_scratch_projects_e2e_repo"
+CS_PJ_USES=""
+CS_PJ_MEMBERS=""
+mkdir -p "$CS_PJ"/{Core,App,Tools}
+for project in Core App Tools; do
+    printf '<Project Sdk="Microsoft.NET.Sdk"></Project>\n' > "$CS_PJ/$project/$project.csproj"
+    printf 'namespace Qa;\n\npublic static class StoreExtensions\n{\n    public static void Add%s(this IStore store) { }\n}\n' "$project" > "$CS_PJ/$project/StoreExtensions.cs"
+done
+printf 'namespace Qa;\n\npublic interface IStore\n{\n    void Save();\n}\n' > "$CS_PJ/Core/IStore.cs"
+for project in App Tools; do
+    printf 'namespace Qa;\n\npublic partial class Cart : IStore\n{\n    public void Save() { }\n}\n' > "$CS_PJ/$project/Cart.cs"
+    printf 'namespace Qa;\n\npublic partial class Cart\n{\n    public void Load() { }\n}\n' > "$CS_PJ/$project/CartLoad.cs"
+    printf 'namespace Qa;\n\npublic class Page\n{\n    public void Save(Cart cart) { cart.Save(); }\n    public void Load(Cart cart) { cart.Load(); }\n    public void Add(IStore store) { store.AddCore(); store.Add%s(); }\n}\n' "$project" > "$CS_PJ/$project/Page.cs"
+    CS_PJ_USES+="$project/Cart.cs#Cart IMPLEMENTS Core/IStore.cs#IStore,"
+    CS_PJ_USES+="$project/Cart.cs#Save OVERRIDES Core/IStore.cs#Save,"
+    CS_PJ_USES+="$project/Page.cs#Add CALLS $project/StoreExtensions.cs#Add$project,"
+    CS_PJ_USES+="$project/Page.cs#Add CALLS Core/StoreExtensions.cs#AddCore,"
+    CS_PJ_USES+="$project/Page.cs#Load CALLS $project/CartLoad.cs#Load,"
+    CS_PJ_USES+="$project/Page.cs#Save CALLS $project/Cart.cs#Save,"
+    for part in Cart CartLoad; do
+        CS_PJ_MEMBERS+="$project/$part.cs#Cart CONTAINS $project/Cart.cs#Save,"
+        CS_PJ_MEMBERS+="$project/$part.cs#Cart CONTAINS $project/CartLoad.cs#Load,"
+    done
+done
+cs_pj_edges() {
+    scratch_file_edges "$CS_PJ_REPO" "CALLS|EXTENDS|IMPLEMENTS|OVERRIDES" | tr , '\n' | LC_ALL=C sort | paste -sd, -
+    scratch_file_edges "$CS_PJ_REPO" CONTAINS "a.name = 'Cart'"
+}
+scratch_expect_every_run "$CS_PJ" "$CS_PJ_REPO" cs_pj_edges \
+    "$(tr , '\n' <<<"${CS_PJ_USES%,}" | LC_ALL=C sort | paste -sd, -)"$'\n'"${CS_PJ_MEMBERS%,}" \
+    App/Page.cs App/Cart.cs Tools/CartLoad.cs
+rm -rf "$CS_PJ"
+echo -e "${GREEN}✓ The parts of Cart are those of the project, and the extensions of every StoreExtensions are called${NC}"
+
+# `using Topology;` in Qa.Two.Setup is that of Qa.Two. Another part of Cart than
+# the first names its superclass, and IStore tells what an IStore<T> is, so that
+# Save and Add override in any run. Nothing tells whose IBuilder App means.
+echo ""
+echo "Scratch: a using is read from its namespace, and a class inherits what each of its parts does..."
+CS_US="$(mktemp -d)"
+CS_US_REPO="csharp_scratch_usings_e2e_repo"
+printf 'namespace Qa;\n\npublic class Basket\n{\n    public virtual void Add() { }\n}\n' > "$CS_US/Basket.cs"
+printf 'namespace Qa;\n\npublic partial class Cart\n{\n    public void Load() { }\n}\n' > "$CS_US/Cart.A.cs"
+printf 'namespace Qa;\n\npublic partial class Cart : Basket\n{\n}\n' > "$CS_US/Cart.B.cs"
+printf 'namespace Qa;\n\npublic class BigCart : Cart\n{\n    public override void Add() { }\n}\n' > "$CS_US/BigCart.cs"
+printf 'namespace Qa;\n\npublic interface ISaver { void Save(); }\n\npublic interface IOther { void MakeTwo(); }\n' > "$CS_US/ISaver.cs"
+printf 'namespace Qa;\n\npublic interface IStore<T> : IStore { }\n\npublic interface IStore : ISaver { }\n' > "$CS_US/IStore.cs"
+printf 'namespace Qa;\n\npublic class Repo : IStore<int>\n{\n    public void Save() { }\n}\n' > "$CS_US/Repo.cs"
+for part in One Two; do
+    printf 'namespace Qa.%s.Topology;\n\npublic interface IMaker { void Make%s(); }\n\npublic interface IBuilder : IMaker { }\n' "$part" "$part" > "$CS_US/$part.cs"
+done
+printf 'namespace Qa.Two.Setup\n{\n    using Topology;\n\n    public class Use\n    {\n        public void Apply(IBuilder builder) { builder.MakeTwo(); }\n    }\n}\n' > "$CS_US/Setup.cs"
+printf 'namespace App;\n\npublic class Use\n{\n    public void Apply(IBuilder builder) { builder.MakeTwo(); }\n}\n' > "$CS_US/App.cs"
+cs_us_edges() { scratch_edges "$CS_US_REPO" "CALLS|OVERRIDES"; }
+scratch_expect_every_run "$CS_US" "$CS_US_REPO" cs_us_edges \
+    "Qa.BigCart.Add OVERRIDES Qa.Basket.Add,Qa.Repo.Save OVERRIDES Qa.ISaver.Save,Qa.Two.Setup.Use.Apply CALLS Qa.Two.Topology.IMaker.MakeTwo" \
+    BigCart.cs Repo.cs Setup.cs App.cs Two.cs
+rm -rf "$CS_US"
+echo -e "${GREEN}✓ Every run gives the calls and the overrides of a full index${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then

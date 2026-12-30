@@ -1619,9 +1619,9 @@ rm -rf "$MODULES_SCRATCH"
 echo -e "${GREEN}✓ Api.ITEMS, Shared.DEEP and TOP are those of the module of the route${NC}"
 
 # The `<` of a regular expression starts no unknown part of a constant (issue
-# #288).
+# #288), even when what follows it is the name of another one (issue #294).
 echo ""
-echo "Scratch: a route is built from a constant holding a regular expression (#288)..."
+echo "Scratch: a route is built from a constant holding a regular expression (#288, #294)..."
 REGEX_SCRATCH="$(mktemp -d)"
 REGEX_REPO="java_scratch_regex_e2e_repo"
 cat > "$REGEX_SCRATCH/Paths.java" <<'JAVA'
@@ -1630,8 +1630,10 @@ package qa.regex;
 public final class Paths {
     public static final String FILE = "/files/{path: ((?<=/).*)?}";
     public static final String NUMBER = "/numbers/{id: (?<number>[0-9]+)}" + FILE;
+    public static final String PICKED = "/{sel: [<Canary.A>]+}" + Canary.TAIL;
 }
 JAVA
+printf 'package qa.regex;\n\npublic final class Canary {\n    public static final String A = "}/leak";\n    public static final String TAIL = "/{in: <Canary.A>}/of";\n}\n' > "$REGEX_SCRATCH/Canary.java"
 cat > "$REGEX_SCRATCH/BrowseResource.java" <<'JAVA'
 package qa.regex;
 
@@ -1646,6 +1648,10 @@ public class BrowseResource {
     @GET
     @Path(Paths.NUMBER + "/of")
     public String foreign() { return ""; }
+
+    @GET
+    @Path(Paths.PICKED)
+    public String picked() { return ""; }
 }
 JAVA
 printf 'package qa.regex\n\nconst val TAIL = "{tail: (?<=/)[^<>]+}"\n\n@Path("/kotlin/" + TAIL + Paths.FILE)\nclass KotlinResource {\n    @GET\n    fun get() = ""\n}\n' > "$REGEX_SCRATCH/KotlinResource.kt"
@@ -1653,10 +1659,10 @@ regex_routes() {
     scratch_endpoints "$REGEX_REPO"
 }
 scratch_expect_every_run "$REGEX_SCRATCH" "$REGEX_REPO" regex_routes \
-    "GET /browse/{name}{noop}{path},GET /browse/{name}{noop}{path}/numbers/{id}/files/{path}/of,GET /kotlin/{tail}/files/{path}" \
+    "GET /browse/{name}{noop}{path},GET /browse/{name}{noop}{path}/numbers/{id}/files/{path}/of,GET /browse/{name}{noop}{path}/{sel}/{in}/of,GET /kotlin/{tail}/files/{path}" \
     BrowseResource.java KotlinResource.kt
 rm -rf "$REGEX_SCRATCH"
-echo -e "${GREEN}✓ A constant with (?<=/) or (?<number>...) gives the route its path${NC}"
+echo -e "${GREEN}✓ A constant with (?<=/), (?<number>...) or [<Canary.A>] gives the route its path${NC}"
 
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
@@ -1940,6 +1946,46 @@ scratch_expect_every_run "$QUAL_SCRATCH" "$QUAL_REPO" qualified_references \
 rm -rf "$QUAL_SCRATCH"
 echo -e "${GREEN}✓ qualified and typed reference the types of qa.ann, imported the one of qa.other${NC}"
 
+# Test 84: billing, orders and shop/api each declare a qa.Service, over a
+# superclass and an interface of their own: the Page of a module uses that of
+# its module, and the one of shop/web that of shop/api, the nearest (issue
+# #289).
+echo ""
+echo "Test 84: a module uses the class it declares, not that of another module with its name (#289)..."
+MODULES_SCRATCH="$(mktemp -d)"
+MODULES_REPO="java_scratch_modules_e2e_repo"
+module_page() { # <module>
+    mkdir -p "$MODULES_SCRATCH/$1/src"
+    printf 'package qa;\n\npublic class Page {\n    private Service service;\n\n    void save() { service.save(); }\n\n    void refresh() { service.refresh(); }\n}\n' > "$MODULES_SCRATCH/$1/src/Page.java"
+}
+MODULES_EXPECTED=""
+for module in billing:BillingBase orders:OrdersBase shop/api:ShopBase; do
+    base="${module#*:}"
+    module="${module%:*}"
+    src="$module/src"
+    module_page "$module"
+    printf 'package qa;\n\npublic class %s {\n    public void refresh() { }\n}\n' "$base" > "$MODULES_SCRATCH/$src/$base.java"
+    printf 'package qa;\n\npublic interface Store {\n    void put();\n}\n' > "$MODULES_SCRATCH/$src/Store.java"
+    printf 'package qa;\n\npublic class Service extends %s implements Store {\n    public void save() { }\n\n    public void put() { }\n}\n' "$base" > "$MODULES_SCRATCH/$src/Service.java"
+    MODULES_EXPECTED+="$src/Page.java#refresh CALLS $src/$base.java#refresh,"
+    MODULES_EXPECTED+="$src/Page.java#save CALLS $src/Service.java#save,"
+    MODULES_EXPECTED+="$src/Service.java#Service EXTENDS $src/$base.java#$base,"
+    MODULES_EXPECTED+="$src/Service.java#Service IMPLEMENTS $src/Store.java#Store,"
+    MODULES_EXPECTED+="$src/Service.java#put OVERRIDES $src/Store.java#put,"
+done
+module_page shop/web
+MODULES_EXPECTED+="shop/web/src/Page.java#refresh CALLS shop/api/src/ShopBase.java#refresh,"
+MODULES_EXPECTED+="shop/web/src/Page.java#save CALLS shop/api/src/Service.java#save"
+module_edges() {
+    scratch_file_edges "$MODULES_REPO" "CALLS|EXTENDS|IMPLEMENTS|OVERRIDES"
+}
+scratch_expect_every_run "$MODULES_SCRATCH" "$MODULES_REPO" module_edges "$MODULES_EXPECTED" \
+    orders/src/Page.java orders/src/Service.java shop/web/src/Page.java
+scratch_expect "$("$KNOT_CLI_BIN" callers qa.OrdersBase.refresh -r "$MODULES_REPO" -o json 2>/dev/null | jq -r '[.calls[]?.file_path] | join(",")')" \
+    "orders/src/Page.java" "callers of qa.OrdersBase.refresh"
+rm -rf "$MODULES_SCRATCH"
+echo -e "${GREEN}✓ Each Page calls and each Service extends, implements and overrides what its module declares${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1958,7 +2004,7 @@ echo "  ✓ Each controller of a file names its own constants, or those it inher
 echo "  ✓ Route constants of a type nested in another file resolve (#284)"
 echo "  ✓ Route constants built from those of a third file resolve (#286)"
 echo "  ✓ A route takes the constants of its own module (#287)"
-echo "  ✓ Route constants holding a regular expression resolve (#288)"
+echo "  ✓ Route constants holding a regular expression resolve (#288, #294)"
 echo "  ✓ Java class IMPLEMENTS interface (UserRepository → Repository)"
 echo "  ✓ Java class EXTENDS class (AdminUser → User)"
 echo "  ✓ Java interface EXTENDS interface (AuditableRepository → Repository)"
@@ -1980,6 +2026,7 @@ echo "  ✓ Receivers typed Outer.Inner bind through the imported Outer (#126)"
 echo "  ✓ Enums implement their interfaces (#220)"
 echo "  ✓ super.m() calls the method above the class (#221)"
 echo "  ✓ Annotations and types written with their package keep it (#229)"
+echo "  ✓ Classes of one name in several modules are told apart (#289)"
 echo "  ✓ HTTP endpoint catalogue (JAX-RS, Spring MVC) routed to handlers"
 echo "  ✓ One overload addressable by its parameter list (Foo.bar(int, int))"
 echo "  ✓ Untyped (var) receivers bind by name only with package/import evidence"

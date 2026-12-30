@@ -18,6 +18,10 @@
 #   J. One-line methods — calls on a method's declaration line (issue #40)
 #   K. Receiver calls — `a.b()` is never also a bare call `b()` (issue #43)
 #   L. Trailing closures — closure-only calls produce CALLS edges (issue #44)
+#   M. Class scopes — members after a one-line method or a brace in a string
+#                        (issue #228)
+#   N. Modules — each uses the class it declares, not that of another one with
+#                        its name (issue #289)
 #
 # Usage: ./tests/run_groovy_e2e.sh
 # Requirements: docker, docker-compose
@@ -1389,6 +1393,34 @@ assert_groovy_rows M1 "MATCH (e:Entity {repo_name: '$REPO_M', kind: 'groovy_prop
 assert_groovy_rows M2 "MATCH (e:Entity {repo_name: '$REPO_M'}) WHERE e.name IN ['getAfter', 'setLast', 'Fake'] WITH e.kind + ' ' + e.fqn AS x RETURN x ORDER BY x" \
     "groovy_method qa.One.getAfter,groovy_method qa.Text.setLast" \
     "Their accessors are synthesised, and the text of a string declares nothing"
+
+# ═══════════════════════════════════════════════════════════
+# GROUP N: Classes of one name in several modules (issue #289)
+# ═══════════════════════════════════════════════════════════
+echo -e "\n${BLUE}── Group N: Each module uses the class it declares ──${NC}"
+
+REPO_N="groovy_modules_e2e"
+COLL_N="knot_groovy_modules_e2e"
+
+rm -rf "$TMP_REPO_DIR"
+EXPECTED_N=""
+for module in billing:BillingBase orders:OrdersBase; do
+    base="${module#*:}"
+    src="${module%:*}/src"
+    mkdir -p "$TMP_REPO_DIR/$src"
+    printf 'package qa\n\nclass %s {\n    void refresh() { }\n}\n' "$base" > "$TMP_REPO_DIR/$src/$base.groovy"
+    printf 'package qa\n\nclass Service extends %s {\n    void save() { }\n}\n' "$base" > "$TMP_REPO_DIR/$src/Service.groovy"
+    printf 'package qa\n\nclass Page {\n    private Service service\n\n    void save() { service.save() }\n\n    void refresh() { service.refresh() }\n}\n' > "$TMP_REPO_DIR/$src/Page.groovy"
+    EXPECTED_N+="$src/Page.groovy#refresh CALLS $src/$base.groovy#refresh,"
+    EXPECTED_N+="$src/Page.groovy#save CALLS $src/Service.groovy#save,"
+    EXPECTED_N+="$src/Service.groovy#Service EXTENDS $src/$base.groovy#$base,"
+done
+
+run_indexer "$REPO_N" "$COLL_N" "--clean"
+
+assert_groovy_rows N1 "MATCH (a:Entity {repo_name: '$REPO_N'})-[r:CALLS|EXTENDS]->(b:Entity) WITH a.file_path + '#' + a.name + ' ' + type(r) + ' ' + b.file_path + '#' + b.name AS x RETURN x ORDER BY x" \
+    "${EXPECTED_N%,}" \
+    "The Page of each module calls its own Service, and what that one inherits"
 
 # ── Final result ─────────────────────────────────────────
 echo -e "\n${BLUE}========================================${NC}"

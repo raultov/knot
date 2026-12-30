@@ -763,6 +763,47 @@ scratch_expect_every_run "$RECEIVER_SCRATCH" "$RECEIVER_REPO" receiver_calls \
 rm -rf "$RECEIVER_SCRATCH"
 echo -e "${GREEN}✓ Page.save calls Base.save, Page.left Left.save, Page.bang and Page.safe Repo.find${NC}"
 
+# Test 40: a class several modules declare is that of the module of the code,
+# with its members, an `actual` one beside the `expect` one of its common
+# module included (issue #289).
+echo ""
+echo "Test 40: a module uses the class it declares, not that of another module with its name (#289)..."
+MODULES_SCRATCH="$(mktemp -d)"
+MODULES_REPO="kotlin_scratch_modules_e2e_repo"
+MODULES_USES=""
+MODULES_MEMBERS=""
+module_service() { # <module> <superclass of its Service>
+    local src="$1/src"
+    mkdir -p "$MODULES_SCRATCH/$src"
+    printf 'package qa\n\nopen class %s {\n    fun refresh() { }\n}\n' "$2" > "$MODULES_SCRATCH/$src/$2.kt"
+    printf 'package qa\n\nclass Service : %s() {\n    fun save() { }\n}\n\nfun Service.report() { }\n' "$2" > "$MODULES_SCRATCH/$src/Service.kt"
+    printf 'package qa\n\nclass Page(private val service: Service) {\n    fun save() { service.save() }\n\n    fun refresh() { service.refresh() }\n\n    fun report() { service.report() }\n}\n' > "$MODULES_SCRATCH/$src/Page.kt"
+    MODULES_USES+="$src/Page.kt#refresh CALLS $src/$2.kt#refresh,"
+    MODULES_USES+="$src/Page.kt#report CALLS $src/Service.kt#report,"
+    MODULES_USES+="$src/Page.kt#save CALLS $src/Service.kt#save,"
+    MODULES_USES+="$src/Service.kt#Service EXTENDS $src/$2.kt#$2,"
+    MODULES_MEMBERS+="$src/Service.kt#Service CONTAINS $src/Service.kt#save,"
+}
+module_service billing BillingBase
+mkdir -p "$MODULES_SCRATCH"/clock/{common,jvm}/src
+printf 'package qa\n\nexpect class Clock {\n    fun now(): Long\n}\n' > "$MODULES_SCRATCH/clock/common/src/Clock.kt"
+printf 'package qa\n\nactual class Clock {\n    actual fun now(): Long = 1\n}\n' > "$MODULES_SCRATCH/clock/jvm/src/Clock.kt"
+printf 'package qa\n\nclass Timer(private val clock: Clock) {\n    fun start(): Long = clock.now()\n}\n' > "$MODULES_SCRATCH/clock/jvm/src/Timer.kt"
+MODULES_USES+="clock/jvm/src/Timer.kt#start CALLS clock/jvm/src/Clock.kt#now,"
+for module in common jvm; do
+    MODULES_MEMBERS+="clock/$module/src/Clock.kt#Clock CONTAINS clock/$module/src/Clock.kt#now,"
+done
+module_service orders OrdersBase
+module_edges() {
+    scratch_file_edges "$MODULES_REPO" "CALLS|EXTENDS"
+    scratch_file_edges "$MODULES_REPO" CONTAINS "a.name IN ['Service', 'Clock']"
+}
+scratch_expect_every_run "$MODULES_SCRATCH" "$MODULES_REPO" module_edges \
+    "${MODULES_USES%,}"$'\n'"${MODULES_MEMBERS%,}" \
+    orders/src/Page.kt orders/src/Service.kt billing/src/Service.kt
+rm -rf "$MODULES_SCRATCH"
+echo -e "${GREEN}✓ The Page of billing and that of orders use their own Service, and Timer the actual Clock${NC}"
+
 # Step 5: Success
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -796,6 +837,7 @@ echo "  ✓ Endpoints built from top-level constants of another file (#79)"
 echo "  ✓ Java overrides of Kotlin methods with primitive and array parameters (#78)"
 echo "  ✓ Supertypes written through their outer type or with their package (#226)"
 echo "  ✓ super.m(), super<T>.m() and repo!!.m() keep their receiver (#227)"
+echo "  ✓ Classes of one name in several modules are told apart (#289)"
 echo ""
 echo "Entity types supported:"
 echo "  - KotlinClass"
