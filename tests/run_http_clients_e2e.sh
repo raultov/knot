@@ -532,6 +532,74 @@ scratch_expect "$(scratch_rows "MATCH (r:Repository) WHERE r.name IN ['qa-od-srv
 rm -rf "$OD_DIR"
 echo -e "${GREEN}✓ The calls to /\$metadata and /\$batch reach their handlers, through @ApplicationPath(\"/odata/\$v4\")${NC}"
 
+# The clients declare every name of Api too: read from their own file, the
+# calls reached the other service.
+echo ""
+echo "Test 408: a client built from Api.HOST calls that host, whatever its own HOST is (#279)..."
+HO_DIR="$(mktemp -d)"
+for ho_repo in items other; do
+    mkdir -p "$HO_DIR/$ho_repo/src/main/resources"
+    printf 'spring.application.name=qa-ho-%s\n' "$ho_repo" > "$HO_DIR/$ho_repo/src/main/resources/application.properties"
+    printf 'package qa.ho;\n\n@RestController\npublic class Items {\n    @GetMapping({"/items", "/v1/items"})\n    public String items() { return ""; }\n}\n' > "$HO_DIR/$ho_repo/Items.java"
+done
+mkdir -p "$HO_DIR/cli"
+cat > "$HO_DIR/cli/Api.java" <<'JAVA'
+package qa.ho;
+
+public final class Api {
+    public static final String SERVICE = "qa-ho-items";
+    public static final String HOST = "http://qa-ho-items/v1";
+}
+JAVA
+cat > "$HO_DIR/cli/JavaClient.java" <<'JAVA'
+package qa.ho;
+
+public class JavaClient {
+    private static final String HOST = "http://qa-ho-other";
+    private static final String ITEMS = Api.HOST + "/items";
+    private final RestTemplate rest = new RestTemplate();
+
+    public String read() { return rest.getForObject(Api.HOST + "/items", String.class); }
+
+    public String through() { return rest.getForObject(ITEMS, String.class); }
+
+    public String own() { return rest.getForObject(HOST + "/items", String.class); }
+}
+JAVA
+cat > "$HO_DIR/cli/ItemsFeign.java" <<'JAVA'
+package qa.ho;
+
+@FeignClient(name = Api.SERVICE)
+public interface ItemsFeign {
+    String SERVICE = "qa-ho-other";
+
+    @GetMapping("/v1/items")
+    String read();
+}
+JAVA
+cat > "$HO_DIR/cli/KotlinClient.kt" <<'KOTLIN'
+package qa.ho
+
+class KotlinClient(private val rest: RestTemplate) {
+    fun read(): String? = rest.getForObject("${Api.HOST}/items", String::class.java)
+
+    companion object {
+        private const val HOST = "http://qa-ho-other"
+    }
+}
+KOTLIN
+for ho_repo in items other; do
+    scratch_index "$HO_DIR/$ho_repo" "qa-ho-$ho_repo" --clean
+done
+ho_links() {
+    scratch_rows "MATCH (c:Entity {repo_name: 'qa-ho-cli'})-[:HTTP_CALLS]->(e:Entity) WITH split(c.fqn, '[')[0] + '->' + e.repo_name + ' ' + e.name AS link RETURN link ORDER BY link"
+}
+scratch_expect_every_run "$HO_DIR/cli" qa-ho-cli ho_links \
+    "qa.ho.ItemsFeign.read->qa-ho-items GET /v1/items,qa.ho.JavaClient.own->qa-ho-other GET /items,qa.ho.JavaClient.read->qa-ho-items GET /v1/items,qa.ho.JavaClient.through->qa-ho-items GET /v1/items,qa.ho.KotlinClient.read->qa-ho-items GET /v1/items" \
+    JavaClient.java ItemsFeign.java KotlinClient.kt
+rm -rf "$HO_DIR"
+echo -e "${GREEN}✓ Api.HOST and Api.SERVICE lead to their service, the HOST of the client to its own${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All HTTP client E2E tests passed! ✓${NC}"
@@ -550,6 +618,7 @@ echo "  ✓ --watch relinks when only a server's application.yml is saved"
 echo "  ✓ Paths built from constants of other files resolve and follow them"
 echo "  ✓ A configuration file with an error is read once, its other documents kept"
 echo "  ✓ A \$ that starts no template stays in the paths of clients and servers"
+echo "  ✓ A constant named by its type is never one the client declares under that name"
 echo ""
 
 exit 0

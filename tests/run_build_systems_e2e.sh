@@ -645,6 +645,37 @@ nested_project $'  <PropertyGroup>\n    <Version>1.4.0</Version>\n  </PropertyGr
 rm -rf "$NESTED_DIR"
 echo -e "${GREEN}✓ App has no version, then the 1.4.0 of its PropertyGroup, never the 9.8.7 of Serilog${NC}"
 
+# Test 27: a project may override the central version of a package
+echo ""
+echo "Test 27: VersionOverride comes before the version of Directory.Packages.props (#280)..."
+OVERRIDE_DIR="$(mktemp -d)"
+OVERRIDE_REPO="build_systems_scratch_version_override_e2e_repo"
+cat > "$OVERRIDE_DIR/Directory.Packages.props" <<'PROPS'
+<Project>
+  <ItemGroup>
+    <PackageVersion Include="Serilog" Version="1.0.0" />
+    <PackageVersion Include="Polly" Version="7.0.0" />
+    <PackageVersion Include="Dapper" Version="2.1.0" />
+  </ItemGroup>
+</Project>
+PROPS
+cat > "$OVERRIDE_DIR/App.csproj" <<'CSPROJ'
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog" VersionOverride="2.0.0" />
+    <PackageReference Include="Polly">
+      <VersionOverride>8.0.0</VersionOverride>
+    </PackageReference>
+    <PackageReference Include="Dapper" VersionOverride="" />
+  </ItemGroup>
+</Project>
+CSPROJ
+scratch_index "$OVERRIDE_DIR" "$OVERRIDE_REPO" --clean
+scratch_expect "$(scratch_manifest "$OVERRIDE_REPO" App.csproj build_dependency)" \
+    "nuget:Dapper:2.1.0|nuget:Polly:8.0.0|nuget:Serilog:2.0.0" "the packages of App.csproj"
+rm -rf "$OVERRIDE_DIR"
+echo -e "${GREEN}✓ Serilog and Polly have the version App gives them, Dapper the central one${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Build Systems E2E tests passed!${NC}"

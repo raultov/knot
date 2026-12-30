@@ -1216,6 +1216,81 @@ scratch_expect "$(scratch_endpoints "$DOLLAR_REPO" --path '/$metadata')" 'GET /$
 rm -rf "$DOLLAR_SCRATCH"
 echo -e "${GREEN}✓ /\$metadata is listed as it is written and found by --path${NC}"
 
+# A constant named by its type is that of the type (issue #279). Each
+# controller declares every name of Api too.
+echo ""
+echo "Scratch: a route built from Api.BASE never takes the BASE of its own file (#279)..."
+HOMONYM_SCRATCH="$(mktemp -d)"
+HOMONYM_REPO="java_scratch_homonym_constants_e2e_repo"
+homonym_api() {
+    printf 'package qa.homonym;\n\npublic final class Api {\n    public static final String BASE = "%s";\n    public static final String ITEMS = "/api-items";\n}\n' "$1" > "$HOMONYM_SCRATCH/Api.java"
+}
+homonym_api /api
+cat > "$HOMONYM_SCRATCH/ItemController.java" <<'JAVA'
+package qa.homonym;
+
+@RestController
+public class ItemController implements Things {
+    static final String BASE = "/own";
+    static final String ROOT = Api.BASE + "/root";
+    static final class Headers { static final String ITEMS = "X-Items"; }
+
+    @GetMapping(Api.BASE + "/x")
+    public String x() { return ""; }
+
+    @GetMapping(qa.homonym.Api.BASE + "/packaged")
+    public String packaged() { return ""; }
+
+    @GetMapping(Api.ITEMS + "/nested")
+    public String nested() { return ""; }
+
+    @GetMapping(ROOT)
+    public String root() { return ""; }
+
+    @GetMapping(ItemController.BASE + "/x")
+    public String own() { return ""; }
+
+    @GetMapping(ItemController.THINGS)
+    public String inherited() { return ""; }
+}
+
+interface Things { String THINGS = "/things"; }
+JAVA
+cat > "$HOMONYM_SCRATCH/KotlinController.kt" <<'KOTLIN'
+package qa.homonym
+
+@RestController
+@RequestMapping("/k")
+class KotlinController {
+    @GetMapping(Api.BASE + "/x")
+    fun x(): String = ""
+
+    @GetMapping("${Api.BASE}/template")
+    fun template(): String = ""
+
+    @GetMapping(Companion.BASE + "/x")
+    fun own(): String = ""
+
+    companion object {
+        const val BASE = "/own"
+    }
+}
+KOTLIN
+homonym_routes() {
+    scratch_endpoints "$HOMONYM_REPO"
+}
+HOMONYM_OWN="GET /k/own/x,GET /own/x,GET /things"
+scratch_expect_every_run "$HOMONYM_SCRATCH" "$HOMONYM_REPO" homonym_routes \
+    "GET /api-items/nested,GET /api/packaged,GET /api/root,GET /api/x,GET /k/api/template,GET /k/api/x,$HOMONYM_OWN" \
+    ItemController.java KotlinController.kt
+homonym_api /a2
+scratch_index "$HOMONYM_SCRATCH" "$HOMONYM_REPO"
+scratch_expect "$(homonym_routes)" \
+    "GET /a2/packaged,GET /a2/root,GET /a2/x,GET /api-items/nested,GET /k/a2/template,GET /k/a2/x,$HOMONYM_OWN" \
+    "the routes after editing Api.java alone"
+rm -rf "$HOMONYM_SCRATCH"
+echo -e "${GREEN}✓ Api.BASE is /api in every route, also after an edit of Api.java alone${NC}"
+
 # Test 78: an inherited call binds to the base class of the caller's own
 # package (issue #118). Two packages per JVM language declare Base, Mid and
 # Page with the same names; each Page.head calls the inherited title(), bare
