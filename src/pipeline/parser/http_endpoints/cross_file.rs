@@ -8,7 +8,8 @@
 //! (issue #80), then its file among the parsed entities or, when it was not
 //! re-parsed (incremental runs), by the JVM layout convention
 //! `<source root>/<package path>/<Type>.java|.kt`, else among the files
-//! declaring its package wherever they are (issue #90). A bare name is first
+//! declaring its package wherever they are (issue #90). A type nested in
+//! another is in the file of that one (issue #284). A bare name is first
 //! looked for in the types of other files that the one of the endpoint
 //! inherits from (issue #283). A Kotlin top-level
 //! constant is looked up in its package: the parsed file declaring it, else
@@ -243,19 +244,23 @@ impl OwnerLookup<'_> {
 
     /// The value of the constant `name` of the type `owner`: in the file
     /// declaring it when it was parsed, else at its layout paths, else in
-    /// the other files declaring its package, else in the Kotlin files
-    /// declaring the constant outside any type.
+    /// the other files declaring its package, those of the types around it
+    /// included, else in the Kotlin files declaring the constant outside any
+    /// type.
     fn member_constant(&mut self, owner: &str, name: &str) -> Option<Found> {
         let owner_fqns = self.owner_fqns(owner);
         let found = owner_fqns.iter().find_map(|fqn| {
             let key = member_of(fqn, name);
-            let owner_files = self.owner_files(fqn);
-            self.member_in(&owner_files, &key)
-                .or_else(|| self.member_in(&self.package_files(fqn, &owner_files), &key))
+            with_types_around(fqn)
+                .find_map(|fqn| {
+                    let owner_files = self.owner_files(fqn);
+                    self.member_in(&owner_files, &key)
+                        .or_else(|| self.member_in(&self.package_files(fqn, &owner_files), &key))
+                })
                 .or_else(|| self.member_in(&self.top_level_files(fqn, name), &key))
         });
         if found.is_none() {
-            for fqn in &owner_fqns {
+            for fqn in owner_fqns.iter().flat_map(|fqn| with_types_around(fqn)) {
                 self.consult_package(split_package(fqn).0);
             }
         }
@@ -277,18 +282,23 @@ impl OwnerLookup<'_> {
             .insert(format!("{PACKAGE_DEPENDENCY}{package}"));
     }
 
-    /// Candidate FQNs of `owner` in Java/Kotlin precedence order.
+    /// Candidate FQNs of `owner` in Java/Kotlin precedence order: `Api` and
+    /// `Api.Items` start with a type to look for, `com.x.Api` with a package.
     fn owner_fqns(&self, owner: &str) -> Vec<String> {
-        if owner.contains('.') {
-            return vec![owner.to_string()];
-        }
+        let (first, nested) = owner.split_at(owner.find('.').unwrap_or(owner.len()));
         let Some(scope) = self.scope() else {
             return Vec::new();
         };
-        match scope.imported(owner) {
+        let candidates = match scope.imported_member(first) {
             Some(fqn) => vec![fqn.to_string()],
-            None => scope.implicit_candidates(owner).collect(),
-        }
+            None if !nested.is_empty() && !is_type_name(first) => vec![first.to_string()],
+            None => {
+                let members = scope.static_wildcards.iter();
+                let members = members.map(|owner| member_of(owner, first));
+                scope.implicit_candidates(first).chain(members).collect()
+            }
+        };
+        candidates.into_iter().map(|fqn| fqn + nested).collect()
     }
 
     /// The file declaring `owner_fqn` when it was parsed, else its paths by
@@ -462,6 +472,20 @@ impl OwnerLookup<'_> {
 /// `Api`) for `com.x.Api`.
 fn split_package(fqn: &str) -> (&str, &str) {
     fqn.rsplit_once('.').unwrap_or(("", fqn))
+}
+
+/// The FQN `fqn` of a type, then those of the types it is nested in, the
+/// innermost first: `com.x.Api.Items`, `com.x.Api`.
+fn with_types_around(fqn: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(fqn), |fqn| {
+        let around = split_package(fqn).0;
+        is_type_name(split_package(around).1).then_some(around)
+    })
+}
+
+/// Whether `name` is written as those of types are, not as those of packages.
+fn is_type_name(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
 }
 
 /// `src/main/java` for `src/main/java/com/x/Api.java` in package `com.x`.

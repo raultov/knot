@@ -1042,6 +1042,7 @@ fn test_constants_named_by_a_type_of_another_file() {
 }
 
 /// Two types of the other file may have one name: the import tells which.
+/// They are found when the controllers alone are parsed too (issue #284).
 #[test]
 fn test_constants_of_types_nested_in_another_file() {
     let files = [
@@ -1082,9 +1083,125 @@ public class Second {
         ),
     ];
     let all: Vec<&str> = files.iter().map(|(path, _)| *path).collect();
+    for parse in [&all[..], &all[1..]] {
+        assert_eq!(
+            parsed_endpoint_names(&files, parse),
+            ["GET /live", "GET /v1/items", "GET /v2/items/second"],
+            "parsing {parse:?}"
+        );
+    }
+}
+
+const NESTED_JAVA: &str = r#"package com.qa.api;
+public final class ApiPaths {
+    static final String ROOT = "/root";
+    public static final class Items {
+        public static final String ALL = ROOT + "/items";
+        public interface One { String BY_ID = ALL + "/{id}"; }
+    }
+}
+"#;
+
+const NESTED_KOTLIN: &str = r#"package com.qa.api
+object Routes {
+    object Items { const val ALL = "/root/items" }
+}
+class Holder {
+    companion object { const val ALL = "/root/items" }
+}
+"#;
+
+/// The ways a file of another package has of naming a constant of a type
+/// nested in another: its imports, and the name.
+const NESTED_NAMES: &[(&str, &str, &str)] = &[
+    ("java", "com.qa.api.ApiPaths.Items", "Items.ALL"),
+    ("java", "static com.qa.api.ApiPaths.Items.ALL", "ALL"),
+    ("java", "static com.qa.api.ApiPaths.Items.*", "ALL"),
+    ("java", "com.qa.api.ApiPaths", "ApiPaths.Items.ALL"),
+    ("java", "com.qa.api.*", "ApiPaths.Items.ALL"),
+    ("java", "com.qa.api.ApiPaths.*", "Items.ALL"),
+    ("java", "static com.qa.api.ApiPaths.Items", "Items.ALL"),
+    ("java", "static com.qa.api.ApiPaths.*", "Items.ALL"),
+    ("java", "java.util.List", "com.qa.api.ApiPaths.Items.ALL"),
+    ("kotlin", "com.qa.api.ApiPaths.Items", "Items.ALL"),
+    ("kotlin", "com.qa.api.Routes.Items", "Items.ALL"),
+    ("kotlin", "com.qa.api.Routes.Items.ALL", "ALL"),
+    ("kotlin", "com.qa.api.Routes", "Routes.Items.ALL"),
+    ("kotlin", "com.qa.api.*", "Routes.Items.ALL"),
+    ("kotlin", "com.qa.api.Routes as Named", "Named.Items.ALL"),
+    ("kotlin", "java.util.List", "com.qa.api.Routes.Items.ALL"),
+    ("kotlin", "com.qa.api.Holder", "Holder.Companion.ALL"),
+    ("kotlin", "com.qa.api.Holder.Companion.ALL", "ALL"),
+];
+
+/// Issue #284: a constant of a type nested in another file is found however
+/// it is named, whether that file is parsed in the same batch or only found
+/// on disk, in the directory of its package or in another one. That file is a
+/// dependency of the controller.
+#[test]
+fn test_nested_types_of_another_file_are_named_through_any_import() {
+    for (at_java, at_kotlin) in [
+        (
+            "src/main/java/com/qa/api/ApiPaths.java",
+            "src/main/kotlin/com/qa/api/Routes.kt",
+        ),
+        ("shared/ApiPaths.java", "shared/Constants.kt"),
+    ] {
+        for (language, import, name) in NESTED_NAMES {
+            let (end, function, extension) = match *language {
+                "java" => (";", "String all() { return \"\"; }", "java"),
+                _ => ("", "fun all() = \"\"", "kt"),
+            };
+            let controller = format!("src/main/{language}/com/qa/web/Controller.{extension}");
+            let source = format!(
+                "package com.qa.web{end}\nimport {import}{end}\n@RestController\n\
+                 class Controller {{\n    @GetMapping({name}) {function}\n}}\n"
+            );
+            let files = [
+                (at_java, NESTED_JAVA),
+                (at_kotlin, NESTED_KOTLIN),
+                (&controller, &source),
+            ];
+            for parse in [&[at_java, at_kotlin, &controller][..], &[&controller]] {
+                let (names, dependencies) = parse_with_dependencies(&files, parse);
+                let of = format!("{name}, import {import}, parsing {parse:?}");
+                assert_eq!(names, ["GET /root/items"], "{of}");
+                let files = &dependencies[&controller];
+                assert!(
+                    files.contains(at_java) || files.contains(at_kotlin),
+                    "{of}: {files:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #284: what is found nowhere may be brought by a file declaring the
+/// type or the one around it.
+#[test]
+fn test_nested_types_found_nowhere_report_where_they_may_be() {
+    let controller = (
+        "src/main/java/com/qa/web/Controller.java",
+        r#"package com.qa.web;
+@RestController
+class Controller { @GetMapping(Missing.Items.One.ALL) void all() {} }
+"#,
+    );
+    let (names, dependencies) = parse_with_dependencies(&[controller], &[controller.0]);
+    assert_eq!(names, ["GET /<Missing.Items.One.ALL>"]);
     assert_eq!(
-        parsed_endpoint_names(&files, &all),
-        ["GET /live", "GET /v1/items", "GET /v2/items/second"]
+        dependencies[controller.0],
+        dependency_set(&[
+            "jvm-package:com.qa.web",
+            "jvm-package:com.qa.web.Missing",
+            "jvm-package:com.qa.web.Missing.Items",
+            "src/main/java/com/qa/web/Missing.java",
+            "src/main/java/com/qa/web/Missing.kt",
+            "src/main/java/com/qa/web/Missing/Items.java",
+            "src/main/java/com/qa/web/Missing/Items.kt",
+            "src/main/java/com/qa/web/Missing/Items/One.java",
+            "src/main/java/com/qa/web/Missing/Items/One.kt",
+        ])
     );
 }
 
