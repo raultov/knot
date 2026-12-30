@@ -396,7 +396,12 @@ fn knot_env_path() -> Option<std::path::PathBuf> {
 /// Only loads from knot's XDG-style config directory (see [`knot_env_path`]).
 /// Never loads from the current working directory, preventing `.env` files in
 /// target repositories from hijacking knot's configuration.
-fn load_knot_env() {
+///
+/// The programs call it before they create the log subscriber, whose level the
+/// file may set (issue #293), and what it logs then goes nowhere. The loaders
+/// of [`Config`] call it again: the variables set keep their values, and what
+/// became of the file is logged.
+pub(crate) fn load_knot_env() {
     let Some(env_path) = knot_env_path() else {
         tracing::debug!("No .env location found (set KNOT_CONFIG_DIR, HOME, or USERPROFILE)");
         return;

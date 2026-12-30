@@ -6,21 +6,17 @@ use anyhow::{Context, Result};
 use std::io::{IsTerminal, Write};
 use tracing_subscriber::{EnvFilter, fmt};
 
-/// Initialize the global `tracing` subscriber.
-///
-/// Log level is controlled by the `RUST_LOG` environment variable.
-/// Falls back to `info` when the variable is not set.
-///
-/// # Example
-/// ```text
-/// RUST_LOG=debug knot --repo-path /path/to/repo
-/// ```
-fn setup_logging_subscriber(fallback_level: &str) -> Result<()> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(fallback_level));
+/// What the programs log: `RUST_LOG`, which knot's `.env` file may set (issue
+/// #293), else `fallback_level`.
+fn log_filter(fallback_level: &str) -> EnvFilter {
+    crate::config::load_knot_env();
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(fallback_level))
+}
 
+/// Initialize the global `tracing` subscriber.
+fn setup_logging_subscriber(fallback_level: &str) -> Result<()> {
     fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(fallback_level))
         .with_target(false)
         .with_writer(std::io::stderr)
         .init();
@@ -30,12 +26,12 @@ fn setup_logging_subscriber(fallback_level: &str) -> Result<()> {
 
 /// Initialize the global `tracing` subscriber.
 ///
-/// Log level is controlled by the `RUST_LOG` environment variable.
-/// Falls back to `info` when the variable is not set.
+/// Log level is controlled by the `RUST_LOG` environment variable, set in the
+/// shell or in knot's `.env` file. Falls back to `info` when it is not set.
 ///
 /// # Example
 /// ```text
-/// RUST_LOG=debug knot --repo-path /path/to/repo
+/// RUST_LOG=debug knot-indexer --repo-path /path/to/repo
 /// ```
 pub fn init_logging() -> Result<()> {
     setup_logging_subscriber("info")
@@ -45,7 +41,8 @@ pub fn init_logging() -> Result<()> {
 ///
 /// This is a specialized version for the `knot` CLI that:
 /// - Defaults to `error` level (not `info`) to minimize noise from dependencies
-/// - Can be overridden by the `RUST_LOG` environment variable
+/// - Can be overridden by the `RUST_LOG` environment variable, set in the shell
+///   or in knot's `.env` file
 /// - Sends logs to stderr to avoid contaminating stdout (which contains query results)
 ///
 /// # Example
@@ -313,6 +310,26 @@ mod tests {
         assert_eq!(out, b"repo-a\n");
         let err = write_line(&mut ClosedPipe, "repo-a").expect_err("closed pipe");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    /// Issue #293: `RUST_LOG` is read from knot's `.env` file too, and the one
+    /// of the shell comes first.
+    #[test]
+    fn the_env_file_sets_the_log_level() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().expect("a configuration directory");
+        let filter = |shell: Option<&str>| {
+            let vars = [
+                ("KNOT_CONFIG_DIR", dir.path().to_str()),
+                ("RUST_LOG", shell),
+            ];
+            temp_env::with_vars(vars, || log_filter("error").to_string())
+        };
+
+        assert_eq!(filter(None), "error");
+        std::fs::write(dir.path().join(".env"), "RUST_LOG=debug\n").expect("write .env");
+        assert_eq!(filter(None), "debug");
+        assert_eq!(filter(Some("warn")), "warn");
     }
 
     #[test]

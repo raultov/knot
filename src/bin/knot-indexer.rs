@@ -15,7 +15,8 @@ use knot::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Logging must be initialized before anything else.
+    // Logging must be initialized before anything else. It reads the .env file,
+    // which may set RUST_LOG.
     utils::init_logging()?;
 
     // Load configuration for indexer (.env takes precedence over CLI args).
