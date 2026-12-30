@@ -5,6 +5,35 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
+## v1.40.0
+
+- **Fixed(jvm,csharp)**: When several modules of a repository declare a class of the same package and name, or several projects in C#, the edges of all of them went to the first by path (#289). The calls that `orders` makes to its own `Service` were listed under that of `billing`, and what this `Service` inherits looked unused. Calls, superclasses, interfaces, overrides and references now go to the class of the own module, else to that of the nearest one, in any run. A method that only the class of another module has gets no edge, and in C# a class no longer holds (`CONTAINS`) the members of its namesakes in other projects. Edges to the class of another module where the own one declares it too:
+
+  | Repository | 1.39.4 | now |
+  |---|---|---|
+  | Grails (Groovy, Java) | 7,698 | 0 |
+  | EF Core (C#) | 3,377 | 7 |
+  | Keycloak (Java) | 3,272 | 0 |
+  | Baeldung tutorials (Java) | 2,186 | 0 |
+  | ktor (Kotlin) | 1,056 | 124 |
+  | Dubbo (Java) | 711 | 0 |
+  | Nacos (Java) | 215 | 0 |
+
+  Those left are right: in ktor, code of `jvm` uses the class or the overload that `common` declares, where `jvm` has a function of the same name; in EF Core, files under no `.csproj` use the classes of the projects.
+- **Fixed(index)**: A run stopped after it wiped the repository, while another one of the same directory went on, left entities out of the index for good, and the next runs reported nothing to do (#290). The runs of a directory now wait for one another, `--watch` included, and a run says so when it waits. The lock is `.knot/index.lock`. Two directories indexed under one repository name still do not wait for one another.
+- **Fixed(index)**: One name of more than 8 KB, as a paragraph written as a Markdown heading, stopped every run, and the error did not name the file (#291). The entity is indexed under the beginning of its name and a hash of the whole, with a warning that names the file.
+- **Fixed(config)**: With `.env.example` copied as the README says, `KNOT_EMBED_MODEL=BGEBaseENV15` stopped every program, and once the line the error names was removed, `knot-indexer` used the collection of the other model (#292). The file no longer sets `KNOT_EMBED_DIM` nor `KNOT_QDRANT_COLLECTION`, and the runbook says to remove both from an earlier copy.
+- **Fixed(config)**: `RUST_LOG` in `~/.config/knot/.env` was ignored (#293). It sets the log level of the three programs, unless the shell sets another. `.env.example` leaves it out, so that each program keeps its own: `error` for `knot`, `info` for the others.
+- **Fixed(csharp)**: A `using` written inside a namespace was not read from there: in `Qa.Orders.Setup`, `using Topology;` did not bring in the types of `Qa.Orders.Topology`. When another namespace had a type of the same name, the calls and the references to it were missing, or went to the other one. MassTransit, which writes its files so, gets 3,650 more edges, 640 of them calls.
+- **Fixed(csharp)**: Indexed again alone, a subclass of a `partial` class could lose the `OVERRIDES` of its methods, when another part than the first names the superclass. So could a class implementing `IStore<int>`, when `IStore<T>` extends `IStore`. Every part is read, as in a full index. Where nothing tells which of several types a name means, such a run no longer adds calls that a full index does not have.
+- **Fixed(endpoints)**: Text such as `<Canary.A>` in the pattern of a path variable was replaced by the constant `Canary.A` when another file holds the path (#294). It is text.
+- **Changed(performance)**: The references of a C# repository are resolved faster: in 3.4 s instead of 9.7 for EF Core, in 0.8 s instead of 3.3 for MassTransit. Those of a Java, Kotlin or Groovy one take about a fifth longer: 1.5 s instead of 1.3 for Keycloak.
+- **Test**: `run_java_e2e.sh` Test 84, `run_kotlin_e2e.sh` Test 40, `run_groovy_e2e.sh` Group N, `run_csharp_e2e.sh` and `run_incremental_e2e.sh` Test 44 for the classes of several modules, `run_csharp_e2e.sh` for the `using`s and the `partial` classes, `run_index_lifecycle_e2e.sh` Tests 35–38 for the runs, the long names and the `.env` file, and `run_java_e2e.sh` for the patterns.
+- **Upgrade**: Index with `--clean` every repository in C#, those holding several modules in Java, Kotlin or Groovy, and those whose routes take a pattern with a `<` from a constant of another file. An incremental run gives the fixes to the files it re-indexes only. Remove `RUST_LOG=info` from a `~/.config/knot/.env` copied from an earlier `.env.example`: it is read now, so `knot` would log its `INFO` lines, on stderr.
+- **Library**: `UpsertExt::link_members` takes the new `Member`, which tells the files that may declare the type, and `members_of` returns the file of each member. New: `UpsertExt::unlink_csharp_members`, `EntityMappings::supertypes`, `DeclaredSupertypes` and `EntityKind::is_namespace`.
+
+---
+
 ## v1.39.4
 
 - **Fixed(endpoints)**: A constant built from those of a third file had no value in another one (#286). With `ITEMS = Base.API + "/items"` in `Paths`, `@GetMapping(Paths.ITEMS)` was listed as `/<Paths.ITEMS>`, and an HTTP client call was missing from the index or linked to another service. Each name is now looked for from the file that writes it, through as many files as it takes, what `Paths` inherits from a class of another file included. A property of the configuration that such a constant holds is read too: a route shows it as `<api.base>`, and a declarative client takes its URL from it.
