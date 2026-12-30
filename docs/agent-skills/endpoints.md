@@ -27,7 +27,9 @@ serves `GET /api/owners/42`?".
   `RoutesKt.ITEMS`). `Api.BASE` is the constant of `Api`, whatever `BASE` the
   file declares itself, and a bare `BASE` the one the compiler takes: each
   controller of a file may have its own, or inherit it from another file. A
-  constant may be built from those of other files in turn.
+  constant may be built from those of other files in turn. When several
+  modules declare it, it is that of the module of the route, else that of the
+  nearest one.
 - A `$` that starts no Kotlin template stays in the path, and comments in an
   annotation are left out. Quote such a path, or the shell takes the `$` for
   a variable: `knot endpoints --path '/$metadata'`.
