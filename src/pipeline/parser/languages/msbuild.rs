@@ -8,9 +8,9 @@
 //!
 //! - [`extract_entities_csproj`] — emits one `ProjectIdentity` and one
 //!   `BuildDependency` per `<PackageReference>`. Version comes from the
-//!   element's `Version` attribute or child element; if absent, falls back
-//!   to the Central Package Management map built from
-//!   [`extract_entities_props`], then to `"unknown"`.
+//!   element's `VersionOverride`, then its `Version`, each an attribute or a
+//!   child element; if absent, falls back to the Central Package Management
+//!   map built from [`extract_entities_props`], then to `"unknown"`.
 //! - [`extract_entities_props`] — emits no entities in v1; the props file
 //!   is parsed into the parse run's CPM cache on its first lookup by a
 //!   project. Exists so the dispatcher is total and the `props` filename
@@ -68,8 +68,10 @@ fn property(project: &roxmltree::Node, name: &str) -> Option<String> {
 }
 
 /// The metadata `name` of an item, written as an attribute or as an element.
+/// MSBuild takes an empty one for one that is not set.
 fn metadata(item: roxmltree::Node, name: &str) -> Option<String> {
-    attr(item, name).or_else(|| {
+    let attribute = attr(item, name).filter(|value| !value.is_empty());
+    attribute.or_else(|| {
         item.children()
             .filter(|node| node.tag_name().name() == name)
             .find_map(text_of)
@@ -232,6 +234,7 @@ pub(crate) fn extract_entities_csproj(ctx: &MsbuildContext<'_>) -> CsprojParse {
     // Walk for <PackageReference> elements. We accept any of:
     //   <PackageReference Include="X" Version="Y" />
     //   <PackageReference Include="X"><Version>Y</Version></PackageReference>
+    //   <PackageReference Include="X" VersionOverride="Y" />   ← over the CPM one
     //   <PackageReference Include="X" />       ← version via CPM or unknown
     //   <PackageReference Update="X" Version="Y" />   (Update is rare but valid)
     //   <PackageReference Update="X" />        (CPM fallback)
@@ -808,6 +811,33 @@ mod tests {
   </ItemGroup>
 </Project>"#;
         assert_eq!(only_dependency(repo_root, nested), "nuget:Serilog:2.0.0");
+    }
+
+    /// Issue #280: an empty `VersionOverride` overrides nothing.
+    #[test]
+    fn test_extract_csproj_ignores_empty_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+        std::fs::create_dir_all(repo_root.join("src").join("App")).unwrap();
+        std::fs::write(
+            repo_root.join("Directory.Packages.props"),
+            props_declaring("1.0.0"),
+        )
+        .unwrap();
+        for (versions, expected) in [
+            (r#"VersionOverride="""#, "nuget:Foo:1.0.0"),
+            (r#"Version="""#, "nuget:Foo:1.0.0"),
+            (r#"Version="3.0.0" VersionOverride=" ""#, "nuget:Foo:3.0.0"),
+            (
+                r#"Version="3.0.0" VersionOverride="2.0.0""#,
+                "nuget:Foo:2.0.0",
+            ),
+        ] {
+            let csproj = format!(
+                r#"<Project><ItemGroup><PackageReference Include="Foo" {versions} /></ItemGroup></Project>"#
+            );
+            assert_eq!(only_dependency(repo_root, &csproj), expected, "{versions}");
+        }
     }
 
     #[test]
