@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use tree_sitter::Node;
 
@@ -53,11 +54,13 @@ const MAX_ROUNDS: usize = 4;
 
 /// The longest string a class file holds. Without a limit, a few constants
 /// built from two times the one before fill the memory.
-const MAX_VALUE_BYTES: usize = 65_535;
+pub(super) const MAX_VALUE_BYTES: usize = 65_535;
 
 /// A type of a file, or the file.
 #[derive(Default)]
 struct Type {
+    /// The package, for the file.
+    fqn: String,
     /// The one around it.
     outer: TypeIndex,
     bytes: Range<usize>,
@@ -84,19 +87,10 @@ pub(super) struct Constant {
     pub(super) value: Option<String>,
 }
 
-impl Constant {
-    /// Its value, when it has no part that another file or the configuration
-    /// tells.
-    pub(super) fn known(&self) -> Option<&str> {
-        let value = self.value.as_deref();
-        value.filter(|value| !value.contains('<') && !value.contains("${"))
-    }
-}
-
 /// The string constants of one file: Java `static final` fields and interface
 /// constants, Kotlin `const val`.
 pub(crate) struct FileConstants {
-    imports: ImportScope,
+    pub(super) imports: Arc<ImportScope>,
     /// In the order of the file, each after the one around it.
     types: Vec<Type>,
     constants: Vec<Constant>,
@@ -110,12 +104,16 @@ impl Default for FileConstants {
 
 impl FileConstants {
     fn new(imports: ImportScope) -> Self {
+        let file = Type {
+            fqn: imports.package.clone().unwrap_or_default(),
+            ..Type::default()
+        };
         let mut constants = Self {
-            imports,
+            imports: Arc::new(imports),
             types: Vec::new(),
             constants: Vec::new(),
         };
-        constants.add_type(Type::default());
+        constants.add_type(file);
         constants
     }
 
@@ -135,15 +133,38 @@ impl FileConstants {
         Some(&self.constants[self.constant_in(FILE, name)?])
     }
 
-    /// The types of other files that the one declaring what has the FQN `fqn`
-    /// and those around it inherit from, as they are written.
-    pub(super) fn foreign_supertypes(&self, fqn: &str) -> Vec<String> {
-        self.around(self.place_of(fqn))
-            .flat_map(|place| &self.types[place].hierarchy)
+    /// The FQN of the type declaring `constant`, one of the file.
+    pub(super) fn type_of(&self, constant: &Constant) -> &str {
+        &self.types[constant.declared_in].fqn
+    }
+
+    /// What `path` may name, written in the type whose FQN is `within`, among
+    /// what this one and those around it have from types of other files:
+    /// `Base.API` for `API`, with `class Paths extends Base`.
+    pub(super) fn inherited_names(&self, within: &str, path: &str) -> Vec<String> {
+        let place = self.place_of(within).0;
+        self.around(place)
+            .flat_map(|heir| self.in_foreign_supertypes(heir, path))
+            .collect()
+    }
+
+    /// What `fqn` may name among what the type of the file it leads to has from
+    /// types of other files: `Base.API` for `com.x.Paths.API`.
+    pub(super) fn inherited_members(&self, fqn: &str) -> Vec<String> {
+        match self.place_of(fqn) {
+            (FILE, _) => Vec::new(),
+            (heir, path) => self.in_foreign_supertypes(heir, path).collect(),
+        }
+    }
+
+    /// `path` in each type of another file, as it is written, that the one at
+    /// `heir` or one of the file it inherits from is declared with.
+    fn in_foreign_supertypes(&self, heir: TypeIndex, path: &str) -> impl Iterator<Item = String> {
+        let hierarchy = self.types[heir].hierarchy.iter();
+        hierarchy
             .flat_map(|&ty| self.supertypes_of(&self.types[ty]))
             .filter(|(_, supertype)| supertype.is_none())
-            .map(|(path, _)| path.to_string())
-            .collect()
+            .map(move |(supertype, _)| member_of(supertype, path))
     }
 
     /// Makes what is declared outside any type a member of `class` too.
@@ -153,7 +174,7 @@ impl FileConstants {
 
     /// What names stand for in the type whose FQN is `fqn`.
     pub(super) fn in_type(&self, fqn: &str, language: JvmLanguage) -> Scope<'_> {
-        self.scope(self.place_of(fqn), language)
+        self.scope(self.place_of(fqn).0, language)
     }
 
     /// What names stand for at `byte`.
@@ -221,11 +242,18 @@ impl FileConstants {
         }
     }
 
-    /// The innermost type of the file that `fqn` goes through.
-    fn place_of(&self, fqn: &str) -> TypeIndex {
-        let mut names = self.path_of(fqn).into_iter().flat_map(|p| p.split('.'));
-        let place = names.try_fold(FILE, |place, name| self.type_in(place, name).ok_or(place));
-        place.unwrap_or_else(|around| around)
+    /// The innermost type of the file that `fqn` goes through, and the names
+    /// that are left from there.
+    fn place_of<'n>(&self, fqn: &'n str) -> (TypeIndex, &'n str) {
+        let mut place = FILE;
+        let mut rest = self.path_of(fqn).unwrap_or_default();
+        loop {
+            let (name, after) = rest.split_once('.').unwrap_or((rest, ""));
+            match self.type_in(place, name) {
+                Some(ty) => (place, rest) = (ty, after),
+                None => return (place, rest),
+            }
+        }
     }
 
     /// The types whose members the one at `place` has, the nearest first, and
@@ -521,7 +549,10 @@ fn declare_type(
     outer: TypeIndex,
     out: &mut FileConstants,
 ) -> TypeIndex {
+    let name = node.child_by_field_name("name");
+    let name = name.map_or_else(|| "Companion".to_string(), |name| node_text(name, source));
     let place = out.add_type(Type {
+        fqn: member_of(&out.types[outer].fqn, &name),
         outer,
         bytes: node.byte_range(),
         supertypes: match lang_name {
@@ -530,8 +561,6 @@ fn declare_type(
         },
         ..Type::default()
     });
-    let name = node.child_by_field_name("name");
-    let name = name.map_or_else(|| "Companion".to_string(), |name| node_text(name, source));
     out.types[outer].types.entry(name).or_insert(place);
     if node.kind() == "companion_object" {
         out.types[outer].companion = Some(place);

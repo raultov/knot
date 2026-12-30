@@ -14,8 +14,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::annotation::Annotation;
-use super::config::AppConfig;
+use super::annotation::{Annotation, properties_as_unknown};
+use super::config::{AppConfig, placeholder_len};
 use super::constants::FileConstants;
 use super::cross_file::substitute_placeholders;
 use super::imperative::{CallUrl, PendingUrl};
@@ -335,18 +335,32 @@ pub(super) fn with_foreign_constants(
             *value = substitute_placeholders(value, &mut *constant);
         }
         let path = substitute_placeholders(path, constant);
-        // `@HttpExchange(Apis.URL)`: the type-level value is an absolute URL.
-        match path.trim_start_matches('/').split_once("://") {
-            Some((scheme, rest)) if client.url.is_none() => {
-                let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-                client.url = Some(format!("{scheme}://{authority}"));
-                path.to_string()
+        let end = url_end(path.trim_start_matches('/'), client.kind);
+        let path = match end.filter(|_| client.url.is_none()) {
+            Some(end) => {
+                let (url, path) = path.trim_start_matches('/').split_at(end);
+                client.url = Some(url.to_string());
+                path
             }
-            _ => path,
-        }
+            None => &path,
+        };
+        properties_as_unknown(path)
     };
     let name = format!("{verb} {}", normalize_path(&path));
     Some(renamed_call(call, &name, Some(client.raw_signature())))
+}
+
+/// Where the absolute URL ends that `path` starts with when a constant gives
+/// one to a type: `@HttpExchange(Apis.URL)`. As in [`is_url`], a property of
+/// the configuration is one.
+fn url_end(path: &str, kind: ClientKind) -> Option<usize> {
+    if kind == ClientKind::HttpInterface
+        && let Some(property) = path.strip_prefix("${")
+    {
+        return Some("${".len() + placeholder_len(property)? + 1);
+    }
+    let host = path.find("://")? + "://".len();
+    Some(path[host..].find('/').map_or(path.len(), |end| host + end))
 }
 
 /// Apply the base URL of every client call of the batch, read from its

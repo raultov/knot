@@ -185,20 +185,20 @@ impl PendingUrl {
     }
 }
 
-/// `pieces` with every constant replaced with its value, or with an unknown
-/// part named after it.
+/// `pieces` with every constant replaced with the pieces of its value, or with
+/// an unknown part named after it.
 fn with_constants(
     pieces: &[Piece],
     constant: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Vec<Piece> {
     pieces
         .iter()
-        .map(|piece| match piece {
+        .flat_map(|piece| match piece {
             Piece::Constant(name) => match constant(name) {
-                Some(value) => Piece::Text(value),
-                None => Piece::Hole(last_segment(name).to_string()),
+                Some(value) => value_pieces(&value),
+                None => vec![Piece::Hole(last_segment(name).to_string())],
             },
-            piece => piece.clone(),
+            piece => vec![piece.clone()],
         })
         .collect()
 }
@@ -700,8 +700,8 @@ fn term_pieces(term: &str, scope: Scope<'_>) -> Vec<Piece> {
     }
 }
 
-/// The pieces of the value of a constant of the file, with those of other
-/// files it is built from: `<Api.HOST>/items`.
+/// The pieces of the value of a constant, with those of other files it is
+/// built from: `<Api.HOST>/items`.
 fn value_pieces(value: &str) -> Vec<Piece> {
     let mut pieces = Vec::new();
     let mut rest = value;

@@ -171,7 +171,7 @@ fn relax_key(key: &str) -> String {
 }
 
 /// Length of the placeholder body `text` starts with, up to its `}`.
-fn placeholder_len(text: &str) -> Option<usize> {
+pub(super) fn placeholder_len(text: &str) -> Option<usize> {
     unmatched(text.char_indices(), '{', '}')
 }
 

@@ -9,8 +9,9 @@ use super::constants::Scope;
 
 /// The language a text is written in, which tells what its strings and its
 /// comments hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum JvmLanguage {
+    #[default]
     Java,
     Kotlin,
 }
@@ -284,9 +285,16 @@ fn array_elements(expr: &str) -> Vec<&str> {
 /// `"/a" + BASE + "/b"` → the concatenated value. What cannot be evaluated,
 /// a property of the configuration included, is `<expression>`.
 fn eval_concatenation(expr: &str, scope: Scope<'_>) -> String {
-    let value = concatenate(expr, scope.language, &|name| scope.value(name));
+    properties_as_unknown(&concatenate(expr, scope.language, &|name| {
+        scope.value(name)
+    }))
+}
+
+/// `value` with the properties of the configuration it is built from as
+/// `<expression>`s: `<api.base>/items` for `${api.base}/items`.
+pub(super) fn properties_as_unknown(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    let mut rest = value.as_str();
+    let mut rest = value;
     while let Some((before, inner)) = rest.split_once("${")
         && let Some((property, after)) = inner.split_once('}')
     {

@@ -1015,7 +1015,7 @@ fn test_constants_named_by_a_type_of_another_file() {
                 "GET /api/own/f",
                 "GET /api/own/g",
                 "GET /api/things/noted/i",
-                "GET /chain/<Chained.ITEMS>",
+                "GET /chain/api/items",
                 "GET /chain/chained",
                 "GET /kotlin/api/a",
                 "GET /kotlin/api/b",
@@ -1534,6 +1534,290 @@ fn test_constants_built_from_those_of_another_file() {
             "GET /<Api.BASE>/second",
         ]
     );
+}
+
+/// Two files of routes, two of constants they name, and two of the constants
+/// these are built from.
+const CHAIN: [(&str, &str); 6] = [
+    (
+        "src/main/java/com/qa/web/Web.java",
+        r#"package com.qa.web;
+import com.qa.paths.*;
+import static com.qa.paths.Paths.STATIC;
+@RestController
+@RequestMapping(Paths.ITEMS)
+class ItemController {
+    @GetMapping(Paths.BARE) void a() {}
+    @GetMapping(com.qa.paths.Paths.ITEMS + "/full") void b() {}
+    @GetMapping(STATIC) void c() {}
+    @GetMapping(Paths.API) void d() {}
+    @GetMapping(Paths.Items.ALL) void e() {}
+    @GetMapping(Paths.SETTING) void f() {}
+    @GetMapping(Paths.LIBRARY) void g() {}
+    @GetMapping(Paths.READ) void h() {}
+    @GetMapping(Paths.HIDDEN) void i() {}
+    @GetMapping(Routes.DEEP) void j() {}
+    @GetMapping(RoutesKt.TOP) void k() {}
+    @GetMapping(Paths.Nested.OUTER) void l() {}
+}
+@RestController
+class HeirController extends Paths {
+    @GetMapping(API) void a() {}
+    @GetMapping(ITEMS) void b() {}
+    @GetMapping(Items.ALL) void c() {}
+    @RestController
+    static class Inner { @GetMapping(Items.ALL + "/inner") void a() {} }
+}
+/** Not those the other files name. */
+class Base { static final String API = "/wrong"; }
+class Items { static final String NONE = "/wrong"; }
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/web/Web.kt",
+        r#"package com.qa.web
+import com.qa.base.Root
+import com.qa.paths.Paths
+import com.qa.paths.Routes
+import com.qa.paths.TOP
+@RestController
+@RequestMapping(Paths.ITEMS)
+class KotlinController : KotlinBase() {
+    @GetMapping("${Routes.DEEP}/a") fun a() {}
+    @GetMapping(TOP) fun b() {}
+    @GetMapping(OWN) fun c() {}
+}
+open class KotlinBase { companion object { const val OWN = Paths.API + "/own" } }
+@RestController
+class KotlinHeir : Root() { @GetMapping(Items.ALL) fun a() {} }
+"#,
+    ),
+    (
+        "src/main/java/com/qa/paths/Paths.java",
+        r#"package com.qa.paths;
+import com.acme.Library;
+import com.qa.base.Base;
+import static com.qa.base.Base.HOST;
+public class Paths extends Base {
+    private static final String V1 = "/v1";
+    public static final String ITEMS = Base.API + V1;
+    public static final String BARE = API + "/bare";
+    public static final String STATIC = ITEMS + "/static";
+    public static final String SETTING = "${api.base}" + API;
+    public static final String LIBRARY = Library.ROOT + Base.API;
+    public static final String READ = Base.READ + "/read";
+    public static final String URL = HOST + V1;
+    public static final String ITEMS_URL = URL + Base.API + "/{id}";
+    public static final String SETTING_URL = "${items.url}";
+    public static class Nested { public static final String OUTER = API + "/outer"; }
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/paths/Routes.kt",
+        r#"package com.qa.paths
+import com.qa.base.Base.API
+import com.qa.base.ROOT as START
+const val TOP = "$START/top"
+object Routes { const val DEEP = "$API${Paths.ITEMS}$TOP" }
+"#,
+    ),
+    (
+        "src/main/java/com/qa/base/Base.java",
+        r#"package com.qa.base;
+public class Base {
+    public static final String API = "/api";
+    public static final String HOST = "http://items-host";
+    public static final String READ = System.getenv("ROOT");
+    private static final String HIDDEN = "/hidden";
+    public interface Items { String ALL = API + "/all"; }
+}
+"#,
+    ),
+    (
+        "src/main/kotlin/com/qa/base/Root.kt",
+        r#"package com.qa.base
+const val ROOT = "/root"
+open class Root { object Items { const val ALL = "$ROOT/all" } }
+"#,
+    ),
+];
+
+/// Issue #286: a constant of another file may be built from those of a third
+/// one, and a type have constants and types from one of it. They are the ones
+/// the file declaring the constant names, not those of the route. What no file
+/// tells is left as it is written there, and the route depends on every file.
+#[test]
+fn test_constants_built_from_those_of_a_third_file() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &CHAIN);
+    let all = CHAIN.map(|(path, _)| path);
+    for parse in [&all[..], &all[..2], &all[..4]] {
+        assert_eq!(
+            routes_in(root.path(), parse),
+            [
+                "com.qa.web.HeirController.Inner.a[GET /api/all/inner]",
+                "com.qa.web.HeirController.a[GET /api]",
+                "com.qa.web.HeirController.b[GET /api/v1]",
+                "com.qa.web.HeirController.c[GET /api/all]",
+                "com.qa.web.ItemController.a[GET /api/v1/api/bare]",
+                "com.qa.web.ItemController.b[GET /api/v1/api/v1/full]",
+                "com.qa.web.ItemController.c[GET /api/v1/api/v1/static]",
+                "com.qa.web.ItemController.d[GET /api/v1/api]",
+                "com.qa.web.ItemController.e[GET /api/v1/api/all]",
+                "com.qa.web.ItemController.f[GET /api/v1/<api.base>/api]",
+                "com.qa.web.ItemController.g[GET /api/v1/<Library.ROOT>/api]",
+                "com.qa.web.ItemController.h[GET /api/v1/<Base.READ>/read]",
+                "com.qa.web.ItemController.i[GET /api/v1/<Paths.HIDDEN>]",
+                "com.qa.web.ItemController.j[GET /api/v1/api/api/v1/root/top]",
+                "com.qa.web.ItemController.k[GET /api/v1/root/top]",
+                "com.qa.web.ItemController.l[GET /api/v1/api/outer]",
+                "com.qa.web.KotlinController.a[GET /api/v1/api/api/v1/root/top/a]",
+                "com.qa.web.KotlinController.b[GET /api/v1/root/top]",
+                "com.qa.web.KotlinController.c[GET /api/v1/api/own]",
+                "com.qa.web.KotlinHeir.a[GET /root/all]",
+            ],
+            "parsing {parse:?}"
+        );
+        let (_, dependencies) = parse_in(root.path(), parse);
+        for file in &all[2..] {
+            assert!(
+                dependencies[all[0]].contains(*file),
+                "{file}, parsing {parse:?}"
+            );
+        }
+        let library = "src/main/java/com/acme/Library.java";
+        assert!(dependencies[all[0]].contains(library), "parsing {parse:?}");
+    }
+}
+
+/// The clients follow the same constants: into the host and the path of a URL,
+/// and to the configuration an attribute reads its own from.
+#[test]
+fn test_client_constants_built_from_those_of_a_third_file() {
+    let clients = [
+        (
+            "src/main/java/com/qa/cli/Clients.java",
+            r#"package com.qa.cli;
+import com.qa.paths.Paths;
+class ItemsRest {
+    private RestTemplate rest;
+    void a() { rest.getForObject(Paths.ITEMS_URL, String.class); }
+    void b() { rest.getForObject(Paths.URL + "/orders", String.class); }
+    void c() { rest.getForObject(Paths.HOST + "/typed", String.class); }
+    void d() { rest.getForObject(Paths.URL + Paths.LIBRARY + "/known", String.class); }
+}
+@FeignClient(name = "items", url = Paths.URL, path = Paths.ITEMS)
+interface ItemsFeign {
+    @GetMapping("/a") String a();
+    @GetMapping(Paths.SETTING) String b();
+}
+@FeignClient(name = "items", url = Paths.SETTING_URL)
+interface SettingFeign { @GetMapping("/a") String a(); }
+@HttpExchange(Paths.URL)
+interface ItemsExchange { @GetExchange("/a") String a(); }
+@HttpExchange(Paths.SETTING_URL)
+interface SettingExchange {
+    @GetExchange("/a") String a();
+    @GetExchange(Paths.SETTING) String b();
+}
+@HttpExchange(Paths.ITEMS)
+interface PathExchange { @GetExchange("/a") String a(); }
+"#,
+        ),
+        (
+            "src/main/kotlin/com/qa/cli/Clients.kt",
+            r#"package com.qa.cli
+import com.qa.paths.Paths
+class KotlinRest(private val rest: RestTemplate, builder: WebClient.Builder) {
+    private val client = builder.baseUrl(Paths.URL).build()
+    fun a() = rest.getForObject("${Paths.URL}/a", String::class.java)
+    fun b() = client.get().uri("/b").retrieve()
+}
+"#,
+        ),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    write_files(root.path(), &[&clients[..], &CHAIN[2..]].concat());
+    let config = "items.url=http://items-setting/v2\n";
+    write_files(
+        root.path(),
+        &[("src/main/resources/application.properties", config)],
+    );
+    let clients = clients.map(|(path, _)| path);
+    let all: Vec<&str> = CHAIN[2..].iter().map(|(path, _)| *path).collect();
+    for parse in [[&clients[..], &all].concat(), clients.to_vec()] {
+        assert_eq!(
+            client_calls_in(root.path(), &parse),
+            [
+                "com.qa.cli.ItemsExchange.a GET /v1/a] service: items-host",
+                "com.qa.cli.ItemsFeign.a GET /v1/api/v1/a] service: items | items-host",
+                "com.qa.cli.ItemsFeign.b GET /v1/api/v1/<api.base>/api] service: items | items-host",
+                "com.qa.cli.ItemsRest.a GET /v1/api/{id}] service: items-host",
+                "com.qa.cli.ItemsRest.b GET /v1/orders] service: items-host",
+                "com.qa.cli.ItemsRest.c GET /typed] service: items-host",
+                "com.qa.cli.ItemsRest.d GET /<expression>/api/known] service: items-host",
+                "com.qa.cli.KotlinRest.a GET /v1/a] service: items-host",
+                "com.qa.cli.KotlinRest.b GET /v1/b] service: items-host",
+                "com.qa.cli.PathExchange.a GET /api/v1/a] ",
+                "com.qa.cli.SettingExchange.a GET /v2/a] service: items-setting",
+                "com.qa.cli.SettingExchange.b GET /v2/<api.base>/api] service: items-setting",
+                "com.qa.cli.SettingFeign.a GET /v2/a] service: items | items-setting",
+            ],
+            "parsing {parse:?}"
+        );
+    }
+}
+
+/// The paths of the routes `C<n>.X`, for each `n` of `named`. Each value of
+/// `constants` is that of the constant `X` of a class in a file of its own,
+/// `C0` being the first.
+fn chained_paths(constants: &[String], named: &[usize]) -> Vec<String> {
+    let root = tempfile::tempdir().unwrap();
+    let mut classes = vec!["Web.java".to_string()];
+    let routes = named.iter().enumerate();
+    let routes = routes.map(|(i, class)| format!("@GetMapping(C{class}.X) void h{i}() {{}}\n"));
+    let web = format!(
+        "@RestController class Web {{\n{}}}\n",
+        routes.collect::<String>()
+    );
+    write_files(root.path(), &[(&classes[0], &web)]);
+    for (i, value) in constants.iter().enumerate() {
+        let source = format!("class C{i} {{ static final String X = {value}; }}\n");
+        classes.push(format!("C{i}.java"));
+        write_files(root.path(), &[(&classes[i + 1], &source)]);
+    }
+    let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
+    let routes = routes_in(root.path(), &classes);
+    assert_eq!(routes, routes_in(root.path(), &classes[..1]));
+    let paths = routes.iter().filter_map(|route| route.split_once("[GET "));
+    paths
+        .map(|(_, path)| path.trim_end_matches(']').to_string())
+        .collect()
+}
+
+/// A constant built from itself, which no compiler accepts, and one built from
+/// two times the one before, soon too long, take no longer to read.
+#[test]
+fn test_chains_of_constants_end() {
+    let chain = |next: fn(usize) -> String| -> Vec<String> {
+        let first = r#""/c""#.to_string();
+        std::iter::once(first).chain((0..64).map(next)).collect()
+    };
+    let line = chain(|i| format!(r#"C{i}.X + "/{i}""#));
+    let whole: String = (0..64).map(|i| format!("/{i}")).collect();
+    assert_eq!(
+        chained_paths(&line, &[64, 2]),
+        [format!("/c{whole}"), "/c/0/1".to_string()]
+    );
+
+    let doubled = chain(|i| format!("C{i}.X + C{i}.X"));
+    let paths = chained_paths(&doubled, &[1, 15, 64]);
+    assert_eq!(paths[..2], ["/c/c", "/<C15.X>"]);
+    assert!(paths[2].len() <= 65_535, "{}", paths[2]);
+
+    let circle = [r#""/a" + C1.X"#, r#""/b" + C0.X"#].map(str::to_string);
+    assert_eq!(chained_paths(&circle, &[0]), ["/a/b/a<C1.X>"]);
 }
 
 /// Each constant is twice the one before.

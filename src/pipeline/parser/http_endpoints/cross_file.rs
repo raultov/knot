@@ -11,7 +11,8 @@
 //! declaring its package wherever they are (issue #90). A type nested in
 //! another is in the file of that one (issue #284). A bare name is first
 //! looked for in the types of other files that the one of the endpoint
-//! inherits from (issue #283). A Kotlin top-level
+//! inherits from (issue #283), and one that starts with a type last, since
+//! these may have it (`Items.ALL`). A Kotlin top-level
 //! constant is looked up in its package: the parsed file declaring it, else
 //! the `.kt` files of the package directory (issue #79), else the other
 //! files declaring the package. Java names it after the class its file is
@@ -20,6 +21,11 @@
 //! source; a constant that still cannot be resolved keeps its
 //! `<expression>` placeholder. Only the files of the batch and those file
 //! discovery returns are ever read ([`RepoFiles`], issues #85, #86).
+//!
+//! The constant found may be built from those of a third file, or be one its
+//! type inherits from there. Their names are looked for in the same way from
+//! where they are written ([`Place`]): through the imports and the package of
+//! the file declaring the constant, not those of the endpoint (issue #286).
 //!
 //! Every file looked at, found or not, is reported as a dependency of the
 //! endpoint's file, so that a change to one of them re-parses the
@@ -31,9 +37,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
+use super::annotation::{JvmLanguage, properties_as_unknown};
 use super::clients::{names_foreign_constants, with_foreign_constants};
-use super::constants::{Constant, FileConstants, extract_string_constants, file_class, member_of};
+use super::constants::{
+    Constant, FileConstants, MAX_VALUE_BYTES, extract_string_constants, file_class, member_of,
+};
 use super::repo_files::RepoFiles;
 use super::{normalize_path, rename_endpoint};
 use crate::models::{EntityKind, ImportScope, ParsedEntity};
@@ -43,15 +54,21 @@ use crate::pipeline::state::{FileDependencies, PACKAGE_DEPENDENCY};
 
 /// Constants of the files read so far, by repo-relative path (`None`:
 /// missing or unreadable).
-type ConstantsCache = HashMap<String, Option<FileConstants>>;
+type ConstantsCache = HashMap<String, Option<Rc<FileConstants>>>;
 
-/// The value of a constant found in a file, `None` when that file does not
-/// tell it alone: no other constant of that name stands for it.
+/// The value of a constant found in a file, with the names of those found
+/// nowhere it is built from: `<Library.BASE>/items`. `None` when it is built
+/// from what is no constant: no other one of that name stands for it.
 type Found = Option<String>;
 
 /// The dependency pattern naming the `.kt` files of a directory (see
 /// [`FileDependencies`]).
 const KOTLIN_FILES: &str = "*.kt";
+
+/// How many constants, each built from the next one, and types, each
+/// inheriting from the next one, are followed from file to file: a quarter of
+/// what the stack of a thread holds in a debug build.
+const MAX_DEPTH: usize = 100;
 
 /// Replace the constants declared in other files of the repository rooted at
 /// `repo_root` that endpoints and client calls name, and return the files
@@ -69,26 +86,28 @@ pub(crate) fn resolve_cross_file_constants(
         repo_root,
         entities.iter().map(|e| e.file_path.clone()).collect(),
     );
-    let mut cache = ConstantsCache::new();
+    let mut lookup = OwnerLookup {
+        declared: &declared,
+        files: &files,
+        cache: ConstantsCache::new(),
+        answers: HashMap::new(),
+        place: Place::default(),
+        depth: 0,
+        consulted: BTreeSet::new(),
+    };
     let mut dependencies = FileDependencies::new();
     entities.retain_mut(|entity| {
         let is_endpoint = entity.kind == EntityKind::HttpEndpoint && entity.name.contains('<');
         if !is_endpoint && !names_foreign_constants(entity) {
             return true;
         }
-        let mut lookup = OwnerLookup {
-            endpoint: entity,
-            declared: &declared,
-            files: &files,
-            cache: &mut cache,
-            consulted: BTreeSet::new(),
-        };
+        lookup.place = Place::of(entity);
         let resolved = if is_endpoint {
             Some(resolved_endpoint(entity, |expr| lookup.constant(expr)))
         } else {
             with_foreign_constants(entity, &mut |expr| lookup.constant(expr))
         };
-        let consulted = lookup.consulted;
+        let consulted = std::mem::take(&mut lookup.consulted);
         if !consulted.is_empty() {
             dependencies
                 .entry(entity.file_path.clone())
@@ -110,11 +129,12 @@ pub(crate) fn resolve_cross_file_constants(
 /// replaced.
 fn resolved_endpoint(
     endpoint: &ParsedEntity,
-    constant: impl FnMut(&str) -> Option<String>,
+    mut constant: impl FnMut(&str) -> Option<String>,
 ) -> ParsedEntity {
     let Some((verb, path)) = endpoint.name.split_once(' ') else {
         return endpoint.clone();
     };
+    let constant = |expr: &str| Some(properties_as_unknown(&constant(expr)?));
     let resolved = normalize_path(&substitute_placeholders(path, constant));
     if resolved == path {
         return endpoint.clone();
@@ -183,55 +203,154 @@ struct DeclaringFiles {
     top_level_constants: HashMap<String, BTreeSet<String>>,
 }
 
-/// Where the constants an endpoint or a client call names can be found.
+/// Where a name is written, which tells what it stands for.
+#[derive(Default)]
+struct Place {
+    /// The repo-relative path of its file.
+    file: String,
+    language: JvmLanguage,
+    imports: Option<Arc<ImportScope>>,
+    /// The FQN of what holds it: a type, or a member of one.
+    within: String,
+}
+
+impl Place {
+    /// Where `entity`, an endpoint or a client call, names constants.
+    fn of(entity: &ParsedEntity) -> Self {
+        let owner = entity.enclosing_class_fqn.as_ref();
+        Self {
+            file: entity.file_path.clone(),
+            language: JvmLanguage::of(&entity.language),
+            imports: entity.import_scope.clone(),
+            within: owner.unwrap_or(&entity.fqn).clone(),
+        }
+    }
+
+    /// The type `within` of `file`, whose constants are `constants`.
+    fn in_type(within: &str, file: &str, constants: &FileConstants) -> Self {
+        let language = if file.ends_with(".kt") {
+            "kotlin"
+        } else {
+            "java"
+        };
+        Self {
+            file: file.to_string(),
+            language: JvmLanguage::of(language),
+            imports: Some(Arc::clone(&constants.imports)),
+            within: within.to_string(),
+        }
+    }
+}
+
+/// What a name stands for in a place, `None` when no constant has it, and the
+/// files looked at to tell.
+#[derive(Default)]
+struct Answer {
+    found: Option<Found>,
+    consulted: BTreeSet<String>,
+}
+
+/// Where the constants named by endpoints, by client calls and by the
+/// constants of other files can be found.
 struct OwnerLookup<'a> {
-    endpoint: &'a ParsedEntity,
     declared: &'a DeclaringFiles,
     files: &'a RepoFiles<'a>,
-    cache: &'a mut ConstantsCache,
+    cache: ConstantsCache,
+    /// By file, what holds the name in it, and the name.
+    answers: HashMap<(String, String, String), Answer>,
+    /// Where the names looked for are written.
+    place: Place,
+    /// How many names led to the one looked for.
+    depth: usize,
     /// Repo-relative paths of the files looked at, found or not.
     consulted: BTreeSet<String>,
 }
 
 impl OwnerLookup<'_> {
-    /// The value of `Owner.NAME` / `pkg.Owner.NAME`, of a `NAME` the type of
-    /// the endpoint inherits, of a Kotlin top-level one, or of a Java one
-    /// brought in by a static import.
+    /// The value of the constant `expr` names.
     fn constant(&mut self, expr: &str) -> Option<String> {
-        let found = match expr.rsplit_once('.') {
-            Some((owner, name)) => self.member_constant(owner, name),
-            None => {
-                self.inherited_constant(expr)
-                    .or_else(|| match self.endpoint.language.as_str() {
-                        "kotlin" => self.top_level_constant(expr),
-                        "java" => self.statically_imported_constant(expr),
-                        _ => None,
-                    })
-            }
-        };
-        found.flatten()
+        self.named(expr).flatten()
     }
 
-    /// The value of the constant that the type of the endpoint, or one around
-    /// it, has under the bare `name` from a type of another file, unless the
-    /// file imports that name (issue #283).
-    fn inherited_constant(&mut self, name: &str) -> Option<Found> {
-        let endpoint = self.endpoint;
-        if self.scope()?.imported_member(name).is_some() {
+    /// The constant `expr` names, looked for once in each place. It is none
+    /// while it is looked for: a constant built from itself has no value, and a
+    /// type has nothing from itself.
+    fn named(&mut self, expr: &str) -> Option<Found> {
+        let key = (
+            self.place.file.clone(),
+            self.place.within.clone(),
+            expr.to_string(),
+        );
+        if let Some(answer) = self.answers.get(&key) {
+            self.consulted.extend(answer.consulted.iter().cloned());
+            return answer.found.clone();
+        }
+        if self.depth == MAX_DEPTH {
             return None;
         }
-        let constants = self.constants_of(&endpoint.file_path)?;
-        let supertypes = constants.foreign_supertypes(&endpoint.fqn);
-        supertypes
-            .iter()
-            .find_map(|supertype| self.member_constant(supertype, name))
+        self.answers.insert(key.clone(), Answer::default());
+        let consulted_before = std::mem::take(&mut self.consulted);
+        self.depth += 1;
+        let found = match expr.rsplit_once('.') {
+            Some((owner, name)) => self
+                .member_constant(owner, name)
+                .or_else(|| self.inherited(expr)),
+            None => self.inherited(expr).or_else(|| match self.place.language {
+                JvmLanguage::Kotlin => self.top_level_constant(expr),
+                JvmLanguage::Java => self.statically_imported_constant(expr),
+            }),
+        };
+        self.depth -= 1;
+        let consulted = std::mem::replace(&mut self.consulted, consulted_before);
+        self.consulted.extend(consulted.iter().cloned());
+        let answer = Answer {
+            found: found.clone(),
+            consulted,
+        };
+        self.answers.insert(key, answer);
+        found
+    }
+
+    /// What `look` finds for the names written in `place`.
+    fn written_in<T>(&mut self, place: Place, look: impl FnOnce(&mut Self) -> T) -> T {
+        let back = std::mem::replace(&mut self.place, place);
+        let found = look(self);
+        self.place = back;
+        found
+    }
+
+    /// The constant that `path` names in what the type of the place, or one
+    /// around it, has from a type of another file, unless the file imports its
+    /// first name (issue #283).
+    fn inherited(&mut self, path: &str) -> Option<Found> {
+        let first = path.split('.').next().unwrap_or(path);
+        if self.scope()?.imported_member(first).is_some() {
+            return None;
+        }
+        let file = self.place.file.clone();
+        let constants = self.constants_of(&file)?;
+        let names = constants.inherited_names(&self.place.within, path);
+        self.outside_types(&file, &constants, &names)
+    }
+
+    /// The first constant that one of `names` leads to, written in `file` as
+    /// the supertypes of a type are.
+    fn outside_types(
+        &mut self,
+        file: &str,
+        constants: &FileConstants,
+        names: &[String],
+    ) -> Option<Found> {
+        self.written_in(Place::in_type("", file, constants), |lookup| {
+            names.iter().find_map(|name| lookup.named(name))
+        })
     }
 
     /// The value of the Java constant the bare `name` denotes through a
     /// static import: its single static import, else each type imported on
     /// demand (issue #80).
     fn statically_imported_constant(&mut self, name: &str) -> Option<Found> {
-        let scope = self.endpoint.import_scope.clone()?;
+        let scope = self.place.imports.clone()?;
         scope
             .static_owners(name)
             .into_iter()
@@ -239,7 +358,7 @@ impl OwnerLookup<'_> {
     }
 
     fn scope(&self) -> Option<&ImportScope> {
-        self.endpoint.import_scope.as_deref()
+        self.place.imports.as_deref()
     }
 
     /// The value of the constant `name` of the type `owner`: in the file
@@ -270,9 +389,17 @@ impl OwnerLookup<'_> {
     /// The value of the constant `key` (`pkg.Owner.NAME`) in the first of
     /// `files` that has it.
     fn member_in(&mut self, files: &[String], key: &str) -> Option<Found> {
-        files
-            .iter()
-            .find_map(|file| self.found_in(file, |c| c.member(key)))
+        files.iter().find_map(|file| {
+            self.found_in(file, |c| c.member(key))
+                .or_else(|| self.inherited_in(file, key))
+        })
+    }
+
+    /// The value of the constant `key` that a type of `file` has from one of
+    /// another file: `Paths.API` with `class Paths extends Base`.
+    fn inherited_in(&mut self, file: &str, key: &str) -> Option<Found> {
+        let constants = self.constants_of(file)?;
+        self.outside_types(file, &constants, &constants.inherited_members(key))
     }
 
     /// Record `package` as consulted: its constant was found nowhere, and a
@@ -302,13 +429,13 @@ impl OwnerLookup<'_> {
     }
 
     /// The file declaring `owner_fqn` when it was parsed, else its paths by
-    /// the JVM layout convention relative to the endpoint file's source
-    /// root.
+    /// the JVM layout convention relative to the source root of the place's
+    /// file.
     fn owner_files(&self, owner_fqn: &str) -> Vec<String> {
         if let Some(files) = self.declared.types.get(owner_fqn) {
             return files.iter().cloned().collect();
         }
-        let Some(root) = source_root(&self.endpoint.file_path, self.scope()) else {
+        let Some(root) = source_root(&self.place.file, self.scope()) else {
             return Vec::new();
         };
         let relative = owner_fqn.replace('.', "/");
@@ -338,7 +465,7 @@ impl OwnerLookup<'_> {
     /// constant `name` outside any type. Java names it as a member of the class
     /// its file is compiled to ([`file_class`], issue #274).
     fn top_level_files(&self, owner_fqn: &str, name: &str) -> Vec<String> {
-        if self.endpoint.language != "java" {
+        if self.place.language != JvmLanguage::Java {
             return Vec::new();
         }
         let package = split_package(owner_fqn).0;
@@ -359,7 +486,7 @@ impl OwnerLookup<'_> {
     /// the one imported under that name, else the one of the file's package,
     /// else one of a package imported on demand.
     fn top_level_constant(&mut self, name: &str) -> Option<Found> {
-        let scope = self.endpoint.import_scope.clone()?;
+        let scope = self.place.imports.clone()?;
         if let Some(fqn) = scope.imported(name) {
             // `import com.x.NAME` (top level) or `import com.x.Routes.NAME`
             // (an object's constant); an alias renames the last segment.
@@ -415,29 +542,28 @@ impl OwnerLookup<'_> {
         found
     }
 
-    /// The repo-relative directory of `package`: the endpoint file's
-    /// directory for its package, else the package path under its source
-    /// root.
+    /// The repo-relative directory of `package`: that of the place's file for
+    /// its package, else the package path under its source root.
     fn package_dir(&self, package: &str) -> Option<String> {
         let scope = self.scope();
         if scope.and_then(|s| s.package.as_deref()).unwrap_or("") == package {
-            Path::new(&self.endpoint.file_path)
+            Path::new(&self.place.file)
                 .parent()
                 .and_then(Path::to_str)
                 .map(str::to_string)
         } else {
-            source_root(&self.endpoint.file_path, scope)
+            source_root(&self.place.file, scope)
                 .map(|root| join_relative(&root, &package.replace('.', "/")))
         }
     }
 
-    /// The `.kt` files of the repo-relative `dir`, the endpoint's own file
-    /// aside (its constants are already applied).
+    /// The `.kt` files of the repo-relative `dir`, the place's own file aside
+    /// (its constants are already applied).
     fn kotlin_files_in(&self, dir: &str) -> Vec<String> {
         self.files
             .files_in(dir, ".kt")
             .into_iter()
-            .filter(|file| *file != self.endpoint.file_path)
+            .filter(|file| *file != self.place.file)
             .collect()
     }
 
@@ -449,22 +575,30 @@ impl OwnerLookup<'_> {
         get: impl Fn(&FileConstants) -> Option<&Constant>,
     ) -> Option<Found> {
         self.consulted.insert(file.to_string());
-        let is_own = file == self.endpoint.file_path;
-        let constant = get(self.constants_of(file)?).filter(|c| is_own || !c.is_private)?;
-        Some(constant.known().map(str::to_string))
+        let is_own = file == self.place.file;
+        let constants = self.constants_of(file)?;
+        let constant = get(&constants).filter(|c| is_own || !c.is_private)?;
+        let Some(value) = &constant.value else {
+            return Some(None);
+        };
+        let place = Place::in_type(constants.type_of(constant), file, &constants);
+        let value = self.written_in(place, |lookup| {
+            substitute_placeholders(value, |expr| lookup.constant(expr))
+        });
+        Some(Some(value).filter(|value| value.len() <= MAX_VALUE_BYTES))
     }
 
     /// The constants of the repo-relative `file`. One [`RepoFiles`] does not
     /// list is never read (issues #85, #86).
-    fn constants_of(&mut self, file: &str) -> Option<&FileConstants> {
+    fn constants_of(&mut self, file: &str) -> Option<Rc<FileConstants>> {
         let files = self.files;
         let constants = self.cache.entry(file.to_string()).or_insert_with(|| {
             files
                 .readable(file)
-                .then(|| read_constants(&files.path(file)))
+                .then(|| read_constants(&files.path(file)).map(Rc::new))
                 .flatten()
         });
-        constants.as_ref()
+        constants.clone()
     }
 }
 
