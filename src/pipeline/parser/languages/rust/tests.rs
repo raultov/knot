@@ -655,6 +655,7 @@ fn a_call_of_a_variable_names_no_function() {
         ("f(|build| build(1));", false),
         ("{ let build = 1; } build(1);", true),
         ("if let Some(build) = f() {} build(1);", true),
+        ("if let Some(build) = f() {} else { build(1); }", true),
         ("if let build(x) = f() { build(x); }", true),
         ("let build = build(1);", true),
         ("fn build() {} build(1);", true),
@@ -988,6 +989,99 @@ fn the_type_of_a_variable_is_that_of_its_nearest_declaration() {
         let source =
             format!("static POOL: LazyLock<Pool> = f();\nfn run(p: &Pcm) {{\n    {body}\n}}\n");
         let expected = expected.map(|types| types.into_iter().map(str::to_string).collect());
+        assert_eq!(probe_types(&source), expected, "{body}");
+    }
+}
+
+/// Issue #304: a name a pattern binds is seen from the rest of its condition
+/// and from the block or the arm it leads to alone; anywhere else, the one of
+/// the parameter it hides.
+#[test]
+fn a_name_is_seen_from_the_scope_it_is_bound_in() {
+    for (body, expected) in [
+        ("if let Some(p) = other { p.probe() } else { 0 }", "Ring"),
+        ("if let Some(p) = other && p.probe() { 1 }", "Ring"),
+        (
+            "if let Some(p) = other && ok { p.probe() } else { 0 }",
+            "Ring",
+        ),
+        ("if let Some(p) = other { 0 } else { p.probe() }", "Pcm"),
+        ("if let Some(p) = p.probe() { 0 }", "Pcm"),
+        (
+            "if let Some(p) = other && ok { 0 } else { p.probe() }",
+            "Pcm",
+        ),
+        (
+            "if ok && let Some(p) = other { 0 } else { p.probe() }",
+            "Pcm",
+        ),
+        (
+            "if let Some(p) = other { 0 } else { assert!(p.probe()) }",
+            "Pcm",
+        ),
+        // Each condition of an `else if` too.
+        (
+            "if let Some(p) = other { 0 } else if p.probe() { 1 }",
+            "Pcm",
+        ),
+        (
+            "if let Some(p) = other { 0 } else if ok { 1 } else { p.probe() }",
+            "Pcm",
+        ),
+        (
+            "if let Some(p) = other { 0 } else if let Some(p) = p.probe() { 1 }",
+            "Pcm",
+        ),
+        (
+            "if ok { 0 } else if let Some(p) = other { p.probe() } else { 1 }",
+            "Ring",
+        ),
+        (
+            "if ok { 0 } else if let Some(p) = other { 1 } else { p.probe() }",
+            "Pcm",
+        ),
+        // An `else` in the block the condition leads to.
+        (
+            "if let Some(p) = other { if ok { 0 } else { p.probe() } } else { 1 }",
+            "Ring",
+        ),
+        ("while let Some(p) = rings.pop() { p.probe(); }", "Ring"),
+        ("while let Some(p) = rings.pop() && p.probe() {}", "Ring"),
+        ("while let Some(p) = p.probe() {}", "Pcm"),
+        ("while let Some(p) = rings.pop() {} p.probe();", "Pcm"),
+        ("match other { Some(p) if p.probe() => 1, _ => 2 };", "Ring"),
+        ("match other { Some(p) => p.probe(), _ => 2 };", "Ring"),
+        (
+            "match other { Some(p) if ok => 1, _ if p.probe() => 2, _ => 3 };",
+            "Pcm",
+        ),
+        ("match other { Some(p) => 1, None => p.probe() };", "Pcm"),
+        (
+            "match ok { _ if let Some(p) = other => p.probe(), _ => 2 };",
+            "Ring",
+        ),
+        (
+            "match ok { _ if let Some(p) = other => 1, _ => p.probe() };",
+            "Pcm",
+        ),
+        ("let Some(p) = other else { return 0 }; p.probe();", "Ring"),
+        ("let Some(p) = other else { return p.probe() };", "Pcm"),
+        ("other.map(|p| p.probe());", "Ring"),
+        ("other.map(|p| 1); p.probe();", "Pcm"),
+        ("for p in rings { p.probe(); }", "Ring"),
+        ("for p in p.probe() {}", "Pcm"),
+        ("for p in rings {} p.probe();", "Pcm"),
+        ("{ let p = Ring::new(); p.probe(); }", "Ring"),
+        ("{ let p = Ring::new(); } p.probe();", "Pcm"),
+        ("let p = p.probe();", "Pcm"),
+        // The path of a type binds no name.
+        ("let p::Shape { n } = f(); p.probe();", "Pcm"),
+    ] {
+        let source = format!(
+            "fn run(p: &Pcm, other: Option<Ring>, rings: Vec<Ring>, ok: bool) {{\n    \
+             {body}\n}}\n"
+        );
+        let expected = Some(vec![expected.to_string()]);
         assert_eq!(probe_types(&source), expected, "{body}");
     }
 }

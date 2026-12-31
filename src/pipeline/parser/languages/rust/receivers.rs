@@ -604,8 +604,9 @@ impl<'a, 't> Variables<'a, 't> {
                 | "union" => {
                     names.push(self.text(node));
                 }
-                // `Mode::Fast`, and the `Some` of `Some(x)`: what is matched.
-                "scoped_identifier" => {}
+                // `Mode::Fast`, the `ring::Ring` of `ring::Ring { n }` and the
+                // `Some` of `Some(x)`: what is matched.
+                "scoped_identifier" | "scoped_type_identifier" => {}
                 kind => {
                     let matched = node
                         .child_by_field_name("type")

@@ -841,3 +841,29 @@ impl Token { pub fn kind(&self) {} }
         ]
     );
 }
+
+/// Issue #304: a name a pattern binds hides the parameter in the condition
+/// and the block it is seen from, not in the `else`.
+#[test]
+fn a_pattern_hides_a_parameter_where_it_is_seen() {
+    let tree = "
+=== src/lib.rs
+pub struct Pcm;
+impl Pcm { pub fn size(&self) -> usize { 1 } }
+pub struct Ring;
+impl Ring { pub fn size(&self) -> usize { 2 } }
+fn in_then(p: &Pcm, other: Option<Ring>) -> usize { if let Some(p) = other { p.size() } else { 0 } }
+fn in_else(p: &Pcm, other: Option<Ring>) -> usize { if let Some(p) = other { 0 } else { p.size() } }
+fn in_else_if(p: &Pcm, other: Option<Ring>) -> usize {
+    if let Some(p) = other { 0 } else if p.size() > 1 { 1 } else { 2 }
+}
+";
+    assert_eq!(
+        calls(tree),
+        [
+            "in_else -> Pcm::size",
+            "in_else_if -> Pcm::size",
+            "in_then -> Ring::size",
+        ]
+    );
+}

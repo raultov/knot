@@ -196,6 +196,7 @@ impl<'t> Walk<'_, 't> {
     fn visit_children(&mut self, node: Node<'t>) {
         let kind = node.kind();
         let has_scope = matches!(kind, "mod_item" | "function_item");
+        let outside = (kind == "if_expression").then(|| self.variables.mark());
         let mut attributes: Vec<Node<'t>> = Vec::new();
         let mut cursor = node.walk();
         let mut has_child = cursor.goto_first_child();
@@ -214,6 +215,10 @@ impl<'t> Walk<'_, 't> {
             if has_scope && field == Some("body") {
                 let entered = self.items.entered(node.start_byte());
                 self.variables.scope = entered.scope.unwrap_or(self.variables.scope);
+            }
+            // The names an `if let` binds are none of its `else` (issue #304).
+            if let Some(outside) = outside.filter(|_| field == Some("alternative")) {
+                self.variables.leave(outside);
             }
             self.visit(child, kind, field);
             self.variables.declare_after(node, child);
