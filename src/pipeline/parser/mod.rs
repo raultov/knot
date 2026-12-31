@@ -457,6 +457,12 @@ fn dispatch_by_filename(ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntity>> {
         ));
     }
 
+    if ctx.filename == "libs.versions.toml" {
+        // The version catalog of a Gradle build, no `Cargo.toml`: it emits no
+        // entities of its own, the build files naming what it declares read it.
+        return Some(Vec::new());
+    }
+
     None
 }
 

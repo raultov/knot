@@ -1,3 +1,5 @@
+pub(crate) mod catalog;
+
 use super::groovy::{string_set, without_comments};
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;

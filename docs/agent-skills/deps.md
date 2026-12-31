@@ -214,6 +214,11 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   included) or a property of the same `pom.xml`. One that only a parent POM
   declares is not read: the dependency keeps the expression as it is written
   and links to nothing.
+- **Gradle version catalog**: `libs.nacos.client`, `libs.bundles.web` and
+  `alias(libs.plugins.boot)` are what `gradle/libs.versions.toml` declares at
+  the root of the build. A catalog of another name, or one that
+  `settings.gradle` declares, is not read: a dependency named after it links to
+  nothing.
 - **The identity follows the manifest**: deleting, gitignoring or renaming a
   library's build manifest, or that of one of its modules, clears or changes
   that identity at its next run, and removes the `DEPENDS_ON` edges of the

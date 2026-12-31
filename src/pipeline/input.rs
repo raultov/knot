@@ -100,6 +100,7 @@ pub(crate) const BUILD_SYSTEM_NAMES: &[&str] = &[
     "tsconfig.json",
     "Directory.Packages.props",
     "gradle.properties",
+    "libs.versions.toml",
 ];
 
 /// Check whether an extension requires `--include-config-files` to be indexed.
@@ -747,28 +748,35 @@ mod tests {
         assert_eq!(files.len(), 4);
     }
 
-    /// Issue #310: the files a Gradle build file takes its group from are listed
-    /// as other build files are, those of another name with the configuration
-    /// files.
+    /// Issues #309, #310: the files a Gradle build file takes its group and its
+    /// libraries from are listed as other build files are, their namesakes with
+    /// the configuration files or never.
     #[test]
-    fn test_gradle_properties_are_always_listed() {
+    fn test_gradle_properties_and_catalogs_are_always_listed() {
         let root = tempdir().unwrap();
         write_tree(
             root.path(),
             &[
                 ("core/gradle.properties", ""),
                 ("gradle.properties", ""),
+                ("gradle/libs.versions.toml", ""),
+                ("gradle/tools.versions.toml", ""),
                 ("gradle/wrapper/gradle-wrapper.properties", ""),
             ],
         );
         assert_eq!(
             list_repo_relative(root.path(), false),
-            ["core/gradle.properties", "gradle.properties"]
+            [
+                "core/gradle.properties",
+                "gradle/libs.versions.toml",
+                "gradle.properties"
+            ]
         );
         assert_eq!(
             list_repo_relative(root.path(), true),
             [
                 "core/gradle.properties",
+                "gradle/libs.versions.toml",
                 "gradle/wrapper/gradle-wrapper.properties",
                 "gradle.properties"
             ]

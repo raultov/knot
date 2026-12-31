@@ -2,9 +2,11 @@
 //! when discovery lists it, and recorded as a dependency of the build file,
 //! found or not: an edit of one indexes the build file again.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use super::FileCtx;
+use super::languages::gradle::catalog::{CATALOG_FILE, Catalog, name_in_catalog};
 use super::languages::gradle::{
     Around, SETTINGS_FILES, extract_entities_gradle, root_project_name, set_for_subprojects,
 };
@@ -17,13 +19,19 @@ pub(super) fn entities_of(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
         &ctx.source,
         &ctx.file_path,
         &ctx.parse_cfg.repo_name,
-        &GradleFiles { ctx },
+        &GradleFiles {
+            ctx,
+            catalog: OnceCell::new(),
+        },
     )
 }
 
 /// The files around the build file `ctx` is of.
 struct GradleFiles<'c, 'a> {
     ctx: &'c FileCtx<'a>,
+    /// The version catalog of the build, read once for all the names that the
+    /// build file takes from it.
+    catalog: OnceCell<Catalog>,
 }
 
 impl GradleFiles<'_, '_> {
@@ -62,6 +70,13 @@ impl GradleFiles<'_, '_> {
             })
             .unwrap_or(repo_root)
     }
+
+    fn catalog(&self) -> &Catalog {
+        self.catalog.get_or_init(|| {
+            let source = self.read(self.build_root().join(CATALOG_FILE));
+            Catalog::of(&source.unwrap_or_default())
+        })
+    }
 }
 
 impl Around for GradleFiles<'_, '_> {
@@ -90,5 +105,16 @@ impl Around for GradleFiles<'_, '_> {
             properties::property(&source, key)
         };
         set_in(self.ctx.path.parent()?).or_else(|| set_in(self.build_root()))
+    }
+
+    fn libraries(&self, accessor: &str) -> Vec<String> {
+        name_in_catalog(accessor)
+            .map(|name| self.catalog().libraries(name))
+            .unwrap_or_default()
+    }
+
+    fn plugin(&self, accessor: &str) -> Option<String> {
+        let name = name_in_catalog(accessor)?;
+        self.catalog().plugin(name)
     }
 }

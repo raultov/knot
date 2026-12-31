@@ -614,6 +614,75 @@ mod tests {
         assert!(names.is_empty(), "no configuration file: {names:?}");
     }
 
+    /// Issue #309: what a Gradle build file names of the version catalog is what
+    /// the one at the root of its build declares, which it then follows.
+    #[test]
+    fn a_gradle_project_follows_the_catalog_it_names() {
+        const BUILD: &str = "\
+plugins {
+    alias(libs.plugins.boot)
+}
+dependencies {
+    implementation libs.nacos.client
+}
+";
+        let catalog = |version: &str| {
+            format!(
+                "[plugins]\nboot = \"qa.boot:1.0\"\n\
+                 [libraries]\nnacos-client = \"qa.nacos:client:{version}\"\n"
+            )
+        };
+        let [outer, beside, inner, hidden] = ["1.0", "2.0", "3.0", "4.0"].map(catalog);
+        let root = repository(&[
+            (".git/HEAD", ""),
+            (".gitignore", "hidden/gradle/\n"),
+            ("gradle/libs.versions.toml", &outer),
+            ("app/build.gradle", BUILD),
+            ("app/gradle/libs.versions.toml", &beside),
+            ("nested/settings.gradle", ""),
+            ("nested/gradle/libs.versions.toml", &inner),
+            ("nested/build.gradle", BUILD),
+            ("hidden/settings.gradle", ""),
+            ("hidden/gradle/libs.versions.toml", &hidden),
+            ("hidden/build.gradle", BUILD),
+            (
+                "plain/build.gradle",
+                "dependencies {\n    implementation project(':app')\n}\n",
+            ),
+        ]);
+        let named = |version: &str| {
+            vec![
+                "qa.boot".into(),
+                format!("implementation:qa.nacos:client:{version}"),
+            ]
+        };
+        for (file, expected, looked_at) in [
+            (
+                "app/build.gradle",
+                named("1.0"),
+                "gradle/libs.versions.toml",
+            ),
+            (
+                "nested/build.gradle",
+                named("3.0"),
+                "nested/gradle/libs.versions.toml",
+            ),
+            (
+                "hidden/build.gradle",
+                vec![],
+                "hidden/gradle/libs.versions.toml",
+            ),
+            ("plain/build.gradle", vec![], ""),
+        ] {
+            let (names, mut built_from) = parse_alone(&root, file);
+            built_from.retain(|file| file.ends_with(".toml"));
+            assert_eq!(names[1..], expected, "{file}");
+            assert_eq!(built_from.join(" "), looked_at, "{file}");
+        }
+        let (names, _) = parse_alone(&root, "gradle/libs.versions.toml");
+        assert!(names.is_empty(), "no manifest: {names:?}");
+    }
+
     #[test]
     fn no_rust_repo_without_repo_path() {
         let files = RunFiles::new(&ParseConfig::default());
