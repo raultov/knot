@@ -2105,6 +2105,89 @@ scratch_index "$SUB_DIR/lib" sub-lib
 rm -rf "$SUB_DIR"
 echo -e "${GREEN}✓ com.qasub:core is linked once the root build gives it its group, and as long as it does${NC}"
 
+# put_file <path>: writes its standard input there.
+put_file() {
+    mkdir -p "$(dirname "$1")"
+    cat > "$1"
+}
+
+echo ""
+echo "Scratch: a Gradle project has the group gradle.properties gives it (#310)..."
+PROPS_DIR="$(mktemp -d)"
+put_file "$PROPS_DIR/lib/settings.gradle" <<< "rootProject.name = 'lib'"
+put_file "$PROPS_DIR/lib/build.gradle" <<< "plugins { id 'java-library' }"
+put_file "$PROPS_DIR/lib/gradle.properties" <<< $'group=com.qaprops\nversion=1.0'
+put_file "$PROPS_DIR/lib/src/Greeter.java" <<< 'package qa.lib; public class Greeter { public static String greet() { return "Hello"; } }'
+# A subproject has that of the root too, or the one of its own properties. What
+# its build file sets comes first.
+put_file "$PROPS_DIR/lib/core/build.gradle" <<< "plugins { id 'java-library' }"
+put_file "$PROPS_DIR/lib/own/build.gradle" <<< "plugins { id 'java-library' }"
+put_file "$PROPS_DIR/lib/own/gradle.properties" <<< 'group=com.qaprops.own'
+put_file "$PROPS_DIR/lib/set/build.gradle" <<< "group = 'com.qaprops.set'"
+put_file "$PROPS_DIR/lib/set/gradle.properties" <<< 'group=com.qaprops.unread'
+put_file "$PROPS_DIR/app/build.gradle" <<< $'group = "com.qapropsshop"\ndependencies {\n    implementation "com.qaprops:lib:1.0"\n}'
+put_file "$PROPS_DIR/app/src/Main.java" <<< 'package qa.app; import qa.lib.Greeter; public class Main { String run() { return Greeter.greet(); } }'
+props_projects() {
+    scratch_rows "MATCH (e:Entity {repo_name: 'props-lib', kind: 'project_identity'}) WITH DISTINCT e.name AS x RETURN x ORDER BY x"
+}
+# expect_props <group> <dependencies> <what>: the projects of the library when its
+# root has <group>, and what the app depends on, after an incremental run and a
+# full one.
+expect_props() {
+    local flag
+    for flag in "" --clean; do
+        # shellcheck disable=SC2086
+        scratch_index "$PROPS_DIR/lib" props-lib $flag
+        scratch_expect "$(props_projects)|$(depends_on props-app)" \
+            "com.qaprops.own:own,com.qaprops.set:set,$1:core,$1:lib|$2" "$3 (${flag:-incremental})"
+    done
+}
+scratch_index "$PROPS_DIR/lib" props-lib --clean
+scratch_index "$PROPS_DIR/app" props-app --clean
+scratch_expect "$("$KNOT_CLI_BIN" deps props-app -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")')" "props-lib" "knot deps of the app"
+scratch_expect "$(scratch_callers greet props-lib)" "run" "callers of greet"
+# gradle.properties alone is edited, deleted and added. GROUP is a name of some
+# plugins, not of Gradle.
+put_file "$PROPS_DIR/lib/gradle.properties" <<< $'GROUP=com.qaprops\nVERSION_NAME=1.0'
+expect_props unknown "" "the projects with GROUP"
+put_file "$PROPS_DIR/lib/gradle.properties" <<< 'group = com.qaprops'
+expect_props com.qaprops props-lib "the projects with group"
+rm "$PROPS_DIR/lib/gradle.properties"
+expect_props unknown "" "the projects without gradle.properties"
+put_file "$PROPS_DIR/lib/gradle.properties" <<< 'group: com.qaprops'
+expect_props com.qaprops props-lib "the projects with gradle.properties again"
+rm -rf "$PROPS_DIR"
+echo -e "${GREEN}✓ That beside its build file, else that of the root, and the app is linked as long as they give it${NC}"
+
+echo ""
+echo "Scratch: a Gradle dependency may name a library of the version catalog (#309)..."
+CATALOG_DIR="$(mktemp -d)"
+for repo in lib kit; do
+    put_file "$CATALOG_DIR/$repo/build.gradle" <<< "group = 'com.qacatalog'"
+    scratch_index "$CATALOG_DIR/$repo" "catalog-$repo" --clean
+done
+put_file "$CATALOG_DIR/app/gradle/libs.versions.toml" <<'TOML'
+[versions]
+qa = "1.0"
+
+[libraries]
+lib = "com.qacatalog:lib:1.0"
+qa-kit = { module = "com.qacatalog:kit", version.ref = "qa" }
+
+[bundles]
+all = ["qa-kit"]
+TOML
+put_file "$CATALOG_DIR/app/build.gradle" <<< $'dependencies {\n    implementation libs.bundles.all\n}'
+put_file "$CATALOG_DIR/app/web/build.gradle" <<< $'dependencies {\n    implementation libs.lib\n}'
+scratch_index "$CATALOG_DIR/app" catalog-app --clean
+expect_consumer catalog-app catalog-kit,catalog-lib "DEPENDS_ON of a library and of a bundle" "$CATALOG_DIR/app"
+# The catalog alone is edited.
+sed -i 's/com.qacatalog:lib/com.qacatalog.other:lib/' "$CATALOG_DIR/app/gradle/libs.versions.toml"
+scratch_index "$CATALOG_DIR/app" catalog-app
+expect_consumer catalog-app catalog-kit "DEPENDS_ON once the library is another" "$CATALOG_DIR/app"
+rm -rf "$CATALOG_DIR"
+echo -e "${GREEN}✓ On what gradle/libs.versions.toml declares under that name, alone or in a bundle${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
