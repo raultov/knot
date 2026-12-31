@@ -435,7 +435,7 @@ fn a_use_refers_to_what_it_imports() {
         ("use foo::*;", vec![]),
         ("use crate::Kind::Open;", vec!["crate::Kind"]),
         ("use crate::store::Store as _;", vec!["crate::store::Store"]),
-        ("mod util;\nuse util::Tool;", vec!["mod::util::Tool"]),
+        ("mod util;\nuse util::Tool;", vec!["mod;::util::Tool"]),
     ] {
         let entities = extract(&format!("{written}\n"), "src/lib.rs");
         let module = entities.iter().find(|entity| entity.name == "<module>");
@@ -1288,6 +1288,176 @@ fn body() {
         facts.imported,
         [
             "*", "Below", "Disk", "Drive", "Hidden", "Late", "Shout", "Shown", "Store", "check",
+        ]
+    );
+}
+
+/// Every kind of name a file holds, written as a raw identifier.
+const RAW_NAMES: &str = "\
+pub use crate::r#store::r#Disk as r#Drive;
+use crate::r#store::{self, r#load as r#open, r#deep::{r#dig}};
+use r#util::r#Tool;
+use r#globbed::*;
+extern crate r#serde as r#other;
+mod r#util;
+pub mod r#inner {
+    pub fn r#parse() {}
+    pub struct r#Held { pub r#disk: crate::r#store::r#Disk }
+    impl r#Held { pub fn r#new() -> Self { r#Held { r#disk: r#make() } } }
+}
+pub struct r#Token<r#T> { r#held: r#inner::r#Held, r#all: Vec<r#inner::r#Held>, r#of: r#T }
+pub enum r#Mode { r#Fast, r#Slow { r#n: u8 } }
+pub union r#Bits { r#one: u8 }
+pub trait r#Load: r#Base { fn r#load(&self) {} }
+impl<r#T: r#Load> r#Token<r#T> {
+    pub fn r#next(&self) -> r#inner::r#Held { self.r#held.r#probe(); Self::r#own() }
+    fn r#run(&self, r#one: r#T) { r#one.r#load(); self.r#next().r#probe(); }
+}
+impl r#util::r#Tool { fn r#turn(&self) {} }
+impl r#Load for super::r#Up {}
+impl crate::r#Load for [r#Mode] {}
+type r#Alias = std::sync::Arc<r#Mode>;
+const r#LIMIT: r#Mode = r#inner::r#parse();
+static r#POOL: r#inner::r#Held = r#inner::r#Held::r#new();
+macro_rules! r#note { ($r#a:expr) => { crate::r#store::r#load($a).r#probe() } }
+extern \"C\" { fn r#c_add(r#a: u8); }
+#[no_mangle]
+pub extern \"C\" fn r#exported() {}
+fn r#calls(r#held: &r#inner::r#Held, r#modes: Vec<r#Mode>) -> u8 {
+    r#open();
+    r#dig();
+    r#inner::r#parse::<r#Mode>();
+    crate::r#store::r#load();
+    r#store::r#load();
+    r#held.r#probe();
+    (*r#held).r#disk.r#probe();
+    let r#kept = r#inner::r#Held::r#new();
+    r#kept.r#probe();
+    r#inner::r#Held::r#new().r#probe();
+    for r#mode in r#modes.iter() { r#mode.r#probe(); }
+    if let r#Mode::r#Slow { r#n } = r#mode() { r#n.r#probe(); }
+    r#LIMIT.r#probe();
+    <r#Mode as r#Load>::r#load();
+    <r#Mode>::r#Item::r#load();
+    r#note!(1);
+    r#util::r#shout!(1);
+    r#register(r#exported, r#Mode::r#Fast);
+    let r#build = |r#x| r#x; r#build(1);
+    println!(\"{}\", crate::r#store::r#load());
+    assert!(r#held.r#probe() && r#inner::r#Held::r#new().r#disk.r#probe());
+    run!({ let r#held = 1; r#held.r#probe(); r#Mode::r#Fast; });
+}
+";
+
+/// Issue #302: `r#name` is another spelling of `name`, wherever it is
+/// written. A signature shows the source.
+#[test]
+fn a_raw_identifier_is_the_name_it_writes() {
+    let read = |source: &str| -> Vec<ParsedEntity> {
+        let mut entities = qualified(source, "src/raw.rs");
+        for entity in &mut entities {
+            entity.signature = None;
+            entity.embed_text = String::new();
+        }
+        entities
+    };
+    let (raw, plain) = (read(RAW_NAMES), read(&RAW_NAMES.replace("r#", "")));
+    let calls = raw.iter().find(|entity| entity.name == "calls");
+    assert!(calls.is_some_and(|calls| calls.reference_intents.len() > 20));
+    assert_eq!(raw.len(), plain.len());
+    for (raw, plain) in raw.iter().zip(&plain) {
+        assert_eq!(format!("{raw:#?}"), format!("{plain:#?}"));
+    }
+
+    let source = "fn r#run(r#type: &r#type::Kind) {}\n";
+    let entities = extract(source, "src/raw.rs");
+    let signature = entities[0].signature.as_deref();
+    assert_eq!(entities[0].name, "run");
+    assert_eq!(signature, Some("(r#type: &r#type::Kind)"));
+}
+
+/// Issue #302: a keyword is a name like others, `mod` included, which paths
+/// do not take for a module of another file.
+#[test]
+fn a_keyword_is_a_name_when_it_is_raw() {
+    let source = "\
+use crate::math::r#mod;
+use crate::r#mod as modules;
+pub mod r#type;
+pub mod r#match {
+    pub fn r#fn() {}
+}
+pub fn r#mod() {}
+fn calls(kind: &r#type::Kind) {
+    r#type::parse();
+    r#match::r#fn();
+    kind.r#try();
+    modules::rem();
+}
+mod below {
+    pub mod r#mod { pub fn rem() {} pub struct r#Mod; impl Mod { fn run() {} } }
+    fn calls_below() { r#mod::rem(); super::r#mod(); super::r#type::parse(); }
+}
+mod imported {
+    use crate::math::r#mod;
+    fn calls_imported() { r#mod(5, 3); r#mod::rem(); }
+}
+";
+    let entities = qualified(source, "src/app.rs");
+    let mut fqns: Vec<&str> = entities.iter().map(|e| e.fqn.as_str()).collect();
+    fqns.sort_unstable();
+    assert_eq!(
+        fqns,
+        [
+            "<module>",
+            "qa_one::app::below",
+            "qa_one::app::below::calls_below",
+            "qa_one::app::below::mod",
+            "qa_one::app::below::mod::Mod",
+            "qa_one::app::below::mod::Mod::run",
+            "qa_one::app::below::mod::rem",
+            "qa_one::app::calls",
+            "qa_one::app::imported",
+            "qa_one::app::imported::calls_imported",
+            "qa_one::app::match",
+            "qa_one::app::match::fn",
+            "qa_one::app::mod",
+            "qa_one::app::type",
+        ]
+    );
+    for (name, expected) in [
+        (
+            "calls",
+            vec![
+                "<qa_one::app::type::Kind>.try()",
+                "qa_one::app::match::fn()",
+                "qa_one::app::type::Kind",
+                "qa_one::app::type::parse()",
+                "qa_one::mod::rem()",
+            ],
+        ),
+        (
+            "calls_below",
+            vec![
+                "qa_one::app::below::mod::rem()",
+                "qa_one::app::mod()",
+                "qa_one::app::type::parse()",
+            ],
+        ),
+        (
+            "calls_imported",
+            vec!["qa_one::math::mod()", "qa_one::math::mod::rem()"],
+        ),
+    ] {
+        assert_eq!(references_of(&entities, name), expected, "{name}");
+    }
+    // What a module below in another file sees.
+    let facts = facts_of(&entities);
+    assert_eq!(
+        facts.reexports,
+        [
+            "qa_one::app::mod=qa_one::math::mod",
+            "qa_one::app::modules=qa_one::mod",
         ]
     );
 }

@@ -713,6 +713,17 @@ pub fn strip_decorator_sigil(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// `r#type::parse` → `type::parse`: what a raw identifier of Rust names is
+/// indexed without its prefix (issue #302), which no name of another language
+/// starts with. A parameter list is kept, a signature being that of the source.
+fn strip_raw_prefixes(name: &str) -> String {
+    let (path, parameters) = name.split_at(name.find('(').unwrap_or(name.len()));
+    let names = path
+        .split("::")
+        .map(|name| name.strip_prefix("r#").unwrap_or(name));
+    names.collect::<Vec<_>>().join("::") + parameters
+}
+
 /// What a `Foo.bar(int, int)` query resolved to: the parameter list, and —
 /// when no overload of `Foo.bar` takes it — the overloads that exist.
 struct OverloadQuery {
@@ -1534,7 +1545,7 @@ impl QueryExt for GraphDb {
             .clamp(1, MAX_TARGETS_CEILING);
 
         // Stage 1: Resolve targets
-        let name = strip_decorator_sigil(entity_name);
+        let name = &strip_raw_prefixes(strip_decorator_sigil(entity_name));
         let (mut resolved, mut overload) = self
             .resolve_query_targets(name, repo_names, max_targets, &kind_filter)
             .await?;
@@ -3607,6 +3618,25 @@ mod tests {
         assert_eq!(strip_decorator_sigil("CacheEvict"), "CacheEvict");
         assert_eq!(strip_decorator_sigil("@"), "@");
         assert_eq!(strip_decorator_sigil("@@x"), "@@x");
+    }
+
+    /// Issue #302: `r#type` is another spelling of `type`, in Rust alone.
+    #[test]
+    fn strip_raw_prefixes_reads_the_names_of_a_path() {
+        for (written, expected) in [
+            ("r#match", "match"),
+            ("r#type::parse", "type::parse"),
+            ("demo::r#type::r#match", "demo::type::match"),
+            ("type::parse", "type::parse"),
+            ("r#run(k: &a::r#type)", "run(k: &a::r#type)"),
+            // Names of other languages.
+            ("Timer.#start", "Timer.#start"),
+            ("Timer#start", "Timer#start"),
+            ("br#start", "br#start"),
+            ("GET /a::b", "GET /a::b"),
+        ] {
+            assert_eq!(super::strip_raw_prefixes(written), expected, "{written}");
+        }
     }
 
     #[test]

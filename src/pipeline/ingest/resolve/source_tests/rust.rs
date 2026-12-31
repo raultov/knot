@@ -867,3 +867,57 @@ fn in_else_if(p: &Pcm, other: Option<Ring>) -> usize {
         ]
     );
 }
+
+/// Issue #302: what is named with a keyword is found by the paths writing it
+/// `r#type`, whatever other modules declare.
+#[test]
+fn a_raw_identifier_leads_to_what_it_names() {
+    let tree = "
+=== src/lib.rs
+pub mod r#type;
+pub mod plain;
+pub mod prelude;
+pub mod app;
+=== src/type.rs
+pub fn parse() {}
+pub fn r#match() {}
+pub fn r#mod() {}
+pub struct Kind;
+impl Kind { pub fn fetch(&self) {} pub fn r#try(&self) {} }
+=== src/plain.rs
+pub fn parse() {}
+pub fn r#match() {}
+pub fn r#mod() {}
+pub struct Kind;
+impl Kind { pub fn fetch(&self) {} pub fn r#try(&self) {} }
+=== src/prelude.rs
+pub use crate::r#type::Kind as r#Final;
+=== src/app.rs
+use crate::prelude::Final;
+use crate::r#type::{self, r#match as matches, r#mod};
+pub mod r#fn { pub fn parse() {} }
+fn control() { crate::plain::parse(); crate::plain::r#match(); }
+fn through_crate() { crate::r#type::parse(); }
+fn through_use() { r#type::parse(); }
+fn renamed() { matches(); r#mod(); }
+fn inline() { r#fn::parse(); }
+fn in_macro(r#in: &r#type::Kind) { println!(\"{:?}\", (crate::r#type::parse(), r#in.fetch())); }
+fn typed(kind: &crate::r#type::Kind, r#final: Final) { kind.fetch(); r#final.r#try(); }
+";
+    assert_eq!(
+        calls(tree),
+        [
+            "app::control -> plain::match",
+            "app::control -> plain::parse",
+            "app::in_macro -> type::Kind::fetch",
+            "app::in_macro -> type::parse",
+            "app::inline -> app::fn::parse",
+            "app::renamed -> type::match",
+            "app::renamed -> type::mod",
+            "app::through_crate -> type::parse",
+            "app::through_use -> type::parse",
+            "app::typed -> type::Kind::fetch",
+            "app::typed -> type::Kind::try",
+        ]
+    );
+}

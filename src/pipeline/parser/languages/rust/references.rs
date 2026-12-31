@@ -15,11 +15,11 @@ use super::impls::named_type_path;
 use super::items::Items;
 use super::names::without_variant;
 use super::receivers::Variables;
+use super::text::node_text;
 use super::uses::use_bindings;
 use crate::models::{ParsedEntity, ReferenceIntent};
 use crate::pipeline::parser::extractor::FileContext;
 use crate::pipeline::parser::orphans::module_of;
-use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
 /// Give each reference the file makes to the entity making it, those made

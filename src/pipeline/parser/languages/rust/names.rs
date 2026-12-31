@@ -2,7 +2,7 @@
 //!
 //! The answer is a path: from the file (`self::tests::Cache`,
 //! `super::Model`), from a module it declares in another one
-//! (`mod::util::Cache`), from its crate (`crate::store::Store`) or from
+//! (`mod;::util::Cache`), from its crate (`crate::store::Store`) or from
 //! another one (`std::fmt::Error`), which [`super::fqn`] anchors. A name the
 //! file neither declares nor imports is left as it is written; one a glob
 //! import may bring is given as one of its module, `super::*::Disk`. When
@@ -400,7 +400,7 @@ mod up { mod inner { fn f() {} } }
             ("", "fmt::Error", "std::fmt::Error"),
             ("", "cfg::Config", "cfg::cfg::Config"),
             ("", "Sector", "crate::store::disk::Sector"),
-            ("", "local::Inner", "mod::local::Inner"),
+            ("", "local::Inner", "mod;::local::Inner"),
             ("", "super::Up", "super::Up"),
             ("", "crate::beta::Config", "crate::beta::Config"),
             ("", "serde::Value", "serde::Value"),

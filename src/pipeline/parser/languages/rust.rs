@@ -9,6 +9,7 @@
 //! | Submodule | Responsibility |
 //! |-----------|----------------|
 //! | [`capture`] | Tree-sitter capture name → entity mapping |
+//! | [`text`] | The text of a node, `r#type` being the name `type` |
 //! | [`items`] | The items of the file, what each one is declared in, what each scope imports |
 //! | [`uses`] | What a `use` declaration binds |
 //! | [`impls`] | The type an `impl` block is of |
@@ -28,6 +29,7 @@ mod items;
 mod names;
 mod receivers;
 mod references;
+mod text;
 mod uses;
 mod values;
 

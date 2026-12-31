@@ -7,7 +7,7 @@
 
 use super::facts::FILE_MARK;
 use super::names::OR;
-use super::uses::{GLOB, is_path_keyword, segments};
+use super::uses::{FILE_MODULE, GLOB, is_path_keyword, segments};
 use crate::models::{ParsedEntity, ReferenceIntent, RustFileFacts};
 use crate::pipeline::parser::orphans::is_module_entity;
 use crate::pipeline::rust_crate_discovery::{CrateDiscovery, CrateRoot};
@@ -182,7 +182,7 @@ impl Anchor {
         match first.as_str() {
             "self" => vec![under(&self.module, rest)],
             // Through `mod util;`.
-            "mod" => {
+            FILE_MODULE => {
                 let kept = self.module.len() - usize::from(self.has_modules_beside);
                 vec![under(&self.module[..kept], rest)]
             }
@@ -395,7 +395,7 @@ mod tests {
             let anchor = anchor(Some("qa"), file);
             for (written, expected) in [
                 ("self::X", own),
-                ("mod::util::X", declared),
+                ("mod;::util::X", declared),
                 ("super::X", parent),
                 ("crate::X", of_crate),
                 ("coreb::X", "coreb::X"),

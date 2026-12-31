@@ -1,8 +1,8 @@
 //! What the header of an `impl` block says: the type its members are named
 //! after, so that `impl Foo { fn new() }` declares `Foo::new`.
 
+use super::text::node_text;
 use super::uses::segments;
-use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
 /// The type an `impl` block is of, as the block writes it.

@@ -2,7 +2,7 @@
 //! the syntax tree and among the raw tokens of a macro body.
 
 use super::impls::named_type_path;
-use crate::pipeline::parser::utils::node_text;
+use super::text::node_text;
 use tree_sitter::Node;
 
 /// A method called on a value, as the source writes it.

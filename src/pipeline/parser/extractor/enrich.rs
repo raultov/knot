@@ -225,6 +225,7 @@ impl Identity {
     fn of_rust(self, placed: rust::Placed) -> Self {
         let is_function = self.kind == EntityKind::RustFunction;
         let identity = Self {
+            name: placed.name,
             fqn: placed.fqn,
             is_test_context: placed.is_test,
             internal_linkage: is_function && placed.is_private,

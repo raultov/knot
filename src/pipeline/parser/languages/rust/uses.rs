@@ -1,7 +1,7 @@
 //! The names the `use` declarations of a Rust file bring in, a glob import
 //! (`use super::*;`) being kept under the name [`GLOB`].
 
-use crate::pipeline::parser::utils::node_text;
+use super::text::node_text;
 use tree_sitter::Node;
 
 /// The [`UseBinding::name`] of a glob import: `use super::*;` is the
@@ -126,10 +126,13 @@ pub(super) fn segments(path: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_string)
 }
 
-/// Whether a path starting with `segment` is one from the file or its crate:
-/// `mod` starts those through a module of another file ([`super::names`]).
+/// What the paths through a module of another file (`mod util;`) start with
+/// ([`super::names`]): `mod` alone may be the name `r#mod`.
+pub(super) const FILE_MODULE: &str = "mod;";
+
+/// Whether a path starting with `segment` is one from the file or its crate.
 pub(super) fn is_path_keyword(segment: &str) -> bool {
-    matches!(segment, "self" | "super" | "crate" | "$crate" | "mod")
+    matches!(segment, "self" | "super" | "crate" | "$crate" | FILE_MODULE)
 }
 
 #[cfg(test)]

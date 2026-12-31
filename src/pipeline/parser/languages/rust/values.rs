@@ -13,7 +13,7 @@ use tree_sitter::Node;
 use super::impls::named_type_path;
 use super::items::Items;
 use super::receivers::{SelfOf, Variables, is_pointer};
-use crate::pipeline::parser::utils::node_text;
+use super::text::node_text;
 
 /// The type of a value: a node of the file writing it.
 #[derive(Debug, Clone, Copy)]

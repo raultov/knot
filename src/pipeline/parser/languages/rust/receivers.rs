@@ -16,9 +16,9 @@ use super::calls::Token;
 use super::impls::{named_type_path, peeled};
 use super::items::{FILE, Items};
 use super::names::{is_type_name, without_variant};
+use super::text::node_text;
 use super::uses::{GLOB, segments};
 use super::values::{Matched, Typed, Written};
-use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
 
 /// The types whose methods are those of what they point to.

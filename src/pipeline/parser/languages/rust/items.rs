@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::impls::{SelfType, named_type_path};
-use super::uses::{UseBinding, is_path_keyword, use_bindings};
-use crate::pipeline::parser::utils::node_text;
+use super::text::node_text;
+use super::uses::{FILE_MODULE, UseBinding, is_path_keyword, use_bindings};
 
 /// The scope of the file itself, among those of [`Items`].
 pub(super) const FILE: usize = 0;
@@ -88,6 +88,7 @@ pub(super) struct Item {
 /// Where an item is declared, for the entity made of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Placed {
+    pub name: String,
     /// Its path from the file: `tests::Cache::load`, or
     /// `super::Model::run` for a method of a type of another module.
     pub fqn: String,
@@ -194,6 +195,7 @@ impl Items {
         let item = &self.declared[*self.by_name.get(&at)?];
         let block = item.block.map(|block| &self.blocks[block]);
         Some(Placed {
+            name: item.name.clone(),
             fqn: self.fqn_of(item),
             enclosing_type: block.map(|block| {
                 let name = block.type_path.last().cloned().unwrap_or_default();
@@ -230,11 +232,11 @@ impl Items {
     }
 
     /// `path` as [`super::names`] gives it: one of something a module of
-    /// another file declares starts with `mod`, for [`super::fqn`] to tell
-    /// where that file is.
+    /// another file declares starts with [`FILE_MODULE`], for [`super::fqn`] to
+    /// tell where that file is.
     pub(super) fn written(&self, path: &[String]) -> String {
         if self.is_of_file_module(path) {
-            format!("mod::{}", path[1..].join("::"))
+            format!("{FILE_MODULE}::{}", path[1..].join("::"))
         } else {
             path.join("::")
         }
