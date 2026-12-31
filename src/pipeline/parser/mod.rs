@@ -38,7 +38,7 @@ pub(crate) use http_endpoints::{
 pub(crate) use languages::kubernetes::K8S_FQN_PREFIX;
 pub mod languages;
 mod lines;
-mod long_names;
+pub(crate) mod long_names;
 mod orphans;
 pub(crate) mod passed;
 mod run_files;

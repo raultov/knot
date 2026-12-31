@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::db::graph::{GraphDb, SubgraphQueryExt};
 use crate::models::{SubgraphDirection, SubgraphQueryOptions, SubgraphResult};
+use crate::pipeline::parser::long_names::shorten_names_in;
 
 pub const DEFAULT_MAX_NODES: usize = 500;
 
@@ -34,15 +35,17 @@ pub struct SubgraphQueryParams<'a> {
 /// traversing the specified relationships up to the given depth. When `visible_kinds`
 /// is provided, only nodes of those kinds are returned, but traversal walks through
 /// ALL intermediate nodes so that class-to-class paths connected through methods
-/// are preserved via synthetic roll-up edges.
+/// are preserved via synthetic roll-up edges. A name too long for the index is
+/// looked for as it is there, shortened (issue #305).
 pub async fn run_get_subgraph(
     params: SubgraphQueryParams<'_>,
     graph_db: &Arc<GraphDb>,
 ) -> anyhow::Result<SubgraphResult> {
     let max_nodes = params.max_nodes.unwrap_or(DEFAULT_MAX_NODES);
+    let entity_name = shorten_names_in(params.entity_name.to_string());
     let result = graph_db
         .get_entity_subgraph(SubgraphQueryOptions {
-            entity_name: params.entity_name,
+            entity_name: &entity_name,
             repo_name: params.repo_name,
             depth: params.depth,
             relationships: params.relationships,

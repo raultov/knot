@@ -10,6 +10,7 @@ use tracing::info;
 use crate::pipeline::input::{
     BUILD_SYSTEM_NAMES, SUPPORTED_EXTENSIONS, is_build_system_json, is_config_extension,
 };
+use crate::pipeline::parser::long_names::shorten_names_in;
 use crate::pipeline::state::{FileDependencies, IndexState, ReadHashes};
 
 /// Type alias for file classification result: (unchanged, modified, added, deleted)
@@ -212,7 +213,8 @@ pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
 
 /// The text of a source file. The first bytes of a file written on Windows may
 /// say it is in UTF-16. A NUL is read as a space: the grammars take one, valid
-/// in a string, for the end of the file, and Neo4j stores none.
+/// in a string, for the end of the file, and Neo4j stores none. A name too long
+/// for its indexes is read shortened.
 pub(crate) fn decode_source(bytes: &[u8]) -> String {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
         let (pairs, _) = bytes.as_chunks::<2>();
@@ -225,11 +227,12 @@ pub(crate) fn decode_source(bytes: &[u8]) -> String {
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     };
-    if text.contains('\0') {
+    let text = if text.contains('\0') {
         text.replace('\0', " ")
     } else {
         text
-    }
+    };
+    shorten_names_in(text)
 }
 
 #[cfg(test)]

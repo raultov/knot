@@ -10,12 +10,14 @@ mod text;
 
 use tree_sitter::Node;
 
+use super::tokens::is_word_byte;
 use crate::models::EntityKind;
 use messages::Tokens;
 pub(super) use text::as_cpp;
 pub(crate) use text::{has_cpp, is_objc_header, is_objective_c};
 
-/// How many bytes of a type are read for its header.
+/// How many bytes of a type are read for its header, and the rest of the name
+/// they end in.
 const MAX_HEADER: usize = 512;
 
 /// The names of the languages of this module: Objective-C and Objective-C++.
@@ -39,8 +41,10 @@ pub(crate) fn container(node: Node<'_>, source: &[u8]) -> Option<Container> {
     if node.kind() != "class_specifier" || source.get(start) != Some(&b'@') {
         return None;
     }
-    let end = (start + MAX_HEADER).min(node.end_byte());
-    let header = String::from_utf8_lossy(&source[start..end]);
+    let whole = &source[start..node.end_byte()];
+    let end = MAX_HEADER.min(whole.len());
+    let rest = whole[end..].iter().take_while(|byte| is_word_byte(**byte));
+    let header = String::from_utf8_lossy(&whole[..end + rest.count()]);
     let tokens = Tokens::of(&header);
     let text = |at: usize| tokens.code.text(at);
     let class = text(2).to_string();

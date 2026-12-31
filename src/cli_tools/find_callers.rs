@@ -10,6 +10,7 @@ pub use crate::db::graph::ReferenceOptions;
 use crate::db::graph::{GraphDb, QueryExt};
 
 use crate::models::RepoScope;
+use crate::pipeline::parser::long_names::shorten_names_in;
 
 use crate::cli_tools::json_target_name;
 
@@ -49,15 +50,17 @@ pub async fn run_find_callers(
     run_find_callers_with(entity_name, repo, graph_db, options).await
 }
 
-/// [`run_find_callers`] with every option.
+/// [`run_find_callers`] with every option. A name too long for the index is
+/// looked for as it is there, shortened (issue #305).
 pub async fn run_find_callers_with(
     entity_name: &str,
     repo: &RepoScope,
     graph_db: &Arc<GraphDb>,
     options: ReferenceOptions<'_>,
 ) -> anyhow::Result<serde_json::Value> {
+    let entity_name = shorten_names_in(entity_name.to_string());
     graph_db
-        .find_references_with(entity_name, &repo.filter_names(), options)
+        .find_references_with(&entity_name, &repo.filter_names(), options)
         .await
 }
 
