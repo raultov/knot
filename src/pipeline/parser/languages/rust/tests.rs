@@ -1600,3 +1600,41 @@ fn the_type_of_a_value_is_the_one_its_file_writes() {
         assert_eq!(probe_types(&source), expected, "{body}");
     }
 }
+
+/// Issue #297: what a file is for the crates of its package, and where the
+/// modules it declares are.
+#[test]
+fn a_file_tells_the_crates_it_is_in() {
+    let source = "\
+mod store;
+mod outer { pub mod inner; }
+mod r#type;
+#[path = \"unix.rs\"]
+mod sys;
+mod here {}
+fn run() {}
+";
+    for (file, is, directory) in [
+        ("src/lib.rs", "lib qa_one", "src"),
+        ("src/main.rs", "bin qa_one", "src"),
+        ("src/bin/tool.rs", "bin qa_one::bin::tool", "src/bin"),
+        (
+            "src/bin/tool/main.rs",
+            "bin qa_one::bin::tool",
+            "src/bin/tool",
+        ),
+        ("src/db/mod.rs", "in qa_one::db", "src/db"),
+        ("src/db.rs", "in qa_one::db", "src/db"),
+        ("tests/it.rs", "in __fixture::tests::it", "tests"),
+    ] {
+        let entities = qualified(source, file);
+        let mut expected = vec![is.to_string()];
+        let modules = ["outer/inner", "store", "sys", "type"].iter();
+        expected.extend(modules.map(|module| format!("mod {directory}/{module}")));
+        assert_eq!(facts_of(&entities).targets, expected, "{file}");
+        let of_others = entities.iter().skip(1);
+        assert_eq!(of_others.flat_map(|e| &e.rust_file.targets).count(), 0);
+    }
+    // It makes no entity of a file declaring none.
+    assert!(qualified("// Nothing.\n", "src/main.rs").is_empty());
+}

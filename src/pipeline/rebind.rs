@@ -40,7 +40,7 @@ use crate::db::graph::{
 use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
 use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
-use crate::pipeline::ingest::{NpmPackage, imported_package};
+use crate::pipeline::ingest::{NpmPackage, RootsOfFiles, imported_package};
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
 use crate::pipeline::parser::languages::rust::{OR, USED_AS};
 use crate::pipeline::parser::{FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream};
@@ -95,25 +95,42 @@ pub(crate) struct DeclaredBefore {
     declarations: BTreeSet<Declaration>,
     supertypes: Supertypes,
     told_types: Vec<ToldTypes>,
+    /// The crates the Rust files were compiled in, `None` when the run changes
+    /// no file of that language.
+    rust_roots: Option<RootsOfFiles>,
     /// Whether the previous run did not end: the graph may already hold what
     /// this one declares, without the edges into it.
     after_unfinished_run: bool,
 }
 
 impl DeclaredBefore {
-    /// Read them, before the entities of `files` (repo-relative) are deleted.
+    /// Read them, before the entities of `files` (repo-relative) are deleted,
+    /// `added` being the files the run indexes besides.
     pub(crate) async fn read(
         graph_db: &GraphDb,
         repo_name: &str,
         files: &[String],
+        added: &[String],
         after_unfinished_run: bool,
     ) -> Result<Self> {
+        let has_rust = files.iter().chain(added).any(|file| file.ends_with(".rs"));
+        let rust_roots = match has_rust {
+            true if after_unfinished_run => Some(RootsOfFiles::new()),
+            true => Some(graph_db.roots_of_rust_files(repo_name).await?),
+            false => None,
+        };
         Ok(Self {
+            rust_roots,
             declarations: graph_db.declarations_in_files(repo_name, files).await?,
             supertypes: graph_db.supertypes_in_files(repo_name, files).await?,
             told_types: graph_db.told_types_in_files(repo_name, files).await?,
             after_unfinished_run,
         })
+    }
+
+    /// The FQNs these files declared something under.
+    pub(crate) fn fqns(&self) -> impl Iterator<Item = &str> {
+        self.declarations.iter().map(|found| found.fqn.as_str())
     }
 
     /// Whether the run, whose entities are `reindexed`, added a project of C#
@@ -175,6 +192,10 @@ impl DeclaredBefore {
             changed.add_told_types(&[], &told);
         } else {
             changed.add_told_types(&self.told_types, &told);
+        }
+        if let Some(before) = &self.rust_roots {
+            let after = graph_db.roots_of_rust_files(repo_name).await?;
+            changed.add_compiled_otherwise(before, &after, reindexed);
         }
         if !changed.compiled.is_empty() {
             changed.follow_included(&graph_db.included_sources(repo_name).await?);
@@ -322,6 +343,10 @@ pub(crate) struct ChangedDeclarations {
     /// than before, or that were: they can call other `static` functions
     /// (issue #200).
     compiled: BTreeSet<String>,
+    /// The Rust files compiled in other crates than before: their code means
+    /// other declarations, and other files may use theirs or no longer (issue
+    /// #297).
+    compiled_otherwise: BTreeSet<String>,
     /// Whether the C# files are divided into other projects than before
     /// ([`DeclaredBefore::has_other_csharp_projects`]).
     csharp_projects: bool,
@@ -373,6 +398,22 @@ impl ChangedDeclarations {
             self.rebase(name);
         }
         self.mentioned.names.extend(names_of_fact(fact));
+    }
+
+    /// Record the Rust files that other roots lead to `after` the run than
+    /// `before` it, with what those `reindexed` declare.
+    fn add_compiled_otherwise(
+        &mut self,
+        before: &RootsOfFiles,
+        after: &RootsOfFiles,
+        reindexed: &[ResolutionEntity],
+    ) {
+        let files = before.keys().chain(after.keys());
+        let files = files.filter(|file| before.get(*file) != after.get(*file));
+        self.compiled_otherwise = files.cloned().collect();
+        for name in names_declared_in(&self.compiled_otherwise, reindexed) {
+            self.rebase(&name);
+        }
     }
 
     /// Record the modules that `before` and `after` tell to be no longer what
@@ -533,8 +574,19 @@ impl ChangedDeclarations {
             && self.changed_modules.is_empty()
             && self.packages.is_empty()
             && self.compiled.is_empty()
+            && self.compiled_otherwise.is_empty()
             && !self.csharp_projects
     }
+}
+
+/// The names that those of `entities` in `files` have.
+fn names_declared_in(files: &BTreeSet<String>, entities: &[ResolutionEntity]) -> BTreeSet<String> {
+    let declared = entities.iter().filter(|e| files.contains(&e.file_path));
+    let names = declared.map(|entity| &entity.name);
+    names
+        .filter(|name| !name.starts_with('<'))
+        .cloned()
+        .collect()
 }
 
 /// A fact with where it is told, what the names it holds are imported as, and
@@ -664,6 +716,7 @@ struct Mentions<'a> {
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
     compiled: &'a BTreeSet<String>,
+    compiled_otherwise: &'a BTreeSet<String>,
     csharp_projects: bool,
 }
 
@@ -684,15 +737,17 @@ impl<'a> Mentions<'a> {
             symbols,
             modules: &changed.mentioned.modules,
             compiled: &changed.compiled,
+            compiled_otherwise: &changed.compiled_otherwise,
             csharp_projects: changed.csharp_projects,
         }
     }
 
     /// Whether `text`, the content of `file` (repo-relative), mentions a
     /// changed name or imports a changed module, or is compiled with other
-    /// files, or is one of C# when its projects changed.
+    /// files or in other crates, or is one of C# when its projects changed.
     fn found_in(&self, text: &str, file: &str) -> bool {
         self.compiled.contains(file_name(file))
+            || self.compiled_otherwise.contains(file)
             || (self.csharp_projects
                 && LanguageFamily::of_file(file) == Some(LanguageFamily::CSharp))
             || identifiers(text).any(|word| self.words.contains(word))
@@ -759,6 +814,7 @@ async fn referring_to(
     unchanged: &UnchangedFiles<'_>,
 ) -> Result<Vec<ResolutionEntity>> {
     changed.name_modules(packages);
+    let compiled_otherwise = changed.compiled_otherwise.clone();
     let mut rebased = std::mem::take(&mut changed.rebased);
     let mut others: Vec<PathBuf> = unchanged
         .paths
@@ -774,13 +830,19 @@ async fn referring_to(
             tokio::task::spawn_blocking(move || files_mentioning(others, &changed, &root)).await?;
         others = rest;
         read += files.len();
+        let mut declared = Mentioned::default();
         if !files.is_empty() {
-            entities.extend(parse_unchanged(files, unchanged).await?);
+            let parsed = parse_unchanged(files, unchanged).await?;
+            declared.names = names_declared_in(&compiled_otherwise, &parsed);
+            entities.extend(parsed);
         }
+        let declared = declared.joining(&mut rebased);
         // What these files give from it is something else too.
         let entities = reindexed.iter().chain(&entities);
+        let mut mentioned = given_from(entities, packages, &mut rebased);
+        mentioned.names.extend(declared.names);
         changed = ChangedDeclarations {
-            mentioned: given_from(entities, packages, &mut rebased),
+            mentioned,
             ..ChangedDeclarations::default()
         };
     }
@@ -982,6 +1044,50 @@ mod tests {
         let local = changed(std::slice::from_ref(&old), &[made_local]);
         assert_eq!(local.mentioned.names, helper);
         assert_eq!(changed(&[], &[old]).mentioned.names, helper);
+    }
+
+    /// Issue #297: the Rust files that other crates compile are bound again, and
+    /// those naming what they declare.
+    #[test]
+    fn files_of_other_crates_than_before_are_bound_again() {
+        let roots = |files: &[(&str, &str)]| -> RootsOfFiles {
+            let files = files.iter().map(|(file, roots)| {
+                let roots = roots.split_whitespace().map(str::to_string);
+                (file.to_string(), roots.collect())
+            });
+            files.collect()
+        };
+        let before = roots(&[
+            ("src/cli.rs", "src/main.rs"),
+            ("src/util.rs", "src/main.rs"),
+            ("src/gone.rs", ""),
+        ]);
+        let after = roots(&[
+            ("src/cli.rs", "src/main.rs"),
+            ("src/util.rs", "src/lib.rs src/main.rs"),
+        ]);
+        let parsed = parse_repo(&[
+            ("src/cli.rs", "pub fn start() {}\n"),
+            ("src/util.rs", "pub fn warm() {}\n"),
+        ]);
+        let parsed: Vec<ResolutionEntity> = parsed.iter().map(ResolutionEntity::from).collect();
+        let mut changed = ChangedDeclarations::default();
+        changed.add_compiled_otherwise(&before, &before, &parsed);
+        assert!(changed.is_empty());
+        changed.add_compiled_otherwise(&before, &after, &parsed);
+        assert!(mentions(&changed, "src/util.rs", "fn none() {}"));
+        assert!(mentions(&changed, "src/gone.rs", "fn none() {}"));
+        assert!(!mentions(&changed, "src/cli.rs", "fn none() {}"));
+        assert!(mentions(
+            &changed,
+            "src/store.rs",
+            "fn run() { util::warm(); }"
+        ));
+        assert!(!mentions(
+            &changed,
+            "src/store.rs",
+            "fn run() { cli::start(); }"
+        ));
     }
 
     /// Issue #242: a method of the object a function returns, and a function
@@ -1221,6 +1327,7 @@ mod tests {
             let reindexed = parse_repo(&files);
             let reindexed: Vec<_> = reindexed.iter().map(ResolutionEntity::from).collect();
             let before = DeclaredBefore {
+                rust_roots: None,
                 declarations: before.iter().cloned().collect(),
                 supertypes: Supertypes::new(),
                 told_types: Vec::new(),

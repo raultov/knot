@@ -32,6 +32,19 @@ pub struct RustFileFacts {
     ///
     /// Persisted (issue #206).
     pub trait_methods: Vec<String>,
+    /// What tells which crates the file is compiled in: a package has one for
+    /// its library and one for each binary, all of them with the same FQNs.
+    /// Persisted (issue #297), by no version up to 1.40.0:
+    ///
+    /// - what the file is, with the path of its module: `lib qa` for the root
+    ///   of a library, `bin qa::bin::tool` for that of another crate of the
+    ///   package, `in qa::store` for any other file, those of the tests and the
+    ///   examples included;
+    /// - `mod src/store` for `mod store;`, by the path of its file without the
+    ///   extension: it is `src/store.rs` or `src/store/mod.rs`. Those a file
+    ///   names otherwise are its
+    ///   [`included_sources`](super::ParsedEntity::included_sources).
+    pub targets: Vec<String>,
     /// The simple names its `use` declarations import and those of the traits
     /// it declares, `*` among them for a glob import of another file: a
     /// method of a trait is called only where the trait is in scope (issue
@@ -40,7 +53,7 @@ pub struct RustFileFacts {
 }
 
 impl RustFileFacts {
-    /// Every fact persisted, whatever it tells: no two kinds share a form.
+    /// Every fact persisted that tells of a name: no two kinds share a form.
     pub fn persisted(&self) -> impl Iterator<Item = &String> {
         self.reexports
             .iter()

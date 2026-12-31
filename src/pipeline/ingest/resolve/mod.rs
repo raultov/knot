@@ -18,6 +18,7 @@ pub(crate) mod python_modules;
 mod receivers;
 mod rust_calls;
 mod rust_paths;
+pub(crate) mod rust_targets;
 mod standard_methods;
 mod told;
 pub mod trait_impls;
@@ -29,6 +30,7 @@ mod test_utils;
 
 use anyhow::Result;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::info;
@@ -37,7 +39,7 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::db::graph::{
     DEPENDENCY_DEPTH, DeclaredSupertypes, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt,
-    RustType, StoredEntity, SupertypeContextExt, UpsertExt,
+    RustFile, RustType, StoredEntity, SupertypeContextExt, UpsertExt,
 };
 use crate::models::{
     CallIntent, EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType,
@@ -278,7 +280,9 @@ struct BatchSupertypes {
 struct Known<'a> {
     uuid: Uuid,
     name: &'a str,
-    fqn: &'a str,
+    /// For what a Rust binary declares, with the name of its crate
+    /// ([`rust_targets`]).
+    fqn: Cow<'a, str>,
     file_path: &'a str,
     start_line: usize,
     is_local: bool,
@@ -309,17 +313,18 @@ struct DeclarationMaps {
 impl DeclarationMaps {
     fn build(
         entities: &[ResolutionEntity],
-        local_entities: &HashMap<Uuid, crate::db::graph::StoredEntity>,
-        kinds: &HashMap<Uuid, EntityKind>,
+        mappings: &EntityMappings,
+        targets: &rust_targets::Targets,
     ) -> Self {
         let batch_uuids: HashSet<Uuid> = entities.iter().map(|e| e.uuid).collect();
-        let mut known: Vec<Known<'_>> = local_entities
+        let mut known: Vec<Known<'_>> = mappings
+            .local_entities
             .iter()
             .filter(|(uuid, _)| !batch_uuids.contains(uuid))
             .map(|(uuid, e)| Known {
                 uuid: *uuid,
                 name: &e.name,
-                fqn: &e.fqn,
+                fqn: targets.fqn(&e.file_path, &e.fqn),
                 file_path: &e.file_path,
                 start_line: e.start_line,
                 is_local: e.scope_lines.is_some(),
@@ -328,13 +333,14 @@ impl DeclarationMaps {
             .chain(entities.iter().map(|e| Known {
                 uuid: e.uuid,
                 name: &e.name,
-                fqn: &e.fqn,
+                fqn: targets.fqn(&e.file_path, &e.fqn),
                 file_path: &e.file_path,
                 start_line: e.start_line,
                 is_local: e.scope_lines.is_some(),
                 signature: e.signature.as_deref(),
             }))
             .collect();
+        let kinds = &mappings.target_kinds;
         let kind = |uuid: &Uuid| kinds.get(uuid).map(ToString::to_string);
         known.sort_unstable_by(|a, b| {
             (a.file_path, a.start_line)
@@ -421,15 +427,44 @@ struct LookupMaps {
     value_types: told::ValueTypes,
 }
 
+/// Give the entities of `mappings`, read from the graph with the FQNs their
+/// files write, those of `fqns`. `declared` holds the entities of each FQN, in
+/// declaration order.
+fn rename_stored(
+    mappings: &mut EntityMappings,
+    fqns: &HashMap<Uuid, String>,
+    declared: &HashMap<String, Vec<Uuid>>,
+) {
+    let stored = mappings.local_entities.iter();
+    for (uuid, e) in stored.filter(|(uuid, e)| fqns[*uuid] != e.fqn) {
+        let is_first = mappings.fqn_to_uuid.get(&e.fqn) == Some(uuid);
+        if is_first {
+            mappings.fqn_to_uuid.remove(&e.fqn);
+        }
+        for fqn in [&e.fqn, &fqns[uuid]] {
+            let first = declared.get(fqn).and_then(|uuids| uuids.first());
+            let first = first.map(|first| (fqn.clone(), *first));
+            mappings.fqn_to_uuid.extend(first);
+        }
+    }
+    for (uuid, declared) in &mut mappings.rust_types {
+        if let Some(fqn) = fqns.get(uuid) {
+            declared.fqn.clone_from(fqn);
+        }
+    }
+}
+
 /// Add to `mappings`, read from the graph, what the entities of the batch,
 /// always those of the local repository, say. `declared` holds the entities
-/// of each FQN, in declaration order.
+/// of each FQN, in declaration order, and `fqns` the FQN of each.
 fn add_batch(
     mappings: &mut EntityMappings,
     entities: &[ResolutionEntity],
     declared: &HashMap<String, Vec<Uuid>>,
+    fqns: &HashMap<Uuid, String>,
 ) {
     for e in entities {
+        let fqn = &fqns[&e.uuid];
         let kind = e.kind.to_string();
         if crate::cli_tools::kinds::TYPE_KINDS.contains(&kind.as_str()) {
             mappings.local_type_names.insert(e.name.clone());
@@ -438,17 +473,18 @@ fn add_batch(
         mappings
             .families
             .extend(family.map(|family| (e.uuid, family)));
-        mappings.rust_types.extend(RustType::declared(
-            &e.name,
-            &e.fqn,
-            &e.kind,
-            e.is_test_context,
-        ));
+        let rust_type = RustType::declared(&e.name, fqn, &e.kind, e.is_test_context);
+        mappings
+            .rust_types
+            .extend(rust_type.map(|declared| (e.uuid, declared)));
         if e.is_test_context {
             mappings.test_entities.insert(e.uuid);
         }
         if e.rust_file != RustFileFacts::default() {
-            mappings.rust_files.push(e.rust_file.clone());
+            mappings.rust_files.push(RustFile {
+                path: Some(e.file_path.clone()),
+                facts: e.rust_file.clone(),
+            });
         }
         let extended = e
             .signature
@@ -468,8 +504,8 @@ fn add_batch(
         if e.scope_lines.is_some() {
             continue;
         }
-        if let Some(first) = declared.get(&e.fqn).and_then(|uuids| uuids.first()) {
-            mappings.fqn_to_uuid.insert(e.fqn.clone(), *first);
+        if let Some(first) = declared.get(fqn).and_then(|uuids| uuids.first()) {
+            mappings.fqn_to_uuid.insert(fqn.clone(), *first);
         }
         mappings
             .name_to_uuids
@@ -588,6 +624,7 @@ impl LookupMaps {
         // does when the batch holds it.
         let kinds = entities.iter().map(|e| (e.uuid, e.kind.clone()));
         mappings.target_kinds.extend(kinds);
+        let targets = rust_targets::Targets::of_index(entities, &mappings);
         let DeclarationMaps {
             uuid_to_file,
             uuid_to_arg_count,
@@ -595,8 +632,11 @@ impl LookupMaps {
             uuid_to_fqn,
             declared,
             order,
-        } = DeclarationMaps::build(entities, &mappings.local_entities, &mappings.target_kinds);
-        add_batch(&mut mappings, entities, &declared);
+        } = DeclarationMaps::build(entities, &mappings, &targets);
+        if !targets.is_empty() {
+            rename_stored(&mut mappings, &uuid_to_fqn, &declared);
+        }
+        add_batch(&mut mappings, entities, &declared, &uuid_to_fqn);
         let rust_names = rust_calls::RustNames::of(&mappings);
         let EntityMappings {
             fqn_to_uuid,
@@ -622,6 +662,7 @@ impl LookupMaps {
             ..
         } = mappings;
 
+        let rust_files = targets.told_by(&rust_files);
         let mut value_types = told::ValueTypes::of(entities, &local_entities);
         let import_scopes = import_scopes(entities, &mut value_types);
         let fqn_overloads = overloads(declared, &uuid_to_kind);
@@ -648,7 +689,8 @@ impl LookupMaps {
         }
 
         let uuid_to_name = constructible_names(entities, &name_to_uuids, &uuid_to_kind);
-        let rust = rust_calls::RustIndex::new(rust_types, &rust_files, entities, rust_names);
+        let rust =
+            rust_calls::RustIndex::new(rust_types, &rust_files, entities, rust_names, targets);
         let included_sources = context::compiled_sources(&included_sources);
         let namespace_aliases = namespace_aliases(entities, &local_entities, &uuid_to_kind);
         let modules = modules::ModuleIndex::build(entities, &local_entities, &uuid_to_kind, &order);

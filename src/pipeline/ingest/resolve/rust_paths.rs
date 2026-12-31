@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::rust_targets::{is_of_binary, package_of, within_package};
 use crate::pipeline::parser::languages::rust::{GLOB, OR, UNTOLD, USED_AS};
 
 /// The std names every module has without importing them.
@@ -116,6 +117,19 @@ impl Reexports {
         self.names.contains_key(path)
     }
 
+    /// Whether the crate `name` has what is declared as `fqn`: its own, or in
+    /// a module it shares with the library of its package.
+    fn has(&self, name: &str, fqn: &str) -> bool {
+        let (declaring, path) = fqn.split_at(crate_of(fqn).len());
+        let is_shared = |end: usize| {
+            let module = self.names.get(&format!("{name}{}", &path[..end]));
+            let shared = format!("{declaring}{}", &path[..end]);
+            module.is_some_and(|targets| targets.contains(&shared))
+        };
+        let mut ends = path.match_indices(SEPARATOR).map(|(end, _)| end);
+        declaring == name || is_of_binary(name) && ends.any(is_shared)
+    }
+
     /// The paths of the types the values of the type `path` are used as.
     pub(super) fn used_as(&self, path: &str) -> &[String] {
         self.used_as.get(path).map_or(&[], Vec::as_slice)
@@ -204,10 +218,15 @@ impl<'a> WrittenPath<'a> {
     }
 
     /// Only the last path it may be, which its file tells or which stands for
-    /// any one of the crate, the others being those of glob imports.
+    /// any one of the crate, the others being those of glob imports. Where that
+    /// one may be in several crates of its package, it is in each of them.
     pub(super) fn last(self) -> Self {
+        let last = self.alternatives().next_back().map(within_package);
+        let is_other = |path: &&str| Some(within_package(path)) != last;
+        let others = self.alternatives().take_while(is_other);
+        let start: usize = others.map(|path| path.len() + OR.len_utf8()).sum();
         Self {
-            path: self.alternatives().next_back().unwrap_or(self.path),
+            path: &self.path[start..],
             ..self
         }
     }
@@ -253,16 +272,29 @@ impl<'a> WrittenPath<'a> {
         if !self.is_of_index() {
             return None;
         }
-        let path = self.last().path;
-        let name = simple_name(path);
+        let last = self.last();
+        let name = simple_name(last.path);
         if PRELUDE.contains(&name) {
             return None;
         }
-        let mut of_crate = of_name(name);
-        of_crate.retain(|fqn| crate_of(fqn) == crate_of(path));
-        let (first, others) = of_crate.split_first()?;
-        let is_only = others.iter().all(|fqn| fqn == first);
-        is_only.then(|| exact(first))?
+        // Those it may be in: a binary, and the library that a path or a glob
+        // import of it may lead to.
+        let of_package = self
+            .alternatives()
+            .filter(|path| package_of(path) == package_of(last.path));
+        let crates: Vec<&str> = of_package.map(crate_of).collect();
+        let mut named = of_name(name);
+        named.retain(|fqn| crates.iter().any(|name| self.reexports.has(name, fqn)));
+        let path = within_package(named.first()?);
+        if named.iter().any(|fqn| within_package(fqn) != path) {
+            return None;
+        }
+        // The one of the likeliest, when several have it.
+        let mut of_crates = crates.iter().filter_map(|name| {
+            let mut named = named.iter();
+            named.find(|fqn| self.reexports.has(name, fqn))
+        });
+        exact(of_crates.next()?)
     }
 
     /// Whether all it may lead to is of the crates of the index: a name that
@@ -336,6 +368,35 @@ mod tests {
         assert!(!followed.any(|path| path.contains("Tape")));
         // Two modules bringing each other in.
         assert!(reexports.follow("qa::a::Missing").count() <= MAX_FOLLOWED + 2);
+    }
+
+    /// Issue #297: in a file that a library and binaries share, the last path is
+    /// one in each of these crates.
+    #[test]
+    fn the_last_path_is_one_in_each_crate_of_its_file() {
+        let (reexports, crates) = (Reexports::default(), HashSet::new());
+        for (path, expected) in [
+            ("qa::a::X", "qa::a::X"),
+            ("qa::a::X|qa::?::X", "qa::?::X"),
+            ("serde::*::X|qa#1::?::X", "qa#1::?::X"),
+            (
+                "serde::*::X|qa::?::X|qa#1::?::X|qa#1+2::?::X",
+                "qa::?::X|qa#1::?::X|qa#1+2::?::X",
+            ),
+            ("qa::X|qa#1::X", "qa::X|qa#1::X"),
+            // In a binary, then in its library.
+            (
+                "qa#1::bin::X|qa#1::X|qa::bin::X|qa::X",
+                "qa#1::X|qa::bin::X|qa::X",
+            ),
+        ] {
+            let written = WrittenPath {
+                path,
+                reexports: &reexports,
+                crates: &crates,
+            };
+            assert_eq!(written.last().path, expected, "{path}");
+        }
     }
 
     #[test]

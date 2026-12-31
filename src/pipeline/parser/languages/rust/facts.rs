@@ -34,6 +34,7 @@ pub(super) fn record_rust_facts(
         reexports: sorted(reexports(items, file_path).chain(used_as)),
         ffi_names: ffi_names(items),
         trait_methods: trait_methods(items),
+        targets: file_modules(items),
         imported: imported(items),
     };
     // A file of `pub use` alone declares no entity.
@@ -238,6 +239,18 @@ fn included_sources(items: &Items, file_path: &str) -> Vec<String> {
     let of_macros = items.included.iter();
     let of_macros = of_macros.filter_map(|path| included_path(file_path, &[], path));
     sorted(of_modules.chain(of_macros))
+}
+
+/// The modules whose bodies are in other files, as [`RustFileFacts::targets`]
+/// holds them, but from the directory the file has its modules in: that is
+/// for [`super::fqn`] to tell.
+fn file_modules(items: &Items) -> Vec<String> {
+    let modules = items.declared.iter().filter(|item| item.is_file_module);
+    sorted(modules.map(|item| {
+        let mut path = items.modules_around(item.scope);
+        path.push(item.name.clone());
+        path.join("/")
+    }))
 }
 
 /// The repo-relative path of the file `#[path = "x.rs"] mod x;` reads the

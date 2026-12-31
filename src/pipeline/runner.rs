@@ -156,13 +156,7 @@ async fn run_pipeline_inner(
         IndexState::discard(&cfg.repo_path)?;
         None
     } else {
-        let files = calculate_files_to_delete(&deleted_files, &modified_files, &repo_root);
-        let added = added_files
-            .iter()
-            .map(|path| to_repo_relative(path, &repo_root));
-        let pending: Vec<String> = files.iter().cloned().chain(added).collect();
-        let after_unfinished_run = index_state.begin_run(&cfg.repo_path, &pending)?;
-        Some(DeclaredBefore::read(graph_db, &cfg.repo_name, &files, after_unfinished_run).await?)
+        Some(begin_incremental_run(graph_db, cfg, index_state, &stale, &added_files).await?)
     };
 
     // Clean stale data before re-indexing.
@@ -188,8 +182,8 @@ async fn run_pipeline_inner(
     )
     .await?;
 
-    let linked = LinkedBefore::of(declared_before.as_ref(), &resolution_entities);
-    link_members_of_run(&resolution_entities, linked, graph_db, cfg).await?;
+    let before = declared_before.as_ref();
+    link_members_of_run(&resolution_entities, before, graph_db, cfg).await?;
 
     link_repositories(&resolution_entities, graph_db, cfg).await?;
 
@@ -231,37 +225,41 @@ async fn run_pipeline_inner(
     Ok(metrics)
 }
 
-/// The members of the files a run did not index, which are linked to their
-/// types already.
-enum LinkedBefore {
-    /// There are none: the run indexed every file.
-    None,
-    /// The types keep their members.
-    Unchanged,
-    /// The run added a project of C#, or removed one: the parts of a type may
-    /// no longer be of one project, or may be now (issue #289).
-    InOtherProjects,
-}
-
-impl LinkedBefore {
-    /// How the run that indexed `entities` leaves them, `before` being what
-    /// its files declared before it: `None` when it indexed every file.
-    fn of(before: Option<&DeclaredBefore>, entities: &[ResolutionEntity]) -> Self {
-        match before {
-            None => Self::None,
-            Some(before) if before.has_other_csharp_projects(entities) => Self::InOtherProjects,
-            Some(_) => Self::Unchanged,
-        }
-    }
+/// Records in the state file that a run of the `stale` and the `added` files
+/// began, and reads what the former declare before their entities are deleted.
+async fn begin_incremental_run(
+    graph_db: &GraphDb,
+    cfg: &Config,
+    index_state: &mut IndexState,
+    stale: &StaleFiles<'_>,
+    added: &[PathBuf],
+) -> Result<DeclaredBefore> {
+    let files = calculate_files_to_delete(stale.deleted, stale.modified, stale.repo_root);
+    let added = added
+        .iter()
+        .map(|path| to_repo_relative(path, stale.repo_root));
+    let added: Vec<String> = added.collect();
+    let pending: Vec<String> = files.iter().chain(&added).cloned().collect();
+    let after_unfinished_run = index_state.begin_run(&cfg.repo_path, &pending)?;
+    DeclaredBefore::read(
+        graph_db,
+        &cfg.repo_name,
+        &files,
+        &added,
+        after_unfinished_run,
+    )
+    .await
 }
 
 /// Links the types to their members: those of `entities`, which the run
-/// indexed, and those that are `linked` otherwise in unchanged files. The
-/// edges into the members of a type among `entities` went with its former
-/// entity (issue #195).
+/// indexed, and those that are linked otherwise in unchanged files, `before`
+/// being what the files of the run declared before it, `None` when it indexed
+/// every one. The edges into the members of a type among `entities` went with
+/// its former entity (issue #195), and the members of a removed one may be those
+/// of the type another file declares under its FQN (issue #297).
 async fn link_members_of_run(
     entities: &[ResolutionEntity],
-    linked: LinkedBefore,
+    before: Option<&DeclaredBefore>,
     graph_db: &GraphDb,
     cfg: &Config,
 ) -> Result<()> {
@@ -270,13 +268,16 @@ async fn link_members_of_run(
         .filter(|entity| entity.enclosing_class.is_some())
         .map(|entity| (entity.uuid.to_string(), entity.file_path.clone()))
         .collect();
-    if !matches!(linked, LinkedBefore::None) {
-        let declared: BTreeSet<&str> = entities.iter().map(|entity| entity.fqn.as_str()).collect();
+    if let Some(before) = before {
+        let declared = entities.iter().map(|entity| entity.fqn.as_str());
+        let declared: BTreeSet<&str> = declared.chain(before.fqns()).collect();
         let declared: Vec<String> = declared.into_iter().map(str::to_string).collect();
         members.extend(graph_db.members_of(&cfg.repo_name, &declared).await?);
-    }
-    if matches!(linked, LinkedBefore::InOtherProjects) {
-        members.extend(graph_db.unlink_csharp_members(&cfg.repo_name).await?);
+        // The parts of a type may no longer be of one project, or may be now
+        // (issue #289).
+        if before.has_other_csharp_projects(entities) {
+            members.extend(graph_db.unlink_csharp_members(&cfg.repo_name).await?);
+        }
     }
     let mut by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (uuid, file) in members {

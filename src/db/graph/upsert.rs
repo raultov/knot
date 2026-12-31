@@ -57,8 +57,8 @@ pub struct EntityMappings {
     pub families: HashMap<Uuid, LanguageFamily>,
     /// What the Rust files read say for the calls of others, and the types
     /// and traits they declare (issues #205, #206, #219).
-    pub rust_files: Vec<RustFileFacts>,
-    pub rust_types: Vec<RustType>,
+    pub rust_files: Vec<RustFile>,
+    pub rust_types: Vec<(Uuid, RustType)>,
     /// The entities read that are compiled for the tests alone.
     pub test_entities: HashSet<Uuid>,
     /// The first entity of each file the batch's HTML files import a script
@@ -105,6 +105,12 @@ impl EntityMappings {
     }
 
     fn add(&mut self, row: MappingRow, is_local: bool) {
+        if row.rust_file != RustFileFacts::default() {
+            self.rust_files.push(RustFile {
+                path: is_local.then(|| row.file_path.clone()),
+                facts: row.rust_file,
+            });
+        }
         let family = LanguageFamily::of_file(&row.file_path);
         let kind = EntityKind::from_wire(&row.kind);
         // The graph holds an empty one for an entity without signature.
@@ -148,11 +154,9 @@ impl EntityMappings {
         }
         if let Some(kind) = kind {
             let declared = RustType::declared(&row.name, &row.fqn, &kind, row.is_test_context);
-            self.rust_types.extend(declared);
+            self.rust_types
+                .extend(declared.map(|declared| (row.uuid, declared)));
             self.target_kinds.insert(row.uuid, kind);
-        }
-        if row.rust_file != RustFileFacts::default() {
-            self.rust_files.push(row.rust_file);
         }
         if row.internal_linkage {
             self.internal_functions.insert(row.uuid);
@@ -243,6 +247,14 @@ pub struct StoredEntity {
     pub in_class: bool,
 }
 
+/// What a Rust file says for the resolution of the references of others.
+#[derive(Debug, Clone)]
+pub struct RustFile {
+    /// Its path, `None` for one of a dependency repository.
+    pub path: Option<String>,
+    pub facts: RustFileFacts,
+}
+
 /// A type or trait a Rust file declares.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RustType {
@@ -293,8 +305,8 @@ const MAPPINGS_QUERY: &str = "MATCH (e:Entity)
             COALESCE(e.is_test_context, false) AS is_test_context,
             e.included_sources AS included_sources, e.reexports AS reexports,
             e.ffi_names AS ffi_names, e.trait_methods AS trait_methods,
-            e.default_export AS default_export, e.given_names AS given_names,
-            e.value_types AS value_types,
+            e.targets AS targets, e.default_export AS default_export,
+            e.given_names AS given_names, e.value_types AS value_types,
             e.alias_module_path AS alias_module_path,
             e.original_export_name AS original_export_name,
             COALESCE(e.enclosing_class, '') <> '' AS in_class";
@@ -469,6 +481,12 @@ pub(super) fn build_contains_auto_link_cipher() -> &'static str {
      WHERE c IS NOT NULL
      MERGE (c)-[:CONTAINS]->(m)"
 }
+/// The edges into `$members` from files that may not declare their types.
+const UNLINK_APART_QUERY: &str = "UNWIND $members AS member
+     MATCH (c:Entity)-[r:CONTAINS]->(:Entity {uuid: member.uuid})
+     WHERE any(other IN member.apart WHERE c.file_path STARTS WITH other)
+     DELETE r";
+
 /// The members of the types declared under `$fqns`.
 const MEMBERS_QUERY: &str = "MATCH (m:Entity {repo_name: $repo_name})
      WHERE m.enclosing_class_fqn IN $fqns
@@ -514,8 +532,9 @@ pub trait UpsertExt {
     /// Write `entities`, without the edges between them.
     async fn upsert_entities(&self, entities: &[EmbeddedEntity]) -> Result<()>;
     /// Create the `CONTAINS` edges into `members` from the types enclosing
-    /// them. Once every entity of a run is written: a member may be written
-    /// before its type, whose file may be another one (issue #195).
+    /// them, and delete those from the files that do not declare them. Once
+    /// every entity of a run is written: a member may be written before its
+    /// type, whose file may be another one (issue #195).
     async fn link_members(&self, repo_name: &str, members: &[Member]) -> Result<()>;
     /// The UUIDs of the entities enclosed by a type declared under one of
     /// `fqns`, in any file of `repo_name`, with their files.
@@ -615,6 +634,7 @@ impl UpsertExt for GraphDb {
                     reexports: row.get("reexports").unwrap_or_default(),
                     ffi_names: row.get("ffi_names").unwrap_or_default(),
                     trait_methods: row.get("trait_methods").unwrap_or_default(),
+                    targets: row.get("targets").unwrap_or_default(),
                     imported: Vec::new(),
                 },
                 default_export: written("default_export"),
@@ -727,7 +747,7 @@ impl UpsertExt for GraphDb {
                      n.included_sources = e.included_sources,
                      n.original_export_name = e.original_export_name,
                      n.reexports = e.reexports, n.ffi_names = e.ffi_names,
-                     n.trait_methods = e.trait_methods"
+                     n.trait_methods = e.trait_methods, n.targets = e.targets"
             );
             self.graph
                 .run(query(&cipher).param("entities", entity_params))
@@ -753,14 +773,21 @@ impl UpsertExt for GraphDb {
                     ])
                 })
                 .collect();
-            self.graph
-                .run(
-                    query(build_contains_auto_link_cipher())
-                        .param("repo_name", repo_name)
-                        .param("members", params),
-                )
-                .await
-                .context("Failed to auto-link CONTAINS relationships")?;
+            let has_others = chunk.iter().any(|member| !member.apart.is_empty());
+            let unlink = has_others.then_some(UNLINK_APART_QUERY);
+            for cipher in unlink
+                .into_iter()
+                .chain([build_contains_auto_link_cipher()])
+            {
+                self.graph
+                    .run(
+                        query(cipher)
+                            .param("repo_name", repo_name)
+                            .param("members", params.clone()),
+                    )
+                    .await
+                    .context("Failed to auto-link CONTAINS relationships")?;
+            }
         }
         Ok(())
     }
@@ -1014,6 +1041,7 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
                 ("reexports", &e.entity.rust_file.reexports),
                 ("ffi_names", &e.entity.rust_file.ffi_names),
                 ("trait_methods", &e.entity.rust_file.trait_methods),
+                ("targets", &e.entity.rust_file.targets),
                 ("given_names", &e.entity.given_names),
                 ("value_types", &e.entity.value_types),
             ] {

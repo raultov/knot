@@ -15,6 +15,7 @@ mod projects;
 mod python;
 mod receivers;
 mod rust;
+mod rust_targets;
 mod told;
 
 use super::test_utils::edges_of_repo;

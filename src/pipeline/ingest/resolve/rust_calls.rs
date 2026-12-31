@@ -6,19 +6,21 @@
 //! type, whatever the variable is called and whatever other types declare a
 //! method of that name (issue #206).
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use uuid::Uuid;
 
-use super::calls::{
-    first_callable, is_single_declaration, overloads_of, resolve_homonym_fallback, snake_to_camel,
-};
+use super::calls::{overloads_of, resolve_homonym_fallback, snake_to_camel};
 use super::context::ResolutionContext;
 use super::rust_paths::{Reexports, WrittenPath, crate_of, is_untold, simple_name};
+use super::rust_targets::{Targets, is_of_binary, package_of, within_package};
 use crate::db::graph::{EntityMappings, RustType};
 use crate::models::{
     EntityKind, LanguageFamily, ReferenceIntent, RelationshipType, ResolutionEntity, RustFileFacts,
 };
+use crate::pipeline::files::shared_directories;
 use crate::pipeline::parser::languages::rust::GLOB;
 
 /// The std types called with the methods of another one.
@@ -195,6 +197,8 @@ pub(crate) struct RustIndex {
     tests: HashSet<Uuid>,
     /// The FQNs of the functions and macros of the dependencies.
     dependency_fqns: HashMap<Uuid, String>,
+    /// How each file names what its crates declare.
+    targets: Targets,
 }
 
 /// What the entities of an index tell of its Rust code.
@@ -247,18 +251,21 @@ impl RustNames {
 
 impl RustIndex {
     /// The index of `types` and of the `facts` of every file, those of the
-    /// `batch` included.
+    /// `batch` included, named as `targets` does.
     pub(crate) fn new(
-        mut types: Vec<RustType>,
+        types: Vec<(Uuid, RustType)>,
         facts: &[RustFileFacts],
         batch: &[ResolutionEntity],
         names: RustNames,
+        targets: Targets,
     ) -> Self {
+        let mut types: Vec<RustType> = types.into_iter().map(|(_, found)| found).collect();
         // A walk of the batch and of the graph gives a type more than once.
         types.sort_by(|a, b| a.fqn.cmp(&b.fqn));
         types.dedup();
+        let reexports = facts.iter().flat_map(|facts| &facts.reexports);
         let mut index = Self {
-            reexports: Reexports::new(facts.iter().flat_map(|facts| &facts.reexports)),
+            reexports: Reexports::new(reexports.chain(targets.reexports())),
             crates: names.crates,
             files: batch
                 .iter()
@@ -267,6 +274,7 @@ impl RustIndex {
                 .collect(),
             tests: names.tests,
             dependency_fqns: names.dependency_fqns,
+            targets,
             ..Self::default()
         };
         for found in types {
@@ -373,10 +381,23 @@ impl RustIndex {
         })
     }
 
+    /// Whether `method` is one that a crate of the package of `of_type` gives
+    /// it in a trait implementation, whose methods have the path `owner`: that
+    /// of its file, `impl From<Args> for demo::Disk`.
+    fn is_implemented_in(&self, owner: &str, method: &str, of_type: &RustType) -> bool {
+        let is_it = |found: &TraitMethod| {
+            let path = found.fqn.strip_suffix(method);
+            path.and_then(|path| path.strip_suffix("::")) == Some(owner)
+                && found.self_type.as_ref() == Some(&of_type.fqn)
+        };
+        let methods = self.trait_methods.get(method).into_iter().flatten();
+        package_of(owner) == package_of(&of_type.fqn) && methods.into_iter().any(is_it)
+    }
+
     /// The types a value of the types `receiver_types` has the methods of:
     /// those types, then what each one is used as.
-    fn reached<'a>(&'a self, receiver_types: &'a [String]) -> Vec<Reached<'a>> {
-        let mut pending: VecDeque<&str> = receiver_types.iter().map(String::as_str).collect();
+    fn reached<'a>(&'a self, receiver_types: &'a [Cow<'_, str>]) -> Vec<Reached<'a>> {
+        let mut pending: VecDeque<&str> = receiver_types.iter().map(AsRef::as_ref).collect();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut reached = Vec::new();
         while let Some(path) = pending.pop_front()
@@ -418,6 +439,20 @@ impl Caller<'_> {
     /// a library uses none of its tests.
     fn may_use(&self, fqn: Option<&str>, is_test: bool) -> bool {
         (self.is_test || !is_test) && (is_of_target(self.fqn) || !fqn.is_some_and(is_of_target))
+    }
+
+    /// Whether one of its crates may have what is declared as `fqn`: a library
+    /// has nothing of the binaries beside it (issue #297).
+    fn has(&self, fqn: &str, ctx: &ResolutionContext<'_>) -> bool {
+        ctx.rust.targets.sees(self.file, fqn)
+    }
+
+    /// Whether the method `name` declared as `fqn` is one of its crates, or of a
+    /// trait they may have: a library calls what a binary gives it.
+    fn reaches(&self, fqn: &str, name: &str, ctx: &ResolutionContext<'_>) -> bool {
+        let methods = ctx.rust.trait_methods.get(name).into_iter().flatten();
+        let mut traits = methods.filter(|found| found.fqn == fqn);
+        self.has(fqn, ctx) || traits.any(|found| self.has(&found.of_trait, ctx))
     }
 
     /// Whether `uuid` may be compiled with it.
@@ -478,15 +513,26 @@ fn is_callee(uuid: &Uuid, ctx: &ResolutionContext<'_>) -> bool {
     )
 }
 
-/// The first of the entities declared as `fqn` that `accepts` keeps.
+/// The first of the entities declared as `fqn` that `accepts` keeps. The FQNs
+/// of tests and examples do not tell their package: of these, the nearest to
+/// the caller.
 fn declared_as(
     fqn: &str,
     accepts: impl Fn(&Uuid) -> bool,
+    caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     let first = ctx.fqn_to_uuid.get(fqn)?;
     let mut declared = overloads_of(fqn, first, ctx).iter();
-    declared.find(|uuid| accepts(uuid)).copied()
+    if !is_of_target(fqn) {
+        return declared.find(|uuid| accepts(uuid)).copied();
+    }
+    let distance = |uuid: &&Uuid| {
+        let file = ctx.file_of(uuid);
+        Reverse(file.map(|file| shared_directories(file, caller.file)))
+    };
+    let accepted = declared.filter(|uuid| accepts(uuid));
+    accepted.min_by_key(distance).copied()
 }
 
 /// The FQNs of the entities called `name` that `accepts` keeps.
@@ -510,22 +556,27 @@ pub(super) fn resolve_rust_intent(
     ctx: &ResolutionContext<'_>,
 ) -> Option<(Option<Uuid>, RelationshipType)> {
     let caller = Caller {
-        fqn: &entity.fqn,
+        fqn: ctx.fqn_of(&entity.uuid).unwrap_or(&entity.fqn),
         file: &entity.file_path,
         is_test: entity.is_test_context,
     };
+    let written = |path| ctx.rust.targets.written(caller.file, path);
     let (target, rel_type) = match intent {
-        ReferenceIntent::RustPathCall { path, .. } => {
-            (called_by_path(path, &caller, ctx), RelationshipType::Calls)
-        }
+        ReferenceIntent::RustPathCall { path, .. } => (
+            called_by_path(&written(path), &caller, ctx),
+            RelationshipType::Calls,
+        ),
         ReferenceIntent::RustTypedCall {
             method,
             receiver_types,
             ..
-        } => (
-            called_on_types(method, receiver_types, &caller, ctx),
-            RelationshipType::Calls,
-        ),
+        } => {
+            let types: Vec<Cow<'_, str>> = receiver_types.iter().map(|t| written(t)).collect();
+            (
+                called_on_types(method, &types, &caller, ctx),
+                RelationshipType::Calls,
+            )
+        }
         ReferenceIntent::Call {
             method, receiver, ..
         } => (
@@ -535,23 +586,26 @@ pub(super) fn resolve_rust_intent(
             },
             RelationshipType::Calls,
         ),
-        ReferenceIntent::RustMacroCall { macro_name, .. } => {
-            (invoked(macro_name, ctx), RelationshipType::MacroCalls)
-        }
-        ReferenceIntent::TypeReference { type_name, .. } => {
-            (referred_to(type_name, ctx), RelationshipType::References)
-        }
+        ReferenceIntent::RustMacroCall { macro_name, .. } => (
+            invoked(&written(macro_name), &caller, ctx),
+            RelationshipType::MacroCalls,
+        ),
+        ReferenceIntent::TypeReference { type_name, .. } => (
+            referred_to(&written(type_name), &caller, ctx),
+            RelationshipType::References,
+        ),
         _ => return None,
     };
     Some((target, rel_type))
 }
 
 /// What a file refers to by `path`: a type, or whatever a `use` imports.
-fn referred_to(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+fn referred_to(path: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
     let is_type = |uuid: &Uuid| ctx.kind_of(uuid).is_some_and(EntityKind::is_type_like);
     let is_rust = |uuid: &Uuid| ctx.families.get(uuid) == Some(&LanguageFamily::Rust);
-    let exact =
-        |fqn: &str| declared_as(fqn, is_type, ctx).or_else(|| declared_as(fqn, is_rust, ctx));
+    let exact = |fqn: &str| {
+        declared_as(fqn, is_type, caller, ctx).or_else(|| declared_as(fqn, is_rust, caller, ctx))
+    };
     ctx.rust.written(path).find(exact, |name| {
         let named = ctx.rust.types.get(name).into_iter().flatten();
         named.map(|found| found.fqn.as_str()).collect()
@@ -561,9 +615,9 @@ fn referred_to(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
 /// The macro invoked as `path`. One the file neither declares nor imports is
 /// declared before its module, wherever that is in the crate, or brought in
 /// by `#[macro_use] extern crate`.
-fn invoked(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+fn invoked(path: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
     let is_macro = |uuid: &Uuid| kind_is(uuid, &EntityKind::RustMacroDef, ctx);
-    let exact = |fqn: &str| declared_as(fqn, is_macro, ctx);
+    let exact = |fqn: &str| declared_as(fqn, is_macro, caller, ctx);
     let written = ctx.rust.written(path);
     let told = written.exactly(exact).or_else(|| {
         let of_name = |name: &str| fqns_named(name, is_macro, ctx);
@@ -575,7 +629,8 @@ fn invoked(path: &str, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
             return None;
         }
         // `#[macro_export]` gives a macro a path at the root of its crate.
-        let exported = ctx.rust.crates.iter().filter_map(|crate_name| {
+        let libraries = ctx.rust.crates.iter().filter(|name| !is_of_binary(name));
+        let exported = libraries.filter_map(|crate_name| {
             let path = format!("{crate_name}::{name}");
             let is_given = ctx.rust.reexports.gives(&path);
             is_given.then(|| ctx.rust.written(&path).exactly(exact))?
@@ -595,8 +650,10 @@ fn only_one(found: impl Iterator<Item = Uuid>) -> Option<Uuid> {
 fn called_by_path(path: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
     let is_called = |uuid: &Uuid| is_callee(uuid, ctx);
     let is_function = |uuid: &Uuid| kind_is(uuid, &EntityKind::RustFunction, ctx);
-    let exact =
-        |fqn: &str| declared_as(fqn, is_function, ctx).or_else(|| declared_as(fqn, is_called, ctx));
+    let exact = |fqn: &str| {
+        let function = declared_as(fqn, is_function, caller, ctx);
+        function.or_else(|| declared_as(fqn, is_called, caller, ctx))
+    };
     let written = ctx.rust.written(path);
     let by_name = || {
         let is_of_index = written.is_of_index();
@@ -647,7 +704,7 @@ fn called_by_name(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) 
 /// trait derived or declared outside it.
 fn called_on_types(
     method: &str,
-    receiver_types: &[String],
+    receiver_types: &[Cow<'_, str>],
     caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
@@ -696,6 +753,7 @@ fn called_on_types(
         .filter(|found| {
             imported.is_some_and(|names| names.may_import(simple_name(&found.of_trait)))
         })
+        .filter(|found| caller.has(&found.fqn, ctx))
         .filter(|found| match &found.self_type {
             Some(_) => is_for(found, &names),
             None => ctx.rust.implements(&found.of_trait, &names),
@@ -717,10 +775,9 @@ fn declared_member(
     caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    let member_of = |owner: &str| {
-        let fqn = format!("{owner}::{method}");
-        first_callable(&fqn, ctx.fqn_to_uuid.get(&fqn)?, caller.file, ctx)
-    };
+    let is_callable = |uuid: &Uuid| ctx.is_callable_from(uuid, caller.file);
+    let member_of =
+        |owner: &str| declared_as(&format!("{owner}::{method}"), is_callable, caller, ctx);
     // The FQNs of the types of that name whose blocks declare the method.
     let owners = |name: &str| -> Vec<&str> {
         let declared = ctx.class_member_index.get(&format!("{name}.{method}"));
@@ -736,8 +793,10 @@ fn declared_member(
         Reached::Known(found) => member_of(&found.fqn).or_else(|| {
             let mut elsewhere = owners(&found.name).into_iter();
             elsewhere.find_map(|owner| {
-                let named = ctx.rust.types_named(owner);
-                let is_owner = owner != found.fqn && named.contains(&found);
+                let is_owner = owner != found.fqn
+                    && caller.has(owner, ctx)
+                    && (ctx.rust.types_named(owner).contains(&found)
+                        || ctx.rust.is_implemented_in(owner, method, found));
                 is_owner.then(|| member_of(owner))?
             })
         }),
@@ -751,11 +810,9 @@ fn only_method(
     caller: &Caller<'_>,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
-    only_one(methods.iter().filter_map(|method| {
-        let first = ctx.fqn_to_uuid.get(&method.fqn)?;
-        let mut declared = overloads_of(&method.fqn, first, ctx).iter();
-        declared.find(|uuid| caller.sees(uuid, ctx)).copied()
-    }))
+    let is_seen = |uuid: &Uuid| caller.sees(uuid, ctx);
+    let declared = methods.iter();
+    only_one(declared.filter_map(|method| declared_as(&method.fqn, is_seen, caller, ctx)))
 }
 
 /// The method called as `receiver.method()` in a file that does not tell the
@@ -795,27 +852,38 @@ fn called_on_namesake(
     let named = ctx.rust.types.get(&name).into_iter().flatten();
     let mut named: Vec<&RustType> = named
         .filter(|found| caller.may_use(Some(&found.fqn), found.is_test))
+        .filter(|found| caller.has(&found.fqn, ctx))
         .collect();
-    let is_of_crate = |found: &&RustType| crate_of(&found.fqn) == crate_of(caller.fqn);
-    if named.iter().any(is_of_crate) {
-        named.retain(is_of_crate);
+    let is_of_package = |found: &&RustType| package_of(&found.fqn) == package_of(caller.fqn);
+    if named.iter().any(is_of_package) {
+        named.retain(is_of_package);
     }
     if named.is_empty() {
         // One a macro declares.
         let declared = ctx.class_member_index.get(&format!("{name}.{method}"))?;
         return only_one(declared.iter().map(|(_, uuid)| *uuid))
-            .filter(|uuid| caller.sees(uuid, ctx));
+            .filter(|uuid| caller.sees(uuid, ctx))
+            .filter(|uuid| ctx.fqn_of(uuid).is_none_or(|fqn| caller.has(fqn, ctx)));
     }
-    only_one(named.iter().filter_map(|found| {
-        let types = std::slice::from_ref(&found.fqn);
-        called_on_types(method, types, caller, ctx)
-    }))
+    let called = |named: &[&RustType]| {
+        only_one(named.iter().filter_map(|found| {
+            let types = [Cow::from(&found.fqn)];
+            called_on_types(method, &types, caller, ctx)
+        }))
+    };
+    let mut of_crate = named.clone();
+    of_crate.retain(|found| crate_of(&found.fqn) == crate_of(caller.fqn));
+    called(&of_crate).or_else(|| called(&named))
 }
 
 /// The method `name` a value of an unknown type has: the one the file of the
 /// caller declares, else the only one of its name, public or not, but for the
 /// names of the methods of std types. Not the caller itself, which often calls
 /// the one of its name on what it wraps.
+///
+/// Each crate of a package may have one under the same FQN: that of the caller
+/// is taken. One of a crate that the caller has nothing of is another method of
+/// that name all the same, which says that the value may be of any type.
 fn only_value_method(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
     if STD_METHODS.contains(&name) {
         return None;
@@ -828,10 +896,21 @@ fn only_value_method(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_
         .collect();
     let mut of_file = methods.clone();
     of_file.retain(|uuid| ctx.file_of(uuid) == Some(caller.file));
-    [of_file, methods]
-        .iter()
-        .find(|methods| is_single_declaration(methods, ctx))?
-        .first()
+    let is_single = |methods: &&Vec<Uuid>| {
+        let paths = methods
+            .iter()
+            .map(|uuid| ctx.fqn_of(uuid).map(within_package));
+        paths.collect::<HashSet<_>>().len() == 1
+    };
+    let is_of_crate = |uuid: &Uuid| ctx.fqn_of(uuid).map(crate_of) == Some(crate_of(caller.fqn));
+    let is_reached = |uuid: &&Uuid| {
+        let fqn = ctx.fqn_of(uuid);
+        fqn.is_some_and(|fqn| caller.reaches(fqn, name, ctx))
+    };
+    let found = [of_file, methods];
+    let found = found.iter().find(is_single)?.iter().filter(is_reached);
+    found
+        .min_by_key(|uuid| !is_of_crate(uuid))
         .filter(|uuid| ctx.is_callable_from(uuid, caller.file))
         .filter(|uuid| ctx.fqn_of(uuid) != Some(caller.fqn))
         .copied()

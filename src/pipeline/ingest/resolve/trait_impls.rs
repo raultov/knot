@@ -15,10 +15,13 @@ use uuid::Uuid;
 
 use super::rust_paths::{Reexports, WrittenPath, simple_name};
 use crate::config::Config;
-use crate::db::graph::{GraphDb, RustTypeRow, StoredEdge, TraitImplExt, TraitImplInputs};
+use crate::db::graph::{
+    GraphDb, RustTypeRow, StoredEdge, TraitImplExt, TraitImplInputs, UpsertExt,
+};
 
 /// Make the `IMPLEMENTS` edges of the Rust types of `cfg`'s repository those
-/// its files write.
+/// its files write, and give those that a binary declares the members of its
+/// own crate alone (issue #297).
 pub async fn link_trait_impls(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
     let repos = super::repos_in_scope(cfg, &super::auto_dependencies(graph_db, cfg).await);
     let inputs = graph_db.trait_impl_inputs(&cfg.repo_name, &repos).await?;
@@ -30,7 +33,8 @@ pub async fn link_trait_impls(graph_db: &GraphDb, cfg: &Config) -> Result<()> {
             stale.len()
         );
     }
-    graph_db.write_trait_impls(&added, &stale).await
+    graph_db.write_trait_impls(&added, &stale).await?;
+    graph_db.link_members(&cfg.repo_name, &inputs.members).await
 }
 
 /// The `(type, trait)` edges the graph lacks, and those it holds that no

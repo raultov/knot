@@ -55,7 +55,7 @@ pub use supertypes::{OutsideDeclaration, SupertypeContextExt};
 pub use trait_impls::{RustTypeRow, TraitImplExt, TraitImplInputs};
 pub use upsert::{
     DeclaredSupertypes, EntityMappings, Member, RELATIONSHIP_CHUNK_SIZE, RelationshipChunk,
-    RustType, StoredEntity, UpsertExt,
+    RustFile, RustType, StoredEntity, UpsertExt,
 };
 
 #[cfg(test)]

@@ -24,7 +24,9 @@ pub(crate) struct RustRepo<'a> {
 /// Anchor at its crate everything the Rust `entities` of `file_path` name:
 /// `Config` in `src/config.rs` becomes `knot::config::Config`, and
 /// `crate::store::Store`, `knot::store::Store`. A path into another crate
-/// stays as it is written, its FQNs being anchored at that crate's name.
+/// stays as it is written, its FQNs being anchored at that crate's name, but
+/// for one starting with the name of the package's own library, which its
+/// binaries have too: `::knot::store::Store` (issue #297).
 ///
 /// `file_path` is repo-relative, or absolute. Without a `repo`, the paths
 /// start at the module of the file.
@@ -51,6 +53,8 @@ pub(crate) fn qualify_rust_fqns(
             // Two paths may be of one type.
             trait_impls.sort();
             trait_impls.dedup();
+            // The first entity, which tells of the file.
+            anchor.place(&mut entity.rust_file.targets, file_path);
         }
     }
 }
@@ -69,6 +73,12 @@ pub(super) fn is_primitive(name: &str) -> bool {
         .is_some_and(|bits| matches!(bits, "8" | "16" | "32" | "64" | "128"))
 }
 
+/// What a file is for the crates of its package, as
+/// [`RustFileFacts::targets`] calls it.
+const LIBRARY: &str = "lib";
+const OTHER_ROOT: &str = "bin";
+const MODULE: &str = "in";
+
 /// The directories whose files are each a crate of their own.
 const TARGET_DIRECTORIES: &[&str] = &["tests", "examples", "benches"];
 
@@ -86,6 +96,8 @@ struct Anchor {
     /// Whether the modules the file declares are beside it, not in a directory
     /// of its name.
     has_modules_beside: bool,
+    /// What the file is for the crates of its package.
+    target: &'static str,
 }
 
 impl Anchor {
@@ -95,6 +107,7 @@ impl Anchor {
                 module: Vec::new(),
                 crate_roots: vec![0],
                 has_modules_beside: false,
+                target: MODULE,
             };
         };
         let file = repo.root.join(file_path);
@@ -127,6 +140,7 @@ impl Anchor {
             crate_roots: (1..=module.len()).rev().collect(),
             has_modules_beside: is_root,
             module,
+            target: MODULE,
         }
     }
 
@@ -140,6 +154,7 @@ impl Anchor {
                 module: vec![root.crate_name.clone()],
                 crate_roots: vec![1],
                 has_modules_beside: false,
+                target: LIBRARY,
             });
         }
         let path = module_path(of_library);
@@ -163,6 +178,11 @@ impl Anchor {
             has_modules_beside: path.is_own
                 && (is_declared_root || (is_binary && path.segments.len() == 2)),
             module,
+            target: if is_declared_root || is_binary_root(file) {
+                OTHER_ROOT
+            } else {
+                MODULE
+            },
         })
     }
 
@@ -173,8 +193,14 @@ impl Anchor {
         let Some((first, rest)) = written.split_first() else {
             return Vec::new();
         };
+        let of_other_crate = || {
+            // `::knot::store`, told from `crate::store`.
+            let is_own_name = self.module.first() == Some(first);
+            let mark = is_own_name.then(String::new);
+            mark.into_iter().chain(written.iter().cloned()).collect()
+        };
         if is_of_crate {
-            return vec![written];
+            return vec![of_other_crate()];
         }
         let under = |module: &[String], rest: &[String]| -> Vec<String> {
             module.iter().chain(rest).cloned().collect()
@@ -198,7 +224,9 @@ impl Anchor {
                     .map(|kept| under(&self.module[..*kept], rest))
                     .collect()
             }
-            _ if !rest.is_empty() || is_primitive(first) || first == GLOB => vec![written],
+            _ if !rest.is_empty() || is_primitive(first) || first == GLOB => {
+                vec![of_other_crate()]
+            }
             // A name the file neither declares nor imports.
             _ => {
                 let root = self.module.first().cloned();
@@ -263,6 +291,27 @@ impl Anchor {
         }
     }
 
+    /// Completes `targets`, the modules the file at `file_path` has in other
+    /// files, with where these are and with what the file is.
+    fn place(&self, targets: &mut Vec<String>, file_path: &str) {
+        let (directory, name) = file_path.rsplit_once('/').unwrap_or(("", file_path));
+        let stem = name.strip_suffix(".rs").unwrap_or(name);
+        let is_beside = self.has_modules_beside
+            || self.target != MODULE
+            || matches!(stem, "mod" | "lib" | "main");
+        let around = [directory, if is_beside { "" } else { stem }];
+        let around: String = around
+            .iter()
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| format!("{segment}/"))
+            .collect();
+        for module in &mut *targets {
+            *module = format!("mod {around}{module}");
+        }
+        targets.push(format!("{} {}", self.target, self.module.join("::")));
+        targets.sort();
+    }
+
     /// Anchors the paths of what the file says for others.
     fn qualify_facts(&self, facts: &mut RustFileFacts, repo: Option<&RustRepo<'_>>) {
         for recorded in &mut facts.reexports {
@@ -288,6 +337,16 @@ impl Anchor {
         facts.reexports.sort();
         facts.trait_methods.sort();
     }
+}
+
+/// Whether Cargo takes `file`, relative to its package, for the root of a
+/// binary without the manifest telling so.
+fn is_binary_root(file: &Path) -> bool {
+    let segments: Vec<&str> = file.iter().filter_map(|name| name.to_str()).collect();
+    matches!(
+        segments.as_slice(),
+        ["src", "main.rs"] | ["src", "bin", _] | ["src", "bin", _, "main.rs"]
+    )
 }
 
 /// The module a file is, from the directory its crate starts in.
@@ -427,6 +486,23 @@ mod tests {
         }
         assert_eq!(anchor.fqn("super::Model::run"), "qa::Model::run");
         assert_eq!(anchor.fqn("tests::Fake"), "qa::db::tests::Fake");
+    }
+
+    /// Issue #297: `qa::X` is of the library, and `crate::X` of the crate of the
+    /// file, which may be a binary.
+    #[test]
+    fn a_path_by_the_name_of_the_library_is_marked() {
+        for (file, written, expected) in [
+            ("src/main.rs", "qa::store::X", "::qa::store::X"),
+            ("src/main.rs", "crate::store::X", "qa::store::X"),
+            ("src/main.rs", "::qa", "::qa"),
+            ("src/main.rs", "qa::*::X|serde::X", "::qa::*::X|serde::X"),
+            ("src/main.rs", "::serde", "serde"),
+            ("tests/it.rs", "qa::store::X", "qa::store::X"),
+        ] {
+            let anchor = anchor(Some("qa"), file);
+            assert_eq!(anchor.named(written), expected, "{written} in {file}");
+        }
     }
 
     /// Without a repository, the paths start at the module of the file.

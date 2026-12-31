@@ -17,6 +17,9 @@ pub(crate) use resolve::overrides::{
 };
 pub(crate) use resolve::projects::Projects;
 pub(crate) use resolve::python_modules::relative_start;
+pub(crate) use resolve::rust_targets::{
+    CompiledFile, CompiledFiles, RootsOfFiles, Targets, roots_of_files,
+};
 pub use resolve::{
     RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,
     link_trait_impls, print_run_summary, resolve_and_save_relationships,
