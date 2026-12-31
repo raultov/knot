@@ -2,31 +2,59 @@ use super::groovy::{string_set, without_comments};
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;
 
+/// What the files around a build file tell of its project, and of the names it
+/// takes from them.
+pub(crate) trait Around {
+    /// The name of the project at the root of the repository. Asked only for
+    /// the build file there: that of any other project is its directory.
+    fn root_project(&self) -> Option<String> {
+        None
+    }
+
+    /// What the build files above give their subprojects as `key`, the `group`
+    /// or the `version`, the nearest first ([`set_for_subprojects`]).
+    fn set_above(&self, _key: &str) -> Option<String> {
+        None
+    }
+
+    /// What the `gradle.properties` files of the project set `key` to.
+    fn property(&self, _key: &str) -> Option<String> {
+        None
+    }
+
+    /// The libraries that `accessor`, a path of names (`libs.nacos.client`,
+    /// `libs.bundles.web`), stands for in a version catalog, each as
+    /// `<group>:<artifact>[:<version>]`. None when it is no such thing.
+    fn libraries(&self, _accessor: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The id of the plugin that `accessor` (`libs.plugins.kotlin.jvm`) stands
+    /// for in a version catalog.
+    fn plugin(&self, _accessor: &str) -> Option<String> {
+        None
+    }
+}
+
 /// The entities of a Gradle build file. Its project is named after the
-/// file's directory or, at the repository root, `root_project` (see
-/// [`root_project_name`]). Without a group of its own, it has `group_above`,
-/// the one the build files above give it ([`group_of_subprojects`]). What a
-/// comment holds declares nothing, whether it spans several lines or not (issue
-/// #263).
+/// file's directory or, at the repository root, as the files `around` it tell.
+/// The group and the version are those it sets, else those the build files
+/// above give it, else those of `gradle.properties`. What a comment holds
+/// declares nothing, whether it spans several lines or not (issue #263).
 pub(crate) fn extract_entities_gradle(
     source: &str,
     file_path: &str,
     repo_name: &str,
-    root_project: Option<&str>,
-    group_above: &dyn Fn() -> Option<String>,
+    around: &dyn Around,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
     let code = without_comments(source);
 
-    let group_id = string_set(&code, "group", None, is_of_project)
-        .or_else(group_above)
-        .or_else(|| extract_gradle_property(&code, "group"))
-        .unwrap_or_else(|| "unknown".to_string());
+    let set = |key| set_for_project(&code, key, around).unwrap_or_else(|| "unknown".to_string());
+    let (group_id, version) = (set("group"), set("version"));
     let artifact_id = extract_gradle_artifact_name(file_path)
-        .or_else(|| root_project.map(str::to_string))
+        .or_else(|| around.root_project())
         .unwrap_or_else(|| "unknown".to_string());
-    let version =
-        extract_gradle_property(&code, "version").unwrap_or_else(|| "unknown".to_string());
 
     let fqn = format!("gradle:{}:{}", group_id, artifact_id);
     entities.push(ParsedEntity::new(
@@ -55,24 +83,27 @@ pub(crate) fn extract_entities_gradle(
             continue;
         }
 
-        if let Some(dep) = try_extract_gradle_dependency(code) {
-            entities.push(ParsedEntity::new(
-                &dep,
-                EntityKind::BuildDependency,
-                &dep,
-                None,
-                Some(trimmed.to_string()),
-                "gradle",
-                file_path,
-                line_num,
-                line_num,
-                None,
-                repo_name,
-            ));
+        let dependencies = extract_gradle_dependencies(code, around);
+        if !dependencies.is_empty() {
+            entities.extend(dependencies.iter().map(|dep| {
+                ParsedEntity::new(
+                    dep,
+                    EntityKind::BuildDependency,
+                    dep,
+                    None,
+                    Some(trimmed.to_string()),
+                    "gradle",
+                    file_path,
+                    line_num,
+                    line_num,
+                    None,
+                    repo_name,
+                )
+            }));
             continue;
         }
 
-        if let Some(plugin) = try_extract_gradle_plugin(code) {
+        if let Some(plugin) = try_extract_gradle_plugin(code, around) {
             entities.push(ParsedEntity::new(
                 &plugin,
                 EntityKind::BuildPlugin,
@@ -110,11 +141,14 @@ pub(crate) fn extract_entities_gradle(
     entities
 }
 
-/// What the project sets `key` to, or else what it sets for its subprojects. A
+/// The `key`, `group` or `version`, of the project of `source`: what it sets,
+/// what the files `around` give it, or else what it sets for its subprojects. A
 /// block may set one of its own, as that of a task does, wherever it is in the
 /// file (issue #273).
-fn extract_gradle_property(source: &str, key: &str) -> Option<String> {
+fn set_for_project(source: &str, key: &str, around: &dyn Around) -> Option<String> {
     string_set(source, key, None, is_of_project)
+        .or_else(|| around.set_above(key))
+        .or_else(|| around.property(key))
         .or_else(|| string_set(source, key, None, is_of_projects))
 }
 
@@ -128,13 +162,13 @@ fn is_of_projects(block: &str) -> bool {
     is_of_project(block) || block == "subprojects"
 }
 
-/// The group a build file gives the subprojects of its project: in
-/// `subprojects`, or else in `allprojects`. One that it sets in neither is of
-/// its project alone (issue #296).
-pub(crate) fn group_of_subprojects(source: &str) -> Option<String> {
+/// The `key`, `group` or `version`, a build file gives the subprojects of its
+/// project: in `subprojects`, or else in `allprojects`. One that it sets in
+/// neither is of its project alone (issue #296).
+pub(crate) fn set_for_subprojects(source: &str, key: &str) -> Option<String> {
     ["subprojects", "allprojects"]
         .into_iter()
-        .find_map(|block| string_set(source, "group", Some(block), is_of_projects))
+        .find_map(|block| string_set(source, key, Some(block), is_of_projects))
 }
 
 /// The settings files that may name the root project of the build, relative
@@ -159,11 +193,13 @@ fn extract_gradle_artifact_name(file_path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// The dependency a line of a `dependencies` block declares, as
+/// The dependencies a line of a `dependencies` block declares, each as
 /// `<configuration>:<group>:<artifact>:<version>`. The coordinates are one
 /// string, in either quote style, or a `group: 'g', name: 'a', version: 'v'`
-/// map; both may be the argument of a parenthesised call (issue #183).
-fn try_extract_gradle_dependency(line: &str) -> Option<String> {
+/// map; both may be the argument of a parenthesised call (issue #183). A name
+/// of a version catalog stands for one library or, if it is a bundle, for
+/// several.
+fn extract_gradle_dependencies(line: &str, around: &dyn Around) -> Vec<String> {
     let line = line.trim();
 
     let configs = [
@@ -180,16 +216,30 @@ fn try_extract_gradle_dependency(line: &str) -> Option<String> {
 
     for config in &configs {
         if let Some(rest) = line.strip_prefix(config) {
-            let rest = rest.trim_start();
-            let argument = rest.strip_prefix('(').unwrap_or(rest);
-            if let Some(lib) =
-                leading_string_literal(argument).or_else(|| map_coordinates(argument))
-            {
-                return Some(format!("{}:{}", config, lib));
+            let argument = rest.trim_start();
+            let argument = argument.strip_prefix('(').unwrap_or(argument);
+            let written = leading_string_literal(argument).or_else(|| map_coordinates(argument));
+            // `apiVersion`: another name.
+            let is_called = !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let libraries = match written {
+                Some(library) => vec![library],
+                None if is_called => around.libraries(leading_accessor(argument)),
+                None => Vec::new(),
+            };
+            if !libraries.is_empty() {
+                let of_config = |library| format!("{config}:{library}");
+                return libraries.into_iter().map(of_config).collect();
             }
         }
     }
-    None
+    Vec::new()
+}
+
+/// The path of names `text` starts with: `libs.nacos.client`.
+fn leading_accessor(text: &str) -> &str {
+    let text = text.trim_start();
+    let end = text.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'));
+    &text[..end.unwrap_or(text.len())]
 }
 
 /// `group: 'g', name: 'a', version: 'v'`, in any order → `g:a:v`, or `g:a`
@@ -209,9 +259,13 @@ fn map_coordinates(argument: &str) -> Option<String> {
     })
 }
 
-/// `id 'java'`, `id "java"`, `id("java")`.
-fn try_extract_gradle_plugin(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix("id")?;
+/// `id 'java'`, `id "java"`, `id("java")`, `alias(libs.plugins.java)`.
+fn try_extract_gradle_plugin(line: &str, around: &dyn Around) -> Option<String> {
+    let line = line.trim();
+    if let Some(accessor) = line.strip_prefix("alias(") {
+        return around.plugin(leading_accessor(accessor));
+    }
+    let rest = line.strip_prefix("id")?;
     let rest = rest
         .strip_prefix('(')
         .or_else(|| rest.strip_prefix(char::is_whitespace))?;
@@ -234,6 +288,16 @@ fn try_extract_gradle_task(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No file around the build file.
+    struct Alone;
+
+    impl Around for Alone {}
+
+    /// The dependency a line declares.
+    fn try_extract_gradle_dependency(line: &str) -> Option<String> {
+        extract_gradle_dependencies(line, &Alone).pop()
+    }
 
     #[test]
     fn test_extract_gradle_implementation_dependency() {
@@ -308,10 +372,11 @@ mod tests {
 
     #[test]
     fn test_extract_gradle_plugin() {
-        let result = try_extract_gradle_plugin("id 'java'");
+        let result = try_extract_gradle_plugin("id 'java'", &Alone);
         assert_eq!(result, Some("java".to_string()));
 
-        let result = try_extract_gradle_plugin("id 'org.springframework.boot' version '2.7.14'");
+        let result =
+            try_extract_gradle_plugin("id 'org.springframework.boot' version '2.7.14'", &Alone);
         assert_eq!(result, Some("org.springframework.boot".to_string()));
     }
 
@@ -388,7 +453,7 @@ dependencies {
 task myTask {
     println 'hello'
 }"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None, &|| None);
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", &Alone);
 
         assert_eq!(entities.len(), 5);
 
@@ -429,13 +494,8 @@ plugins {
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web:2.7.14'
 }"#;
-        let entities = extract_entities_gradle(
-            source,
-            "/tmp/my-app/build.gradle",
-            "test-repo",
-            None,
-            &|| None,
-        );
+        let entities =
+            extract_entities_gradle(source, "/tmp/my-app/build.gradle", "test-repo", &Alone);
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -467,13 +527,8 @@ version='2.5.0'
 dependencies {
     implementation 'com.example:dep:1.0'
 }"#;
-        let entities = extract_entities_gradle(
-            source,
-            "/tmp/acme-lib/build.gradle",
-            "test-repo",
-            None,
-            &|| None,
-        );
+        let entities =
+            extract_entities_gradle(source, "/tmp/acme-lib/build.gradle", "test-repo", &Alone);
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -489,8 +544,14 @@ dependencies {
     #[test]
     fn test_gradle_root_project_identity() {
         let source = "group = \"org.qagrid\"\nversion = \"2.3.0\"\n";
-        let identity = |file: &str, root: Option<&str>| {
-            let entities = extract_entities_gradle(source, file, "test-repo", root, &|| None);
+        struct AtRoot(Option<&'static str>);
+        impl Around for AtRoot {
+            fn root_project(&self) -> Option<String> {
+                self.0.map(str::to_string)
+            }
+        }
+        let identity = |file: &str, root| {
+            let entities = extract_entities_gradle(source, file, "test-repo", &AtRoot(root));
             entities[0].fqn.clone()
         };
         assert_eq!(
@@ -527,7 +588,7 @@ dependencies {
  * Block comment
  * implementation 'org.example:ignored:2.0.0'
  */"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None, &|| None);
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", &Alone);
 
         // Only the real dependency should be extracted (not commented ones)
         let deps: Vec<_> = entities
@@ -569,8 +630,7 @@ task oldTask {
 task newTask {
 }
 "#;
-        let entities =
-            extract_entities_gradle(source, "app/build.gradle", "test-repo", None, &|| None);
+        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", &Alone);
         let found: Vec<(&str, usize)> = entities
             .iter()
             .map(|e| (e.name.as_str(), e.start_line))
@@ -690,7 +750,7 @@ task newTask {
             ("allprojects { group = rootGroup }", None),
         ] {
             assert_eq!(
-                group_of_subprojects(source).as_deref(),
+                set_for_subprojects(source, "group").as_deref(),
                 expected,
                 "{source}"
             );
@@ -699,8 +759,7 @@ task newTask {
 
     /// The group and the version of the project of `source`.
     fn coordinates(source: &str) -> [String; 2] {
-        let entities =
-            extract_entities_gradle(source, "app/build.gradle", "test-repo", None, &|| None);
+        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", &Alone);
         let group = entities[0].name.strip_suffix(":app").unwrap();
         let signature = entities[0].signature.as_deref().unwrap();
         let version = signature

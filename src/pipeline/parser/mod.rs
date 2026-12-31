@@ -29,6 +29,7 @@ mod declared_types;
 pub(crate) use declared_types::POINTS_TO;
 pub(crate) use declared_types::items::{Gives, ITEMS, given_by};
 pub(crate) mod extractor;
+mod gradle_files;
 mod hidden;
 pub(crate) mod http_endpoints;
 mod key_path;
@@ -725,7 +726,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             &ctx.file_path,
             &ctx.parse_cfg.repo_name,
         )),
-        "gradle" => Some(dispatch_gradle(ctx)),
+        "gradle" => Some(gradle_files::entities_of(ctx)),
         "jenkinsfile" => Some(languages::jenkins::extract_entities_jenkins(
             &ctx.source,
             &ctx.file_path,
@@ -755,34 +756,6 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
         )),
         _ => None,
     }
-}
-
-/// Gradle: a build file at the repository root names its project after the
-/// `rootProject.name` of the settings file beside it, or else the repository's
-/// directory, as Gradle does (issue #184). The settings files, read only when
-/// discovery lists them, are recorded as dependencies of the file. So are the
-/// build files above another one, for the group it has none of (issue #296).
-fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
-    let root_project = (!ctx.file_path.contains('/')).then(|| {
-        let repo_root = &ctx.parse_cfg.repo_root;
-        let settings: Vec<PathBuf> = languages::gradle::SETTINGS_FILES
-            .iter()
-            .map(|file| repo_root.join(file))
-            .collect();
-        ctx.run_files.record_dependencies(&ctx.file_path, &settings);
-        settings
-            .iter()
-            .filter_map(|path| ctx.listed_source(path))
-            .find_map(|settings| languages::gradle::root_project_name(&settings))
-            .or_else(|| Some(repo_root.file_name()?.to_str()?.to_string()))
-    });
-    languages::gradle::extract_entities_gradle(
-        &ctx.source,
-        &ctx.file_path,
-        &ctx.parse_cfg.repo_name,
-        root_project.flatten().as_deref(),
-        &|| ctx.told_above("build.gradle", languages::gradle::group_of_subprojects),
-    )
 }
 
 /// Cargo: a dependency a package takes from its workspace is declared by the

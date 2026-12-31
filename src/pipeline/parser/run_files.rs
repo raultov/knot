@@ -433,9 +433,10 @@ mod tests {
         }
     }
 
-    /// Issue #296: a Gradle project without a group of its own has the one that
-    /// a build file above it gives its subprojects, the nearest first, and
-    /// follows those looked at. The group of the root project is its own alone.
+    /// Issue #296: a Gradle project without a group or a version of its own has
+    /// the one that a build file above it gives its subprojects, the nearest
+    /// first, and follows those looked at. The group of the root project is its
+    /// own alone.
     #[test]
     fn a_gradle_subproject_follows_the_build_files_above_it() {
         let root = repository(&[
@@ -446,7 +447,7 @@ mod tests {
                 "group = 'org.root'\nallprojects {\n    group = 'org.qa'\n}\n",
             ),
             ("core/build.gradle", "plugins { id 'java' }\n"),
-            ("own/build.gradle", "group = 'org.own'\n"),
+            ("own/build.gradle", "group = 'org.own'\nversion = '1.0'\n"),
             (
                 "plugins/build.gradle",
                 "subprojects {\n    group = 'org.qa.plugins'\n}\n",
@@ -468,7 +469,8 @@ mod tests {
             (
                 "plugins/aws/build.gradle",
                 "org.qa.plugins:aws",
-                &["plugins/build.gradle"],
+                // The second one for the version alone.
+                &["build.gradle", "plugins/build.gradle"],
             ),
             (
                 "libs/http/build.gradle",
