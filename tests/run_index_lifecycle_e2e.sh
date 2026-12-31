@@ -51,6 +51,9 @@
 #     index, and leaves the marker of another model as it is (issue #137)
 # 27. A tree without a .git directory follows its own .gitignore files, and
 #     none from above it (issue #188)
+# 39. In a git work tree, no ignore file above its root counts, be it a
+#     .gitignore or an .ignore; those from the root down do, for a directory
+#     inside it too (issue #295)
 # 28. --watch keeps every readable directory watched when one cannot be read
 #     (issue #189)
 # 29. KNOT_FASTEMBED_CACHE_DIR=~/… names a directory below the home directory
@@ -1084,6 +1087,33 @@ index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
 echo -e "${GREEN}✓ Nothing gitignored is indexed, at the root or below, and the .gitignore above the tree is left aside${NC}"
 
 echo ""
+echo "Test 39: no ignore file above a git work tree counts, .gitignore or .ignore (#295)..."
+REPO_NAME="lifecycle_ignore_above_e2e"
+ABOVE="$(new_dir)"
+REPO="$ABOVE/repo"
+mkdir -p "$REPO/lib" "$REPO/services/app/lib" "$REPO/services/app/out"
+git init -q "$REPO"
+for file in main lib/util services/app/main services/app/lib/util services/app/out/built; do
+    printf 'def above_%s():\n    return 1\n' "${file##*/}" > "$REPO/$file.py"
+done
+printf '/services/app/out/\n' > "$REPO/.gitignore"
+EXPECTED="lib/util.py,main.py,services/app/lib/util.py,services/app/main.py"
+index "$REPO" "$REPO_NAME" --clean || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+[ "$(indexed_files "$REPO_NAME")" = "$EXPECTED" ] || fail "expected [$EXPECTED], got [$(indexed_files "$REPO_NAME")]"
+# Each with a rule of its own, so that a missing file tells which one counted.
+printf 'main.py\n' > "$ABOVE/.gitignore"
+printf 'lib/\nbuilt.py\n' > "$ABOVE/.ignore"
+index "$REPO" "$REPO_NAME" || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+[ "$(indexed_files "$REPO_NAME")" = "$EXPECTED" ] || fail "with ignore files above: expected [$EXPECTED], got [$(indexed_files "$REPO_NAME")]"
+# A directory inside the work tree leaves out what the .gitignore of the root
+# names; the one that rule names is indexed when it is given itself.
+for CASE in "app=lib/util.py,main.py" "app/out=built.py"; do
+    index "$REPO/services/${CASE%%=*}" "$REPO_NAME" --clean || fail "indexer failed" "$(tail -n 5 "$INDEX_LOG")"
+    [ "$(indexed_files "$REPO_NAME")" = "${CASE#*=}" ] || fail "services/${CASE%%=*}: expected [${CASE#*=}], got [$(indexed_files "$REPO_NAME")]"
+done
+echo -e "${GREEN}✓ The same files are indexed with and without them, and the rules of the repository apply to its directories${NC}"
+
+echo ""
 echo "Test 28: --watch keeps every readable directory watched beside an unreadable one (#189)..."
 REPO_NAME="lifecycle_watch_unreadable_e2e"
 REPO="$(new_dir)"
@@ -1442,6 +1472,7 @@ echo "  ✓ knot and knot-mcp report configuration errors without a panic (#120)
 echo "  ✓ [Progress] gives each stage its own percentage and counts entities once written (#124)"
 echo "  ✓ knot exits quietly when the reader of its output has gone (#168)"
 echo "  ✓ A tree without .git follows its own .gitignore files (#188)"
+echo "  ✓ No ignore file above a git work tree counts (#295)"
 echo "  ✓ --watch keeps every readable directory watched beside an unreadable one (#189)"
 echo "  ✓ KNOT_FASTEMBED_CACHE_DIR=~/… is below the home directory (#191)"
 echo "  ✓ A new or deleted Qdrant collection is filled by the next run (#199)"
