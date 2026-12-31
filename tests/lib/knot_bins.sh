@@ -7,6 +7,8 @@
 #   KNOT_INDEXER_BIN   $KNOT_BIN_DIR/knot-indexer
 #   KNOT_CLI_BIN       $KNOT_BIN_DIR/knot
 #   KNOT_MCP_BIN       $KNOT_BIN_DIR/knot-mcp
+#   NO_COLOR           1: a coloured log splits the text a test looks for
+#                      (` name="open" `), and only some shells set it
 #
 # knot_build_bins builds the three binaries with `cargo build --release`,
 # unless KNOT_SKIP_BUILD=1 or the caller set KNOT_BIN_DIR, and then checks
@@ -32,6 +34,7 @@ export KNOT_BIN_DIR
 export KNOT_INDEXER_BIN="$KNOT_BIN_DIR/knot-indexer"
 export KNOT_CLI_BIN="$KNOT_BIN_DIR/knot"
 export KNOT_MCP_BIN="$KNOT_BIN_DIR/knot-mcp"
+export NO_COLOR=1
 
 knot_build_bins() {
     if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
