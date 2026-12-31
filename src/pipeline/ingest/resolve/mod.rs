@@ -17,7 +17,7 @@ pub(crate) mod projects;
 pub(crate) mod python_modules;
 mod receivers;
 mod rust_calls;
-mod rust_paths;
+pub(crate) mod rust_paths;
 pub(crate) mod rust_targets;
 mod standard_methods;
 mod told;
@@ -96,6 +96,11 @@ fn repos_in_scope(cfg: &Config, auto_deps: &[String]) -> Vec<String> {
     repos.sort();
     repos.dedup();
     repos
+}
+
+/// The [`repos_in_scope`] of `cfg`, its dependencies being read from the graph.
+pub(crate) async fn scope_of(graph_db: &GraphDb, cfg: &Config) -> Vec<String> {
+    repos_in_scope(cfg, &auto_dependencies(graph_db, cfg).await)
 }
 
 /// Resolves the references of `entities` into their `relationships`, against

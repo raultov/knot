@@ -38,7 +38,9 @@ pub struct GraphDb {
 // Re-export traits so they're available with GraphDb imports
 pub use connection::ConnectExt;
 pub(crate) use connection::{MAX_RANGE_KEY_BYTES, MAX_TEXT_KEY_BYTES};
-pub use declarations::{Declaration, DeclarationExt, StoredEdge, Supertypes};
+pub use declarations::{
+    Declaration, DeclarationExt, DeclaringFile, RustFiles, StoredEdge, Supertypes,
+};
 pub(crate) use declarations::{Placed, ToldTypes, with_owners};
 pub use delete::DeleteExt;
 pub use http_links::{

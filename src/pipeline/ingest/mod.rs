@@ -17,8 +17,9 @@ pub(crate) use resolve::overrides::{
 };
 pub(crate) use resolve::projects::Projects;
 pub(crate) use resolve::python_modules::relative_start;
+pub(crate) use resolve::rust_paths::{Reexports, WrittenPath, crate_of, simple_name};
 pub(crate) use resolve::rust_targets::{
-    CompiledFile, CompiledFiles, RootsOfFiles, Targets, roots_of_files,
+    CompiledFile, CompiledFiles, RootsOfFiles, Targets, package_of, roots_of_files,
 };
 pub use resolve::{
     RunMetrics, link_cross_repo_dependencies, link_http_calls, link_http_calls_if_facts_changed,
@@ -26,4 +27,4 @@ pub use resolve::{
     resolve_and_save_relationships_with_progress, resolve_reference_intents,
     resolve_reference_intents_with_context,
 };
-pub(crate) use resolve::{resolve_relationships, save_relationships};
+pub(crate) use resolve::{resolve_relationships, save_relationships, scope_of};

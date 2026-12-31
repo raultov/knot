@@ -19,6 +19,7 @@
 //! no other file.
 
 mod given;
+mod reexports;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,8 +32,10 @@ use tracing::info;
 use uuid::Uuid;
 
 use given::{Given, Packages, given_by, segment_of_specifier, supertypes_of};
+use reexports::{Brought, Elsewhere, elsewhere, is_reexport};
 
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
+use crate::config::Config;
 use crate::db::graph::{
     Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, StoredEdge, Supertypes, ToldTypes,
     with_owners,
@@ -40,7 +43,7 @@ use crate::db::graph::{
 use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
 use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
-use crate::pipeline::ingest::{NpmPackage, RootsOfFiles, imported_package};
+use crate::pipeline::ingest::{NpmPackage, RootsOfFiles, imported_package, scope_of};
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
 use crate::pipeline::parser::languages::rust::{OR, USED_AS};
 use crate::pipeline::parser::{FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream};
@@ -153,9 +156,10 @@ impl DeclaredBefore {
         reindexed: &[ResolutionEntity],
         unchanged: UnchangedFiles<'_>,
         graph_db: &GraphDb,
+        cfg: &Config,
     ) -> Result<Vec<ResolutionEntity>> {
-        let repo_name = &unchanged.parse_cfg.repo_name;
-        let changed = self.changed_by(reindexed, repo_name, graph_db).await?;
+        let repo_name = &cfg.repo_name;
+        let changed = self.changed_by(reindexed, graph_db, cfg).await?;
         if changed.is_empty() {
             return Ok(Vec::new());
         }
@@ -173,9 +177,10 @@ impl DeclaredBefore {
     async fn changed_by(
         self,
         reindexed: &[ResolutionEntity],
-        repo_name: &str,
         graph_db: &GraphDb,
+        cfg: &Config,
     ) -> Result<ChangedDeclarations> {
+        let repo_name = &cfg.repo_name;
         let has_other_csharp_projects = self.has_other_csharp_projects(reindexed);
         let after: BTreeSet<Declaration> =
             with_owners(reindexed.iter().map(Placed::from).collect());
@@ -199,6 +204,12 @@ impl DeclaredBefore {
         }
         if !changed.compiled.is_empty() {
             changed.follow_included(&graph_db.included_sources(repo_name).await?);
+        }
+        if changed.reexports {
+            let repo_names = scope_of(graph_db, cfg).await;
+            let rust = graph_db.rust_files(repo_name, &repo_names).await?;
+            let elsewhere = elsewhere(&rust, &before, &after, self.after_unfinished_run);
+            changed.follow_reexports(elsewhere);
         }
         let edits = supertype_edits(&self.supertypes, reindexed);
         // A supertype no file declares was not linked before either.
@@ -350,6 +361,10 @@ pub(crate) struct ChangedDeclarations {
     /// Whether the C# files are divided into other projects than before
     /// ([`DeclaredBefore::has_other_csharp_projects`]).
     csharp_projects: bool,
+    /// Whether a Rust file re-exports something else, until what its paths
+    /// lead to is known ([`elsewhere`]).
+    reexports: bool,
+    brought: Brought,
 }
 
 impl ChangedDeclarations {
@@ -371,9 +386,24 @@ impl ChangedDeclarations {
             facts.cloned().collect()
         };
         for fact in facts(before).symmetric_difference(&facts(after)) {
-            changed.add_fact(fact);
+            if is_reexport(fact) {
+                changed.reexports = true;
+            } else {
+                changed.add_fact(fact);
+            }
         }
         changed
+    }
+
+    /// Record what the re-exports of the Rust files lead to otherwise.
+    fn follow_reexports(&mut self, elsewhere: Elsewhere) {
+        self.reexports = false;
+        self.mentioned.names.extend(elsewhere.names);
+        for name in &elsewhere.types {
+            self.rebase(name);
+            self.mentioned.names.insert(value_of(name));
+        }
+        self.brought = elsewhere.brought;
     }
 
     /// Record the names whose type is no longer what `before` told, as `after`
@@ -576,6 +606,8 @@ impl ChangedDeclarations {
             && self.compiled.is_empty()
             && self.compiled_otherwise.is_empty()
             && !self.csharp_projects
+            && !self.reexports
+            && self.brought.is_empty()
     }
 }
 
@@ -679,10 +711,6 @@ fn names_of_fact(fact: &str) -> Vec<String> {
         // `c rs_add=qa::rs_add`: the language it is exported to aside.
         let path = path.rsplit(' ').next().unwrap_or(path);
         names.extend(names_of_path(path).map(str::to_string));
-        let modules = path.split(OR).filter_map(|path| path.strip_suffix("::*"));
-        // Within the crate, its root is `crate`.
-        let has_root = modules.into_iter().any(|module| !module.contains("::"));
-        names.extend(has_root.then(|| "crate".to_string()));
     }
     names
 }
@@ -702,6 +730,19 @@ fn names_of_path(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// What a value of the Rust type `name` is often called, which tells its type
+/// where nothing else does: `price_rules` for `PriceRules`.
+fn value_of(name: &str) -> String {
+    let mut value = String::new();
+    for letter in name.chars() {
+        if letter.is_uppercase() && !value.is_empty() {
+            value.push('_');
+        }
+        value.extend(letter.to_lowercase());
+    }
+    value
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -718,6 +759,7 @@ struct Mentions<'a> {
     compiled: &'a BTreeSet<String>,
     compiled_otherwise: &'a BTreeSet<String>,
     csharp_projects: bool,
+    brought: &'a Brought,
 }
 
 impl<'a> Mentions<'a> {
@@ -739,6 +781,7 @@ impl<'a> Mentions<'a> {
             compiled: &changed.compiled,
             compiled_otherwise: &changed.compiled_otherwise,
             csharp_projects: changed.csharp_projects,
+            brought: &changed.brought,
         }
     }
 
@@ -753,6 +796,7 @@ impl<'a> Mentions<'a> {
             || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
             || (!self.modules.is_empty() && self.imported_by(text, file))
+            || self.brought.is_used_in(text, file)
     }
 
     /// Whether `text`, the content of `file`, imports a changed module.
@@ -1244,6 +1288,8 @@ mod tests {
             ("delete Pump;", true),
             ("val x = \"$run/items\"", true),
             ("await page.$$('a')", true),
+            // Another spelling of the name in Rust (issue #302).
+            ("r#run()", true),
             ("runner.rerun(run_all)", false),
             ("", false),
         ] {
@@ -1804,9 +1850,6 @@ mod tests {
     #[test]
     fn a_changed_rust_fact_changes_the_names_it_tells() {
         for (fact, expected) in [
-            ("qa::prelude::Shop=qa::store::Store", vec!["Shop", "Store"]),
-            ("qa::prelude::*=qa::store", vec!["prelude", "store"]),
-            ("qa::*=qa::store", vec!["crate", "qa", "store"]),
             ("c_add", vec!["c_add"]),
             ("c rs_sym=qa::rs_add", vec!["rs_add", "rs_sym"]),
             ("=qa::Store for qa::Disk", vec!["Disk", "Store"]),
@@ -1830,6 +1873,13 @@ mod tests {
         let changed = changed(&[with(&["c_add", "c_sub"])], &[with(&["c_add"])]);
         assert!(changed.mentioned.names.contains("c_sub"));
         assert!(!changed.mentioned.names.contains("c_add"));
+    }
+
+    #[test]
+    fn a_value_is_called_as_its_type() {
+        for (name, expected) in [("Disk", "disk"), ("PriceRules", "price_rules"), ("T", "t")] {
+            assert_eq!(value_of(name), expected);
+        }
     }
 
     /// What a Rust file declares is followed through the names others give it,

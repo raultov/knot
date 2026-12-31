@@ -199,7 +199,7 @@ async fn run_pipeline_inner(
     let rebound = match declared_before {
         Some(before) => {
             before
-                .rebind(&resolution_entities, unchanged, graph_db)
+                .rebind(&resolution_entities, unchanged, graph_db, cfg)
                 .await?
         }
         None => Vec::new(),

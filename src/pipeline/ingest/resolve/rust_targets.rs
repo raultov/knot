@@ -493,7 +493,7 @@ fn binaries_of(name: &str) -> BTreeSet<&str> {
 
 /// The name of the package that the crate of `path` is of, which is that of
 /// its library.
-pub(super) fn package_of(path: &str) -> &str {
+pub(crate) fn package_of(path: &str) -> &str {
     let name = crate_of(path);
     name.split_once(BINARY).map_or(name, |(package, _)| package)
 }

@@ -67,14 +67,14 @@ pub(crate) fn crate_of(path: &str) -> &str {
 }
 
 /// The last segment of a path or an FQN.
-pub(super) fn simple_name(path: &str) -> &str {
+pub(crate) fn simple_name(path: &str) -> &str {
     path.rsplit(SEPARATOR).next().unwrap_or(path)
 }
 
 /// The names the Rust files give to what others declare
 /// ([`crate::models::RustFileFacts::reexports`]).
 #[derive(Debug, Default)]
-pub(super) struct Reexports {
+pub(crate) struct Reexports {
     /// Path → what it names.
     names: HashMap<String, Vec<String>>,
     /// Module → those it brings in the names of.
@@ -85,7 +85,7 @@ pub(super) struct Reexports {
 }
 
 impl Reexports {
-    pub(super) fn new<'a>(recorded: impl IntoIterator<Item = &'a String>) -> Self {
+    pub(crate) fn new<'a>(recorded: impl IntoIterator<Item = &'a String>) -> Self {
         let mut reexports = Self::default();
         for (paths, targets) in recorded.into_iter().filter_map(|r| r.split_once('=')) {
             for path in paths.split(OR) {
@@ -205,11 +205,11 @@ impl Iterator for Followed<'_> {
 /// names, or those it may have, the likeliest first
 /// ([`crate::models::ReferenceIntent::RustPathCall`]).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct WrittenPath<'a> {
-    pub(super) path: &'a str,
-    pub(super) reexports: &'a Reexports,
+pub(crate) struct WrittenPath<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) reexports: &'a Reexports,
     /// The crates of the index, named as paths name them.
-    pub(super) crates: &'a HashSet<String>,
+    pub(crate) crates: &'a HashSet<String>,
 }
 
 impl<'a> WrittenPath<'a> {
@@ -232,7 +232,7 @@ impl<'a> WrittenPath<'a> {
     }
 
     /// The paths it may be and those they lead to.
-    fn followed(self) -> impl Iterator<Item = String> + 'a {
+    pub(crate) fn followed(self) -> impl Iterator<Item = String> + 'a {
         let told = self.alternatives().filter(|path| !is_untold(path));
         told.flat_map(move |path| {
             let glob = format!("{SEPARATOR}{GLOB}{SEPARATOR}");
@@ -299,7 +299,7 @@ impl<'a> WrittenPath<'a> {
 
     /// Whether all it may lead to is of the crates of the index: a name that
     /// may come from another one, or be a variant of an enum, is of none.
-    pub(super) fn is_of_index(self) -> bool {
+    pub(crate) fn is_of_index(self) -> bool {
         let is_of_index = |path: &str| {
             let crate_name = crate_of(path);
             let owner = path.rsplit(SEPARATOR).nth(1);

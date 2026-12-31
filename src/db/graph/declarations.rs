@@ -9,8 +9,9 @@ use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use uuid::Uuid;
 
+use super::upsert::RustFile;
 use super::{GraphDb, utils};
-use crate::models::{EntityKind, LanguageFamily, ResolutionEntity};
+use crate::models::{EntityKind, LanguageFamily, ResolutionEntity, RustFileFacts};
 use crate::pipeline::parser::languages::javascript::{PARTS, written};
 
 /// Sources or edges per query.
@@ -97,6 +98,24 @@ impl ToldTypes {
             facts: entity.value_types.clone(),
         })
     }
+}
+
+/// A Rust file of an index, with what it declares.
+#[derive(Debug, Clone)]
+pub struct DeclaringFile {
+    pub file: RustFile,
+    /// The FQNs of its entities.
+    pub declared: Vec<String>,
+    /// See [`crate::models::ParsedEntity::included_sources`].
+    pub included_sources: Vec<String>,
+}
+
+/// The Rust files of an index, in the order the resolver reads them.
+#[derive(Debug, Default)]
+pub struct RustFiles {
+    pub files: Vec<DeclaringFile>,
+    /// Its packages, named as paths name them (`my_crate`).
+    pub packages: HashSet<String>,
 }
 
 /// A declaration with its lines, first and last, which tell what is around it.
@@ -300,6 +319,8 @@ pub trait DeclarationExt {
     /// The source files each file of `repo_name` compiles with it
     /// ([`Declaration::included_sources`]).
     async fn included_sources(&self, repo_name: &str) -> Result<Vec<(String, Vec<String>)>>;
+    /// The Rust files of `repo_names`, `repo_name` being the local one.
+    async fn rust_files(&self, repo_name: &str, repo_names: &[String]) -> Result<RustFiles>;
     /// The edges leaving the entities `sources`.
     async fn edges_from(&self, sources: &[Uuid]) -> Result<HashSet<StoredEdge>>;
     async fn delete_edges(&self, edges: &[StoredEdge]) -> Result<()>;
@@ -496,6 +517,60 @@ impl DeclarationExt for GraphDb {
             }
         }
         Ok(included)
+    }
+
+    async fn rust_files(&self, repo_name: &str, repo_names: &[String]) -> Result<RustFiles> {
+        let packages = query(
+            "MATCH (e:Entity)
+             WHERE e.repo_name IN $repo_names AND e.kind = $kind
+             RETURN DISTINCT replace(e.name, '-', '_') AS name",
+        )
+        .param("repo_names", repo_names)
+        .param("kind", EntityKind::CargoPackage.to_string());
+        let packages = self.column_strings(packages, "name", "Failed to read the Rust packages");
+        let mut found = RustFiles {
+            packages: packages.await?.into_iter().collect(),
+            ..RustFiles::default()
+        };
+        // Only the first entity of a file holds what it says.
+        let mut rows = self
+            .graph
+            .execute(
+                query(
+                    "MATCH (e:Entity)
+                     WHERE e.repo_name IN $repo_names AND e.language = 'rust'
+                     WITH e.repo_name AS repo, e.file_path AS file_path,
+                          collect(coalesce(e.fqn, e.name)) AS declared,
+                          collect(e.reexports) AS reexports, collect(e.targets) AS targets,
+                          collect(e.trait_methods) AS trait_methods,
+                          collect(e.included_sources) AS included_sources
+                     RETURN CASE WHEN repo = $repo_name THEN file_path END AS path, declared,
+                            reexports[0] AS reexports, trait_methods[0] AS trait_methods,
+                            targets[0] AS targets, included_sources[0] AS included_sources
+                     ORDER BY repo <> $repo_name, repo, file_path",
+                )
+                .param("repo_name", repo_name)
+                .param("repo_names", repo_names),
+            )
+            .await
+            .context("Failed to read what the Rust files declare")?;
+        while let Some(row) = rows.next().await.context("Failed to fetch a Rust file")? {
+            let list = |column: &str| row.get::<Vec<String>>(column).unwrap_or_default();
+            found.files.push(DeclaringFile {
+                file: RustFile {
+                    path: row.get::<Option<String>>("path").ok().flatten(),
+                    facts: RustFileFacts {
+                        reexports: list("reexports"),
+                        trait_methods: list("trait_methods"),
+                        targets: list("targets"),
+                        ..RustFileFacts::default()
+                    },
+                },
+                declared: list("declared"),
+                included_sources: list("included_sources"),
+            });
+        }
+        Ok(found)
     }
 
     async fn edges_from(&self, sources: &[Uuid]) -> Result<HashSet<StoredEdge>> {
