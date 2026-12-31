@@ -1,7 +1,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use qdrant_client::qdrant::{
-    Condition, Filter, ScrollPointsBuilder, SearchPoints, WithPayloadSelector,
+    Condition, Filter, ScrollPointsBuilder, SearchParams, SearchPoints, WithPayloadSelector,
 };
 
 use super::{VectorDb, utils};
@@ -200,18 +200,33 @@ pub struct UuidProbe<'a> {
     pub limit: usize,
 }
 
-/// Run a scored points search with the given filter and map hits to JSON
-/// payloads carrying the cosine `score`.
+/// How many points beyond the wanted ones a search reads when the last of
+/// them ties with others. Points score the same when their vectors are equal:
+/// copies of a file or of a whole repository, texts that differ only past what
+/// the model reads. If more than this many tie, which of them are read is
+/// Qdrant's choice again.
+const MAX_TIED_POINTS: usize = 1_000;
+
+/// The `limit` best points under `filter`, as JSON payloads carrying their
+/// cosine `score`; those of one score by `(file_path, start_line, uuid)`.
+///
+/// Qdrant returns points of one score in the order of its own ids, which
+/// changes when the same files are indexed again: cutting its answer at
+/// `limit` would leave to that order which of the points tied for the last
+/// places are candidates (issue #301). So one point more than wanted is asked
+/// for, to see whether the last place is tied, and only if it is are all the
+/// tied points read, with a second request.
 async fn scored_search(
     db: &VectorDb,
     vector: &[f32],
     limit: usize,
     filter: Option<Filter>,
 ) -> Result<Vec<serde_json::Value>> {
-    let search_request = SearchPoints {
+    anyhow::ensure!(limit > 0, "a search needs a limit of at least 1");
+    let mut request = SearchPoints {
         collection_name: db.collection.clone(),
         vector: vector.to_vec(),
-        limit: limit as u64,
+        limit: limit.saturating_add(1) as u64,
         with_payload: Some(WithPayloadSelector {
             selector_options: Some(
                 qdrant_client::qdrant::with_payload_selector::SelectorOptions::Enable(true),
@@ -220,10 +235,67 @@ async fn scored_search(
         filter,
         ..Default::default()
     };
+    let mut rows = read_points(db, request.clone()).await?;
 
+    if let Some(score) = score_tied_past(&rows, limit) {
+        tracing::debug!("The last of {limit} candidates ties with others: reading on");
+        request.limit = limit.saturating_add(MAX_TIED_POINTS) as u64;
+        // Only points above the threshold are returned, not those at it.
+        request.score_threshold = Some(score.next_down());
+        // The graph Qdrant searches a large collection by leads to some of the
+        // equal vectors only.
+        request.params = Some(SearchParams {
+            exact: Some(true),
+            ..Default::default()
+        });
+        rows = read_points(db, request).await?;
+    }
+    Ok(best_rows(rows, limit))
+}
+
+/// The score of the last of the `limit` best `rows` when the next one has it
+/// too: which of the two is among them says nothing about either.
+fn score_tied_past(rows: &[serde_json::Value], limit: usize) -> Option<f32> {
+    let last = score_of(rows.get(limit.checked_sub(1)?)?);
+    let next = score_of(rows.get(limit)?);
+    (last == next).then_some(last)
+}
+
+/// The `limit` best of `rows`, those of one score by
+/// `(file_path, start_line, uuid)`, as the final ranking orders them.
+///
+/// Cut back to `limit` on purpose, however many were read to settle a tie:
+/// the rest of the search measures every candidate against the lowest score
+/// among them, and the points cut off have the score of the last one kept.
+/// The candidates are as many as without a tie, and so is what they score.
+fn best_rows(mut rows: Vec<serde_json::Value>, limit: usize) -> Vec<serde_json::Value> {
+    rows.sort_by(|a, b| {
+        score_of(b)
+            .total_cmp(&score_of(a))
+            .then_with(|| place_of(a).cmp(&place_of(b)))
+    });
+    rows.truncate(limit);
+    rows
+}
+
+fn score_of(row: &serde_json::Value) -> f32 {
+    let score = row.get("score").and_then(|v| v.as_f64());
+    score.map_or(f32::NEG_INFINITY, |score| score as f32)
+}
+
+/// What tells apart, always in the same way, rows of one score.
+fn place_of(row: &serde_json::Value) -> (&str, i64, &str) {
+    let text = |key| row.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let line = row.get("start_line").and_then(|v| v.as_i64()).unwrap_or(0);
+    (text("file_path"), line, text("uuid"))
+}
+
+/// The points `request` asks for, best first, as JSON payloads carrying their
+/// cosine `score`.
+async fn read_points(db: &VectorDb, request: SearchPoints) -> Result<Vec<serde_json::Value>> {
     let search_result = db
         .client
-        .search_points(search_request)
+        .search_points(request)
         .await
         .context("Failed to search Qdrant")?;
 
@@ -406,6 +478,125 @@ mod tests {
 
         let result = vector_db.search(&query_vector, 1000, &[], &[]).await;
         assert!(result.is_ok());
+    }
+
+    // --- ties for the last candidates (issue #301) ---
+
+    /// Rows as Qdrant returns them, from their scores and paths.
+    fn rows(read: &[(f32, &str)]) -> Vec<serde_json::Value> {
+        let row = |(score, path): &(f32, &str)| {
+            serde_json::json!({
+                "score": score, "file_path": path, "start_line": 1, "uuid": path
+            })
+        };
+        read.iter().map(row).collect()
+    }
+
+    /// What `best_rows` keeps, as its scores and paths.
+    fn kept(read: &[(f32, &str)], limit: usize) -> Vec<(f32, String)> {
+        best_rows(rows(read), limit)
+            .iter()
+            .map(|row| (score_of(row), place_of(row).0.to_string()))
+            .collect()
+    }
+
+    /// The score of a pool of candidates is measured from its lowest cosine
+    /// to its highest: both stay when the tied rows are swapped, and the pool
+    /// keeps its size, so nothing else in it is scored differently.
+    fn normalized(pool: &[(f32, String)]) -> Vec<f32> {
+        use crate::cli_tools::search_hybrid_context::rank::normalize_pool_cosines;
+        normalize_pool_cosines(
+            &pool
+                .iter()
+                .map(|(score, _)| Some(*score))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn tied_rows_are_the_first_by_path_in_any_order_of_arrival() {
+        let expected = [
+            (0.9, "src/closest.ts"),
+            (0.8, "src/close.ts"),
+            (0.5, "ORDER/refund.ts"),
+            (0.5, "ORDEr/refund.ts"),
+            (0.5, "ORDeR/refund.ts"),
+        ]
+        .map(|(score, path)| (score, path.to_string()));
+        // The same six files, as two full indexes of them may give them.
+        for tied in [
+            [
+                "order/refund.ts",
+                "ORDeR/refund.ts",
+                "Order/refund.ts",
+                "ORDEr/refund.ts",
+                "ORDER/refund.ts",
+                "ORDer/refund.ts",
+            ],
+            [
+                "ORDER/refund.ts",
+                "ORDer/refund.ts",
+                "order/refund.ts",
+                "Order/refund.ts",
+                "ORDEr/refund.ts",
+                "ORDeR/refund.ts",
+            ],
+        ] {
+            let mut read = vec![(0.9, "src/closest.ts"), (0.8, "src/close.ts")];
+            read.extend(tied.map(|path| (0.5, path)));
+
+            assert_eq!(score_tied_past(&rows(&read[..6]), 5), Some(0.5), "read on");
+            assert_eq!(kept(&read, 5), expected, "read in the order {tied:?}");
+
+            let cut_as_read: Vec<_> = read[..5].iter().map(|(s, p)| (*s, p.to_string())).collect();
+            assert_eq!(normalized(&kept(&read, 5)), normalized(&cut_as_read));
+        }
+    }
+
+    #[test]
+    fn without_a_tie_the_candidates_are_those_read() {
+        // One row more than wanted, each with a score of its own; by path,
+        // the order would be the opposite.
+        let read = [(0.9, "d.ts"), (0.8, "c.ts"), (0.7, "b.ts"), (0.6, "a.ts")];
+        assert_eq!(score_tied_past(&rows(&read), 3), None, "read no more");
+        let first_three = [(0.9, "d.ts"), (0.8, "c.ts"), (0.7, "b.ts")];
+        assert_eq!(
+            kept(&read, 3),
+            first_three.map(|(score, path)| (score, path.to_string())),
+            "the row past the limit is no candidate"
+        );
+    }
+
+    #[test]
+    fn only_a_tie_across_the_limit_is_read_on() {
+        let read = rows(&[(0.9, "a"), (0.9, "b"), (0.8, "c"), (0.7, "d"), (0.7, "e")]);
+        for (limit, tied) in [
+            (0, None),
+            (1, Some(0.9)),
+            (2, None),
+            (3, None),
+            (4, Some(0.7)),
+            // Every row there is: none was left out.
+            (5, None),
+            (6, None),
+        ] {
+            assert_eq!(score_tied_past(&read, limit), tied, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn rows_of_one_file_tie_on_their_line_then_their_uuid() {
+        let row = |line: i64, uuid: &str| {
+            serde_json::json!({
+                "score": 0.5, "file_path": "a.ts", "start_line": line, "uuid": uuid
+            })
+        };
+        let read = vec![row(10, "a"), row(9, "c"), row(9, "b"), row(2, "d")];
+        let uuids: Vec<String> = best_rows(read, 3)
+            .iter()
+            .map(|row| place_of(row).2.to_string())
+            .collect();
+        assert_eq!(uuids, ["d", "b", "c"]);
     }
 
     #[test]

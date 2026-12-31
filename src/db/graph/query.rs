@@ -208,9 +208,8 @@ pub fn root_kind_rank(kind: Option<&str>) -> u8 {
 ///
 /// The trailing `(file_path, start_line, uuid)` tail is a total order —
 /// required because neither `name` nor `fqn` is unique (`<module>` entities
-/// share both; partial classes share both; etc.). Mirrors the
-/// `m.fqn, m.uuid` tail of `find_entities_by_name_prefix`
-/// (`query.rs:529-559`).
+/// share both; partial classes share both; etc.). Mirrors the tail of
+/// `find_entities_by_name_prefix`.
 ///
 /// `Option` fields default to a deterministic empty/`0` value so the sort
 /// is total even when a row misses any of them.
@@ -487,7 +486,8 @@ pub fn list_files_query(repo_scoped: bool) -> String {
 }
 
 /// HTTP endpoints (issue #33) with the handler each one routes to, ordered
-/// by `(repo_name, name)`. `limit` bounds the read.
+/// by `(repo_name, name)`, those of one name by their place. `limit` bounds
+/// the read.
 pub fn list_endpoints_query(repo_scoped: bool) -> String {
     let repo_clause = if repo_scoped {
         "WHERE e.repo_name IN $repo_names "
@@ -500,7 +500,7 @@ pub fn list_endpoints_query(repo_scoped: bool) -> String {
          OPTIONAL MATCH (e)-[:ROUTES_TO]->(h:Entity) \
          RETURN e.repo_name AS repo_name, e.name AS name, e.file_path AS file_path, \
                 e.start_line AS start_line, h.fqn AS handler_fqn \
-         ORDER BY e.repo_name, e.name \
+         ORDER BY e.repo_name, e.name, e.file_path, e.start_line, e.uuid \
          LIMIT $limit"
     )
 }
@@ -528,7 +528,7 @@ pub fn find_files_by_suffix_query(suffix: &str, repo_names: &[String]) -> String
         "MATCH (e:Entity) \
          WHERE {suffix_match}{repo_filter} \
          RETURN DISTINCT e.file_path AS file_path, e.repo_name AS repo_name \
-         ORDER BY file_path <> $suffix, file_path LIMIT 50"
+         ORDER BY file_path <> $suffix, file_path, repo_name LIMIT 50"
     )
 }
 
@@ -1206,7 +1206,7 @@ impl GraphDb {
                  WHERE target.repo_name = $repo_name AND ({predicate})
                  RETURN target.uuid, target.name, target.fqn, target.kind,
                         target.signature, target.docstring, target.file_path, target.start_line
-                 ORDER BY target.fqn
+                 ORDER BY target.fqn, target.file_path, target.start_line, target.uuid
                  LIMIT 25"
             );
 
@@ -1785,6 +1785,8 @@ impl QueryExt for GraphDb {
              ORDER BY CASE WHEN toLower(m.name) = toLower($prefix) THEN 0 ELSE 1 END,
                       size(m.name),
                       m.fqn,
+                      m.file_path,
+                      m.start_line,
                       m.uuid
              LIMIT $limit"
         );
@@ -2336,10 +2338,10 @@ mod tests {
         DEFAULT_MAX_TARGETS, MAX_TARGETS_CEILING, MatchTier, RootCandidate, TargetRow,
         caller_links_depth2_query, caller_links_query, dispatched_calls_query, finalize_targets,
         find_callers_query, find_files_by_suffix_query, find_references_rel_labels, fold_hidden,
-        get_file_entities_query, get_file_outgoing_references_query, overridden_by_query,
-        overrides_query, partition_by_kind, partition_reference_rows, rank_root_candidates,
-        reference_bucket_key, reference_target_query, relationship_query, root_coverage_query,
-        root_kind_rank, target_resolution_tiers,
+        get_file_entities_query, get_file_outgoing_references_query, list_endpoints_query,
+        overridden_by_query, overrides_query, partition_by_kind, partition_reference_rows,
+        rank_root_candidates, reference_bucket_key, reference_target_query, relationship_query,
+        root_coverage_query, root_kind_rank, target_resolution_tiers,
     };
 
     #[test]
@@ -3187,10 +3189,21 @@ mod tests {
         assert!(query_str.contains("NOT dst.repo_name IN $repo_names"));
     }
 
+    /// Issue #301: the rows its limit leaves out are the same whenever the
+    /// same files are indexed again, two endpoints of one name included.
+    #[test]
+    fn list_endpoints_query_orders_every_row() {
+        for repo_scoped in [false, true] {
+            assert!(list_endpoints_query(repo_scoped).ends_with(
+                "ORDER BY e.repo_name, e.name, e.file_path, e.start_line, e.uuid LIMIT $limit"
+            ));
+        }
+    }
+
     #[test]
     fn test_find_files_by_suffix_query_unscoped() {
         let query_str = find_files_by_suffix_query("Cargo.toml", &[]);
-        assert!(query_str.contains("ORDER BY file_path <> $suffix, file_path LIMIT 50"));
+        assert!(query_str.contains("ORDER BY file_path <> $suffix, file_path, repo_name LIMIT 50"));
         assert!(!query_str.contains("$repo_names"));
     }
 

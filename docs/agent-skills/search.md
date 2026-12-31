@@ -84,7 +84,9 @@ at or near the top:
   same-named methods in other classes never contribute. **Calls** names
   each callee with its owning type (`StandardAdjuster.computeValue`).
 - Ordering is deterministic (ties break on file path, line, UUID) and
-  duplicate rows are removed.
+  duplicate rows are removed. When more results tie than fit, those kept are
+  the first in that order, so the same files indexed again give the same
+  answer.
 - Documentation-only topics still surface their best markdown section; to
   search docs exclusively pass `--kinds markdown_section`.
 
