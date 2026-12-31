@@ -282,23 +282,32 @@ pub(crate) fn without_comments(source: &str) -> String {
 
 /// The first string a statement of `source` sets `name` to (`group = 'org.qa'`,
 /// `group 'org.qa'`), in no block or in those `enters` accepts the name of
-/// ([`Code::block_name`]): the others set it for something else.
+/// ([`Code::block_name`]): the others set it for something else. With `within`,
+/// only what a block of that name holds is read.
 pub(crate) fn string_set(
     source: &str,
     name: &str,
+    within: Option<&str>,
     enters: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let code = Code::of(Reader::of(source).code(false).unwrap_or_default());
     let mut index = 0;
+    // Where the last block called `within` ends.
+    let mut end = 0;
     while let Some(token) = code.get(index) {
-        if token.is_word(name) && code.starts_statement(index) {
+        let is_read = within.is_none() || index < end;
+        if is_read && token.is_word(name) && code.starts_statement(index) {
             let value = code.get(index + 1 + usize::from(code.is(index + 1, "=")));
             let value = value.and_then(|value| leading_string_literal(value.text));
             if value.is_some() {
                 return value;
             }
         }
-        let is_entered = token.is("{") && code.block_name(index).is_some_and(&enters);
+        let block = token.is("{").then(|| code.block_name(index)).flatten();
+        let is_entered = block.is_some_and(&enters);
+        if is_entered && block == within {
+            end = end.max(code.closing(index));
+        }
         index = if is_entered {
             index + 1
         } else {

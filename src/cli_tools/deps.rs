@@ -42,7 +42,8 @@ pub struct DeclaredDependency {
 pub struct DeclaringConsumer {
     /// Repository that declares the dependency.
     pub repo_name: String,
-    /// First declared name (verbatim) that resolves back to the queried repo.
+    /// First declared name (verbatim) that resolves back to the queried repo:
+    /// it tells the module when it is on one.
     pub declared_as: String,
 }
 
@@ -56,16 +57,18 @@ pub struct DeclaringConsumer {
 pub enum DepsDirection {
     /// Forward lookup: each declared `build_dependency` name of the queried
     /// repository, verbatim and in the query's ORDER BY order, classified
-    /// against the registry of indexed repositories.
+    /// against the registry of indexed repositories. Those on its own modules
+    /// are left out: no other repository is missing for them.
     Forward(Vec<DeclaredDependency>),
     /// Reverse lookup.
     ///
     /// - `Some(list)` — every indexed repository's declarations were checked:
-    ///   `list` holds those that declare the queried repository without an
-    ///   edge yet (possibly empty = genuinely nobody declares it).
-    /// - `None` — the queried repository has no matchable build identity, so
-    ///   the question is unanswerable and must not be reported as "nobody
-    ///   declares it".
+    ///   `list` holds those that declare the queried repository, or a module
+    ///   of it, without an edge yet (possibly empty = genuinely nobody
+    ///   depends on it).
+    /// - `None` — neither the queried repository nor a module of it has a
+    ///   matchable build identity, so the question is unanswerable and must
+    ///   not be reported as "nobody declares it".
     Reverse(Option<Vec<DeclaringConsumer>>),
 }
 
@@ -122,7 +125,7 @@ pub async fn collect_deps_diagnostics(
             .find_build_dependencies(repo_name)
             .await
             .unwrap_or_default();
-        let classified = resolve_declared_dependencies(&declared, graph_db)
+        let classified = resolve_declared_dependencies(repo_name, &declared, graph_db)
             .await
             .unwrap_or_else(|_| declared.iter().map(|d| (d.name.clone(), None)).collect());
         DepsDirection::Forward(
@@ -335,7 +338,7 @@ fn format_forward_empty(
     if declared.is_empty() {
         return format!(
             "No dependencies found: `{repo_name}` declares no build \
-             dependencies.\n{}.\n",
+             dependencies on other projects.\n{}.\n",
             identity_clause(identity)
         );
     }
@@ -350,11 +353,11 @@ fn format_forward_empty(
         .collect();
 
     if linked.is_empty() {
-        // Byte-identical legacy branch: nothing resolves, list everything.
+        // Nothing resolves: list everything.
         let mut output = format!(
             "No indexed-repository dependencies found.\n\n\
-             `{repo_name}` declares {} build dependencies, but none of them \
-             resolves to a repository indexed in knot.\n\
+             `{repo_name}` declares {} build dependencies on other projects, \
+             but none of them resolves to a repository indexed in knot.\n\
              Index the dependency's own repository with \
              `knot-indexer --repo-path <path>` — the DEPENDS_ON edge is\n\
              created by that run (or by re-indexing {repo_name}), then retry.\n\n\
@@ -374,8 +377,9 @@ fn format_forward_empty(
     // repositories, but no DEPENDS_ON edge exists.
     let mut output = format!(
         "No indexed-repository dependencies found.\n\n\
-         `{repo_name}` declares {} build dependencies; {} of them resolve to \
-         a repository indexed in knot but have no DEPENDS_ON edge yet:\n",
+         `{repo_name}` declares {} build dependencies on other projects; {} of \
+         them resolve to a repository indexed in knot but have no DEPENDS_ON \
+         edge yet:\n",
         declared.len(),
         linked.len()
     );
@@ -421,7 +425,7 @@ fn format_reverse_empty(
         // declares it" — the declarations were never checked.
         return format!(
             "Cannot determine dependents of `{repo_name}`: the repository \
-             has no matchable build identity {}.\n\
+             has no matchable build identity, nor has a module of it {}.\n\
              Re-index it with a build manifest (pom.xml, build.gradle, \
              Cargo.toml, package.json, or .csproj) so its identity can be \
              matched against declared dependencies.\n",
@@ -432,7 +436,7 @@ fn format_reverse_empty(
     if consumers.is_empty() {
         return format!(
             "No repositories depend on `{repo_name}`: no indexed repository \
-             declares it as a build dependency\n{}.\n",
+             declares a build dependency on it or on a module of it\n{}.\n",
             identity_clause(identity)
         );
     }
@@ -441,7 +445,7 @@ fn format_reverse_empty(
     // the linking never created the DEPENDS_ON edges.
     let mut output = format!(
         "No DEPENDS_ON edges point at `{repo_name}`, but {} indexed \
-         repositories declare it as a build dependency:\n",
+         repositories declare it as a build dependency, or a module of it:\n",
         consumers.len()
     );
     for consumer in consumers {
@@ -610,6 +614,9 @@ mod tests {
 
     // ─── diagnostics-driven empty explanations ────────────────────────────
 
+    const NOBODY_DECLARES_IT: &str =
+        "no indexed repository declares a build dependency on it or on a module of it";
+
     fn identity(build_system: &str, gid: &str, aid: &str) -> RepoIdentity {
         RepoIdentity {
             build_system: build_system.to_string(),
@@ -751,7 +758,7 @@ mod tests {
         let formatted =
             format_deps_output_with_diagnostics("shared-lib", true, &json!([]), Some(&d));
         assert!(formatted.contains("No repositories depend on `shared-lib`"));
-        assert!(formatted.contains("no indexed repository declares it"));
+        assert!(formatted.contains(NOBODY_DECLARES_IT));
     }
 
     #[test]
@@ -775,7 +782,7 @@ mod tests {
             !formatted.contains("none of them resolves back"),
             "stale reverse case must not claim nobody resolves: {formatted}"
         );
-        assert!(!formatted.contains("no indexed repository declares it"));
+        assert!(!formatted.contains(NOBODY_DECLARES_IT));
     }
 
     #[test]
@@ -790,7 +797,7 @@ mod tests {
         assert!(formatted.contains("no matchable build identity"));
         assert!(formatted.contains("build_system `none`"));
         assert!(
-            !formatted.contains("no indexed repository declares it"),
+            !formatted.contains(NOBODY_DECLARES_IT),
             "unanswerable must not be rendered as a verified negative: {formatted}"
         );
         assert!(!formatted.contains("The graph is stale"));

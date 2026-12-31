@@ -215,12 +215,20 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   declares is not read: the dependency keeps the expression as it is written
   and links to nothing.
 - **The identity follows the manifest**: deleting, gitignoring or renaming a
-  library's build manifest clears or changes its identity at its next run, and
-  removes the `DEPENDS_ON` edges of the consumers that no longer declare it.
-- **One identity per repository**: Only the root build manifest registers the
-  repository identity. For npm workspaces, sub-package manifests are *not*
-  matchable dependency targets — only the workspace root's `package.json`
-  name participates in linking.
+  library's build manifest, or that of one of its modules, clears or changes
+  that identity at its next run, and removes the `DEPENDS_ON` edges of the
+  consumers that no longer declare anything it builds.
+- **A dependency on a module links to its repository**: a repository is known by
+  its root build manifest, but it builds every package that one of its manifests
+  declares: Maven modules, Gradle subprojects, the packages of an npm or Cargo
+  workspace, the NuGet packages of a solution. When several repositories build
+  the same one, as a fork does, the dependency is on the consumer itself if it
+  is one of them (no edge), then on the repository known by it, then on the one
+  with its manifest nearest to the root, then on the first by name.
+- **Fixtures, examples and private packages are no targets**: a manifest under a
+  directory such as `test`, `fixtures`, `examples` or `demo`, or a nested
+  `package.json` with `"private": true`, does not stand for the package it
+  names, unless the repository is known by it.
 - **Helm chart dependencies are not linked**: no repository is identified by
   its chart, so a chart dependency resolves to nothing. This is a known
   limitation (candidate for a follow-up fix).
@@ -244,8 +252,8 @@ indexed repository, the output says so explicitly instead of a bare
 "No dependencies found.":
 
 ```
-`job-watch-ui` declares 35 build dependencies, but none of them
-resolves to a repository indexed in knot.
+`job-watch-ui` declares 35 build dependencies on other projects, but none of
+them resolves to a repository indexed in knot.
 ...
 Declared build dependencies (35):
   npm:@eslint/js:^9.39.5
@@ -269,12 +277,13 @@ Other empty-result explanations:
 
 - `Repository \`X\` is not indexed.` — the queried name has no `:Repository`
   node; check the spelling against `knot repos`.
-- `No dependencies found: \`X\` declares no build dependencies` — the repo
-  has no dependency section in its manifest at all.
-- `Cannot determine dependents of \`X\`: no matchable build identity` — the
-  reverse lookup cannot answer because the repository has no usable
-  build-system identity (e.g. `build_system: "none"`); re-index it with a
-  build manifest. This is never conflated with "nobody declares it".
+- `No dependencies found: \`X\` declares no build dependencies on other
+  projects` — its manifests declare none, or only some on its own modules.
+- `Cannot determine dependents of \`X\`: the repository has no matchable build
+  identity, nor has a module of it` — the reverse lookup cannot answer because
+  no manifest gives a usable build-system identity (e.g.
+  `build_system: "none"`); re-index it with a build manifest. This is never
+  conflated with "nobody declares it".
 
 ### Declared dependency resolves, but no DEPENDS_ON edge yet
 
@@ -283,8 +292,8 @@ is missing, the output says so explicitly instead of claiming the dependency
 is not indexed:
 
 ```
-`job-watch` declares 24 build dependencies; 1 of them resolve to a
-repository indexed in knot but have no DEPENDS_ON edge yet:
+`job-watch` declares 24 build dependencies on other projects; 1 of them resolve
+to a repository indexed in knot but have no DEPENDS_ON edge yet:
   cdp-browser-lite:0.3.4 -> cdp-browser-lite
 The graph is stale: re-index either side to create the edge(s)
 (`knot-indexer --repo-path <path>` on `job-watch` or on the
@@ -292,11 +301,12 @@ dependency's own repository).
 ```
 
 The same distinction exists in reverse: if indexed repositories **declare**
-the queried repository but the edges are missing, they are named:
+the queried repository, or a module of it, but the edges are missing, they are
+named with what they declare:
 
 ```
 No DEPENDS_ON edges point at `cdp-browser-lite`, but 2 indexed repositories
-declare it as a build dependency:
+declare it as a build dependency, or a module of it:
   chrome-control-mcp (declares `cdp-browser-lite:0.3`)
   job-watch (declares `cdp-browser-lite:0.3.4`)
 The graph is stale: re-index either side to create the edge(s).
@@ -314,9 +324,11 @@ Knot uses the identity declared in the build manifest: the npm package `name`
 field (including `@scope/name`, which is stored split as scope + package),
 Maven's `<groupId>:<artifactId>` (with the groupId of the `<parent>` when the
 project has none of its own), Gradle's `group` (the one the project sets, not
-that of a task or a publication) with the directory of `build.gradle` (at the
-repository root, the `rootProject.name` of `settings.gradle`, else the
-repository's directory), Cargo's `[package].name`, or MSBuild's `<PackageId>`.
+that of a task or a publication, else the one that `subprojects` or
+`allprojects` sets in a `build.gradle` above it) with the directory of
+`build.gradle` (at the repository root, the `rootProject.name` of
+`settings.gradle`, else the repository's directory), Cargo's `[package].name`,
+or MSBuild's `<PackageId>`.
 A declared dependency is matched within its own ecosystem: a Maven or Gradle
 one never links to a crate named like its group. The dashes-to-underscores
 conversion applies to Rust crates picked up without a nearest-crate anchor

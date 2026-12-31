@@ -366,6 +366,29 @@ impl<'a> FileCtx<'a> {
         })
     }
 
+    /// What `path`, another file of the repository, holds: read only when
+    /// discovery lists it.
+    fn listed_source(&self, path: &Path) -> Option<String> {
+        let is_listed = self.run_files.is_listed(path);
+        is_listed.then(|| read_source(path).ok()).flatten()
+    }
+
+    /// What the nearest file called `name` above the directory of this one
+    /// tells, `read` giving it from the source of each. Those looked at are
+    /// recorded as dependencies of this one.
+    fn told_above<T>(&self, name: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+        let above = self.path.parent()?.parent()?;
+        let mut told = None;
+        let tells = |path: &Path| {
+            told = self.listed_source(path).and_then(|source| read(&source));
+            told.is_some()
+        };
+        let looked_at = run_files::nearest_file(above, &self.parse_cfg.repo_root, name, tells).1;
+        self.run_files
+            .record_dependencies(&self.file_path, &looked_at);
+        told
+    }
+
     /// Runs the shared tree-sitter query pipeline for one language.
     fn extract_with_query(
         &self,
@@ -737,7 +760,8 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
 /// Gradle: a build file at the repository root names its project after the
 /// `rootProject.name` of the settings file beside it, or else the repository's
 /// directory, as Gradle does (issue #184). The settings files, read only when
-/// discovery lists them, are recorded as dependencies of the file.
+/// discovery lists them, are recorded as dependencies of the file. So are the
+/// build files above another one, for the group it has none of (issue #296).
 fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
     let root_project = (!ctx.file_path.contains('/')).then(|| {
         let repo_root = &ctx.parse_cfg.repo_root;
@@ -748,8 +772,7 @@ fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
         ctx.run_files.record_dependencies(&ctx.file_path, &settings);
         settings
             .iter()
-            .filter(|path| ctx.run_files.is_listed(path))
-            .filter_map(|path| read_source(path).ok())
+            .filter_map(|path| ctx.listed_source(path))
             .find_map(|settings| languages::gradle::root_project_name(&settings))
             .or_else(|| Some(repo_root.file_name()?.to_str()?.to_string()))
     });
@@ -758,6 +781,7 @@ fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
         &ctx.file_path,
         &ctx.parse_cfg.repo_name,
         root_project.flatten().as_deref(),
+        &|| ctx.told_above("build.gradle", languages::gradle::group_of_subprojects),
     )
 }
 
@@ -766,27 +790,17 @@ fn dispatch_gradle(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
 /// one above it (issue #264). The manifests looked at, read only when
 /// discovery lists them, are recorded as dependencies of the file.
 fn dispatch_toml(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
-    let repo_root = &ctx.parse_cfg.repo_root;
     let workspace_of = |named: Option<&str>| {
-        let mut workspace = None;
-        let mut is_of_workspace = |manifest: &Path| {
-            let is_listed = ctx.run_files.is_listed(manifest);
-            let source = is_listed.then(|| read_source(manifest).ok()).flatten();
-            workspace = source.and_then(|s| languages::toml::workspace_dependencies(&s));
-            workspace.is_some()
+        let Some(directory) = named else {
+            return ctx.told_above("Cargo.toml", languages::toml::workspace_dependencies);
         };
-        let looked_at = if let Some(directory) = named {
-            let manifest = format!("./{directory}/Cargo.toml");
-            let manifest = repo_root.join(relative_module(&ctx.file_path, &manifest)?);
-            is_of_workspace(&manifest);
-            vec![manifest]
-        } else {
-            let above = ctx.path.parent()?.parent()?;
-            run_files::nearest_file(above, repo_root, "Cargo.toml", is_of_workspace).1
-        };
+        let manifest = format!("./{directory}/Cargo.toml");
+        let manifest = relative_module(&ctx.file_path, &manifest)?;
+        let manifest = ctx.parse_cfg.repo_root.join(manifest);
+        let source = ctx.listed_source(&manifest);
         ctx.run_files
-            .record_dependencies(&ctx.file_path, &looked_at);
-        workspace
+            .record_dependencies(&ctx.file_path, &[manifest]);
+        languages::toml::workspace_dependencies(&source?)
     };
     languages::toml::extract_entities_toml(
         &ctx.source,

@@ -4,22 +4,29 @@ use crate::pipeline::parser::utils::leading_string_literal;
 
 /// The entities of a Gradle build file. Its project is named after the
 /// file's directory or, at the repository root, `root_project` (see
-/// [`root_project_name`]). What a comment holds declares nothing, whether it
-/// spans several lines or not (issue #263).
+/// [`root_project_name`]). Without a group of its own, it has `group_above`,
+/// the one the build files above give it ([`group_of_subprojects`]). What a
+/// comment holds declares nothing, whether it spans several lines or not (issue
+/// #263).
 pub(crate) fn extract_entities_gradle(
     source: &str,
     file_path: &str,
     repo_name: &str,
     root_project: Option<&str>,
+    group_above: &dyn Fn() -> Option<String>,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
     let code = without_comments(source);
 
-    let group_id = extract_gradle_group(&code).unwrap_or_else(|| "unknown".to_string());
+    let group_id = string_set(&code, "group", None, is_of_project)
+        .or_else(group_above)
+        .or_else(|| extract_gradle_property(&code, "group"))
+        .unwrap_or_else(|| "unknown".to_string());
     let artifact_id = extract_gradle_artifact_name(file_path)
         .or_else(|| root_project.map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
-    let version = extract_gradle_version(&code).unwrap_or_else(|| "unknown".to_string());
+    let version =
+        extract_gradle_property(&code, "version").unwrap_or_else(|| "unknown".to_string());
 
     let fqn = format!("gradle:{}:{}", group_id, artifact_id);
     entities.push(ParsedEntity::new(
@@ -107,20 +114,27 @@ pub(crate) fn extract_entities_gradle(
 /// block may set one of its own, as that of a task does, wherever it is in the
 /// file (issue #273).
 fn extract_gradle_property(source: &str, key: &str) -> Option<String> {
-    let is_of_project = |block: &str| matches!(block, "allprojects" | "if" | "else" | "try");
-    string_set(source, key, is_of_project).or_else(|| {
-        string_set(source, key, |block| {
-            is_of_project(block) || block == "subprojects"
-        })
-    })
+    string_set(source, key, None, is_of_project)
+        .or_else(|| string_set(source, key, None, is_of_projects))
 }
 
-fn extract_gradle_group(source: &str) -> Option<String> {
-    extract_gradle_property(source, "group")
+/// Whether the project of a build file is what its blocks of that name are of.
+fn is_of_project(block: &str) -> bool {
+    matches!(block, "allprojects" | "if" | "else" | "try")
 }
 
-fn extract_gradle_version(source: &str) -> Option<String> {
-    extract_gradle_property(source, "version")
+/// The same for the project or its subprojects.
+fn is_of_projects(block: &str) -> bool {
+    is_of_project(block) || block == "subprojects"
+}
+
+/// The group a build file gives the subprojects of its project: in
+/// `subprojects`, or else in `allprojects`. One that it sets in neither is of
+/// its project alone (issue #296).
+pub(crate) fn group_of_subprojects(source: &str) -> Option<String> {
+    ["subprojects", "allprojects"]
+        .into_iter()
+        .find_map(|block| string_set(source, "group", Some(block), is_of_projects))
 }
 
 /// The settings files that may name the root project of the build, relative
@@ -374,7 +388,7 @@ dependencies {
 task myTask {
     println 'hello'
 }"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None);
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None, &|| None);
 
         assert_eq!(entities.len(), 5);
 
@@ -415,8 +429,13 @@ plugins {
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web:2.7.14'
 }"#;
-        let entities =
-            extract_entities_gradle(source, "/tmp/my-app/build.gradle", "test-repo", None);
+        let entities = extract_entities_gradle(
+            source,
+            "/tmp/my-app/build.gradle",
+            "test-repo",
+            None,
+            &|| None,
+        );
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -448,8 +467,13 @@ version='2.5.0'
 dependencies {
     implementation 'com.example:dep:1.0'
 }"#;
-        let entities =
-            extract_entities_gradle(source, "/tmp/acme-lib/build.gradle", "test-repo", None);
+        let entities = extract_entities_gradle(
+            source,
+            "/tmp/acme-lib/build.gradle",
+            "test-repo",
+            None,
+            &|| None,
+        );
 
         let proj_ids: Vec<_> = entities
             .iter()
@@ -466,7 +490,7 @@ dependencies {
     fn test_gradle_root_project_identity() {
         let source = "group = \"org.qagrid\"\nversion = \"2.3.0\"\n";
         let identity = |file: &str, root: Option<&str>| {
-            let entities = extract_entities_gradle(source, file, "test-repo", root);
+            let entities = extract_entities_gradle(source, file, "test-repo", root, &|| None);
             entities[0].fqn.clone()
         };
         assert_eq!(
@@ -503,7 +527,7 @@ dependencies {
  * Block comment
  * implementation 'org.example:ignored:2.0.0'
  */"#;
-        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None);
+        let entities = extract_entities_gradle(source, "build.gradle", "test-repo", None, &|| None);
 
         // Only the real dependency should be extracted (not commented ones)
         let deps: Vec<_> = entities
@@ -545,7 +569,8 @@ task oldTask {
 task newTask {
 }
 "#;
-        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", None);
+        let entities =
+            extract_entities_gradle(source, "app/build.gradle", "test-repo", None, &|| None);
         let found: Vec<(&str, usize)> = entities
             .iter()
             .map(|e| (e.name.as_str(), e.start_line))
@@ -626,9 +651,56 @@ task newTask {
         }
     }
 
+    /// Issue #296: what a build file gives its subprojects is in a block of
+    /// theirs, wherever that one is.
+    #[test]
+    fn a_build_file_gives_its_subprojects_a_group() {
+        for (source, expected) in [
+            ("group = 'org.qa'", None),
+            ("allprojects { group = 'org.qa' }", Some("org.qa")),
+            (
+                "group = 'org.root'\nsubprojects {\n    group 'org.qa'\n}",
+                Some("org.qa"),
+            ),
+            (
+                "configure(subprojects) { project ->\n    group = \"org.qa\"\n}",
+                Some("org.qa"),
+            ),
+            (
+                "subprojects { project -> group = 'org.qa' }",
+                Some("org.qa"),
+            ),
+            (
+                "allprojects { group = 'org.all' }\nsubprojects { group = 'org.qa' }",
+                Some("org.qa"),
+            ),
+            (
+                "allprojects {\n    if (release) {\n        group = 'org.qa'\n    }\n}",
+                Some("org.qa"),
+            ),
+            (
+                "if (release) {\n    allprojects { group = 'org.qa' }\n    group = 'org.root'\n}",
+                Some("org.qa"),
+            ),
+            (
+                "subprojects {\n    tasks.withType(Jar) { group = 'build' }\n}\ngroup = 'org.root'",
+                None,
+            ),
+            ("configure(project(':docs')) { group = 'org.docs' }", None),
+            ("allprojects { group = rootGroup }", None),
+        ] {
+            assert_eq!(
+                group_of_subprojects(source).as_deref(),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
     /// The group and the version of the project of `source`.
     fn coordinates(source: &str) -> [String; 2] {
-        let entities = extract_entities_gradle(source, "app/build.gradle", "test-repo", None);
+        let entities =
+            extract_entities_gradle(source, "app/build.gradle", "test-repo", None, &|| None);
         let group = entities[0].name.strip_suffix(":app").unwrap();
         let signature = entities[0].signature.as_deref().unwrap();
         let version = signature

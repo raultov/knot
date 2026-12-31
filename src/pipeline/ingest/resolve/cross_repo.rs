@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+mod builders;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use tracing::info;
@@ -9,6 +11,7 @@ use crate::db::graph::{
     UpsertExt,
 };
 use crate::models::{EntityKind, ResolutionEntity};
+use builders::{Builders, is_unpublished};
 
 pub async fn link_cross_repo_dependencies(
     entities: &[ResolutionEntity],
@@ -20,81 +23,109 @@ pub async fn link_cross_repo_dependencies(
         graph_db.find_project_identities(&cfg.repo_name).await?,
     );
 
-    let identity = match select_primary_identity(&project_identities, &cfg.repo_path) {
-        Some(primary) => {
-            let build_system = parse_build_system_from_fqn(&primary.fqn).to_string();
-            let (group_id, artifact_id) = parse_artifact_identity(&primary.fqn, &build_system);
-            let version = parse_version_from_signature(&primary.signature).to_string();
-
-            graph_db
-                .upsert_repository(
-                    &cfg.repo_name,
-                    &build_system,
-                    group_id,
-                    artifact_id,
-                    &version,
-                )
-                .await?;
-
-            Some(RepoIdentity {
-                build_system,
-                group_id: group_id.to_string(),
-                artifact_id: artifact_id.to_string(),
-                version,
-            })
-        }
-        None => {
-            // No manifest declares an identity, in the batch or in the graph,
-            // which holds those of every unchanged file: one stored on the
-            // node comes from a manifest since deleted or gitignored (issue
-            // #185).
-            graph_db.upsert_repository_node(&cfg.repo_name).await?;
-            None
-        }
-    };
-
-    // Everything persisted for the repo: the batch, ingested before this
-    // runs, and the unchanged manifests. The latter are what makes
-    // re-indexing a consumer create edges to a library indexed afterwards.
-    let dependencies = graph_db.find_build_dependencies(&cfg.repo_name).await?;
-
-    let mut linked: Vec<String> = Vec::new();
-    for dependency in &dependencies {
-        if let Some(matched_repo) = match_dependency_to_repository(dependency, graph_db).await?
-            && matched_repo != cfg.repo_name
-        {
-            graph_db
-                .upsert_repo_dependency(&cfg.repo_name, &matched_repo)
-                .await?;
-            info!(
-                "Cross-repo link: '{}' -> '{}' (via build dependency: {})",
-                cfg.repo_name, matched_repo, dependency.name
-            );
-            linked.push(matched_repo);
-        }
+    let primary = select_primary_identity(&project_identities, &cfg.repo_path);
+    if let Some(primary) = primary {
+        let build_system = parse_build_system_from_fqn(&primary.fqn);
+        let (group_id, artifact_id) = parse_artifact_identity(&primary.fqn, build_system);
+        let version = parse_version_from_signature(&primary.signature);
+        graph_db
+            .upsert_repository(&cfg.repo_name, build_system, group_id, artifact_id, version)
+            .await?;
+    } else {
+        // No manifest declares an identity, in the batch or in the graph,
+        // which holds those of every unchanged file: one stored on the
+        // node comes from a manifest since deleted or gitignored (issue
+        // #185).
+        graph_db.upsert_repository_node(&cfg.repo_name).await?;
     }
 
-    // The declarations above are this repository's complete set, so an edge
-    // they no longer produce belongs to a dependency removed from its
-    // manifests (issue #68). The reverse sweep of a library only adds edges
-    // these same declarations resolve to.
-    for removed in graph_db
-        .delete_stale_repo_dependencies(&cfg.repo_name, &linked)
-        .await?
-    {
-        info!(
-            "Cross-repo link removed: '{}' -> '{}' (no longer declared)",
-            cfg.repo_name, removed
-        );
+    let known_as = primary.map(|primary| primary.fqn.clone());
+    let artifacts = published_artifacts(known_as, &project_identities);
+    link_dependencies(&cfg.repo_name, &artifacts, graph_db).await
+}
+
+/// A `DEPENDS_ON` edge: the consumer, and the repository it depends on.
+type Edge<'a> = (&'a str, &'a str);
+
+/// Gives `repo_name`, which builds `artifacts`, the `DEPENDS_ON` edges its
+/// declarations tell, and gives theirs to the repositories that declare one of
+/// them, or did until this run. Net contract: after a run of either side of a
+/// dependency, the edges are those a run of the consumer gives (issue #296).
+///
+/// All of it is read from the graph, not from what the run indexed: the
+/// manifests it did not re-parse are what makes re-indexing a consumer create
+/// edges to a library indexed afterwards.
+async fn link_dependencies(
+    repo_name: &str,
+    artifacts: &BTreeSet<String>,
+    graph_db: &GraphDb,
+) -> Result<()> {
+    let declaring = find_declaring(repo_name, artifacts, graph_db).await?;
+    let linked = graph_db.depends_on_edges(repo_name, 1, true).await?;
+    let consumers: BTreeSet<String> = declaring
+        .into_iter()
+        .flatten()
+        .map(|(consumer, _)| consumer)
+        .chain(linked.into_iter().map(|(_, consumer)| consumer))
+        .chain([repo_name.to_string()])
+        .collect();
+    let consumers: Vec<String> = consumers.into_iter().collect();
+
+    let declared = graph_db.find_declared_dependencies(&consumers).await?;
+    let builders = find_builders(declared.iter().map(|(_, named)| named), graph_db).await?;
+    let told = told_edges(&declared, &builders);
+    let stored = graph_db.find_direct_dependencies(&consumers).await?;
+    let stored: BTreeSet<Edge> = stored.iter().map(|(a, b)| (&**a, &**b)).collect();
+
+    let stale = stored.iter().filter(|edge| !told.contains_key(edge));
+    for (consumer, on) in changeable(repo_name, artifacts, &builders, stale.copied()) {
+        graph_db.delete_repo_dependency(consumer, on).await?;
+        info!("Cross-repo link removed: '{consumer}' -> '{on}' (no dependency is on it)");
     }
-
-    // Reverse sweep: indexing the *library* side creates DEPENDS_ON edges
-    // from already-indexed consumers without re-indexing them, and deletes
-    // those of consumers that no longer resolve to its identity. Net
-    // contract: re-indexing either side of the relationship updates the edge.
-    sweep_existing_consumers(&cfg.repo_name, identity.as_ref(), graph_db).await?;
-
+    for ((consumer, on), named) in told.iter().filter(|(edge, _)| !stored.contains(edge)) {
+        graph_db.upsert_repo_dependency(consumer, on).await?;
+        info!("Cross-repo link: '{consumer}' -> '{on}' (via build dependency: {named})");
+    }
     Ok(())
+}
+
+/// The edges that what each repository has `declared` tells, with the first
+/// dependency telling each.
+fn told_edges<'a>(
+    declared: &'a [(String, BuildDependencyRow)],
+    builders: &'a Builders,
+) -> BTreeMap<Edge<'a>, &'a str> {
+    let mut told = BTreeMap::new();
+    for (consumer, dependency) in declared {
+        if let Some(on) = builders.repository_of(consumer, dependency)
+            && on != consumer
+        {
+            told.entry((consumer.as_str(), on))
+                .or_insert(dependency.name.as_str());
+        }
+    }
+    told
+}
+
+/// Those of `edges` that a run of `repo_name`, which builds `artifacts`, can
+/// change: its own, those into it, and those into the others that build the
+/// same. The other edges of a consumer are left to its own run: it may be going
+/// on, with some of its declarations not in the graph yet.
+fn changeable<'a>(
+    repo_name: &str,
+    artifacts: &BTreeSet<String>,
+    builders: &Builders,
+    edges: impl Iterator<Item = Edge<'a>>,
+) -> Vec<Edge<'a>> {
+    let build_the_same: BTreeSet<&str> = artifacts
+        .iter()
+        .flat_map(|artifact| builders.building(artifact))
+        .collect();
+    edges
+        .filter(|(consumer, on)| {
+            [*consumer, *on].contains(&repo_name) || build_the_same.contains(on)
+        })
+        .collect()
 }
 
 /// The `ProjectIdentity` candidates of a run: the batch's and those the
@@ -269,19 +300,53 @@ fn jvm_probes(coordinates: &str) -> Vec<(&'static str, &str, &str)> {
     }
 }
 
-async fn match_dependency_to_repository(
-    dependency: &BuildDependencyRow,
+/// The FQNs of the identities a declared dependency may resolve to, in the
+/// order of [`dependency_lookup_probes`].
+fn named_artifacts(dependency: &BuildDependencyRow) -> Vec<String> {
+    dependency_lookup_probes(dependency)
+        .into_iter()
+        .map(|(build_system, group_id, artifact_id)| {
+            artifact_fqn(build_system, group_id, artifact_id)
+        })
+        .collect()
+}
+
+/// The FQN of the identity [`parse_artifact_identity`] reads these from.
+fn artifact_fqn(build_system: &str, group_id: &str, artifact_id: &str) -> String {
+    let separator = match (group_id, build_system) {
+        ("", _) => "",
+        (_, "npm") => "/",
+        _ => ":",
+    };
+    format!("{build_system}:{group_id}{separator}{artifact_id}")
+}
+
+/// The artifacts that other repositories may depend on a repository for: the
+/// one it is `known_as`, and those of the modules its `identities` tell that
+/// are no fixture nor example. By the FQNs of their identities.
+fn published_artifacts(
+    known_as: Option<String>,
+    identities: &[ProjectIdentityRow],
+) -> BTreeSet<String> {
+    let modules = identities
+        .iter()
+        .filter(|identity| !is_unpublished(&identity.file_path))
+        .map(|identity| identity.fqn.clone());
+    known_as.into_iter().chain(modules).collect()
+}
+
+/// The repositories building what the `dependencies` name.
+async fn find_builders<'a>(
+    dependencies: impl IntoIterator<Item = &'a BuildDependencyRow>,
     graph_db: &GraphDb,
-) -> Result<Option<String>> {
-    for (build_system, group_id, artifact_id) in dependency_lookup_probes(dependency) {
-        if let Some(repo) = graph_db
-            .find_repository_by_artifact(group_id, artifact_id, build_system)
-            .await?
-        {
-            return Ok(Some(repo));
-        }
-    }
-    Ok(None)
+) -> Result<Builders> {
+    let named: BTreeSet<String> = dependencies.into_iter().flat_map(named_artifacts).collect();
+    let named: Vec<String> = named.into_iter().collect();
+    let identities = graph_db.find_repository_identities().await?;
+    Ok(Builders::of(
+        identities,
+        graph_db.find_built_artifacts(&named).await?,
+    ))
 }
 
 /// The most selective substring of a declared dependency name under which a
@@ -329,109 +394,101 @@ pub(crate) fn reverse_sweep_needle(
     }
 }
 
-/// Resolve declared build-dependency names against the repository registry.
+/// Resolve the build dependencies `repo_name` declares against the registry of
+/// indexed repositories.
 ///
 /// For each name (in input order — never re-sorted, callers rely on the
 /// query's ORDER BY for stable output), returns the declared name verbatim
 /// together with the repository it resolves to, or `None` when no indexed
-/// repository matches. Resolution delegates entirely to
-/// [`match_dependency_to_repository`], so the probe precedence is shared
-/// with ingest linking — there is no second copy of the matching rules.
+/// repository matches. Those on a module of `repo_name` itself are left out:
+/// they are on no other repository, indexed or not. Resolution delegates
+/// entirely to [`Builders::repository_of`], shared with ingest linking — there
+/// is no second copy of the matching rules.
 pub(crate) async fn resolve_declared_dependencies(
+    repo_name: &str,
     dependencies: &[BuildDependencyRow],
     graph_db: &GraphDb,
 ) -> Result<Vec<(String, Option<String>)>> {
-    let mut resolved = Vec::with_capacity(dependencies.len());
-    for dependency in dependencies {
-        let repo = match_dependency_to_repository(dependency, graph_db).await?;
-        resolved.push((dependency.name.clone(), repo));
-    }
-    Ok(resolved)
+    let builders = find_builders(dependencies, graph_db).await?;
+    Ok(dependencies
+        .iter()
+        .map(|dependency| (dependency, builders.repository_of(repo_name, dependency)))
+        .filter(|(_, on)| *on != Some(repo_name))
+        .map(|(dependency, on)| (dependency.name.clone(), on.map(str::to_string)))
+        .collect())
 }
 
-/// Indexed repositories that declare `repo_name` as a build dependency,
-/// mapped to the first declared name that resolves back to it.
+/// What the other repositories declare that names one of the `artifacts`
+/// `repo_name` builds, each after the repository declaring it. Another one may
+/// build it too: [`Builders::repository_of`] tells which it is on.
 ///
-/// `Ok(None)` means the question is **unanswerable**: this repository has no
-/// matchable build identity (`reverse_sweep_needle` returned `None` — e.g.
-/// `build_system: "none"`, or a Maven identity without a group). This is
-/// deliberately distinct from `Ok(Some(empty))`, which means every indexed
-/// repository's declarations were checked and none resolves to it. Callers
-/// (the reverse sweep at ingest, and the reverse diagnostics in
-/// `cli_tools::deps`) must never render "nobody declares it" for `None`.
+/// `None` when none of them can be named ([`reverse_sweep_needle`]).
+async fn find_declaring(
+    repo_name: &str,
+    artifacts: &BTreeSet<String>,
+    graph_db: &GraphDb,
+) -> Result<Option<Vec<(String, BuildDependencyRow)>>> {
+    let needles: BTreeSet<String> = artifacts
+        .iter()
+        .filter_map(|fqn| {
+            let build_system = parse_build_system_from_fqn(fqn);
+            let (group_id, artifact_id) = parse_artifact_identity(fqn, build_system);
+            reverse_sweep_needle(build_system, group_id, artifact_id)
+        })
+        .collect();
+    if needles.is_empty() {
+        return Ok(None);
+    }
+    let needles: Vec<String> = needles.into_iter().collect();
+    let mut declaring = graph_db
+        .find_dependency_candidates(&needles, repo_name)
+        .await?;
+    declaring.retain(|(_, dependency)| {
+        let named = named_artifacts(dependency);
+        named.iter().any(|fqn| artifacts.contains(fqn))
+    });
+    Ok(Some(declaring))
+}
+
+/// Indexed repositories that depend on `repo_name`, known as `identity`, or on
+/// a module of it, mapped to the first declared name that resolves to it.
+///
+/// `Ok(None)` means the question is **unanswerable**: neither this repository
+/// nor a module of it has a matchable build identity (`reverse_sweep_needle`
+/// returned `None` for each — e.g. `build_system: "none"`, or a Maven identity
+/// without a group). This is deliberately distinct from `Ok(Some(empty))`,
+/// which means every indexed repository's declarations were checked and none
+/// resolves to it: `cli_tools::deps` must never render that for `None`.
 pub(crate) async fn find_declaring_consumers(
     repo_name: &str,
     identity: &RepoIdentity,
     graph_db: &GraphDb,
 ) -> Result<Option<BTreeMap<String, String>>> {
-    let Some(needle) = reverse_sweep_needle(
+    let known_as = artifact_fqn(
         &identity.build_system,
         &identity.group_id,
         &identity.artifact_id,
-    ) else {
+    );
+    let identities = graph_db.find_project_identities(repo_name).await?;
+    let artifacts = published_artifacts(Some(known_as), &identities);
+    let Some(declaring) = find_declaring(repo_name, &artifacts, graph_db).await? else {
         return Ok(None);
     };
 
-    let candidates = graph_db
-        .find_dependency_candidates(&needle, repo_name)
-        .await?;
-
-    let mut consumers: BTreeMap<String, String> = BTreeMap::new();
-    for (consumer, dependency) in candidates {
-        if consumer == repo_name {
-            continue;
-        }
-        if match_dependency_to_repository(&dependency, graph_db)
-            .await?
-            .as_deref()
-            == Some(repo_name)
-            && !consumers.contains_key(&consumer)
-        {
-            consumers.insert(consumer, dependency.name);
+    let builders = find_builders(declaring.iter().map(|(_, named)| named), graph_db).await?;
+    let mut consumers = BTreeMap::new();
+    for (consumer, dependency) in declaring {
+        if builders.repository_of(&consumer, &dependency) == Some(repo_name) {
+            consumers.entry(consumer).or_insert(dependency.name);
         }
     }
     Ok(Some(consumers))
 }
 
-/// Create `DEPENDS_ON` edges from already-indexed consumers to this
-/// repository, so a dependency edge appears the moment the library itself is
-/// indexed. Precision is delegated entirely to
-/// `match_dependency_to_repository`: the Cypher `CONTAINS` filter only
-/// narrows candidates (one `NodeIndexContainsScan` on the name text index),
-/// and an edge is created only when the authoritative matcher resolves the
-/// raw dependency name back to exactly this repository. There is no second
-/// copy of the matching rules. An edge the matcher no longer produces, the
-/// identity having changed or gone, is deleted (issue #185).
-async fn sweep_existing_consumers(
-    repo_name: &str,
-    identity: Option<&RepoIdentity>,
-    graph_db: &GraphDb,
-) -> Result<()> {
-    // Without a matchable identity, no consumer can declare this repo.
-    let consumers: Vec<String> = match identity {
-        Some(identity) => find_declaring_consumers(repo_name, identity, graph_db)
-            .await?
-            .map(|consumers| consumers.into_keys().collect())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    for consumer in &consumers {
-        graph_db.upsert_repo_dependency(consumer, repo_name).await?;
-        info!("Cross-repo link (reverse sweep): '{consumer}' -> '{repo_name}'");
-    }
-    for former in graph_db
-        .delete_stale_repo_dependents(repo_name, &consumers)
-        .await?
-    {
-        info!("Cross-repo link removed (reverse sweep): '{former}' -> '{repo_name}'");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::graph::BuiltArtifact;
 
     #[test]
     fn test_parse_build_system_maven() {
@@ -882,6 +939,77 @@ mod tests {
                 "{declared} must probe {identity}"
             );
         }
+    }
+
+    // ─── Every artifact a repository builds (issue #296) ───────────────────
+
+    #[test]
+    fn the_fqn_of_an_artifact_is_that_of_its_identity() {
+        for fqn in [
+            "maven:qa.lib:lib-api",
+            "gradle:qa.lib:core",
+            "npm:@qa/kit",
+            "npm:kit",
+            "cargo:qa-net",
+            "nuget:Acme.Net",
+        ] {
+            let build_system = parse_build_system_from_fqn(fqn);
+            let (group_id, artifact_id) = parse_artifact_identity(fqn, build_system);
+            assert_eq!(artifact_fqn(build_system, group_id, artifact_id), fqn);
+        }
+    }
+
+    /// Others may depend on the modules of a repository, not on its fixtures.
+    /// The one it is known by counts wherever its manifest is.
+    #[test]
+    fn a_repository_publishes_its_modules() {
+        let maven = "version: 1.0, build_system: maven";
+        let identities = [
+            project_identity("maven:qa:sample", "samples/pom.xml", maven),
+            project_identity("maven:qa:it", "api/src/test/pom.xml", maven),
+            project_identity("maven:qa:api", "libs/api/pom.xml", maven),
+        ];
+        let published = |known_as: Option<&str>| {
+            let known_as = known_as.map(str::to_string);
+            Vec::from_iter(published_artifacts(known_as, &identities))
+        };
+        assert_eq!(published(None), ["maven:qa:api"]);
+        assert_eq!(
+            published(Some("maven:qa:sample")),
+            ["maven:qa:api", "maven:qa:sample"]
+        );
+    }
+
+    /// A run moves the edge of a consumer to another repository building what
+    /// it depends on, and leaves alone the edges it cannot tell of.
+    #[test]
+    fn a_run_changes_the_edges_into_those_that_build_the_same() {
+        let artifact = |repo_name: &str| BuiltArtifact {
+            repo_name: repo_name.to_string(),
+            fqn: "maven:qa:api".to_string(),
+            file_path: "api/pom.xml".to_string(),
+            is_private: false,
+        };
+        let builders = Builders::of([], [artifact("lib"), artifact("fork")]);
+        let declared = ["qa:api:1.0", "qa:api:2.0", "qa:none:1.0"].map(|name| {
+            let dependency = BuildDependencyRow {
+                name: name.to_string(),
+                language: "xml".to_string(),
+            };
+            ("app".to_string(), dependency)
+        });
+        let told = told_edges(&declared, &builders);
+        assert_eq!(told, BTreeMap::from([(("app", "fork"), "qa:api:1.0")]));
+
+        let api = BTreeSet::from(["maven:qa:api".to_string()]);
+        let stale = [("app", "lib"), ("app", "other")];
+        let changed = |repo_name: &str, artifacts: &BTreeSet<String>| {
+            changeable(repo_name, artifacts, &builders, stale.into_iter())
+        };
+        assert_eq!(changed("fork", &api), [("app", "lib")]);
+        assert_eq!(changed("app", &BTreeSet::new()), stale);
+        assert_eq!(changed("other", &BTreeSet::new()), [("app", "other")]);
+        assert_eq!(changed("unrelated", &BTreeSet::new()), []);
     }
 
     // ─── Reverse sweep needles ─────────────────────────────────────────────

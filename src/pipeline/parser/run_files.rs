@@ -433,6 +433,66 @@ mod tests {
         }
     }
 
+    /// Issue #296: a Gradle project without a group of its own has the one that
+    /// a build file above it gives its subprojects, the nearest first, and
+    /// follows those looked at. The group of the root project is its own alone.
+    #[test]
+    fn a_gradle_subproject_follows_the_build_files_above_it() {
+        let root = repository(&[
+            (".git/HEAD", ""),
+            (".gitignore", "hidden/build.gradle\n"),
+            (
+                "build.gradle",
+                "group = 'org.root'\nallprojects {\n    group = 'org.qa'\n}\n",
+            ),
+            ("core/build.gradle", "plugins { id 'java' }\n"),
+            ("own/build.gradle", "group = 'org.own'\n"),
+            (
+                "plugins/build.gradle",
+                "subprojects {\n    group = 'org.qa.plugins'\n}\n",
+            ),
+            ("plugins/aws/build.gradle", ""),
+            ("libs/build.gradle", "group = 'org.libs'\n"),
+            ("libs/http/build.gradle", ""),
+            (
+                "hidden/build.gradle",
+                "subprojects { group = 'org.hidden' }\n",
+            ),
+            ("hidden/app/build.gradle", ""),
+        ]);
+        for (file, expected, looked_at) in [
+            ("core/build.gradle", "org.qa:core", &["build.gradle"][..]),
+            ("own/build.gradle", "org.own:own", &[]),
+            // The group of its own subprojects is not its own.
+            ("plugins/build.gradle", "org.qa:plugins", &["build.gradle"]),
+            (
+                "plugins/aws/build.gradle",
+                "org.qa.plugins:aws",
+                &["plugins/build.gradle"],
+            ),
+            (
+                "libs/http/build.gradle",
+                "org.qa:http",
+                &["build.gradle", "libs/build.gradle"],
+            ),
+            (
+                "hidden/app/build.gradle",
+                "org.qa:app",
+                &["build.gradle", "hidden/build.gradle"],
+            ),
+        ] {
+            let (names, built_from) = parse_alone(&root, file);
+            assert_eq!(names[0], expected, "{file}");
+            assert_eq!(built_from, looked_at, "{file}");
+        }
+        let alone = repository(&[
+            ("build.gradle", "group = 'org.root'\n"),
+            ("core/build.gradle", ""),
+        ]);
+        let (names, _) = parse_alone(&alone, "core/build.gradle");
+        assert_eq!(names, ["unknown:core"]);
+    }
+
     #[test]
     fn no_rust_repo_without_repo_path() {
         let files = RunFiles::new(&ParseConfig::default());
