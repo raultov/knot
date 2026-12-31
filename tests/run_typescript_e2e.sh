@@ -808,6 +808,92 @@ scratch_expect_every_run "$DOTTED_SCRATCH" "$DOTTED_REPO" dotted_calls \
 rm -rf "$DOTTED_SCRATCH"
 echo -e "${GREEN}✓ create calls UserService of user.service.ts, open User of user.ts, draw nothing of react.ts${NC}"
 
+# An identifier is a candidate as the query writes it (#299), and so is a name
+# that is its fifth word (#300), beside 60 functions closer to the rest of the
+# query. In many/ their names share a word with it as well, and fill the rows
+# that the probe of its first words fetches.
+echo ""
+echo "Scratch: knot search finds the identifiers a query contains (#299, #300)..."
+NAMED_SCRATCH="$(mktemp -d)"
+NAMED_REPO="typescript_scratch_search_names_e2e_repo"
+mkdir -p "$NAMED_SCRATCH/few" "$NAMED_SCRATCH/many"
+for i in $(seq -w 1 60); do
+    for named in few/step many/exportInvoice; do
+        printf '/** Export the customer invoice payment to the accounting archive. */\nexport function %s%s(invoice: string) { return invoice; }\n' \
+            "${named#*/}" "$i" >> "$NAMED_SCRATCH/${named%/*}/steps.ts"
+    done
+done
+cat > "$NAMED_SCRATCH/few/misc.ts" <<'TS'
+export function zorbifyLedger(k: number) { return k * 7; }
+export function quibblex(k: number) { return k * 7; }
+export function mend_gasket(k: number) { return k * 5; }
+export class HTTPServer2 {}
+export class TroveMaps {
+  build(k: number) { return k * 3; }
+}
+export function probeanchor(k: number) { return k * 9; }
+TS
+cp "$NAMED_SCRATCH/few/misc.ts" "$NAMED_SCRATCH/many/"
+scratch_index "$NAMED_SCRATCH" "$NAMED_REPO" --clean
+# The first of the 5 results of the query $2 in the directory $1. The trace of
+# the candidates goes to $NAMED_SCRATCH/trace.
+named_first() {
+    RUST_LOG=search_hybrid_context::rank=debug,knot::db::vector=debug "$KNOT_CLI_BIN" search "$2" -r "$NAMED_REPO" -p "$1" -m 5 -o json \
+        2> "$NAMED_SCRATCH/trace" | jq -r '.[0].name'
+}
+for query in "zorbifyLedger probeanchor export customer invoice payment" \
+    "mend_gasket probeanchor export customer invoice payment" \
+    "TroveMaps::build probeanchor export customer invoice"; do
+    name="${query%% *}"
+    scratch_expect "$(named_first few "$query")" "${name##*::}" "first result of '$query'"
+done
+for name in zorbifyLedger mend_gasket HTTPServer2 TroveMaps build; do
+    named_first many "${name/#build/TroveMaps::build} probeanchor export customer invoice payment" > /dev/null
+    grep -q " name=\"$name\" " "$NAMED_SCRATCH/trace" \
+        || scratch_fail "$name is no candidate among 60 functions sharing a word with the query"
+done
+for dir in few many; do
+    scratch_expect "$(named_first "$dir" "customer invoice payment probeanchor quibblex")" "quibblex" \
+        "first result of a query whose fifth word is a name, in $dir/"
+done
+echo -e "${GREEN}✓ camelCase, PascalCase, snake_case and qualified names are candidates, and so is the fifth word${NC}"
+# No two of these functions tie: the window holds its 24 candidates, and is
+# read once (#301).
+scratch_expect "$(grep -c 'channel="cosine"' "$NAMED_SCRATCH/trace") $(grep -c 'ties with others' "$NAMED_SCRATCH/trace" || true)" \
+    "24 0" "candidates by similarity, and second reads, without a tie"
+rm -rf "$NAMED_SCRATCH"
+echo -e "${GREEN}✓ a search without ties reads its candidates once${NC}"
+
+# 32 copies of a function, in directories that differ in accents only, which
+# the default model does not tell apart: 32 equal vectors, more than the 24
+# candidates of -m 5. Those kept are the first by path, never those Qdrant
+# happens to hold first, which another index of the same files changes (#301).
+echo ""
+echo "Scratch: of the results that tie, knot search keeps the first by path (#301)..."
+TIES_SCRATCH="$(mktemp -d)"
+TIES_REPO="typescript_scratch_search_ties_e2e_repo"
+for dir in {o,ó}{r,ŕ}{d,ď}{e,é}{r,ŕ}; do
+    mkdir -p "$TIES_SCRATCH/$dir"
+    printf '/** Refund the order of a customer. */\nexport function refundOrder(id: string) { return id; }\n' > "$TIES_SCRATCH/$dir/refund.ts"
+done
+ties_first_five() {
+    "$KNOT_CLI_BIN" search "$1" -r "$TIES_REPO" -m "$2" -o json 2>/dev/null | jq -r '[.[:5][].file_path] | join(" ")'
+}
+TIES_EXPECTED="order/refund.ts ordeŕ/refund.ts ordér/refund.ts ordéŕ/refund.ts orďer/refund.ts"
+for run in first second; do
+    scratch_index "$TIES_SCRATCH" "$TIES_REPO" --clean
+    # By similarity alone, then by the name of the function.
+    for query in "give a customer the money back" refundOrder; do
+        scratch_expect "$(ties_first_five "$query" 5)" "$TIES_EXPECTED" "the 5 results of '$query' after the $run full index"
+        scratch_expect "$(ties_first_five "$query" 100)" "$TIES_EXPECTED" "the first 5 of all 32 for '$query' after the $run full index"
+    done
+done
+# The control without ties above looks for this line of the trace.
+[[ "$(RUST_LOG=knot::db::vector=debug "$KNOT_CLI_BIN" search refundOrder -r "$TIES_REPO" -m 5 2>&1 > /dev/null)" == *"ties with others"* ]] \
+    || scratch_fail "the trace does not tell that the tied results were read on"
+rm -rf "$TIES_SCRATCH"
+echo -e "${GREEN}✓ order/refund.ts and the four next to it by path, with 5 results and with 100, after every full index${NC}"
+
 # Step 5: Summarize
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -837,6 +923,7 @@ echo "  ✓ Class members report only their own decorators"
 echo "  ✓ this.x reads and writes are references; real calls and getter reads are calls"
 echo "  ✓ Compact search answers: same-file samples, one-line summaries, brief detail"
 echo "  ✓ TS default imports of a module with dots in its name (user.service)"
+echo "  ✓ Search finds the identifiers a query contains, and keeps tied results by path"
 echo ""
 
 exit 0
