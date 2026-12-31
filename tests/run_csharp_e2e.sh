@@ -1163,6 +1163,37 @@ scratch_expect_every_run "$CS_US" "$CS_US_REPO" cs_us_edges \
 rm -rf "$CS_US"
 echo -e "${GREEN}✓ Every run gives the calls and the overrides of a full index${NC}"
 
+# Issue #298: `using static Topology.Helpers;` in Qa.Orders.Setup is the class
+# of Qa.Orders, whether the files of the others come before or after its own,
+# and in App one that the repository does not have. Relative.cs tells the calls
+# of Caller.cs which Motor it gives.
+echo ""
+echo "Scratch: a using static is read from its namespace, and names no class whose path only ends alike..."
+CS_ST="$(mktemp -d)"
+CS_ST_REPO="csharp_scratch_static_usings_e2e_repo"
+cs_st_helpers() {
+    printf 'namespace %s.Topology;\n\npublic static class Helpers\n{\n    public static void Link() { }\n    public static Motor Make() => null;\n    public class Motor { public void Open() { } }\n}\n' "$1" > "$CS_ST/$1.cs"
+}
+cs_st_helpers Other
+cs_st_helpers Qa.Orders
+cs_st_helpers Zeta
+printf 'namespace Qa.Orders.Setup;\n\nusing static Topology.Helpers;\n\npublic class Relative\n{\n    public Motor Run() { Link(); return Make(); }\n}\n' > "$CS_ST/Relative.cs"
+printf 'namespace Qa.Orders.Setup;\n\npublic class Caller\n{\n    public void Run(Relative relative) { relative.Run().Open(); }\n}\n' > "$CS_ST/Caller.cs"
+printf 'namespace App\n{\n    using static Topology.Helpers;\n\n    public class Use\n    {\n        public void Run() { Link(); }\n    }\n}\n' > "$CS_ST/App.cs"
+cs_st_edges() { scratch_edges "$CS_ST_REPO" "CALLS"; }
+CS_ST_CALLER="Qa.Orders.Setup.Caller.Run CALLS Qa.Orders.Setup.Relative.Run"
+CS_ST_CALLS="$CS_ST_CALLER,Qa.Orders.Setup.Caller.Run CALLS Qa.Orders.Topology.Helpers.Motor.Open,Qa.Orders.Setup.Relative.Run CALLS Qa.Orders.Topology.Helpers.Link,Qa.Orders.Setup.Relative.Run CALLS Qa.Orders.Topology.Helpers.Make"
+scratch_expect_every_run "$CS_ST" "$CS_ST_REPO" cs_st_edges "$CS_ST_CALLS" \
+    Relative.cs Caller.cs App.cs Qa.Orders.cs Other.cs
+rm "$CS_ST/Qa.Orders.cs"
+scratch_index "$CS_ST" "$CS_ST_REPO"
+scratch_expect "$(cs_st_edges)" "$CS_ST_CALLER" "calls once the class of Qa.Orders is deleted"
+cs_st_helpers Qa.Orders
+scratch_index "$CS_ST" "$CS_ST_REPO"
+scratch_expect "$(cs_st_edges)" "$CS_ST_CALLS" "calls once it is back"
+rm -rf "$CS_ST"
+echo -e "${GREEN}✓ Every run gives the calls of the class that the namespace leads to, or none${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
