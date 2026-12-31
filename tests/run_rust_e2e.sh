@@ -1281,6 +1281,126 @@ rm -rf "$REEXPORT_DIR"
 echo -e "${GREEN}✓ prelude::Store and crate::* lead to the module the prelude re-exports, also once it is edited${NC}"
 
 echo ""
+echo "Test 61: in the else of an if let, a name is the parameter again (#304)..."
+ELSE_DIR=$(mktemp -d)
+mkdir -p "$ELSE_DIR/src"
+printf '[package]\nname = "qa-else"\nversion = "0.1.0"\nedition = "2024"\n' > "$ELSE_DIR/Cargo.toml"
+printf 'pub mod app;\npub mod sound;\n' > "$ELSE_DIR/src/lib.rs"
+cat > "$ELSE_DIR/src/sound.rs" <<'RS'
+pub struct Pcm;
+impl Pcm {
+    pub fn size(&self) -> usize { 1 }
+}
+pub struct Ring;
+impl Ring {
+    pub fn size(&self) -> usize { 2 }
+}
+RS
+cat > "$ELSE_DIR/src/app.rs" <<'RS'
+use crate::sound::{Pcm, Ring};
+
+pub fn in_then(p: &Pcm, other: Option<Ring>) -> usize {
+    if let Some(p) = other { p.size() } else { 0 }
+}
+pub fn in_chain(p: &Pcm, other: Option<Ring>) -> usize {
+    if let Some(p) = other && p.size() > 1 { 1 } else { 0 }
+}
+pub fn in_else(p: &Pcm, other: Option<Ring>) -> usize {
+    if let Some(p) = other { 0 } else { p.size() }
+}
+pub fn in_else_if(p: &Pcm, other: Option<Ring>) -> usize {
+    if let Some(p) = other { 0 } else if p.size() > 1 { 1 } else { 2 }
+}
+pub fn in_last_else(p: &Pcm, other: Option<Ring>, last: Option<Ring>) -> usize {
+    if let Some(p) = other { 0 } else if let Some(p) = last { 1 } else { p.size() }
+}
+pub fn in_let_else(p: &Pcm, other: Option<Ring>) -> usize {
+    let Some(p) = other else { return p.size() };
+    0
+}
+RS
+size_callers() {
+    echo "$(scratch_callers Pcm::size qa-rselse) / $(scratch_callers Ring::size qa-rselse)"
+}
+scratch_expect_every_run "$ELSE_DIR" qa-rselse size_callers \
+    "in_else,in_else_if,in_last_else,in_let_else / in_chain,in_then" src/app.rs src/sound.rs
+rm -rf "$ELSE_DIR"
+echo -e "${GREEN}✓ p.size() is Ring::size in the rest of the condition and in its block, Pcm::size in every else${NC}"
+
+echo ""
+echo "Test 62: a module, a type or a function named with a keyword is found by its r# paths (#302)..."
+RAW_DIR=$(mktemp -d)
+mkdir -p "$RAW_DIR/src"
+printf '[package]\nname = "qa-raw"\nversion = "0.1.0"\nedition = "2021"\n' > "$RAW_DIR/Cargo.toml"
+printf 'pub mod app;\npub mod plain;\npub mod prelude;\npub mod r#type;\n' > "$RAW_DIR/src/lib.rs"
+raw_module() { # <module>: what both declare, homonyms of one another
+    cat > "$RAW_DIR/src/$1.rs" <<'RS'
+pub fn parse() {}
+pub fn r#match() {}
+pub trait Store {}
+pub struct Kind;
+impl Kind {
+    pub fn fetch(&self) {}
+    pub fn r#try(&self) {}
+}
+RS
+}
+raw_module type
+raw_module plain
+printf 'pub fn r#final() {}\n' >> "$RAW_DIR/src/plain.rs"
+printf 'pub use crate::r#type::Kind as Renamed;\n' > "$RAW_DIR/src/prelude.rs"
+cat > "$RAW_DIR/src/app.rs" <<'RS'
+use crate::prelude::Renamed;
+use crate::r#type::{self, r#match as matches, Store};
+
+pub struct Disk;
+impl Store for Disk {}
+pub struct Tape;
+impl crate::r#type::Store for Tape {}
+pub mod r#fn {
+    pub fn parse() {}
+}
+pub fn control() { crate::plain::parse(); }
+pub fn by_path() { crate::r#type::parse(); }
+pub fn by_use() { r#type::parse(); }
+pub fn by_rename() { matches(); }
+pub fn inline() { r#fn::parse(); }
+pub fn in_macro() { println!("{:?}", crate::r#type::parse()); }
+pub fn typed(kind: &crate::r#type::Kind, r#in: Renamed) {
+    kind.fetch();
+    r#in.r#try();
+}
+RS
+raw_edges() {
+    scratch_edges qa-rsraw "CALLS|IMPLEMENTS" | sed 's/qa_raw:://g'
+}
+RAW_EXPECTED="app::Disk IMPLEMENTS type::Store,app::Tape IMPLEMENTS type::Store"
+RAW_EXPECTED+=",app::by_path CALLS type::parse,app::by_rename CALLS type::match,app::by_use CALLS type::parse"
+RAW_EXPECTED+=",app::control CALLS plain::parse,app::in_macro CALLS type::parse,app::inline CALLS app::fn::parse"
+RAW_EXPECTED+=",app::typed CALLS type::Kind::fetch,app::typed CALLS type::Kind::try"
+scratch_expect_every_run "$RAW_DIR" qa-rsraw raw_edges "$RAW_EXPECTED" src/app.rs src/type.rs src/prelude.rs src/lib.rs
+for name in "r#type::parse" "type::parse" "qa_raw::r#type::parse"; do
+    scratch_expect "$(scratch_callers "$name" qa-rsraw)" "by_path,by_use,in_macro" "callers of $name"
+done
+for name in "r#type::r#match" "type::match" "r#match" "match"; do
+    scratch_expect "$(scratch_callers "$name" qa-rsraw)" "by_rename" "callers of $name"
+done
+# Declared after its caller, whose file is unchanged and writes it r#final: until
+# then, the only one of the crate stands for it.
+printf 'pub fn late() { crate::r#type::r#final(); }\n' >> "$RAW_DIR/src/app.rs"
+scratch_index "$RAW_DIR" qa-rsraw
+scratch_expect "$(scratch_callers "plain::final" qa-rsraw)" "late" "callers of plain::final, the only one"
+printf 'pub fn r#final() {}\n' >> "$RAW_DIR/src/type.rs"
+for flag in "" --clean; do
+    # shellcheck disable=SC2086
+    scratch_index "$RAW_DIR" qa-rsraw $flag
+    scratch_expect "$(scratch_callers "type::final" qa-rsraw)" "late" "callers of type::final (${flag:-incremental})"
+    scratch_expect "$(scratch_callers "plain::final" qa-rsraw)" "" "callers of plain::final (${flag:-incremental})"
+done
+rm -rf "$RAW_DIR"
+echo -e "${GREEN}✓ r#type and type are one name in paths, imports, types, macros and impl blocks, and for knot callers${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1322,6 +1442,8 @@ echo "  - calls after an item declared in a function body belong to the function
 echo "  - path calls with explicit generic arguments bind like their plain form (#202)"
 echo "  - the written type of a variable decides the method called on it (#206)"
 echo "  - traits and types imported from a pub use are told from their homonyms (#219)"
+echo "  - the names an if let binds are those of its condition and its block (#304)"
+echo "  - r#type and type are one name, in the index and for knot callers (#302)"
 echo ""
 
 # Step 5: Summarize
