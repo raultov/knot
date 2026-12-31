@@ -58,7 +58,8 @@ pub enum ReferenceIntent {
     /// Examples: `prop: SomeType`, `returns: ReturnType`, `param: ArgType`
     TypeReference {
         /// The referenced type name; in Rust its path, written as that of
-        /// [`ReferenceIntent::RustPathCall`].
+        /// [`ReferenceIntent::RustPathCall`], and for a `using static` of C#
+        /// what [`super::ImportScope::static_usings`] holds.
         type_name: String,
         /// Line number where the reference appears.
         line: usize,

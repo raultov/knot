@@ -26,6 +26,7 @@ pub(crate) const OF_FILE: &str = "::";
 const PACKAGE: &str = "@package ";
 const IMPORT: &str = "@import ";
 const WILDCARD: &str = "@wildcard ";
+const STATIC: &str = "@static ";
 const MODULE: &str = "@module ";
 const EXPORTED: &str = "@exported ";
 
@@ -102,6 +103,8 @@ pub(crate) fn imports_of(facts: &[String], scope: &ImportScope) -> Vec<String> {
         }
     }
     imports.extend(scope.wildcards.iter().map(|it| format!("{WILDCARD}{it}")));
+    let used = scope.static_usings.iter();
+    imports.extend(used.map(|it| format!("{STATIC}{it}")));
     imports
 }
 
@@ -113,6 +116,8 @@ pub(crate) fn scope_of(facts: &[String]) -> ImportScope {
             scope.package = Some(package.to_string());
         } else if let Some(path) = fact.strip_prefix(WILDCARD) {
             scope.wildcards.push(path.to_string());
+        } else if let Some(path) = fact.strip_prefix(STATIC) {
+            scope.static_usings.push(path.to_string());
         } else if let Some((name, path)) = fact.split_once('=') {
             let named = |name: &str| (name.to_string(), path.to_string());
             if let Some(name) = name.strip_prefix(IMPORT) {
@@ -191,6 +196,7 @@ mod tests {
             package: Some("com.x".to_string()),
             imports: vec![pair("Usage", "com.y.Usage"), pair("Other", "com.y.Other")],
             wildcards: vec!["com.z".to_string()],
+            static_usings: vec!["Qa::Topology.Helpers".to_string()],
             module_sources: vec![pair("a", "./a"), pair("Usage", "./usage")],
             imported_names: vec![pair("Usage", "default"), pair("a", "*")],
             ..ImportScope::default()
@@ -201,10 +207,11 @@ mod tests {
         assert_eq!(kept.package, scope.package);
         assert_eq!(kept.imports, scope.imports[..1]);
         assert_eq!(kept.wildcards, scope.wildcards);
+        assert_eq!(kept.static_usings, scope.static_usings);
         assert_eq!(kept.imported_names, scope.imported_names[..1]);
         assert_eq!(kept.imported("Usage"), Some("com.y.Usage"));
         assert!(kept.is_module());
         let naming = imports_naming(imports.iter().map(String::as_str), "Usage");
-        assert_eq!(naming.len(), 5, "{naming:?}");
+        assert_eq!(naming.len(), 6, "{naming:?}");
     }
 }

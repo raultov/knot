@@ -416,6 +416,10 @@ public class Builder : Base {{ }}"
             format!("namespace Qa.Orders.Setup {{ using Billing.Topology; {class} }}"),
             "Qa.Billing.Topology",
         ),
+        (
+            format!("namespace Qa.Orders.Setup;\n#if NET8_0\nusing Topology;\n#endif\n{class}"),
+            "Qa.Orders.Topology",
+        ),
         // Neither is read from a namespace.
         (
             format!("namespace Qa.Orders.Setup {{ using global::Topology; {class} }}"),
@@ -444,6 +448,189 @@ public class Builder : Base {{ }}"
             "{code}"
         );
     }
+}
+
+/// A class `Helpers` in the namespace `namespace`, in a file named after it.
+fn csharp_helpers(namespace: &str) -> String {
+    format!(
+        "
+=== {namespace}.cs
+namespace {namespace};
+public static class Helpers {{
+    public static void Link() {{ }}
+    public static Motor Make() => null;
+    public class Motor {{ public void Open() {{ }} }}
+}}"
+    )
+}
+
+/// What the other files of `tree` call and refer to of its classes `Helpers`.
+fn used_of_helpers(tree: &str) -> Vec<String> {
+    let kinds = [RelationshipType::Calls, RelationshipType::References];
+    let edges = kinds.map(|kind| edges_of_tree(tree, &kind)).concat();
+    let edges = edges.iter().filter_map(|edge| edge.split_once(" -> "));
+    let used = edges.filter(|(source, _)| !source.contains("Helpers"));
+    let used = used.filter(|(_, target)| target.contains("Helpers"));
+    used.map(|(_, target)| target.to_string()).collect()
+}
+
+/// Issue #298: so is a `using static`, which names the first class that
+/// exists. The methods called and handed over and the nested types are those
+/// of that class, whatever the order of the files.
+#[test]
+fn a_static_using_of_csharp_is_read_from_its_namespace() {
+    let class = "class Use { Motor Own; void Run() { Link(); Make().Open(); Bus.On(Link); } }";
+    let near = "Qa.Orders.Topology";
+    for (code, meant) in [
+        (
+            format!("namespace Qa.Orders.Setup; using static Topology.Helpers; {class}"),
+            near,
+        ),
+        (
+            format!("namespace Qa.Orders.Setup {{ using static Topology.Helpers; {class} }}"),
+            near,
+        ),
+        (
+            format!(
+                "namespace Qa {{ namespace Orders.Setup {{ using static Topology.Helpers; {class} }} }}"
+            ),
+            near,
+        ),
+        (
+            format!(
+                "namespace Qa.Orders.Setup;\n#if NET8_0\nusing System;\n#else\nusing static Topology.Helpers;\n#endif\n{class}"
+            ),
+            near,
+        ),
+        (
+            format!("namespace Qa.Orders.Setup; using static Qa.Orders.Topology.Helpers; {class}"),
+            near,
+        ),
+        (
+            format!("using static Qa.Orders.Topology.Helpers; namespace Qa.Orders.Setup; {class}"),
+            near,
+        ),
+        // A type of a namespace that the file uses.
+        (
+            format!("using {near}; namespace Qa.Orders.Setup {{ using static Helpers; {class} }}"),
+            near,
+        ),
+        // None of these is read from a namespace.
+        (
+            format!("namespace Qa.Orders.Setup; using static global::Topology.Helpers; {class}"),
+            "Topology",
+        ),
+        (
+            format!("using static Topology.Helpers; namespace Qa.Orders.Setup; {class}"),
+            "Topology",
+        ),
+        (
+            format!("global using static Topology.Helpers; namespace Qa.Orders.Setup; {class}"),
+            "Topology",
+        ),
+    ] {
+        for other in ["Other.Topology", "Zeta.Topology"] {
+            let types = [other, near, "Topology"].map(csharp_helpers).concat();
+            let mut used = used_of_helpers(&format!("{types}\n=== Use.cs\n{code}\n"));
+            // The directive itself, outside a namespace in braces.
+            used.retain(|target| *target != format!("{meant}.Helpers"));
+            let expected = ["Link", "Make", "Motor.Open", "Motor", "Link"];
+            let expected = expected.map(|member| format!("{meant}.Helpers.{member}"));
+            assert_eq!(used, expected, "{code}");
+        }
+    }
+}
+
+/// A `using static` of a class that is not in the repository brings nothing
+/// of another one whose path ends alike.
+#[test]
+fn a_static_using_of_csharp_names_no_class_by_the_end_of_its_path() {
+    let class = "class Use { void Run() { Link(); Bus.On(Link); } }";
+    let other = csharp_helpers("Other.Topology");
+    for code in [
+        format!("namespace Qa.Setup; using static Topology.Helpers; {class}"),
+        format!("namespace Qa.Setup; using static Helpers; {class}"),
+        format!("namespace Qa.Setup; using static global::Topology.Helpers; {class}"),
+        format!("using static Topology.Helpers; namespace Qa.Setup; {class}"),
+        // A `using` brings the types of a namespace, not the namespaces in it.
+        format!("using Other; namespace Qa.Setup {{ using static Topology.Helpers; {class} }}"),
+    ] {
+        let used = used_of_helpers(&format!("{other}\n=== Use.cs\n{code}\n"));
+        assert_eq!(used, [""; 0], "{code}");
+    }
+}
+
+/// The path of a `using static` may go through a type, generic or not, that
+/// declares the last one or inherits it.
+#[test]
+fn a_static_using_of_csharp_may_name_a_nested_type() {
+    let topology = |namespace: &str| {
+        format!(
+            "
+=== {namespace}.cs
+namespace {namespace}.Topology;
+public class Box<T> {{ public static class Inner {{ public static void Dig() {{ }} }} }}
+public class Crate : Box<int> {{ }}"
+        )
+    };
+    let types = ["Other", "Qa"].map(topology).concat();
+    for path in ["Box<int>.Inner", "Crate.Inner"] {
+        let class = "class Use { void Run() { Dig(); } }";
+        let code = format!("namespace Qa.Setup; using static Topology.{path}; {class}");
+        assert_eq!(
+            edges_of_tree(
+                &format!("{types}\n=== Use.cs\n{code}\n"),
+                &RelationshipType::Calls
+            ),
+            ["Qa.Setup.Use.Run -> Qa.Topology.Box.Inner.Dig"],
+            "{path}"
+        );
+    }
+}
+
+/// The classes that the `using static` of one namespace name are read
+/// together, before those of the namespaces around. Each brings what it
+/// declares, not what it inherits.
+#[test]
+fn the_static_usings_of_csharp_are_read_by_namespace() {
+    let edges = edges_of_tree(
+        "
+=== Topology.cs
+namespace Qa.Topology;
+public class Base { public static void Inherited() { } }
+public class Near : Base { public static void Link() { } }
+public static class AsNear { public static void Link(int size) { } }
+public static class Far {
+    public static void Link() { }
+    public static void Outer() { }
+    public static void Inherited() { }
+}
+=== Use.cs
+using static Qa.Topology.Far;
+namespace Qa.Setup {
+    using static Topology.Near;
+    using static Topology.AsNear;
+    class Use {
+        void A() { Link(); }
+        void B() { Link(1); }
+        void C() { Outer(); }
+        void D() { Inherited(); }
+    }
+}
+namespace Qa.Other { class Use { void A() { Link(); } } }
+",
+        &RelationshipType::Calls,
+    );
+    assert_eq!(
+        edges,
+        [
+            "Qa.Other.Use.A -> Qa.Topology.Far.Link",
+            "Qa.Setup.Use.A -> Qa.Topology.Near.Link",
+            "Qa.Setup.Use.B -> Qa.Topology.AsNear.Link",
+            "Qa.Setup.Use.C -> Qa.Topology.Far.Outer",
+            "Qa.Setup.Use.D -> Qa.Topology.Far.Inherited",
+        ]
+    );
 }
 
 /// The base of a Python class is what its module or its import says, even one

@@ -17,6 +17,7 @@
 
 use std::iter::successors;
 
+use super::refs::qualified_base_name;
 use crate::models::ImportScope;
 use crate::pipeline::parser::utils::node_text;
 use tree_sitter::Node;
@@ -48,41 +49,67 @@ pub(crate) fn extract_import_scope(root: Node<'_>, source: &[u8]) -> ImportScope
         package: extract_file_scoped_namespace(root, source),
         ..ImportScope::default()
     };
-    collect_usings(root, "", source, &mut scope);
+    collect_usings(root, source, &mut scope);
     scope
 }
 
-/// Adds to `scope` the `using` directives of `node`, which is in the namespace
-/// `around`, empty for none.
-fn collect_usings(node: Node<'_>, around: &str, source: &[u8], scope: &mut ImportScope) {
-    let mut around = around.to_string();
+/// Adds to `scope` the `using` directives of `node` and of the namespaces in
+/// it, those written under an `#if` included.
+fn collect_usings(node: Node<'_>, source: &[u8], scope: &mut ImportScope) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "using_directive" => add_using(child, &around, source, scope),
-            "declaration_list" => collect_usings(child, &around, source, scope),
-            "namespace_declaration" => {
-                collect_usings(child, &namespace_in(&around, child, source), source, scope);
-            }
-            // What follows `namespace Qa;` is in it.
-            "file_scoped_namespace_declaration" => around = namespace_in(&around, child, source),
+            "using_directive" => add_using(child, source, scope),
+            "declaration_list"
+            | "namespace_declaration"
+            | "preproc_if"
+            | "preproc_elif"
+            | "preproc_else" => collect_usings(child, source, scope),
             _ => {}
         }
     }
 }
 
-/// The path of the namespace `declaration`, written in the namespace `around`.
-fn namespace_in(around: &str, declaration: Node<'_>, source: &[u8]) -> String {
-    let name = declaration.child_by_field_name("name");
-    let name = name.map(|name| node_text(name, source)).unwrap_or_default();
-    match around {
-        "" => name,
-        _ => format!("{around}.{name}"),
-    }
+/// The path of the namespace `directive` is written in, empty for none.
+fn namespace_around(directive: Node<'_>, source: &[u8]) -> String {
+    let around = build_csharp_fqn_prefix(directive, source).or_else(|| {
+        // What follows `namespace Qa;` is in it.
+        let file = successors(Some(directive), Node::parent).last()?;
+        let mut cursor = file.walk();
+        let mut before = file
+            .children(&mut cursor)
+            .take_while(|child| child.start_byte() < directive.start_byte());
+        let declaration = before.find(|it| it.kind() == "file_scoped_namespace_declaration")?;
+        Some(node_text(declaration.child_by_field_name("name")?, source))
+    });
+    around.unwrap_or_default()
 }
 
-/// Adds what `directive`, written in the namespace `around`, brings in.
-fn add_using(directive: Node<'_>, around: &str, source: &[u8], scope: &mut ImportScope) {
+/// What `directive` names if it is a `using static`, as
+/// [`ImportScope::static_usings`] holds it.
+pub(super) fn static_using(directive: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut cursor = directive.walk();
+    let mut children = directive.children(&mut cursor);
+    children.find(|child| child.kind() == "static")?;
+    let path = children.find(|child| child.is_named() && child.kind() != "comment")?;
+    // The `global` of `global::Qa.Helpers`, which is none of its names.
+    let first = successors(Some(path), |name| name.child_by_field_name("qualifier")).last()?;
+    let alias = first.child_by_field_name("alias");
+    let alias = alias.map(|alias| node_text(alias, source) + "::");
+    let (around, alias) = (
+        namespace_around(directive, source),
+        alias.unwrap_or_default(),
+    );
+    let path = qualified_base_name(path, source)?;
+    Some(format!("{around}::{alias}{path}"))
+}
+
+/// Adds what `directive` brings in.
+fn add_using(directive: Node<'_>, source: &[u8], scope: &mut ImportScope) {
+    if let Some(used) = static_using(directive, source) {
+        scope.static_usings.push(used);
+        return;
+    }
     let alias = directive.child_by_field_name("name");
     let mut cursor = directive.walk();
     let path = directive
@@ -97,15 +124,12 @@ fn add_using(directive: Node<'_>, around: &str, source: &[u8], scope: &mut Impor
     let global = path.strip_prefix("global::");
     // In the namespace `Qa.Bus`, `using Topology;` is that of `Qa.Bus`, else
     // that of `Qa`.
-    let around = Some(around).filter(|around| !around.is_empty() && global.is_none());
+    let around = namespace_around(directive, source);
+    let around = Some(around.as_str()).filter(|around| !around.is_empty() && global.is_none());
     let around = successors(around, |around| Some(around.rsplit_once('.')?.0));
     let path = global.unwrap_or(path).to_string();
-    let is_static = directive
-        .children(&mut directive.walk())
-        .any(|child| child.kind() == "static");
     match alias {
         Some(alias) => scope.imports.push((node_text(alias, source), path)),
-        None if is_static => scope.static_wildcards.push(path),
         None => {
             let relative = around.map(|around| format!("{around}.{path}"));
             scope.wildcards.extend(relative);

@@ -277,10 +277,62 @@ fn types_ending_with<'a>(path: &str, file: &str, ctx: &'a ResolutionContext<'_>)
     fqns
 }
 
+/// The type a `using static` of C# names, the first of these that exists: the
+/// path `used`, read from the namespace `around` it is written in, from each
+/// one around that, and from none (issue #298). A `using` of the file may
+/// bring in the type its path starts with, never a namespace. A type of any
+/// other namespace, whatever its path ends with, is not the one meant.
+fn type_used<'a>(
+    (around, used): (&str, &str),
+    scope: &ImportScope,
+    file: &'a str,
+    ctx: &'a ResolutionContext<'_>,
+) -> Option<SeenType<'a>> {
+    let seen = |fqn: &str| {
+        seen_type(fqn, file, ctx).or_else(|| {
+            let (outer, nested) = fqn.rsplit_once('.')?;
+            member_type(seen_type(outer, file, ctx)?, nested, ctx)
+        })
+    };
+    if let Some(path) = used.strip_prefix("global::") {
+        return seen(path);
+    }
+    let first = used.split('.').next()?;
+    scopes_around(Some(around).filter(|around| !around.is_empty()))
+        .find_map(|around| seen(&format!("{around}.{used}")))
+        .or_else(|| seen(used))
+        .or_else(|| {
+            let brought = |by: &&String| seen(&format!("{by}.{first}")).is_some();
+            let mut brought = scope.wildcards.iter().filter(brought);
+            brought.find_map(|by| seen(&format!("{by}.{used}")))
+        })
+}
+
+/// The types whose static members and nested types code of C# names alone at
+/// `caller`: those a `using static` of each namespace around it names, the
+/// innermost first, and then those of the whole file.
+pub(super) fn static_usings<'a>(
+    caller: &CallerScope<'a>,
+    scope: &'a ImportScope,
+    ctx: &'a ResolutionContext<'_>,
+) -> impl Iterator<Item = Vec<SeenType<'a>>> {
+    let file = caller.file_path;
+    let namespaces = scopes_around(caller.enclosing_class_fqn)
+        .chain(scopes_around(scope.package.as_deref()))
+        .chain([""]);
+    namespaces.map(move |namespace| {
+        let used = scope.static_usings.iter();
+        let used = used.filter_map(|used| used.split_once("::"));
+        used.filter(|(around, _)| *around == namespace)
+            .filter_map(|used| type_used(used, scope, file, ctx))
+            .collect()
+    })
+}
+
 /// C#: an alias of the file, then a type of the namespaces around the caller,
-/// the innermost first, then one of the namespaces the file uses. A project
-/// may use others for all its files: a type of another namespace is meant
-/// when it is the only one of its name.
+/// the innermost first, then one of the namespaces the file uses, or nested in
+/// a type of a `using static`. A project may use others for all its files: a
+/// type of another namespace is meant when it is the only one of its name.
 fn csharp_type<'a>(
     names: &[&str],
     scope: &ImportScope,
@@ -292,11 +344,13 @@ fn csharp_type<'a>(
         names.splice(..1, aliased.split('.'));
     }
     let in_scope = |path: &str| {
+        let used = static_usings(caller, scope, ctx).flatten();
         scopes_around(caller.enclosing_class_fqn)
             .chain(scopes_around(scope.package.as_deref()))
             .map(|around| format!("{around}.{path}"))
             .chain([path.to_string()])
             .chain(scope.wildcards.iter().map(|used| format!("{used}.{path}")))
+            .chain(used.map(|class| format!("{}.{path}", class.fqn)))
             .find_map(|fqn| seen_type(&fqn, caller.file_path, ctx))
     };
     let file = caller.file_path;
@@ -478,6 +532,14 @@ pub(super) fn referenced_type(
         Language::JavaScript | Language::Python => return module_type(name, caller, ctx),
         Language::Cpp => return Some(cpp::referenced_cpp_type(name, caller, ctx)),
         _ => {}
+    }
+    // What a `using static` names, the only one written so.
+    if caller.language == Language::CSharp
+        && let Some(used) = name.split_once("::")
+    {
+        let scope = ctx.import_scopes.get(caller.file_path)?;
+        let class = type_used(used, scope, caller.file_path, ctx);
+        return Some(class.and_then(|class| type_of_fqn(class.fqn, class.from, ctx)));
     }
     let is_jvm = matches!(
         caller.language,

@@ -10,7 +10,8 @@ use super::calls::{
 use super::context::ResolutionContext;
 use super::modules::{Denoted, Used};
 use super::named_types::{
-    NamedType, enclosing_types, imported_member, is_type_identifier, named_type, type_of_fqn,
+    NamedType, enclosing_types, imported_member, is_type_identifier, named_type, seen_type,
+    static_usings, type_of_fqn,
 };
 use super::projects::SeenType;
 use super::receivers::{is_method, owner_of};
@@ -209,17 +210,53 @@ fn of_enclosing_types(
         .or_else(|| enclosing_types(caller, ctx).find_map(member))
 }
 
-/// A static member a Java or C# file imports.
+/// A static member a Java or Groovy file imports, or a C# one uses. The import
+/// names its type in full: one whose path only ends alike is another.
 fn of_static_import(
     intent: &CallIntent,
     caller: &CallerScope<'_>,
     scope: &ImportScope,
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
+    if caller.language == Language::CSharp {
+        return of_static_using(intent, caller, scope, ctx);
+    }
     scope
         .static_owners(&intent.method)
         .into_iter()
-        .find_map(|owner| resolve_in_type_hierarchy(caller.sees(owner), intent, ctx))
+        .filter_map(|owner| seen_type(owner, caller.file_path, ctx))
+        .find_map(|owner| resolve_in_type_hierarchy(owner, intent, ctx))
+}
+
+/// The same for the `using static` of C#: what a type declares, without what
+/// it inherits. All those of the innermost namespace that have one of that
+/// name are its overloads, and hide those of the namespaces around.
+fn of_static_using(
+    intent: &CallIntent,
+    caller: &CallerScope<'_>,
+    scope: &ImportScope,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    static_usings(caller, scope, ctx).find_map(|used| {
+        let members = used.into_iter().flat_map(|SeenType { fqn, from }| {
+            let member = format!("{fqn}.{}", intent.method);
+            let mut own: Vec<Uuid> = ctx.declared_as(&member, from).collect();
+            own.retain(|uuid| !ctx.is_shadowed_dependency(uuid, fqn));
+            own
+        });
+        fitting(&members.collect::<Vec<_>>(), intent, ctx)
+    })
+}
+
+/// Of the functions `declared`, the one taking exactly the arguments given,
+/// before one that may take them, before the first.
+fn fitting(declared: &[Uuid], intent: &CallIntent, ctx: &ResolutionContext<'_>) -> Option<Uuid> {
+    let arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|all| all.get(uuid).copied());
+    let exact = |uuid: &&Uuid| intent.arg_count.is_some() && arity(uuid) == intent.arg_count;
+    let may_fit = |uuid: &&Uuid| has_arity(uuid, intent, ctx);
+    let fitting = declared.iter().find(exact);
+    let fitting = fitting.or_else(|| declared.iter().find(may_fit));
+    fitting.or_else(|| declared.first()).copied()
 }
 
 /// A function the file imports or its package declares, or a method of what
@@ -233,15 +270,9 @@ fn kotlin_function(
     ctx: &ResolutionContext<'_>,
 ) -> Option<Uuid> {
     let name = intent.method.as_str();
-    // One taking exactly the arguments given before one that may take them.
     let fitting = |fqn: &str| {
         let declared: Vec<Uuid> = ctx.declared_as(fqn, caller.file_path).collect();
-        let arity = |uuid: &Uuid| ctx.uuid_to_arg_count.and_then(|all| all.get(uuid).copied());
-        let exact = |uuid: &&Uuid| intent.arg_count.is_some() && arity(uuid) == intent.arg_count;
-        let may_fit = |uuid: &&Uuid| has_arity(uuid, intent, ctx);
-        let fitting = declared.iter().find(exact);
-        let fitting = fitting.or_else(|| declared.iter().find(may_fit));
-        fitting.or_else(|| declared.first()).copied()
+        fitting(&declared, intent, ctx)
     };
     if scope.imported(name).is_some() {
         return imported_member(scope, name, ctx).and_then(|(fqn, _)| fitting(fqn));

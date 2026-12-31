@@ -38,9 +38,13 @@ pub struct ImportScope {
     /// (`import static com.x.Paths.BASE`). Kept apart from `imports`, which
     /// name types.
     pub static_imports: Vec<(String, String)>,
-    /// Types whose static members a Java or C# file imports on demand
-    /// (`import static com.x.Paths.*`, `using static Com.X.Paths;`).
+    /// Types whose static members a Java or Groovy file imports on demand
+    /// (`import static com.x.Paths.*`).
     pub static_wildcards: Vec<String>,
+    /// What each `using static` of a C# file names, after the namespace it is
+    /// written in, empty for none: `Qa.Orders.Setup::Topology.Helpers`,
+    /// `::Com.X.Paths`. Which type that is depends on those that exist.
+    pub static_usings: Vec<String>,
 }
 
 impl ImportScope {

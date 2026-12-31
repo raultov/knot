@@ -591,3 +591,36 @@ fun help() {}
         "{overrides:?}"
     );
 }
+
+/// A static import names its class in full: the class of that name in another
+/// package has nothing to do with it (issue #298).
+#[test]
+fn a_java_static_import_names_one_class() {
+    let calls_with = |import: &str| {
+        let tree = format!(
+            "
+=== qa/Base.java
+package qa;
+public class Base {{ public static void assertTrue(boolean ok) {{ }} }}
+=== qa/Assert.java
+package qa;
+public class Assert extends Base {{ }}
+=== qa/Use.java
+package qa;
+import static {import};
+class Use {{ void run() {{ assertTrue(true); }} }}
+"
+        );
+        edges_of_tree(&tree, &RelationshipType::Calls)
+    };
+    for import in ["org.junit.Assert.*", "org.junit.Assert.assertTrue"] {
+        assert_eq!(calls_with(import), [""; 0], "{import}");
+    }
+    for import in ["qa.Assert.*", "qa.Assert.assertTrue"] {
+        assert_eq!(
+            calls_with(import),
+            ["qa.Use.run -> qa.Base.assertTrue"],
+            "{import}"
+        );
+    }
+}

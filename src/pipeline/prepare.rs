@@ -184,6 +184,8 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
             // The last segment of every path it may have.
             "rust" | "c" | "cpp" | "objc" | "objcpp" => name.rsplit("::").next().unwrap_or(name),
             "python" => without_package(as_declared(name)),
+            // What a `using static` names follows the namespace it is in.
+            "csharp" => without_package(name.rsplit("::").next().unwrap_or(name)),
             _ => without_package(name),
         };
         if name == entity.name || name.trim().is_empty() {
@@ -753,6 +755,13 @@ mod tests {
 
         let embed_text = build_embed_text(&entity);
         assert!(embed_text.contains("Calls: normalize email, new, use change password"));
+
+        entity.language = "csharp".to_string();
+        entity.reference_intents = vec![ReferenceIntent::TypeReference {
+            type_name: "Qa.Orders.Setup::Topology.Helpers".to_string(),
+            line: 1,
+        }];
+        assert!(build_embed_text(&entity).contains("Calls: topology helpers\n"));
     }
 
     /// BDD contract: the embed text is a deterministic pure function of the

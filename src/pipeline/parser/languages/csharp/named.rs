@@ -5,6 +5,7 @@
 
 use tree_sitter::Node;
 
+use super::fqn::static_using;
 use super::refs::{first_identifier, qualified_base_name};
 use crate::pipeline::parser::declared_types::DeclaredTypes;
 use crate::pipeline::parser::utils::{is_capitalized, node_text};
@@ -59,7 +60,7 @@ fn visit<'t>(
             if let Some(path) = named.and_then(|named| qualified_base_name(named, source))
                 && is_capitalized(last_name(&path))
             {
-                found(path, node);
+                found(static_using(node, source).unwrap_or(path), node);
             }
             return;
         }
