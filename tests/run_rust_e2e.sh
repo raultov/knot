@@ -1401,6 +1401,99 @@ rm -rf "$RAW_DIR"
 echo -e "${GREEN}✓ r#type and type are one name in paths, imports, types, macros and impl blocks, and for knot callers${NC}"
 
 echo ""
+echo "Test 63: the library and the binaries of a package each use what they declare (#297)..."
+# One FQN for both: lib.rs and main.rs have a qa_crates::helper, a qa_crates::App
+# and a qa_crates::Load each.
+CRATES_DIR=$(mktemp -d)
+mkdir -p "$CRATES_DIR/src/bin" "$CRATES_DIR/tests"
+printf '[package]\nname = "qa-crates"\nversion = "0.1.0"\nedition = "2021"\n' > "$CRATES_DIR/Cargo.toml"
+cat > "$CRATES_DIR/src/lib.rs" <<'RS'
+pub mod store;
+pub mod util;
+pub fn helper() {}
+pub trait Load { fn load(&self) {} }
+pub struct App;
+impl App { pub fn run(&self) { helper(); } }
+impl Load for App {}
+RS
+cat > "$CRATES_DIR/src/store.rs" <<'RS'
+use crate::{App, Load};
+pub struct Disk;
+impl Load for Disk {}
+pub fn open(app: &App) { crate::helper(); app.run(); }
+RS
+cat > "$CRATES_DIR/src/main.rs" <<'RS'
+mod cli;
+mod util;
+fn helper() {}
+trait Load { fn load(&self) {} }
+struct App;
+impl App { fn run(&self) {} }
+impl Load for App {}
+fn main() { helper(); util::warm(); }
+fn of_lib(app: &qa_crates::App) { qa_crates::helper(); app.run(); }
+RS
+cat > "$CRATES_DIR/src/cli.rs" <<'RS'
+use super::*;
+pub fn start(app: &App) { crate::helper(); app.run(); app.load(); app.stop(); }
+impl App { pub fn stop(&self) { assert!(helper()); } }
+RS
+# Both crates have this one: the helper of the library stands for those of the two.
+printf 'pub fn warm() { crate::helper(); }\n' > "$CRATES_DIR/src/util.rs"
+printf 'fn helper() {}\nfn main() { helper(); qa_crates::helper(); }\n' > "$CRATES_DIR/src/bin/tool.rs"
+printf 'fn checks(app: &qa_crates::App) { qa_crates::helper(); app.run(); }\n' > "$CRATES_DIR/tests/it.rs"
+crate_edges() { # <types> [where]
+    scratch_file_edges qa-rscrates "$1" "${2:-true}" | sed 's#src/##g'
+}
+CRATE_EXPECTED="bin/tool.rs#main CALLS bin/tool.rs#helper,bin/tool.rs#main CALLS lib.rs#helper"
+CRATE_EXPECTED+=",cli.rs#start CALLS cli.rs#stop,cli.rs#start CALLS main.rs#helper,cli.rs#start CALLS main.rs#load"
+CRATE_EXPECTED+=",cli.rs#start CALLS main.rs#run,cli.rs#stop CALLS main.rs#helper,lib.rs#run CALLS lib.rs#helper"
+CRATE_EXPECTED+=",main.rs#main CALLS main.rs#helper,main.rs#main CALLS util.rs#warm"
+CRATE_EXPECTED+=",main.rs#of_lib CALLS lib.rs#helper,main.rs#of_lib CALLS lib.rs#run"
+CRATE_EXPECTED+=",store.rs#open CALLS lib.rs#helper,store.rs#open CALLS lib.rs#run,util.rs#warm CALLS lib.rs#helper"
+CRATE_EXPECTED+=",tests/it.rs#checks CALLS lib.rs#helper,tests/it.rs#checks CALLS lib.rs#run"
+crates_apart() {
+    crate_edges CALLS
+    crate_edges "IMPLEMENTS|CONTAINS"
+    crate_edges REFERENCES "a.name IN ['open', 'start', 'of_lib']"
+}
+CRATE_EXPECTED+="
+lib.rs#App CONTAINS lib.rs#run,lib.rs#App IMPLEMENTS lib.rs#Load,lib.rs#Load CONTAINS lib.rs#load"
+CRATE_EXPECTED+=",main.rs#App CONTAINS cli.rs#stop,main.rs#App CONTAINS main.rs#run,main.rs#App IMPLEMENTS main.rs#Load"
+CRATE_EXPECTED+=",main.rs#Load CONTAINS main.rs#load,store.rs#Disk IMPLEMENTS lib.rs#Load
+cli.rs#start REFERENCES main.rs#App,main.rs#of_lib REFERENCES lib.rs#App,store.rs#open REFERENCES lib.rs#App"
+scratch_expect_every_run "$CRATES_DIR" qa-rscrates crates_apart "$CRATE_EXPECTED" \
+    src/main.rs src/lib.rs src/cli.rs src/util.rs src/bin/tool.rs
+HELPER_CALLERS=$("$KNOT_CLI_BIN" callers qa_crates::helper -r qa-rscrates -o json 2>/dev/null \
+    | jq -r '[.calls[]? | select(.target_file_path == "src/main.rs") | .name] | sort | join(",")')
+scratch_expect "$HELPER_CALLERS" "main,start,stop" "knot callers of the helper of main.rs"
+echo -e "${GREEN}✓ helper(), crate::App and impl Load are of the crate of the file, qa_crates:: always of the library${NC}"
+
+echo ""
+echo "Test 64: a file is of the crates whose mod lines lead to it, also once they are edited (#297)..."
+# util.rs and cli.rs stay as they are.
+follows_mod_lines() { # <what> <callee of util.rs#warm> <callee of cli.rs#stop>
+    for flag in "" --clean; do
+        # shellcheck disable=SC2086
+        scratch_index "$CRATES_DIR" qa-rscrates $flag
+        scratch_expect "$(crate_edges CALLS "a.name IN ['warm', 'stop']")" \
+            "cli.rs#stop CALLS $3#helper,util.rs#warm CALLS $2#helper" "$1 (${flag:-incremental})"
+        scratch_expect "$(crate_edges CONTAINS "b.name = 'stop'")" \
+            "$3#App CONTAINS cli.rs#stop" "type of stop, $1 (${flag:-incremental})"
+    done
+}
+sed -i.bak '/^pub mod util;/d' "$CRATES_DIR/src/lib.rs"
+sed -i.bak '/^mod cli;/d' "$CRATES_DIR/src/main.rs"
+printf 'mod cli;\n' >> "$CRATES_DIR/src/lib.rs"
+follows_mod_lines "util of the binary alone, cli of the library alone" main.rs lib.rs
+mv "$CRATES_DIR/src/main.rs" "$CRATES_DIR/main.rs.txt"
+follows_mod_lines "main.rs deleted" lib.rs lib.rs
+mv "$CRATES_DIR/main.rs.txt" "$CRATES_DIR/src/main.rs"
+follows_mod_lines "main.rs restored" main.rs lib.rs
+rm -rf "$CRATES_DIR"
+echo -e "${GREEN}✓ crate::helper() goes to the root declaring the module, whichever file is edited${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Rust E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1444,6 +1537,7 @@ echo "  - the written type of a variable decides the method called on it (#206)"
 echo "  - traits and types imported from a pub use are told from their homonyms (#219)"
 echo "  - the names an if let binds are those of its condition and its block (#304)"
 echo "  - r#type and type are one name, in the index and for knot callers (#302)"
+echo "  - the library and each binary of a package use what they declare themselves (#297)"
 echo ""
 
 # Step 5: Summarize
