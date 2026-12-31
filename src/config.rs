@@ -91,7 +91,7 @@ pub struct IndexerCli {
     )]
     pub embedder_reset_interval: usize,
 
-    /// Number of files to process in each rayon parallel batch.
+    /// Entities per batch: a batch is embedded, then written to the databases.
     #[arg(long, env = "KNOT_BATCH_SIZE", default_value_t = 128, value_parser = batch_size_count)]
     pub batch_size: usize,
 

@@ -8,7 +8,7 @@
 //! (768-dim) is asymmetric — the query carries BAAI's instruction prefix,
 //! the passage does not. For instruction-aware
 //! models, knot applies the asymmetric retrieval prefixes itself — see the
-//! `model` module doc for why (fastembed embeds texts verbatim).
+//! `model` module doc for why (`TextEmbedding::embed` takes texts verbatim).
 //!
 //! All entities are embedded in a single batched call to maximize throughput.
 
@@ -231,9 +231,10 @@ impl Embedder {
     /// This is used by the MCP server for runtime query embedding.
     ///
     /// For asymmetric models the query carries the model's query prefix
-    /// (`query: `, `Represent this sentence…`, `search_query: `). fastembed
-    /// has no `query_embed` API — `TextEmbedding::embed` passes texts
-    /// through verbatim — so the prefix is applied here.
+    /// (`query: `, `Represent this sentence…`, `search_query: `). It is
+    /// applied here, not by fastembed's `query_embed`, whose prompts could
+    /// change with a release: the vectors must stay compatible with the
+    /// existing indexes (see the `model` module doc).
     pub fn embed_query(&mut self, query: &str) -> Result<Vec<f32>> {
         let text = if self.choice.query_prefix.is_empty() {
             query.to_owned()
@@ -279,6 +280,7 @@ fn pair_vectors(
 mod tests {
     use super::*;
     use crate::models::{EntityKind, ParsedEntity};
+    use crate::pipeline::runner::MAX_INFERENCE_BATCH;
     use std::str::FromStr;
 
     /// The token IDs `tokenizer` gives `text`, special tokens added, as
@@ -426,6 +428,59 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].vector.len(), 384); // AllMiniLML6V2 produces 384-dim vectors
+    }
+
+    /// The widest difference between two components of `a` and `b`.
+    fn max_component_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// Issue #306: the model runs a batch in groups of texts of like length,
+    /// not in the order given, and each entity must still get the vector it
+    /// has alone: `pair_vectors` checks the count, not the order. Set
+    /// `KNOT_FASTEMBED_CACHE_DIR` to reuse a downloaded model.
+    #[ignore = "Downloads ONNX model (~23MB) and requires significant memory/CPU"]
+    #[test]
+    fn short_and_long_entities_keep_the_vectors_they_have_alone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache = std::env::var_os("KNOT_FASTEMBED_CACHE_DIR")
+            .map_or_else(|| temp_dir.path().to_path_buf(), Into::into);
+        let choice = EmbedModelChoice::from_str(DEFAULT_EMBED_MODEL).expect("default model");
+        let mut embedder = Embedder::init_with_model(cache, choice).expect("init");
+
+        let names: Vec<String> = (0..3 * MAX_INFERENCE_BATCH + 5)
+            .map(|i| format!("step_{i}"))
+            .collect();
+        let mut batch = entities(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for (i, entity) in batch.iter_mut().enumerate() {
+            let sentences = [1, 60, 7][i % 3];
+            entity.embed_text = format!("{} reads table {i}. ", entity.name).repeat(sentences);
+        }
+        let alone: Vec<Vec<f32>> = batch
+            .iter()
+            .map(|entity| {
+                let embedded = embedder.embed(vec![entity.clone()], 1).expect("one entity");
+                embedded[0].vector.clone()
+            })
+            .collect();
+        let together = embedder.embed(batch, MAX_INFERENCE_BATCH).expect("batch");
+
+        assert_eq!(together.len(), names.len());
+        for (i, embedded) in together.iter().enumerate() {
+            assert_eq!(embedded.entity.name, names[i]);
+            for (j, vector) in alone.iter().enumerate() {
+                let diff = max_component_diff(&embedded.vector, vector);
+                assert_eq!(
+                    diff <= 1e-5,
+                    i == j,
+                    "entity {i} against {j} alone: {diff:e}"
+                );
+            }
+        }
     }
 
     #[ignore = "Downloads ONNX model (~23MB) and requires significant memory/CPU"]

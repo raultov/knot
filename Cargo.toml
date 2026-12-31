@@ -85,7 +85,7 @@ tree-sitter-md = "0.5.3"
 # longer builds the Oniguruma C library.
 # No `image-models`: knot embeds text only, and that feature's AVIF encoder
 # pulls the yanked `core2` crate (issue #84).
-fastembed = { version = "8.0", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
+fastembed = { version = "8.2", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
 ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"] }
 # The tokenizer fastembed loads; knot rebuilds it with special tokens
 # re-registered, through a JSON round trip (`serialize`: `to_json`;

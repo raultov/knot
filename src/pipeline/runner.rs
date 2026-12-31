@@ -855,6 +855,16 @@ fn spawn_parse_stage(
 /// The most entities a batch reserves room for before it fills.
 const MAX_PREALLOCATED_BATCH: usize = 1024;
 
+/// The most entities of a batch the model runs at a time. It pads the texts
+/// it runs together to the longest one: with the 128 of a batch, most of what
+/// it computed was padding. fastembed sorts the texts by length, eight
+/// inference batches at a time, so 16 is also the least that sorts those 128
+/// together (`docs/measurements/fastembed82_batches.md`, issue #306).
+///
+/// Public for the parity gate of `tools/embed-parity`, which compares the
+/// vectors of the batches knot runs.
+pub const MAX_INFERENCE_BATCH: usize = 16;
+
 /// Shared environment for the background embedding task.
 struct EmbedTaskEnv {
     embedder: Arc<tokio::sync::Mutex<Embedder>>,
@@ -922,7 +932,7 @@ async fn embed_and_forward(
 
     prepare_entities(&mut batch);
     let embedder_clone = Arc::clone(&env.embedder);
-    let batch_size = env.batch_size;
+    let batch_size = env.batch_size.min(MAX_INFERENCE_BATCH);
     let embedded = tokio::task::spawn_blocking(move || {
         let mut lock = embedder_clone.blocking_lock();
         lock.embed(batch, batch_size)

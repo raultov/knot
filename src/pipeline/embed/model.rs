@@ -9,10 +9,11 @@
 //!
 //! # Why knot owns the prefixes
 //!
-//! fastembed 6 removed the `query_embed` API that earlier versions had, and
-//! fastembed 7 did not bring it back: the only public entry points are
-//! `try_new`/`transform`/`embed`, and
-//! [`TextEmbedding::embed`] passes texts to the tokenizer **verbatim**.
+//! fastembed 8.2 has `query_embed` and `passage_embed`, which put the
+//! prompts of its own model table before the texts. knot keeps its own: the
+//! vectors of the existing indexes were made with the prefixes of the table
+//! below, and a release of fastembed that changes a prompt must not change
+//! them. [`TextEmbedding::embed`] passes texts to the tokenizer **verbatim**.
 //! For an instruction-aware model family — BGE v1.5 — the asymmetric
 //! query/passage prefixes are therefore knot's responsibility, applied in
 //! [`Embedder::embed`](super::Embedder::embed) (passages) and

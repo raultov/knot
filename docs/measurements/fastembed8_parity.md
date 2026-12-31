@@ -1,8 +1,9 @@
 # fastembed 7.8.2 → 8.0.0 embedding parity and benchmark (issue #160)
 
 Measured 2026-12-17 on an AMD Ryzen 9 7950X (16 cores, 32 threads) with
-`tools/embed-parity`, which is committed and can be run again. One binary
-links both releases:
+`tools/embed-parity` of knot 1.29 to 1.40, which can be run again from there
+(it has since moved on to the next upgrade, `fastembed82_batches.md`). One
+binary links both releases:
 
 - old: fastembed 7.8.2 with tokenizers 0.23.2, BGE's special tokens
   re-registered the way knot 1.28 did it (`add_special_tokens`);
