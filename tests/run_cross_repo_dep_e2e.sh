@@ -1932,6 +1932,179 @@ scratch_expect "$(scratch_callers paint optional-kit)" "show" "callers of paint 
 rm -rf "$OPTIONAL_DIR"
 echo -e "${GREEN}✓ On @qa/optional-kit, whose functions the app calls${NC}"
 
+# forget <repo>...: the graph knows nothing of them any more.
+forget() {
+    local repo
+    for repo in "$@"; do
+        neo4j_query_rows "MATCH (r:Repository {name: '$repo'}) DETACH DELETE r" > /dev/null
+        neo4j_query_rows "MATCH (e:Entity {repo_name: '$repo'}) DETACH DELETE e" > /dev/null
+    done
+}
+
+echo ""
+echo "Scratch: a dependency on any package a repository builds links to it (#296)..."
+MODULE_DIR="$(mktemp -d)"
+module_file() {
+    mkdir -p "$MODULE_DIR/$(dirname "$1")"
+    cat > "$MODULE_DIR/$1"
+}
+# One library per build system. The app depends on a package of each, never on
+# the one the library is known by.
+module_file mvn/pom.xml <<< '<project><groupId>com.qamod</groupId><artifactId>qa-mod-parent</artifactId><version>1.0</version><packaging>pom</packaging></project>'
+module_file mvn/api/pom.xml <<< '<project><parent><groupId>com.qamod</groupId><artifactId>qa-mod-parent</artifactId><version>1.0</version></parent><artifactId>qa-mod-api</artifactId></project>'
+module_file mvn/api/Greeter.java <<< 'package qa.mvn; public class Greeter { public static int greet() { return 1; } }'
+module_file gradle/build.gradle <<< "allprojects { group = 'com.qamod.grid' }"
+module_file gradle/core/build.gradle <<< "plugins { id 'java-library' }"
+module_file gradle/core/Grid.java <<< 'package qa.grid; public class Grid { public static int draw() { return 1; } }'
+module_file npm/package.json <<< '{ "name": "qa-mod-workspace", "private": true, "workspaces": ["packages/*"] }'
+module_file npm/packages/kit/package.json <<< '{ "name": "@qa/mod-kit", "version": "1.0.0", "main": "dist/index.js" }'
+module_file npm/packages/kit/src/index.ts <<< 'export function paint() {}'
+module_file cargo/Cargo.toml <<< $'[workspace]\nmembers = ["aa-first", "net"]'
+crate "$MODULE_DIR/cargo/aa-first" qa-mod-first
+crate "$MODULE_DIR/cargo/net" qa-mod-net
+module_file cargo/net/src/lib.rs <<< 'pub fn open() {}'
+for project in First Net; do
+    module_file "nuget/src/$project/$project.csproj" <<< "<Project><PropertyGroup><PackageId>Acme.Mod.$project</PackageId></PropertyGroup></Project>"
+done
+module_file nuget/src/Net/Wire.cs <<< 'namespace Acme.Mod.Net; public class Wire { public static int Send() => 1; }'
+stale_pom com.qamodshop qa-mod-app "$(stale_dependency com.qamod qa-mod-api)" | module_file app/pom.xml
+module_file app/build.gradle <<< $'group = "com.qamodshop"\ndependencies {\n    implementation "com.qamod.grid:core:1.0"\n}'
+module_file app/package.json <<< '{ "name": "qa-mod-app", "dependencies": { "@qa/mod-kit": "^1.0.0" } }'
+crate "$MODULE_DIR/app" qa-mod-app
+printf '\n[dependencies]\nqa-mod-net = "1"\n' >> "$MODULE_DIR/app/Cargo.toml"
+module_file app/App.csproj <<< '<Project><ItemGroup><PackageReference Include="Acme.Mod.Net" Version="1.0.0" /></ItemGroup></Project>'
+module_file app/Main.java <<< 'package qa.app; import qa.mvn.Greeter; import qa.grid.Grid; class Main { int mvn() { return Greeter.greet(); } int gradle() { return Grid.draw(); } }'
+module_file app/main.ts <<< $'import { paint } from "@qa/mod-kit";\nexport function npm() { paint(); }'
+module_file app/src/lib.rs <<< 'fn cargo() { qa_mod_net::open(); }'
+module_file app/Main.cs <<< 'using Acme.Mod.Net; namespace Shop; class Main { int nuget() { return Wire.Send(); } }'
+MODULE_LIBS="mod-cargo,mod-gradle,mod-mvn,mod-npm,mod-nuget"
+# Whichever side is indexed last.
+for order in "app cargo gradle mvn npm nuget" "cargo gradle mvn npm nuget app"; do
+    forget mod-app ${MODULE_LIBS//,/ }
+    for repo in $order; do
+        scratch_index "$MODULE_DIR/$repo" "mod-$repo" --clean
+    done
+    scratch_expect "$(depends_on mod-app)" "$MODULE_LIBS" "DEPENDS_ON indexing $order"
+done
+scratch_expect "$(scratch_rows "MATCH (a:Entity {repo_name: 'mod-app'})-[:CALLS]->(b:Entity) WHERE b.repo_name <> 'mod-app' WITH a.name + ' ' + b.name AS x RETURN x ORDER BY x")" \
+    "cargo open,gradle draw,mvn greet,npm paint,nuget Send" "the app's calls into the libraries"
+expect_consumer mod-app "$MODULE_LIBS" "DEPENDS_ON of the app" "$MODULE_DIR/app"
+for repo in ${MODULE_LIBS//,/ }; do
+    scratch_expect "$("$KNOT_CLI_BIN" deps "$repo" --reverse -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")')" "mod-app" "knot deps $repo --reverse"
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_repo_dependencies","arguments":{"repo_name":"mod-npm","reverse":true}}}' \
+    | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text' | grep -q -- '+-- mod-app' \
+    || scratch_fail "list_repo_dependencies does not tell that mod-app depends on a package of mod-npm"
+rm -rf "$MODULE_DIR"
+echo -e "${GREEN}✓ On a Maven module, a Gradle subproject, an npm, a Cargo and a NuGet package, with their calls${NC}"
+
+echo ""
+echo "Scratch: which repository a dependency is on when several build it (#296)..."
+PICK_DIR="$(mktemp -d)"
+mkdir -p "$PICK_DIR/lib/api" "$PICK_DIR/lib/web" "$PICK_DIR/app" "$PICK_DIR/known"
+PICK_API="$(stale_dependency com.qapick qa-pick-api)"
+stale_pom com.qapick qa-pick-parent "" > "$PICK_DIR/lib/pom.xml"
+stale_pom com.qapick qa-pick-api "" > "$PICK_DIR/lib/api/pom.xml"
+stale_pom com.qapick qa-pick-web "$PICK_API" > "$PICK_DIR/lib/web/pom.xml"
+cp -R "$PICK_DIR/lib" "$PICK_DIR/fork"
+stale_pom com.qapickshop qa-pick-app "$PICK_API$(stale_dependency com.qapick qa-pick-web)" > "$PICK_DIR/app/pom.xml"
+for order in "lib fork app" "app lib fork" "app fork lib"; do
+    forget pick-lib pick-fork pick-app
+    for repo in $order; do
+        scratch_index "$PICK_DIR/$repo" "pick-$repo" --clean
+    done
+    scratch_expect "$(depends_on pick-app)" "pick-fork" "the first by name of two that build it, indexing $order"
+    scratch_expect "$(depends_on pick-lib)|$(depends_on pick-fork)" "|" "DEPENDS_ON between a library and its fork, indexing $order"
+done
+"$KNOT_CLI_BIN" deps pick-lib 2>/dev/null | grep -q "declares no build dependencies on other projects" \
+    || scratch_fail "knot deps does not tell that pick-lib depends on its own modules alone"
+"$KNOT_CLI_BIN" deps pick-lib --reverse 2>/dev/null | grep -q "no indexed repository declares a build dependency on it or on a module of it" \
+    || scratch_fail "knot deps --reverse does not tell that nothing depends on pick-lib"
+# A graph without the edge names the module that is declared, both ways.
+neo4j_query_rows "MATCH (:Repository {name: 'pick-app'})-[d:DEPENDS_ON]->() DELETE d" > /dev/null
+"$KNOT_CLI_BIN" deps pick-app 2>/dev/null | grep -q "com.qapick:qa-pick-api:1.0 -> pick-fork" \
+    || scratch_fail "knot deps does not name the module of pick-fork"
+"$KNOT_CLI_BIN" deps pick-fork --reverse 2>/dev/null | grep -q 'pick-app (declares `com.qapick:qa-pick-api:1.0`)' \
+    || scratch_fail "knot deps --reverse does not name the module pick-app declares"
+expect_edges() {
+    scratch_index "$PICK_DIR/$1" "pick-$1"
+    scratch_expect "$(depends_on pick-app)" "$2" "$3"
+}
+expect_edges fork pick-fork "DEPENDS_ON once the unchanged library is re-indexed"
+# One known by it comes before those it is a module of.
+stale_pom com.qapick qa-pick-api "" > "$PICK_DIR/known/pom.xml"
+printf 'package qa;\npublic class Known {}\n' > "$PICK_DIR/known/Known.java"
+expect_edges known pick-fork,pick-known "DEPENDS_ON once a repository is known by it"
+rm "$PICK_DIR/known/pom.xml"
+expect_edges known pick-fork "DEPENDS_ON once it is not any more"
+# Removed from the fork alone, the module is that of the library.
+rm "$PICK_DIR/fork/api/pom.xml"
+expect_edges fork pick-fork,pick-lib "DEPENDS_ON once the fork loses the module"
+rm "$PICK_DIR/lib/api/pom.xml"
+expect_edges lib pick-fork "DEPENDS_ON once nobody builds the module"
+stale_pom com.qapick qa-pick-api "" > "$PICK_DIR/lib/api/pom.xml"
+expect_edges lib pick-fork,pick-lib "DEPENDS_ON once the library has it again"
+expect_consumer pick-app pick-fork,pick-lib "DEPENDS_ON of the consumer" "$PICK_DIR/app"
+rm -rf "$PICK_DIR"
+echo -e "${GREEN}✓ Itself, then the one known by it, then the first that has it as a module, after a run of either side${NC}"
+
+echo ""
+echo "Scratch: a fixture, an example or a private package is no dependency's (#296)..."
+KEPT_DIR="$(mktemp -d)"
+kept_package() {
+    mkdir -p "$KEPT_DIR/$1"
+    printf '{ "name": "%s", "version": "1.0.0"%s }\n' "$2" "${3:-}" > "$KEPT_DIR/$1/package.json"
+}
+kept_package tool qa-kept-tool
+kept_package tool/test/kit @qa/kept-kit
+kept_package tool/examples/kit @qa/kept-kit
+kept_package tool/tools/config qa-kept-config ', "private": true'
+kept_package tool/tools/cli qa-kept-cli ', "dependencies": { "qa-kept-config": "workspace:*" }'
+kept_package app qa-kept-app ', "dependencies": { "@qa/kept-kit": "^1.0.0", "qa-kept-config": "^1.0.0" }'
+kept_package ui qa-kept-ui
+kept_package ui/packages/libs/kit @qa/kept-kit
+scratch_index "$KEPT_DIR/tool" kept-aa-tool --clean
+scratch_index "$KEPT_DIR/app" kept-app --clean
+scratch_expect "$(depends_on kept-app)" "" "DEPENDS_ON a fixture, an example and a private package"
+scratch_index "$KEPT_DIR/ui" kept-ui --clean
+scratch_expect "$(depends_on kept-app)" "kept-ui" "DEPENDS_ON the real package"
+kept_package tool/tools/config qa-kept-config
+scratch_index "$KEPT_DIR/tool" kept-aa-tool
+scratch_expect "$(depends_on kept-app)" "kept-aa-tool,kept-ui" "DEPENDS_ON once the package is not private"
+scratch_expect "$(depends_on kept-aa-tool)" "" "DEPENDS_ON of a package on another of its workspace"
+expect_consumer kept-app kept-aa-tool,kept-ui "DEPENDS_ON of the app" "$KEPT_DIR/app"
+rm -rf "$KEPT_DIR"
+echo -e "${GREEN}✓ On the package of kept-ui, and on qa-kept-config once it can be published${NC}"
+
+echo ""
+echo "Scratch: a Gradle subproject has the group a build file above gives it (#296)..."
+SUB_DIR="$(mktemp -d)"
+mkdir -p "$SUB_DIR/lib/core" "$SUB_DIR/lib/own" "$SUB_DIR/app"
+printf "allprojects {\n    group = 'com.qasub.old'\n}\n" > "$SUB_DIR/lib/build.gradle"
+printf "plugins { id 'java' }\n" > "$SUB_DIR/lib/core/build.gradle"
+printf "group = 'com.qasub.own'\n" > "$SUB_DIR/lib/own/build.gradle"
+printf "group = 'com.qasubshop'\ndependencies {\n    api 'com.qasub:core:1.0'\n}\n" > "$SUB_DIR/app/build.gradle"
+scratch_index "$SUB_DIR/lib" sub-lib --clean
+scratch_index "$SUB_DIR/app" sub-app --clean
+scratch_expect "$(depends_on sub-app)" "" "DEPENDS_ON a subproject of another group"
+# The root alone is edited.
+for block in allprojects subprojects; do
+    printf "%s {\n    group = 'com.qasub'\n}\n" "$block" > "$SUB_DIR/lib/build.gradle"
+    scratch_index "$SUB_DIR/lib" sub-lib
+    scratch_expect "$(depends_on sub-app)" "sub-lib" "DEPENDS_ON with the group in $block"
+done
+# Set in no block, the group is that of the root alone.
+printf "group = 'com.qasub'\n" > "$SUB_DIR/lib/build.gradle"
+scratch_index "$SUB_DIR/lib" sub-lib
+scratch_expect "$(depends_on sub-app)" "" "DEPENDS_ON with the group of the root alone"
+# Without a usable identity of its own, a repository is still that of its modules.
+printf "plugins { id 'base' }\n" > "$SUB_DIR/lib/build.gradle"
+scratch_index "$SUB_DIR/lib" sub-lib
+"$KNOT_CLI_BIN" deps sub-lib --reverse 2>/dev/null | grep -q "No repositories depend on" \
+    || scratch_fail "knot deps --reverse has no answer for a repository known by its modules"
+rm -rf "$SUB_DIR"
+echo -e "${GREEN}✓ com.qasub:core is linked once the root build gives it its group, and as long as it does${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
