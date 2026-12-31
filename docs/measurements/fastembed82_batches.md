@@ -14,8 +14,9 @@ Measured 2026-12-31 on an AMD Ryzen 9 7950X (16 cores, 32 threads) with
 | | knot 1.40.0 | new |
 |---|---|---|
 | Tokens computed that are padding, full index of knot | 63% | 15% |
-| Full index of 1,942 entities, MiniLM: time (8 cores of a busy machine) | 217 s | 83 s |
-| Full index of 1,942 entities, MiniLM: peak memory | 4.3 GiB | 1.3 GiB |
+| Full index of 1,942 entities, AllMiniLML6V2 | 62 s, 8.3 GiB | 18 s, 1.2 GiB |
+| The same on 8 cores | 76 s, 8.1 GiB | 20 s, 1.1 GiB |
+| The same on 8 cores, BGEBaseENV15 | 329 s, 8.9 GiB | 101 s, 1.6 GiB |
 | Token IDs, vectors and top 10s of both models | | identical |
 
 Existing indexes stay valid for both models: no re-index is needed. A search
@@ -106,82 +107,81 @@ with those of one made in batches of 16.
 Each round embeds one captured call of 128 texts in every way, one after
 another, so that a change of the machine's load falls on all of them. *8.0.0
 sorted* includes the count of the tokens, the sort and the restoring of the
-order. BGE-base leaves it out, to save time.
+order. It is left out for BGE-base, to save time.
 
 <!-- timings: begin -->
-`taskset -c 8-15 embed-parity bench 1`: on 8 cores, while other programs were
-using the machine.
+`embed-parity bench`, one model after the other, on an idle machine.
 
-8 threads. Each round embeds one call of 128 texts in every way, interleaved; median (min–max) of the rounds. The last column divides the time of each round by that of the first way in the same round: below 1 is faster.
+32 threads. Each round embeds one call of 128 texts in every way, interleaved; median (min–max) of the rounds. The last column divides the time of each round by that of the first way in the same round: below 1 is faster.
 
 ### AllMiniLML6V2, mixed (batch 10, 128 texts, 25509 tokens), 3 rounds
 
 | Way | Padded tokens (padding) | ms per text | µs per padded token | Time against today's, by round |
 |---|---|---|---|---|
-| 8.0.0, 128 (knot 1.40) | 65536 (61%) | 67.27 (66.17–71.39) | 131 | 1.00 (1.00–1.00) |
-| 8.0.0, 64 | 56384 (55%) | 49.74 (29.20–50.55) | 113 | 0.70 (0.43–0.76) |
-| 8.0.0, 32 | 54912 (54%) | 46.41 (39.51–49.51) | 108 | 0.69 (0.59–0.70) |
-| 8.0.0, 16 | 47456 (46%) | 40.38 (22.68–40.93) | 109 | 0.57 (0.34–0.62) |
-| 8.0.0 sorted, 64 | 43200 (41%) | 38.91 (25.14–43.54) | 115 | 0.54 (0.37–0.66) |
-| 8.0.0 sorted, 32 | 32992 (23%) | 26.29 (23.63–26.98) | 102 | 0.37 (0.35–0.41) |
-| 8.0.0 sorted, 16 | 28704 (11%) | 20.12 (19.69–23.16) | 90 | 0.30 (0.28–0.34) |
-| 8.2.0, 128 | 65536 (61%) | 65.20 (62.63–66.95) | 127 | 0.95 (0.91–1.00) |
-| 8.2.0, 64 | 43200 (41%) | 36.75 (36.04–37.72) | 109 | 0.55 (0.50–0.57) |
-| 8.2.0, 32 | 32992 (23%) | 23.45 (23.39–25.82) | 91 | 0.35 (0.33–0.39) |
-| 8.2.0, 16 | 28704 (11%) | 18.72 (17.80–19.00) | 83 | 0.28 (0.25–0.28) |
-| 8.0.0, one by one | 25509 (0%) | 13.02 (12.81–13.12) | 65 | 0.19 (0.18–0.20) |
+| 8.0.0, 128 (knot 1.40) | 65536 (61%) | 31.54 (30.91–32.40) | 62 | 1.00 (1.00–1.00) |
+| 8.0.0, 64 | 56384 (55%) | 23.25 (22.91–23.47) | 53 | 0.74 (0.72–0.74) |
+| 8.0.0, 32 | 54912 (54%) | 20.82 (20.46–20.83) | 49 | 0.66 (0.64–0.66) |
+| 8.0.0, 16 | 47456 (46%) | 16.46 (16.09–16.48) | 44 | 0.51 (0.51–0.53) |
+| 8.0.0 sorted, 64 | 43200 (41%) | 17.40 (17.26–17.67) | 52 | 0.55 (0.54–0.57) |
+| 8.0.0 sorted, 32 | 32992 (23%) | 10.81 (10.69–10.97) | 42 | 0.34 (0.34–0.35) |
+| 8.0.0 sorted, 16 | 28704 (11%) | 8.26 (8.20–8.37) | 37 | 0.26 (0.26–0.27) |
+| 8.2.0, 128 | 65536 (61%) | 31.16 (30.94–31.60) | 61 | 1.00 (0.96–1.00) |
+| 8.2.0, 64 | 43200 (41%) | 17.30 (17.26–18.56) | 51 | 0.56 (0.55–0.57) |
+| 8.2.0, 32 | 32992 (23%) | 10.78 (10.77–11.07) | 42 | 0.34 (0.34–0.35) |
+| 8.2.0, 16 | 28704 (11%) | 8.44 (8.18–8.51) | 38 | 0.26 (0.26–0.27) |
+| 8.0.0, one by one | 25509 (0%) | 9.01 (8.92–9.23) | 45 | 0.28 (0.28–0.29) |
 
-### AllMiniLML6V2, similar (batch 1, 128 texts, 7579 tokens), 3 rounds
+### AllMiniLML6V2, similar (batch 1, 128 texts, 7579 tokens), 8 rounds
 
 | Way | Padded tokens (padding) | ms per text | µs per padded token | Time against today's, by round |
 |---|---|---|---|---|
-| 8.0.0, 128 (knot 1.40) | 8960 (15%) | 4.31 (3.96–5.50) | 62 | 1.00 (1.00–1.00) |
-| 8.0.0, 64 | 8960 (15%) | 4.02 (3.98–4.59) | 57 | 0.92 (0.83–1.02) |
-| 8.0.0, 32 | 8928 (15%) | 3.85 (3.59–4.01) | 55 | 0.89 (0.65–1.01) |
-| 8.0.0, 16 | 8832 (14%) | 3.41 (3.38–3.88) | 49 | 0.79 (0.62–0.98) |
-| 8.0.0 sorted, 64 | 8256 (8%) | 3.96 (3.36–4.01) | 61 | 0.78 (0.72–1.01) |
-| 8.0.0 sorted, 32 | 7872 (4%) | 3.43 (3.05–3.74) | 56 | 0.71 (0.62–0.94) |
-| 8.0.0 sorted, 16 | 7712 (2%) | 3.13 (3.02–3.57) | 52 | 0.70 (0.57–0.90) |
-| 8.2.0, 128 | 8960 (15%) | 4.92 (4.14–5.29) | 70 | 0.96 (0.90–1.34) |
-| 8.2.0, 64 | 8256 (8%) | 3.50 (3.36–3.88) | 54 | 0.78 (0.64–0.98) |
-| 8.2.0, 32 | 7872 (4%) | 3.13 (2.84–3.54) | 51 | 0.66 (0.57–0.89) |
-| 8.2.0, 16 | 7712 (2%) | 2.87 (2.72–3.61) | 48 | 0.67 (0.50–0.91) |
-| 8.0.0, one by one | 7579 (0%) | 4.85 (4.61–5.24) | 82 | 1.07 (0.95–1.23) |
+| 8.0.0, 128 (knot 1.40) | 8960 (15%) | 2.07 (2.02–2.12) | 30 | 1.00 (1.00–1.00) |
+| 8.0.0, 64 | 8960 (15%) | 1.91 (1.85–1.99) | 27 | 0.93 (0.90–0.97) |
+| 8.0.0, 32 | 8928 (15%) | 1.83 (1.74–1.85) | 26 | 0.88 (0.85–0.91) |
+| 8.0.0, 16 | 8832 (14%) | 1.96 (1.89–2.04) | 28 | 0.96 (0.92–0.97) |
+| 8.0.0 sorted, 64 | 8256 (8%) | 1.75 (1.72–1.82) | 27 | 0.86 (0.83–0.88) |
+| 8.0.0 sorted, 32 | 7872 (4%) | 1.65 (1.60–1.73) | 27 | 0.81 (0.76–0.84) |
+| 8.0.0 sorted, 16 | 7712 (2%) | 1.78 (1.74–1.80) | 30 | 0.86 (0.83–0.89) |
+| 8.2.0, 128 | 8960 (15%) | 2.05 (1.99–2.08) | 29 | 1.00 (0.95–1.02) |
+| 8.2.0, 64 | 8256 (8%) | 1.76 (1.73–1.80) | 27 | 0.86 (0.82–0.89) |
+| 8.2.0, 32 | 7872 (4%) | 1.64 (1.58–1.69) | 27 | 0.80 (0.76–0.81) |
+| 8.2.0, 16 | 7712 (2%) | 1.78 (1.75–1.85) | 30 | 0.88 (0.84–0.89) |
+| 8.0.0, one by one | 7579 (0%) | 4.51 (4.43–4.58) | 76 | 2.18 (2.15–2.26) |
 
 ### BGEBaseENV15, mixed (batch 10, 128 texts, 25509 tokens), 3 rounds
 
 | Way | Padded tokens (padding) | ms per text | µs per padded token | Time against today's, by round |
 |---|---|---|---|---|
-| 8.0.0, 128 (knot 1.40) | 65536 (61%) | 200.87 (183.83–201.99) | 392 | 1.00 (1.00–1.00) |
-| 8.0.0, 64 | 56384 (55%) | 171.65 (155.64–175.00) | 390 | 0.85 (0.85–0.87) |
-| 8.0.0, 32 | 54912 (54%) | 148.95 (146.77–159.60) | 347 | 0.74 (0.73–0.87) |
-| 8.0.0, 16 | 47456 (46%) | 129.68 (99.24–170.16) | 350 | 0.71 (0.49–0.84) |
-| 8.2.0, 128 | 65536 (61%) | 191.16 (167.50–331.03) | 373 | 0.95 (0.91–1.64) |
-| 8.2.0, 64 | 43200 (41%) | 108.93 (99.53–197.48) | 323 | 0.54 (0.54–0.98) |
-| 8.2.0, 32 | 32992 (23%) | 89.65 (65.47–130.96) | 348 | 0.45 (0.36–0.65) |
-| 8.2.0, 16 | 28704 (11%) | 68.21 (53.23–102.57) | 304 | 0.34 (0.29–0.51) |
-| 8.0.0, one by one | 25509 (0%) | 44.84 (43.77–92.19) | 225 | 0.24 (0.22–0.46) |
+| 8.0.0, 128 (knot 1.40) | 65536 (61%) | 124.00 (123.84–124.71) | 242 | 1.00 (1.00–1.00) |
+| 8.0.0, 64 | 56384 (55%) | 91.57 (91.46–100.53) | 208 | 0.74 (0.74–0.81) |
+| 8.0.0, 32 | 54912 (54%) | 80.38 (80.20–84.98) | 187 | 0.65 (0.65–0.68) |
+| 8.0.0, 16 | 47456 (46%) | 64.19 (64.14–68.31) | 173 | 0.52 (0.52–0.55) |
+| 8.2.0, 128 | 65536 (61%) | 124.17 (123.86–124.53) | 243 | 1.00 (1.00–1.00) |
+| 8.2.0, 64 | 43200 (41%) | 70.00 (69.94–71.92) | 207 | 0.56 (0.56–0.58) |
+| 8.2.0, 32 | 32992 (23%) | 44.98 (44.76–46.41) | 175 | 0.36 (0.36–0.37) |
+| 8.2.0, 16 | 28704 (11%) | 36.21 (36.05–36.28) | 161 | 0.29 (0.29–0.29) |
+| 8.0.0, one by one | 25509 (0%) | 36.50 (36.30–36.61) | 183 | 0.29 (0.29–0.29) |
 
 ### BGEBaseENV15, similar (batch 1, 128 texts, 7579 tokens), 3 rounds
 
 | Way | Padded tokens (padding) | ms per text | µs per padded token | Time against today's, by round |
 |---|---|---|---|---|
-| 8.0.0, 128 (knot 1.40) | 8960 (15%) | 21.99 (16.81–25.05) | 314 | 1.00 (1.00–1.00) |
-| 8.0.0, 64 | 8960 (15%) | 17.76 (16.43–23.53) | 254 | 0.94 (0.81–0.98) |
-| 8.0.0, 32 | 8928 (15%) | 19.92 (19.51–67.40) | 286 | 1.16 (0.91–2.69) |
-| 8.0.0, 16 | 8832 (14%) | 19.96 (13.18–20.42) | 289 | 0.82 (0.78–0.91) |
-| 8.2.0, 128 | 8960 (15%) | 17.11 (15.50–19.97) | 244 | 0.91 (0.68–0.92) |
-| 8.2.0, 64 | 8256 (8%) | 12.94 (12.48–18.80) | 201 | 0.77 (0.50–0.86) |
-| 8.2.0, 32 | 7872 (4%) | 12.56 (12.54–16.27) | 204 | 0.74 (0.50–0.75) |
-| 8.2.0, 16 | 7712 (2%) | 18.72 (11.09–20.60) | 311 | 0.75 (0.66–0.94) |
-| 8.0.0, one by one | 7579 (0%) | 31.07 (22.39–105.14) | 525 | 1.85 (1.02–4.20) |
+| 8.0.0, 128 (knot 1.40) | 8960 (15%) | 10.25 (10.08–10.34) | 146 | 1.00 (1.00–1.00) |
+| 8.0.0, 64 | 8960 (15%) | 9.89 (9.85–9.91) | 141 | 0.97 (0.95–0.98) |
+| 8.0.0, 32 | 8928 (15%) | 9.61 (9.51–9.62) | 138 | 0.93 (0.93–0.95) |
+| 8.0.0, 16 | 8832 (14%) | 9.54 (9.32–9.93) | 138 | 0.93 (0.92–0.96) |
+| 8.2.0, 128 | 8960 (15%) | 10.46 (10.27–10.51) | 149 | 1.03 (0.99–1.04) |
+| 8.2.0, 64 | 8256 (8%) | 9.14 (9.13–9.22) | 142 | 0.90 (0.88–0.91) |
+| 8.2.0, 32 | 7872 (4%) | 8.87 (8.59–8.93) | 144 | 0.86 (0.84–0.89) |
+| 8.2.0, 16 | 7712 (2%) | 8.61 (8.49–8.84) | 143 | 0.83 (0.83–0.88) |
+| 8.0.0, one by one | 7579 (0%) | 16.06 (16.04–16.14) | 271 | 1.56 (1.56–1.59) |
 
 ### One query at a time (200 queries), ms
 
 | Model | 8.0.0 p50 | 8.2.0 p50 | 8.0.0 p95 | 8.2.0 p95 |
 |---|---|---|---|---|
-| AllMiniLML6V2 | 9.25 | 9.18 | 19.44 | 19.55 |
-| BGEBaseENV15 | 70.52 | 69.86 | 991.09 | 849.32 |
+| AllMiniLML6V2 | 7.22 | 7.18 | 11.57 | 12.08 |
+| BGEBaseENV15 | 28.09 | 28.45 | 54.06 | 53.48 |
 <!-- timings: end -->
 
 - **The upgrade alone** (*8.2.0, 128*) changes nothing, as expected.
@@ -192,35 +192,61 @@ using the machine.
   fastembed 8.2.0 it is worth what it is made by knot on 8.0.0, so knot
   leaves it to fastembed.
 - **Similar lengths** are no slower in small batches: 16 is faster than 128
-  even with little padding to save.
+  even with little padding to save. With AllMiniLML6V2, 32 is a little faster
+  still there, and slower for the mixed call.
 - **A search**, one query at a time, takes the same time.
 
 ## Full index
 
 Full `knot-indexer --clean` runs of 1,942 entities (part of knot's own
-sources and docs), both builds alternating against the same databases; peak
-memory is the maximum resident set of the indexer (`/usr/bin/time`). The time
-includes the parsing and the writes to Qdrant and Neo4j.
+sources and docs) with knot's default options, both builds alternating
+against the same databases. The time includes the parsing and the writes to
+Qdrant and Neo4j; the peak memory is the maximum resident set of the indexer
+(`/usr/bin/time`).
 
 <!-- full index: begin -->
-Full index of 1942 entities, AllMiniLML6V2, 3 runs of each, alternating, on 8 CPUs; load average before the end: 193.75 174.83 127.61
+Full index of 1942 entities, AllMiniLML6V2, 3 runs of each, alternating, on 32 CPUs, an idle machine
 
 | | Wall time in s: median (min–max) | Peak memory in MiB: median (min–max) |
 |---|---|---|
-| knot 1.40.0 (fastembed 8.0.0, batches of 128) | 216.9 (140.4–235.1) | 4378 (4341–4407) |
-| this change (fastembed 8.2.0, batches of 16) | 83.2 (80.0–164.4) | 1293 (1280–1297) |
-| new / old, pair by pair | 0.59 (0.37–0.70) | 0.29 (0.29–0.30) |
+| knot 1.40.0 (fastembed 8.0.0, batches of 128) | 61.5 (60.0–61.9) | 8460 (8390–8483) |
+| this change (fastembed 8.2.0, batches of 16) | 17.9 (17.8–17.9) | 1213 (1208–1221) |
+| new / old, pair by pair | 0.29 (0.29–0.30) | 0.14 (0.14–0.15) |
+
+Full index of 1942 entities, AllMiniLML6V2, 3 runs of each, alternating, on 8 CPUs
+
+| | Wall time in s: median (min–max) | Peak memory in MiB: median (min–max) |
+|---|---|---|
+| knot 1.40.0 (fastembed 8.0.0, batches of 128) | 75.9 (72.3–76.1) | 8340 (8091–8350) |
+| this change (fastembed 8.2.0, batches of 16) | 19.8 (19.7–22.9) | 1169 (1162–1180) |
+| new / old, pair by pair | 0.27 (0.26–0.30) | 0.14 (0.14–0.15) |
+
+Full index of 1942 entities, BGEBaseENV15, 1 run of each, on 8 CPUs
+
+| | Wall time in s | Peak memory in MiB |
+|---|---|---|
+| knot 1.40.0 (fastembed 8.0.0, batches of 128) | 328.8 | 9115 |
+| this change (fastembed 8.2.0, batches of 16) | 100.6 | 1657 |
+| new / old | 0.31 | 0.18 |
 <!-- full index: end -->
+
+The memory hardly grows with the repository: a full index of knot at v1.40.0,
+9,587 entities, peaks at 1,250 MiB with this change (AllMiniLML6V2).
+
+With `KNOT_BATCH_SIZE=64`, which `.env.example` sets, there was less to gain:
+three pairs of runs on 8 cores of a busy machine took 0.59 (0.37–0.70) of the
+time, with a peak of 1,293 MiB instead of 4,378 (AllMiniLML6V2, 2 parsing
+threads, ingestion concurrency 2).
 
 ## Why 16
 
 - **Not 32 or more**: more of what the model computes is padding (27% at 32
   in the whole run, 15% at 16), and the memory grows with the batch.
-- **Not one by one**: there is no padding at all, and the mixed call is
-  faster still. But a short text is too little work to share between the
-  cores: the similar call gains nothing over knot 1.40.0. Many repositories
-  hold mostly short entities, and the more cores, the less a single text
-  keeps them busy. At 16 both calls are faster than before.
+- **Not one by one**: there is no padding at all, but a short text is too
+  little work to share between the cores: the similar call takes 2.2 times as
+  long as knot 1.40.0 with AllMiniLML6V2, and 1.6 times with BGE-base. Many
+  repositories hold mostly short entities. At 16 both calls are faster than
+  before.
 - **Not between the two**: fastembed sorts 8 inference batches at a time, so
   16 is the least that sorts the 128 entities of a call together.
 
