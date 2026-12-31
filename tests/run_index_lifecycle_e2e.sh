@@ -67,7 +67,8 @@
 # 35. The runs of a directory wait for one another, and go by the state the
 #     last one left: one stopped after its wipe loses nothing (issue #290)
 # 36. A name longer than the indexes of Neo4j hold is shortened, with a
-#     warning naming its file, and the run indexes the rest (issue #291)
+#     warning naming its file, and the run indexes the rest (issue #291). It
+#     is still one name for what refers to it (issue #305)
 # 37. The BGE runbook works with the .env.example that the README installs
 #     (issue #292)
 # 38. RUST_LOG is read from the .env file too (issue #293)
@@ -89,6 +90,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/lib/knot_bins.sh"
 source "$SCRIPT_DIR/lib/e2e_db.sh"
 source "$SCRIPT_DIR/lib/neo4j_query.sh"
+source "$SCRIPT_DIR/lib/scratch_repo.sh"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
 E2E_DATA_DIR="$SCRIPT_DIR/.e2e_lifecycle_data"
 WORK_ROOT="$(mktemp -d)"
@@ -1392,9 +1394,124 @@ done
 # A function is still called by its name.
 LONG_CALLERS=$(neo4j_query_value "MATCH (c:Entity {repo_name: '$REPO_NAME'})-[:CALLS]->(t {file_path: 'generated.ts'}) RETURN collect(c.name)")
 [[ "$LONG_CALLERS" == *ok* ]] || fail "expected the call of the long function, got $LONG_CALLERS"
+[[ "$(scratch_callers "$(long_name 9000 g)" "$REPO_NAME")" == *ok* ]] || fail "knot callers does not know the name as it is written"
 index "$REPO" "$REPO_NAME" || fail "the second run failed" "$(cut -c1-300 "$INDEX_LOG")"
 grep -q "No files changed" "$INDEX_LOG" || fail "the second run found files to index" "$(cut -c1-300 "$INDEX_LOG")"
 echo -e "${GREEN}✓ Every file is indexed, and a warning names those with a shortened name${NC}"
+
+# write_tree <dir> <type> <package>: in five languages, a type of that name with
+# a method, the code using them, and another type with a method of that name.
+write_tree() {
+    local dir="$1/src" type=$2 package=$3 namespace=${3//./::}
+    mkdir -p "$dir"
+    cat > "$dir/long.ts" <<EOF
+export class $type {
+  helper() { return 1; }
+  run() { return this.helper(); }
+}
+export function made(): $type { return new $type(); }
+EOF
+    cat > "$dir/app.ts" <<EOF
+import { $type, made } from './long';
+export function given(it: $type) { return it.helper(); }
+export function kept() { const it = made(); return it.helper(); }
+export class Child extends $type { own() { return this.helper(); } }
+EOF
+    echo 'export class Short { helper() { return 2; } }' > "$dir/short.ts"
+    cat > "$dir/long.java" <<EOF
+package $package;
+class $type {
+    int helper() { return 1; }
+    int run() { return this.helper(); }
+}
+EOF
+    cat > "$dir/app.java" <<EOF
+package qa.app;
+import $package.$type;
+class App { int given($type it) { return it.helper(); } }
+class Child extends $type {
+    int helper() { return super.helper(); }
+}
+EOF
+    printf 'package %s;\nclass Short { int helper() { return 2; } }\n' "$package" > "$dir/short.java"
+    cat > "$dir/long.py" <<EOF
+class $type:
+    def helper(self):
+        return 1
+    def run(self):
+        return self.helper()
+EOF
+    cat > "$dir/app.py" <<EOF
+from src.long import $type
+def given(it: $type):
+    return it.helper()
+class Child($type):
+    def own(self):
+        return self.helper()
+EOF
+    printf 'class Short:\n    def helper(self):\n        return 2\n' > "$dir/short.py"
+    printf '[package]\nname = "qa"\n' > "$1/Cargo.toml"
+    printf 'mod app;\nmod long;\nmod short;\n' > "$dir/lib.rs"
+    cat > "$dir/long.rs" <<EOF
+pub struct $type;
+impl $type {
+    pub fn helper(&self) -> u8 { 1 }
+    pub fn run(&self) -> u8 { self.helper() }
+}
+EOF
+    cat > "$dir/app.rs" <<EOF
+use crate::long::$type;
+pub fn given(it: &$type) -> u8 { it.helper() }
+impl $type { pub fn more(&self) -> u8 { self.helper() } }
+EOF
+    printf 'pub struct Short;\nimpl Short { pub fn helper(&self) -> u8 { 2 } }\n' > "$dir/short.rs"
+    cat > "$dir/long.hpp" <<EOF
+namespace $namespace {
+class $type {
+public:
+    int helper() { return 1; }
+    int run() { return this->helper(); }
+};
+}
+EOF
+    cat > "$dir/app.cpp" <<EOF
+#include "long.hpp"
+int given($namespace::$type &it) { return it.helper(); }
+class Child : public $namespace::$type { int own() { return helper(); } };
+EOF
+    echo 'class Short { public: int helper() { return 2; } };' > "$dir/short.hpp"
+}
+# The edges of repository $1, by the lines they join: its names aside.
+placed_edges() {
+    scratch_rows "MATCH (a:Entity {repo_name: '$1'})-[r]->(b:Entity) WITH a.file_path + ':' + a.start_line + ' ' + type(r) + ' ' + b.file_path + ':' + b.start_line AS x RETURN x ORDER BY x"
+}
+REPO="$(new_dir)"
+write_tree "$REPO" Klass qa
+scratch_index "$REPO" lifecycle_short_names_e2e --clean
+SHORT_EDGES="$(placed_edges lifecycle_short_names_e2e)"
+HELPER_CALLS=$(tr ',' '\n' <<< "$SHORT_EDGES" | grep -cE '^src/(app|long)\.\S+ CALLS src/long\.(ts:2|java:3|py:2|rs:3|hpp:4)$' || true)
+[ "$HELPER_CALLS" = "16" ] || fail "expected 16 calls of a helper, got $HELPER_CALLS" "$SHORT_EDGES"
+# 90 names of 99 bytes and a dot: none of them is long, their path is.
+LONG_PACKAGE="$(for i in $(seq 10 99); do printf 'p%s%s.' "$i" "$(long_name 96 a)"; done)"
+for long in "$(long_name 9000 G) qa" "Klass ${LONG_PACKAGE%.}"; do
+    REPO="$(new_dir)"
+    read -r TYPE PACKAGE <<< "$long"
+    write_tree "$REPO" "$TYPE" "$PACKAGE"
+    WHAT="a type of ${#TYPE} bytes in a package of ${#PACKAGE}"
+    scratch_index "$REPO" "$REPO_NAME" --clean
+    scratch_expect "$(placed_edges "$REPO_NAME")" "$SHORT_EDGES" "$WHAT, after a full run"
+    for edited in long app; do
+        for file in "$REPO/src/$edited".*; do
+            case "$file" in
+                *.py) echo '# touched' >> "$file" ;;
+                *) echo '// touched' >> "$file" ;;
+            esac
+        done
+        scratch_index "$REPO" "$REPO_NAME"
+        scratch_expect "$(placed_edges "$REPO_NAME")" "$SHORT_EDGES" "$WHAT, after the $edited files alone"
+    done
+done
+echo -e "${GREEN}✓ What refers to a shortened name is bound as under a short one, in every run${NC}"
 
 # with_env_file <file> <command...>: runs a program with the settings of a
 # .env file and what the command sets, those of this script aside. The ports of
@@ -1481,7 +1598,7 @@ echo "  ✓ The last file deleted leaves the index when the databases are others
 echo "  ✓ knot loads the embedding model for search alone (#215)"
 echo "  ✓ Several first runs share a new Qdrant collection (#241)"
 echo "  ✓ The runs of a directory wait for one another (#290)"
-echo "  ✓ A name too long for Neo4j is shortened, the rest indexed (#291)"
+echo "  ✓ A name too long for Neo4j is shortened, the rest indexed (#291), and is one name for what refers to it (#305)"
 echo "  ✓ The BGE runbook works with the shipped .env.example (#292)"
 echo "  ✓ RUST_LOG is read from the .env file (#293)"
 echo ""
