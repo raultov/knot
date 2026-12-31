@@ -69,6 +69,8 @@
 # 44. Calls follow the classes their own module or project declares, added
 #     after those of another one, edited and removed, and a C# project added
 #     around the part of a class (issue #289)
+# 45. Rust callers follow the re-exports their names come through, one glob
+#     behind another, and the private imports of the module around (issue #303)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1615,6 +1617,58 @@ expect_project_edges "Open" "Cart.cs,tools/Cart.cs" "after deleting that project
 echo -e "${GREEN}✓ Every run gives the edges of a full index as modules and projects gain and lose their classes${NC}"
 
 echo ""
+echo "Test 45: Rust callers follow the globs their names come through, at any depth (#303)..."
+GLOB_DIR="$WORK_DIR/rust_globs"
+GLOB_REPO="incremental_rust_globs_e2e_repo"
+mkdir -p "$GLOB_DIR/src/below" "$GLOB_DIR/tool/src"
+printf '[package]\nname = "qa"\nversion = "0.1.0"\n' > "$GLOB_DIR/Cargo.toml"
+printf '[package]\nname = "tool"\nversion = "0.1.0"\n\n[dependencies]\nqa = { path = ".." }\n' > "$GLOB_DIR/tool/Cargo.toml"
+printf 'pub mod alpha;\npub mod beta;\npub mod below;\nmod by_glob;\nmod by_name;\nmod by_type;\npub mod inner;\npub mod prelude;\npub use prelude::*;\n' > "$GLOB_DIR/src/lib.rs"
+printf 'pub use crate::inner::*;\n' > "$GLOB_DIR/src/prelude.rs"
+for module in alpha beta; do
+    printf 'pub fn open() {}\npub struct Disk;\nimpl Disk {\n    pub fn spin(&self) {}\n}\npub trait Store {\n    fn load(&self) {}\n}\n' > "$GLOB_DIR/src/$module.rs"
+done
+# None of them names `inner`, nor the module the names come from.
+printf 'use crate::*;\n\npub fn by_glob() {\n    open();\n}\n' > "$GLOB_DIR/src/by_glob.rs"
+printf 'use crate::open as start;\n\npub fn by_name() {\n    start();\n}\n' > "$GLOB_DIR/src/by_name.rs"
+printf 'use super::*;\n\npub struct Tape;\n\nimpl Store for Tape {}\n\npub fn by_type(disk: &Disk) {\n    disk.spin();\n}\n' > "$GLOB_DIR/src/by_type.rs"
+printf 'use qa::prelude::*;\n\npub fn by_crate() {\n    open();\n}\n' > "$GLOB_DIR/tool/src/lib.rs"
+# A private import is seen from the files below its module.
+printf 'mod leaf;\nuse crate::alpha::*;\n' > "$GLOB_DIR/src/below/mod.rs"
+printf 'use super::*;\n\npub fn by_parent() {\n    open();\n}\n' > "$GLOB_DIR/src/below/leaf.rs"
+# The two modules bring each other in.
+printf 'pub use crate::alpha::*;\npub use crate::prelude::*;\n' > "$GLOB_DIR/src/inner.rs"
+index_repo "$GLOB_DIR" "$GLOB_REPO" --clean
+expect_callers "by_crate,by_glob,by_name,by_parent" qa::alpha::open "$GLOB_REPO" "a full index"
+expect_callers "by_type" qa::alpha::Disk::spin "$GLOB_REPO" "a full index"
+
+printf 'pub use crate::beta::*;\npub use crate::prelude::*;\n' > "$GLOB_DIR/src/inner.rs"
+index_repo "$GLOB_DIR" "$GLOB_REPO"
+expect_callers "by_crate,by_glob,by_name" qa::beta::open "$GLOB_REPO" "after re-exporting another module"
+expect_callers "by_type" qa::beta::Disk::spin "$GLOB_REPO" "after re-exporting another module"
+expect_callers "by_parent" qa::alpha::open "$GLOB_REPO" "after re-exporting another module"
+expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "another module re-exported"
+printf 'pub use crate::prelude::*;\n' > "$GLOB_DIR/src/inner.rs"
+index_repo "$GLOB_DIR" "$GLOB_REPO"
+expect_callers "" qa::beta::open "$GLOB_REPO" "after deleting the re-export"
+expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "a re-export deleted"
+printf 'pub(crate) use crate::alpha::{open, Disk, Store};\n' > "$GLOB_DIR/src/inner.rs"
+index_repo "$GLOB_DIR" "$GLOB_REPO"
+expect_callers "by_crate,by_glob,by_name,by_parent" qa::alpha::open "$GLOB_REPO" "after re-exporting names"
+expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "names re-exported"
+printf 'mod leaf;\nuse crate::beta::*;\n' > "$GLOB_DIR/src/below/mod.rs"
+index_repo "$GLOB_DIR" "$GLOB_REPO"
+expect_callers "by_parent" qa::beta::open "$GLOB_REPO" "after editing a private import"
+expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "another private import"
+# The same names by another path: no other file is read again.
+printf 'mod leaf;\nuse super::beta::*;\n' > "$GLOB_DIR/src/below/mod.rs"
+GLOB_LOG="$(RUST_LOG=info KNOT_REPO_PATH="$GLOB_DIR" KNOT_REPO_NAME="$GLOB_REPO" "$KNOT_INDEXER_BIN" 2>&1)" \
+    || fail "indexer failed on $GLOB_REPO"
+! grep -q "Binding again" <<<"$GLOB_LOG" || fail "the same names by another path bind files again: $(grep "Binding again" <<<"$GLOB_LOG")"
+expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "the same names by another path"
+echo -e "${GREEN}✓ Unchanged callers follow a glob, a name or a private import edited two modules away${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1661,6 +1715,7 @@ echo "  ✓ Routes built from a nested type or a superclass of another file foll
 echo "  ✓ Routes and clients follow the third file their constants are built from (#286)"
 echo "  ✓ Routes follow the constants of their own module (#287)"
 echo "  ✓ Calls and members follow the classes of their own module or project (#289)"
+echo "  ✓ Rust callers follow the globs their names come through, at any depth (#303)"
 echo ""
 
 exit 0
