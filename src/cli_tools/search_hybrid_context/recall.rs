@@ -162,6 +162,32 @@ pub(crate) fn merge_prefix_hits(
 /// of the cost without a ranked benefit once the pool window dominates.)
 const PROBE_RESULT_LIMIT: usize = 48;
 
+/// A request of the name/token probe: the entities with one of `names`, or
+/// with one of `words` in their name.
+struct NameProbe {
+    names: Vec<String>,
+    words: Vec<String>,
+}
+
+/// What the name/token probe asks for. A query of plain words needs the first
+/// request only. The other is for the identifiers it writes (issue #299). It
+/// asks for whole names, and has rows of its own: entities that only share a
+/// word with the query often fill those of the first, and would leave out the
+/// one it names.
+fn name_probes(query: &str) -> [NameProbe; 2] {
+    let words = rank::significant_query_tokens(query);
+    [
+        NameProbe {
+            names: rank::probe_name_variants(&words),
+            words,
+        },
+        NameProbe {
+            names: rank::written_identifiers(query),
+            words: Vec::new(),
+        },
+    ]
+}
+
 /// Merge the raw vector hits with the recall channels into one candidate
 /// pool, deduplicated against `seen_uuids` in place:
 ///
@@ -201,21 +227,28 @@ pub(crate) struct CandidatePool<'a> {
 
 impl CandidatePool<'_> {
     /// Run the name/token probe against Qdrant: entities whose name equals a
-    /// significant query token (lowercase + PascalCase variants, ≤ 4 tokens)
-    /// or whose identifier shares a query token, carrying their true cosine
-    /// so the re-rank can promote them. Best effort — fails to an empty list.
+    /// significant query token (lowercase + PascalCase variants) or an
+    /// identifier the query writes, or whose identifier shares a query token,
+    /// carrying their true cosine so the re-rank can promote them. Its
+    /// requests ([`name_probes`]) are sent at the same time.
     async fn name_probe_hits(&self) -> Vec<serde_json::Value> {
-        let probe_tokens = rank::significant_query_tokens(self.query);
-        if probe_tokens.is_empty() {
+        let [first, written] = name_probes(self.query);
+        let (mut hits, named) = tokio::join!(self.probe(&first), self.probe(&written));
+        hits.extend(named);
+        hits
+    }
+
+    /// The entities `probe` asks for. Best effort — fails to an empty list.
+    async fn probe(&self, probe: &NameProbe) -> Vec<serde_json::Value> {
+        if probe.names.is_empty() {
             return Vec::new();
         }
-        let probe_names = rank::probe_name_variants(&probe_tokens);
         self.ctx
             .vector_db
             .search_exact_names(ExactNameProbe {
                 vector: self.vector,
-                names: &probe_names,
-                tokens: &probe_tokens,
+                names: &probe.names,
+                tokens: &probe.words,
                 limit: PROBE_RESULT_LIMIT,
                 repo_names: self.repo_names,
                 kinds: self.expanded_kinds,
@@ -358,6 +391,35 @@ mod tests {
     fn definition_channel_skipped_for_code_only_filters() {
         let code = vec!["rust_function".to_string(), "method".to_string()];
         assert!(!should_run_definition_channel(&code));
+    }
+
+    // --- name/token probe ---
+
+    /// A short query of plain words sends the request it always did.
+    #[test]
+    fn plain_words_are_probed_by_one_request() {
+        let [first, written] = name_probes("Build lookup maps of a batch");
+        assert_eq!(
+            first.names,
+            [
+                "build", "Build", "lookup", "Lookup", "maps", "Maps", "batch", "Batch"
+            ]
+        );
+        assert_eq!(first.words, ["build", "lookup", "maps", "batch"]);
+        assert!(written.names.is_empty(), "{:?}", written.names);
+    }
+
+    /// Issue #299: the identifiers a query writes have a request of their own,
+    /// which leaves the first as it was.
+    #[test]
+    fn identifiers_are_probed_apart() {
+        let [first, written] = name_probes("LookupMaps::build of zorbifyLedger");
+        assert_eq!(first.words, ["lookupmaps", "build", "zorbifyledger"]);
+        assert_eq!(
+            written.names,
+            ["LookupMaps::build", "LookupMaps", "build", "zorbifyLedger"]
+        );
+        assert!(written.words.is_empty(), "by whole names only");
     }
 
     // --- seed_roots (union-of-channels root seed; logic in `coverage`) ---

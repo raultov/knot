@@ -64,7 +64,10 @@ at or near the top:
   (`LookupMaps::build` beats `LookupMaps` for "build lookup maps").
 - An identifier the query literally names is probed by exact name and can
   surface even when its pure similarity rank is deep (the probe fetches
-  definitions and their deep-cosine lexical relatives alike).
+  definitions and their deep-cosine lexical relatives alike). Spell it as the
+  code does: `refundOrder`, `HTTPServer2`, `refund_order` and
+  `LookupMaps::build` are probed as written, a plain word in lowercase and
+  capitalized.
 - A query whose tokens match an entity's *name* keeps leading slots only
   for definitions; prose and config/build name hits are demoted into the
   candidate pool and ranked on their own cosine — documentation-only

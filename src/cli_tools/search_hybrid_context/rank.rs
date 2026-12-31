@@ -343,6 +343,71 @@ pub fn significant_query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many names the identifiers of a query give at most, to bound the filter
+/// of their request. `LookupMaps::build` gives three.
+const MAX_IDENTIFIERS: usize = 16;
+
+/// What a name may hold besides letters and digits: `refund_order`,
+/// `btn-primary`, `LookupMaps::build`, `@scope/package`, `#sync` of
+/// JavaScript, `startWithSpeed:` of Objective-C.
+const NAME_PUNCTUATION: &str = "_$-.:/@#~";
+
+/// The pieces of `query` that may be names, those of a path after it.
+fn written_pieces(query: &str) -> impl Iterator<Item = &str> {
+    query
+        .split(|c: char| !c.is_alphanumeric() && !NAME_PUNCTUATION.contains(c))
+        .flat_map(|piece| std::iter::once(piece).chain(piece.split('/')))
+}
+
+/// The names a piece of a query holds, spelled as it does: whole, without the
+/// punctuation around it, then the parts of one written with its container
+/// (`LookupMaps` and `build` of `LookupMaps::build`).
+fn names_in(piece: &str) -> impl Iterator<Item = &str> {
+    let bare = piece.trim_matches(|c: char| !c.is_alphanumeric() && !"_$".contains(c));
+    // `#` starts a private name (`this.#sync`) or follows the container of
+    // one (`Queue#sync`).
+    let parts = bare.split(['.', ':', '@']);
+    let words = bare.split(['.', ':', '@', '#']);
+    [piece.trim_matches('.'), bare]
+        .into_iter()
+        .chain(parts)
+        .chain(words)
+        .filter(|name| {
+            name.len() >= 2
+                && name.contains(char::is_alphanumeric)
+                && !STOPWORDS.contains(&name.to_lowercase().as_str())
+        })
+}
+
+/// Whether `word` is one [`probe_name_variants`] gives, in lowercase or
+/// capitalised, as plain English is written.
+fn is_plain_word(word: &str) -> bool {
+    let variants = probe_name_variants(&[word.to_lowercase()]);
+    word.chars().all(char::is_alphanumeric) && variants.iter().any(|variant| variant == word)
+}
+
+/// The identifiers `query` contains, as it writes them: names with a capital
+/// inside (`zorbifyLedger`, `HTTPServer2`), of several words (`refund_order`)
+/// or written with their container, each part included (`LookupMaps::build`)
+/// (issue #299). A query of plain words has none.
+pub(crate) fn written_identifiers(query: &str) -> Vec<String> {
+    let mut identifiers: Vec<String> = Vec::new();
+    for piece in written_pieces(query) {
+        // `invoice.`, `note:` and `client/server` are plain words as well.
+        let mut words = piece.split('/').map(|word| word.trim_matches(['.', ':']));
+        if words.all(is_plain_word) {
+            continue;
+        }
+        for name in names_in(piece).filter(|name| name.len() >= 3) {
+            if !identifiers.iter().any(|known| known == name) {
+                identifiers.push(name.to_string());
+            }
+        }
+    }
+    identifiers.truncate(MAX_IDENTIFIERS);
+    identifiers
+}
+
 /// Case variants for the name-exact probe: each token in lowercase plus its
 /// PascalCase form, covering snake_case functions and class-style names
 /// (`build` → build, Build; `similaritysearch` → similaritysearch,
@@ -440,23 +505,30 @@ fn lexical_boost_of(query: &str, name: &str, n_tokens: &[String], context: Optio
     if q_tokens.is_empty() {
         return 0.0;
     }
-    if q_tokens.iter().any(|q| *q == name.to_lowercase()) {
-        let matched_generic = GENERIC_NAME_TOKENS.contains(&name.to_lowercase().as_str());
+    let name_lower = name.to_lowercase();
+    // A name of several words (`refund_order`) is no token, but the query may
+    // write it whole (issue #299).
+    if q_tokens.contains(&name_lower)
+        || written_pieces(query)
+            .flat_map(names_in)
+            .any(|written| written.to_lowercase() == name_lower)
+    {
+        let matched_generic = GENERIC_NAME_TOKENS.contains(&name_lower.as_str());
         if !matched_generic {
             return EXACT_NAME_BOOST;
         }
         // Generic token: demand corroboration from the container context
         // (any *other* token of the FQN that the query also names). The
         // shared tokenizer splits snake/kebab/camel plus namespace
-        // delimiters, so `LookupMaps` yields `lookup`+`maps`.
-        if let Some(ctx) = context {
-            let name_lower = name.to_lowercase();
-            if identifier_tokens(ctx)
+        // delimiters, so `LookupMaps` yields `lookup`+`maps`; a query naming
+        // the container as it is written has it as one token, `lookupmaps`.
+        if let Some(ctx) = context
+            && identifier_tokens(ctx)
                 .iter()
+                .chain(&query_tokens(ctx))
                 .any(|part| *part != name_lower && q_tokens.contains(part))
-            {
-                return EXACT_NAME_BOOST;
-            }
+        {
+            return EXACT_NAME_BOOST;
         }
         return GENERIC_EXACT_NAME_BOOST;
     }
@@ -1476,6 +1548,76 @@ mod tests {
         assert!(significant_query_tokens("of to in").is_empty());
     }
 
+    /// Issue #299: the identifiers of a query are probed as it writes them.
+    #[test]
+    fn written_identifiers_are_spelled_as_in_the_query() {
+        for (query, expected) in [
+            ("zorbifyLedger export invoice", &["zorbifyLedger"][..]),
+            (
+                "is ZorbifyLedger, or HTTPServer2, used?",
+                &["ZorbifyLedger", "HTTPServer2"],
+            ),
+            ("refund_order of a customer.", &["refund_order"]),
+            ("MAX_SIZE constant", &["MAX_SIZE"]),
+            ("lookup.maps", &["lookup.maps", "lookup", "maps"]),
+            (
+                "LookupMaps::build for a batch",
+                &["LookupMaps::build", "LookupMaps", "build"],
+            ),
+            (
+                "what calls `Billing.refund_order(id)`",
+                &["Billing.refund_order", "Billing", "refund_order"],
+            ),
+            ("the .btn-primary style", &["btn-primary"]),
+            (
+                "@acme/billing version",
+                &["@acme/billing", "acme/billing", "@acme", "acme"],
+            ),
+            (
+                "src/order/refund_all.rs",
+                &[
+                    "src/order/refund_all.rs",
+                    "src/order/refund_all",
+                    "refund_all.rs",
+                    "refund_all",
+                ],
+            ),
+            (
+                "startWithSpeed: of a motor",
+                &["startWithSpeed:", "startWithSpeed"],
+            ),
+            ("this.#sync", &["this.#sync", "#sync", "sync"]),
+            ("Queue#drainAll", &["Queue#drainAll", "Queue", "drainAll"]),
+            // Of stopwords only, but a name.
+            ("from_to", &["from_to"]),
+            ("runAll then runAll", &["runAll"]),
+        ] {
+            assert_eq!(written_identifiers(query), expected, "{query}");
+        }
+    }
+
+    /// A query without identifiers is probed as before issue #299.
+    #[test]
+    fn plain_words_are_no_identifiers() {
+        for query in [
+            "authenticate user with email and password",
+            "Find the Invoice of a customer.",
+            "where is the user saved?",
+            "take a screenshot (of the page), then close it!",
+            "note: read/write of a client/server",
+            "",
+        ] {
+            assert!(written_identifiers(query).is_empty(), "{query}");
+        }
+    }
+
+    /// However many names a query holds, its request has a bounded size.
+    #[test]
+    fn written_identifiers_are_capped() {
+        let many: String = (0..100).map(|i| format!("Type{i}::member_{i} ")).collect();
+        assert_eq!(written_identifiers(&many).len(), MAX_IDENTIFIERS);
+    }
+
     #[test]
     fn probe_name_variants_cover_snake_and_pascal() {
         let variants = probe_name_variants(&["build".to_string(), "user".to_string()]);
@@ -1536,6 +1678,47 @@ mod tests {
             ),
             EXACT_NAME_BOOST
         );
+    }
+
+    /// Issue #299: a name of several words the query writes whole is an exact
+    /// name, as `refundOrder` always was; its words alone are not.
+    #[test]
+    fn a_name_of_several_words_written_whole_is_exact() {
+        for (query, name) in [
+            ("refund_order export invoice", "refund_order"),
+            ("where is Billing::refund_order called", "refund_order"),
+            ("MAX_SIZE constant", "MAX_SIZE"),
+            ("the .btn-primary style", "btn-primary"),
+            ("startWithSpeed: of a motor", "startWithSpeed:"),
+        ] {
+            assert_eq!(lexical_boost(query, name), EXACT_NAME_BOOST, "{name}");
+        }
+        for query in [
+            "refund order export invoice",
+            "refund_orders export invoice",
+        ] {
+            assert!(
+                lexical_boost(query, "refund_order") < GENERIC_EXACT_NAME_BOOST,
+                "{query}"
+            );
+        }
+    }
+
+    /// Issue #299: `LookupMaps::build` names its container as it is written,
+    /// not by its words.
+    #[test]
+    fn generic_name_boost_full_when_the_query_writes_the_container() {
+        let query = "LookupMaps::build of a batch";
+        for (fqn, boost) in [
+            ("knot::resolve::LookupMaps::build", EXACT_NAME_BOOST),
+            ("knot::resolve::Receivers::build", GENERIC_EXACT_NAME_BOOST),
+        ] {
+            assert_eq!(
+                lexical_boost_in_context(query, "build", Some(fqn)),
+                boost,
+                "{fqn}"
+            );
+        }
     }
 
     #[test]
