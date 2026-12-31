@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.41.0
 
 - **Changed(performance)**: The embedding model ran the 128 entities of a batch together, each padded to the longest of them, so most of its work was padding (#306). It now runs at most 16 at a time, those of like length together, with fastembed 8.2. On 16 cores, a full index of 1,942 entities takes 18 s instead of 62, and 1.2 GiB of memory instead of 8.3. With `KNOT_BATCH_SIZE=64`, as in `.env.example`, there was less padding to save: it takes about 0.6 of the time, and 1.3 GiB instead of 4.3. The vectors are the same: no new index is needed for it. A search takes the same time.
 - **Fixed(index)**: An `.ignore` file in a directory above a repository, such as the `~/.ignore` that some keep for ripgrep, left files of the repository out of the index, and a run took out those already indexed (#295). Only the ignore files of the repository count now, as was already so for `.gitignore`, also when a directory inside it is indexed.
