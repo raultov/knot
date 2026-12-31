@@ -27,8 +27,9 @@ To run `knot` locally, you need Docker to spin up the required databases and the
    *(Note: For running E2E tests, the scripts will automatically spin up ephemeral databases using `tests/docker-compose.e2e.yml`)*
 4. **Configure environment variables**:
    ```bash
-   cp .env.example .env
-   # Edit .env to set KNOT_REPO_PATH and KNOT_NEO4J_PASSWORD
+   mkdir -p ~/.config/knot
+   cp -i .env.example ~/.config/knot/.env  # -i asks before replacing yours
+   # Edit ~/.config/knot/.env to set KNOT_REPO_PATH and KNOT_NEO4J_PASSWORD
    ```
 5. **Build the project**:
    ```bash
