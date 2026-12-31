@@ -330,16 +330,24 @@ pub(crate) fn query_tokens(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many words of a query are probed. The queries recommended have two to
+/// five words, and the identifier may be the last of them (issue #300). A plain
+/// word further on is hardly ever a name: measured on 210 descriptions of up to
+/// eight words, in three code bases, 1 loses the entity it describes from the
+/// first five results, and 3 with eight words probed. Identifiers are probed
+/// wherever they are ([`written_identifiers`]).
+const MAX_PROBED_WORDS: usize = 5;
+
 /// Significant query tokens for the name-exact probe: identifier-like
 /// tokens (≥ 3 chars) that may literally name an entity. Deduplicated in
-/// query order and capped to keep the probe to a single Qdrant round-trip.
+/// query order, at most [`MAX_PROBED_WORDS`].
 pub fn significant_query_tokens(query: &str) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     query_tokens(query)
         .into_iter()
         .filter(|t| t.len() >= 3)
         .filter(|t| seen.insert(t.clone()))
-        .take(4)
+        .take(MAX_PROBED_WORDS)
         .collect()
 }
 
@@ -1536,10 +1544,16 @@ mod tests {
 
     // --- name-exact probe ---
 
+    /// Issue #300: every word of a query of the recommended length is probed.
     #[test]
     fn significant_query_tokens_filters_and_caps() {
         let tokens = significant_query_tokens("build lookup maps for reference resolution");
-        assert_eq!(tokens, vec!["build", "lookup", "maps", "reference"]);
+        assert_eq!(
+            tokens,
+            vec!["build", "lookup", "maps", "reference", "resolution"]
+        );
+        let long = "alpha beta gamma delta epsilon zeta theta iota kappa lambda";
+        assert_eq!(significant_query_tokens(long).len(), MAX_PROBED_WORDS);
         // Stopwords and short tokens dropped; duplicates collapsed.
         assert_eq!(
             significant_query_tokens("a to do the the build"),
@@ -1596,7 +1610,8 @@ mod tests {
         }
     }
 
-    /// A query without identifiers is probed as before issue #299.
+    /// A query without identifiers is probed as before the issues #299 and
+    /// #300, but for its fifth word.
     #[test]
     fn plain_words_are_no_identifiers() {
         for query in [
@@ -1719,6 +1734,35 @@ mod tests {
                 "{fqn}"
             );
         }
+    }
+
+    /// Issue #300: the fifth word brings entities named after it, far
+    /// from the query, into the pool. A generic one stays behind the results
+    /// it was not part of, which keep their order.
+    #[test]
+    fn a_generic_word_probed_late_does_not_reorder_the_first_results() {
+        let query = "export customer payment archive get";
+        let first = [
+            ("exportPayments", 0.61),
+            ("archiveCustomer", 0.55),
+            ("writeLedger", 0.52),
+        ];
+        let row = |name: &str, score: f64, channel: &str| {
+            json!({"uuid": name, "name": name, "kind": "function", "fqn": name,
+                   "file_path": "src/billing.ts", "start_line": 1, "score": score,
+                   "_channel": channel})
+        };
+        let pool: Vec<serde_json::Value> = first
+            .iter()
+            .map(|(name, score)| row(name, *score, "cosine"))
+            .chain([row("get", 0.12, "probe")])
+            .collect();
+        let ranked = rerank(pool, query);
+        let names: Vec<&str> = ranked.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            ["exportPayments", "archiveCustomer", "writeLedger", "get"]
+        );
     }
 
     #[test]

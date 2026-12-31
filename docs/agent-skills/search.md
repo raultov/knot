@@ -68,6 +68,10 @@ at or near the top:
   code does: `refundOrder`, `HTTPServer2`, `refund_order` and
   `LookupMaps::build` are probed as written, a plain word in lowercase and
   capitalized.
+- The first five words of a query are probed, not counting those shorter than
+  three letters or like `the` and `with`; an identifier is wherever it is. A
+  plain fifth word that names more than three entities (`socket` in an HTTP
+  client) counts as an ordinary word, not as a name.
 - A query whose tokens match an entity's *name* keeps leading slots only
   for definitions; prose and config/build name hits are demoted into the
   candidate pool and ranked on their own cosine — documentation-only
@@ -98,7 +102,9 @@ paraphrases that never name the identifier are still retrievable:
   vocabulary.
 - **Token-level probe**: query words that appear as parts of identifiers
   reach entities regardless of the identifier's spelling (`similarity
-  search` reaches `similaritySearch` from the tokens alone).
+  search` reaches `similaritySearch` from the tokens alone). The first four
+  words of a query do; the fifth reaches only the entities with exactly that
+  name.
 - **Caller bridge**: the callers of the top semantic hits enter the
   candidate pool; the shared caller of several helpers is usually the
   entry point the paraphrase describes (a definition with `caller_roots`

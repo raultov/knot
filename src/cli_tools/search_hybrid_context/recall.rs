@@ -162,30 +162,62 @@ pub(crate) fn merge_prefix_hits(
 /// of the cost without a ranked benefit once the pool window dominates.)
 const PROBE_RESULT_LIMIT: usize = 48;
 
+/// How many words of a query, from its start, bring the entities that only
+/// share a word with it, as `refund` brings `refundOrder`. Those of a fifth
+/// do not fit in [`PROBE_RESULT_LIMIT`]: measured on queries of a name and
+/// five more words, over four repositories, they left out 9 of the 120 names
+/// found with those of four words.
+const RELATED_WORDS: usize = 4;
+
+/// How many entities the fifth word of a query may name. One that names more,
+/// as `socket` and `timeout` do in an HTTP client, is a word of that code, and
+/// does not tell which of them the query is after: without this limit, twice
+/// as many descriptions get other results than with four words (18 of 210,
+/// not 9, measured as for the number of words probed).
+const MAX_NAMESAKES: usize = 3;
+
 /// A request of the name/token probe: the entities with one of `names`, or
 /// with one of `words` in their name.
 struct NameProbe {
     names: Vec<String>,
     words: Vec<String>,
+    limit: usize,
 }
 
-/// What the name/token probe asks for. A query of plain words needs the first
-/// request only. The other is for the identifiers it writes (issue #299). It
-/// asks for whole names, and has rows of its own: entities that only share a
-/// word with the query often fill those of the first, and would leave out the
-/// one it names.
-fn name_probes(query: &str) -> [NameProbe; 2] {
-    let words = rank::significant_query_tokens(query);
+/// What the name/token probe asks for. A query of up to [`RELATED_WORDS`]
+/// plain words needs the first request only. The others are for what else a
+/// query may name: the identifiers it writes (issue #299), and its fifth word
+/// (issue #300). They ask for whole names, and have rows of their own:
+/// entities that only share a word with the query often fill those of the
+/// first, and would leave out the one it names.
+fn name_probes(query: &str) -> [NameProbe; 3] {
+    let whole = |names, limit| NameProbe {
+        names,
+        words: Vec::new(),
+        limit,
+    };
+    let mut words = rank::significant_query_tokens(query);
+    let fifth_word = words.split_off(words.len().min(RELATED_WORDS));
     [
         NameProbe {
             names: rank::probe_name_variants(&words),
             words,
+            limit: PROBE_RESULT_LIMIT,
         },
-        NameProbe {
-            names: rank::written_identifiers(query),
-            words: Vec::new(),
-        },
+        whole(rank::written_identifiers(query), PROBE_RESULT_LIMIT),
+        // One too many tells a common word.
+        whole(rank::probe_name_variants(&fifth_word), MAX_NAMESAKES + 1),
     ]
+}
+
+/// The `hits` of the fifth word, or none if it names more than
+/// [`MAX_NAMESAKES`]. An exact name is ranked high: they would take the first
+/// places of a query that only mentions the word.
+fn unless_common(hits: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    if hits.len() > MAX_NAMESAKES {
+        return Vec::new();
+    }
+    hits
 }
 
 /// Merge the raw vector hits with the recall channels into one candidate
@@ -232,9 +264,11 @@ impl CandidatePool<'_> {
     /// carrying their true cosine so the re-rank can promote them. Its
     /// requests ([`name_probes`]) are sent at the same time.
     async fn name_probe_hits(&self) -> Vec<serde_json::Value> {
-        let [first, written] = name_probes(self.query);
-        let (mut hits, named) = tokio::join!(self.probe(&first), self.probe(&written));
+        let [first, written, fifth] = name_probes(self.query);
+        let (mut hits, named, fifth) =
+            tokio::join!(self.probe(&first), self.probe(&written), self.probe(&fifth));
         hits.extend(named);
+        hits.extend(unless_common(fifth));
         hits
     }
 
@@ -249,7 +283,7 @@ impl CandidatePool<'_> {
                 vector: self.vector,
                 names: &probe.names,
                 tokens: &probe.words,
-                limit: PROBE_RESULT_LIMIT,
+                limit: probe.limit,
                 repo_names: self.repo_names,
                 kinds: self.expanded_kinds,
                 files: self.files,
@@ -398,7 +432,7 @@ mod tests {
     /// A short query of plain words sends the request it always did.
     #[test]
     fn plain_words_are_probed_by_one_request() {
-        let [first, written] = name_probes("Build lookup maps of a batch");
+        let [first, written, fifth] = name_probes("Build lookup maps of a batch");
         assert_eq!(
             first.names,
             [
@@ -407,19 +441,41 @@ mod tests {
         );
         assert_eq!(first.words, ["build", "lookup", "maps", "batch"]);
         assert!(written.names.is_empty(), "{:?}", written.names);
+        assert!(fifth.names.is_empty(), "{:?}", fifth.names);
     }
 
     /// Issue #299: the identifiers a query writes have a request of their own,
     /// which leaves the first as it was.
     #[test]
     fn identifiers_are_probed_apart() {
-        let [first, written] = name_probes("LookupMaps::build of zorbifyLedger");
+        let [first, written, _] = name_probes("LookupMaps::build of zorbifyLedger");
         assert_eq!(first.words, ["lookupmaps", "build", "zorbifyledger"]);
         assert_eq!(
             written.names,
             ["LookupMaps::build", "LookupMaps", "build", "zorbifyLedger"]
         );
         assert!(written.words.is_empty(), "by whole names only");
+    }
+
+    /// Issue #300: so has the fifth word.
+    #[test]
+    fn the_fifth_word_is_probed_apart() {
+        let [first, _, fifth] = name_probes("export the customer invoice payment quibblex now");
+        assert_eq!(first.words, ["export", "customer", "invoice", "payment"]);
+        assert_eq!(fifth.names, ["quibblex", "Quibblex"]);
+        assert!(fifth.words.is_empty(), "by whole names only");
+    }
+
+    /// A word that many entities are named after brings none of them.
+    #[test]
+    fn a_fifth_word_that_names_many_entities_brings_none() {
+        let hits = |count: usize| vec![json!({"name": "invoice"}); count];
+        assert_eq!(
+            unless_common(hits(MAX_NAMESAKES)).len(),
+            MAX_NAMESAKES,
+            "a class and its constructors, a method and its overloads"
+        );
+        assert!(unless_common(hits(MAX_NAMESAKES + 1)).is_empty());
     }
 
     // --- seed_roots (union-of-channels root seed; logic in `coverage`) ---
