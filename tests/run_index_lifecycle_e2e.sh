@@ -961,6 +961,26 @@ ALL_COUNTED=$(grep -nF "] entities ██████████ 100.0% — $N/
     || fail "the last entities were counted (line ${ALL_COUNTED:-none}) before the last write (line $LAST_WRITE)" \
         "$(grep -nE 'Upserted|\] entities ' "$DEBUG_LOG")"
 echo -e "${GREEN}✓ parsing, entities ($N in $BATCHES batches) and relationships ($T) each reach 100.0%; the writes log at DEBUG, before they are counted${NC}"
+# The model runs at most 16 entities of a batch at a time, those of like
+# length together, and each keeps its own vector (issue #306).
+# save_vectors <file>: the points of the repository with their vectors, by ID.
+save_vectors() {
+    curl -s -X POST -H 'Content-Type: application/json' \
+        -d "{\"limit\":1000,\"with_vector\":true,\"filter\":{\"must\":[{\"key\":\"repo_name\",\"match\":{\"value\":\"$REPO_NAME\"}}]}}" \
+        "$E2E_QDRANT_REST_URL/collections/$QDRANT_COLLECTION/points/scroll" \
+        | jq '[.result.points[] | {id, vector}] | sort_by(.id)' > "$1"
+}
+grep -qF "Embedding 8 entities (batch_size=8)" "$DEBUG_LOG" || fail "a batch of 8 is not embedded as one" "$(grep -F 'Embedding ' "$DEBUG_LOG")"
+save_vectors "$WORK_ROOT/vectors_by_8.json"
+RUST_LOG=info,knot=debug KNOT_BATCH_SIZE=128 KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+    "$KNOT_INDEXER_BIN" --clean > "$DEBUG_LOG" 2>&1 || fail "indexer failed with one batch" "$(tail -20 "$DEBUG_LOG")"
+grep -qF "Embedding $N entities (batch_size=16)" "$DEBUG_LOG" \
+    || fail "expected the batch of $N entities to be embedded 16 at a time" "$(grep -F 'Embedding ' "$DEBUG_LOG")"
+save_vectors "$WORK_ROOT/vectors_by_16.json"
+MOVED=$(jq -n --slurpfile a "$WORK_ROOT/vectors_by_8.json" --slurpfile b "$WORK_ROOT/vectors_by_16.json" \
+    '[$a[0], $b[0]] | transpose | map(select(.[0].id != .[1].id or ([.[0].vector, .[1].vector] | transpose | map(.[0] - .[1] | fabs) | max) > 1e-5)) | "\($a[0] | length) \(length)"' -r)
+[ "$MOVED" = "$N 0" ] || fail "expected the $N vectors to stay the same in larger batches, got (points, changed): $MOVED"
+echo -e "${GREEN}✓ a batch of $N entities is embedded 16 at a time, and each keeps the vector it has in batches of 8${NC}"
 
 echo ""
 echo "Test 23: a ':' in a repository name or a path never gives two repositories one entity (#133)..."
