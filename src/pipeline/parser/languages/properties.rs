@@ -1,86 +1,81 @@
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::truncate_string;
 
-/// Line-by-line parser for Java .properties files.
+/// Parser for Java .properties files.
 /// Supports: key=value, key: value, key value formats.
-/// Comments: lines starting with # or ! are skipped.
-/// Line continuation: an unescaped trailing \ joins with the next line.
 pub(crate) fn extract_entities_properties(
     source: &str,
     file_path: &str,
     repo_name: &str,
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
-    let mut pending_comments: Vec<String> = Vec::new();
-    let mut current_line = String::new();
-
-    for raw_line in source.lines() {
-        let trimmed = raw_line.trim();
-
-        // A comment line is never continued (issue #170)
-        if current_line.is_empty() && (trimmed.starts_with('#') || trimmed.starts_with('!')) {
-            pending_comments.push(trimmed.to_string());
-            continue;
-        }
-
-        // Handle line continuation
-        if continues_on_next_line(raw_line)
-            && let Some(stripped) = trimmed.strip_suffix('\\')
-        {
-            let continuation = stripped.trim_end();
-            if !current_line.is_empty() {
-                current_line.push(' ');
-            }
-            current_line.push_str(continuation);
-            continue;
-        }
-
-        // Complete the current property (may have been built from continuations)
-        if !current_line.is_empty() {
-            if !trimmed.is_empty() {
-                current_line.push(' ');
-                current_line.push_str(trimmed);
-            }
-            process_property_line(
-                &current_line,
-                &pending_comments,
-                file_path,
-                repo_name,
-                &mut entities,
-            );
-            current_line.clear();
-            pending_comments.clear();
-            continue;
-        }
-
-        // Skip empty lines
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Property line
+    for property in written_properties(source) {
+        // Shown on one line, those of the file a space apart.
+        let lines: Vec<&str> = property.lines.iter().map(|line| line.trim_end()).collect();
         process_property_line(
-            trimmed,
-            &pending_comments,
-            file_path,
-            repo_name,
-            &mut entities,
-        );
-        pending_comments.clear();
-    }
-
-    // Handle any trailing property (no newline at EOF)
-    if !current_line.is_empty() {
-        process_property_line(
-            &current_line,
-            &pending_comments,
+            &lines.join(" "),
+            &property.comments,
             file_path,
             repo_name,
             &mut entities,
         );
     }
-
     entities
+}
+
+/// The value a .properties file gives `key`: the last one it sets, `None` when
+/// that is empty.
+pub(crate) fn property(source: &str, key: &str) -> Option<String> {
+    let properties = written_properties(source);
+    let mut lines = properties
+        .iter()
+        .rev()
+        .map(|property| property.lines.concat());
+    let value = lines.find_map(|line| {
+        let (name, value) = split_key_value(&line);
+        (name == key).then(|| value.to_string())
+    });
+    value.filter(|value| !value.is_empty())
+}
+
+/// A property as its file writes it.
+#[derive(Default)]
+struct Written<'s> {
+    /// The comments above it.
+    comments: Vec<&'s str>,
+    /// Its text on each of its lines, without the backslash that continues it
+    /// on the next one.
+    lines: Vec<&'s str>,
+}
+
+/// The properties of a file, read line by line as `java.util.Properties` does.
+/// Comments: lines starting with # or ! are skipped.
+/// Line continuation: an unescaped trailing \ joins with the next line.
+fn written_properties(source: &str) -> Vec<Written<'_>> {
+    let mut properties = Vec::new();
+    let mut property = Written::default();
+    for line in source.lines() {
+        let line = line.trim_start();
+        // A comment line is never continued (issue #170)
+        if property.lines.is_empty() && line.starts_with(['#', '!']) {
+            property.comments.push(line.trim_end());
+            continue;
+        }
+        let is_continued = continues_on_next_line(line);
+        let text = &line[..line.len() - usize::from(is_continued)];
+        // A blank line starts no property.
+        if !text.is_empty() || !property.lines.is_empty() {
+            property.lines.push(text);
+        }
+        if !is_continued && !property.lines.is_empty() {
+            properties.push(std::mem::take(&mut property));
+        }
+    }
+    // The file ends on a line that continues.
+    if !property.lines.is_empty() {
+        properties.push(property);
+    }
+    properties
 }
 
 /// Whether `line` continues on the next one: as `java.util.Properties` reads
@@ -92,7 +87,7 @@ fn continues_on_next_line(line: &str) -> bool {
 
 fn process_property_line(
     line: &str,
-    comments: &[String],
+    comments: &[&str],
     file_path: &str,
     repo_name: &str,
     entities: &mut Vec<ParsedEntity>,
@@ -307,6 +302,32 @@ simple=value
                 ("test-repo:app.properties:odd", r"a\\ b"),
             ]
         );
+    }
+
+    /// Issue #310: a value is read as `java.util.Properties` reads it.
+    #[test]
+    fn test_value_of_a_property() {
+        for (source, expected) in [
+            ("group=org.qa", Some("org.qa")),
+            ("  group : org.qa  \r\nversion=1", Some("org.qa")),
+            ("group org.qa", Some("org.qa")),
+            // Its lines are joined by nothing.
+            ("group=org.\\\n    qa\nversion=1", Some("org.qa")),
+            ("group=org.qa\\", Some("org.qa")),
+            ("gr\\\n  oup=org.qa", Some("org.qa")),
+            (
+                "group=org.old\n# group=org.none\ngroup=org.qa",
+                Some("org.qa"),
+            ),
+            ("# old \\\ngroup=org.qa", Some("org.qa")),
+            ("group=org.old\ngroup=", None),
+            ("group", None),
+            ("GROUP=org.qa\nprojectGroup=org.qa\nmy.group=org.qa", None),
+            ("name=a\\\ngroup=org.qa", None),
+            ("", None),
+        ] {
+            assert_eq!(property(source, "group").as_deref(), expected, "{source}");
+        }
     }
 
     #[test]

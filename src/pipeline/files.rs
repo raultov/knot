@@ -7,9 +7,7 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-use crate::pipeline::input::{
-    BUILD_SYSTEM_NAMES, SUPPORTED_EXTENSIONS, is_build_system_json, is_config_extension,
-};
+use crate::pipeline::input::{BUILD_SYSTEM_NAMES, SUPPORTED_EXTENSIONS, is_config_extension};
 use crate::pipeline::parser::long_names::shorten_names_in;
 use crate::pipeline::state::{FileDependencies, IndexState, ReadHashes};
 
@@ -19,26 +17,17 @@ pub type FileClassification = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<Str
 /// Check if a file path refers to a supported source file.
 /// When `include_config_files` is `false`, configuration files (`.yml`, `.yaml`,
 /// `.json`, `.properties`, `.tpl`) are excluded except for build-system files
-/// like `package.json` and `tsconfig.json`.
+/// like `package.json` and `gradle.properties`.
 pub fn is_supported_file(path: &Path, include_config_files: bool) -> bool {
     // Match by extension first
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && SUPPORTED_EXTENSIONS.contains(&ext)
-    {
         // Config extensions are only supported when the flag is on
-        if is_config_extension(ext) && !include_config_files {
-            // .json with build-system filenames are always included
-            if ext == "json"
-                && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && is_build_system_json(name)
-            {
-                return true;
-            }
-            return false;
-        }
+        && (include_config_files || !is_config_extension(ext))
+    {
         return true;
     }
-    // Match by filename for extensionless or non-standard files
+    // Match by filename: build-system files are always supported
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && BUILD_SYSTEM_NAMES.contains(&name)
     {

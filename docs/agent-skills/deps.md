@@ -325,10 +325,11 @@ field (including `@scope/name`, which is stored split as scope + package),
 Maven's `<groupId>:<artifactId>` (with the groupId of the `<parent>` when the
 project has none of its own), Gradle's `group` (the one the project sets, not
 that of a task or a publication, else the one that `subprojects` or
-`allprojects` sets in a `build.gradle` above it) with the directory of
-`build.gradle` (at the repository root, the `rootProject.name` of
-`settings.gradle`, else the repository's directory), Cargo's `[package].name`,
-or MSBuild's `<PackageId>`.
+`allprojects` sets in a `build.gradle` above it, else the one in the
+`gradle.properties` beside its build file, or at the root of the build) with
+the directory of `build.gradle` (at the repository root, the
+`rootProject.name` of `settings.gradle`, else the repository's directory),
+Cargo's `[package].name`, or MSBuild's `<PackageId>`.
 A declared dependency is matched within its own ecosystem: a Maven or Gradle
 one never links to a crate named like its group. The dashes-to-underscores
 conversion applies to Rust crates picked up without a nearest-crate anchor

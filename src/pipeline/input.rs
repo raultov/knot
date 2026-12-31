@@ -99,13 +99,8 @@ pub(crate) const BUILD_SYSTEM_NAMES: &[&str] = &[
     "package.json",
     "tsconfig.json",
     "Directory.Packages.props",
+    "gradle.properties",
 ];
-
-/// Check whether a filename (with `.json` extension) is a build-system file
-/// that should always be indexed.
-pub(crate) fn is_build_system_json(filename: &str) -> bool {
-    filename == "package.json" || filename == "tsconfig.json"
-}
 
 /// Check whether an extension requires `--include-config-files` to be indexed.
 pub(crate) fn is_config_extension(ext: &str) -> bool {
@@ -235,7 +230,7 @@ fn files_of_ignored(repo: &Path, root: &Path) -> Vec<PathBuf> {
 ///
 /// When `include_config_files` is `false`, configuration and K8s/Helm files
 /// (`.yml`, `.yaml`, `.json`, `.properties`, `.tpl`) are excluded, except for
-/// build-system files like `package.json` and `tsconfig.json`.
+/// build-system files like `package.json` and `gradle.properties`.
 ///
 /// Only regular files are returned: symlinks are never followed, so a link
 /// to a file outside the repository cannot reach the index (issue #58), and
@@ -289,27 +284,13 @@ pub(crate) fn list_indexable_files(
                     return Some(path);
                 }
 
-                if is_config_extension(ext) {
-                    // .json files that are build-system files are always included
-                    if ext == "json" && !include_config_files {
-                        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                            && is_build_system_json(name)
-                        {
-                            return Some(path);
-                        }
-                        // Skip other .json files when config is disabled
-                        return None;
-                    }
-
-                    // Other config extensions: only include when flag is set
-                    if include_config_files {
-                        return Some(path);
-                    }
-                    return None;
+                // Config extensions: only include when flag is set
+                if is_config_extension(ext) && include_config_files {
+                    return Some(path);
                 }
             }
 
-            // Match by filename for extensionless or non-standard files
+            // Match by filename: build-system files are always included
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && BUILD_SYSTEM_NAMES.contains(&name)
             {
@@ -764,6 +745,34 @@ mod tests {
         // With include_config_files=true, all 4 should be found
         let files = discover_files(repo_path, true).unwrap();
         assert_eq!(files.len(), 4);
+    }
+
+    /// Issue #310: the files a Gradle build file takes its group from are listed
+    /// as other build files are, those of another name with the configuration
+    /// files.
+    #[test]
+    fn test_gradle_properties_are_always_listed() {
+        let root = tempdir().unwrap();
+        write_tree(
+            root.path(),
+            &[
+                ("core/gradle.properties", ""),
+                ("gradle.properties", ""),
+                ("gradle/wrapper/gradle-wrapper.properties", ""),
+            ],
+        );
+        assert_eq!(
+            list_repo_relative(root.path(), false),
+            ["core/gradle.properties", "gradle.properties"]
+        );
+        assert_eq!(
+            list_repo_relative(root.path(), true),
+            [
+                "core/gradle.properties",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "gradle.properties"
+            ]
+        );
     }
 
     // ---- §11.2 / §12 B-1 discovery sync-guard tests (csproj + props) ----

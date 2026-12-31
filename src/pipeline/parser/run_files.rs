@@ -164,6 +164,7 @@ pub(crate) fn nearest_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::ParsedEntity;
 
     fn write_crate(dir: &std::path::Path, name: &str) {
         std::fs::create_dir_all(dir).expect("mkdir");
@@ -330,6 +331,16 @@ mod tests {
     /// The names of the entities of `file`, parsed alone, and the files the run
     /// reports it was built from.
     fn parse_alone(root: &tempfile::TempDir, file: &str) -> (Vec<String>, Vec<String>) {
+        let (entities, built_from) = parse_entities_alone(root, file);
+        let names = entities.into_iter().map(|entity| entity.name);
+        (names.collect(), built_from)
+    }
+
+    /// [`parse_alone`] with the entities themselves.
+    fn parse_entities_alone(
+        root: &tempfile::TempDir,
+        file: &str,
+    ) -> (Vec<ParsedEntity>, Vec<String>) {
         use std::sync::Arc;
 
         let root = root.path().canonicalize().expect("canonical root");
@@ -348,12 +359,12 @@ mod tests {
 
         super::super::parse_files_stream(&files, &cfg, tx, 2, Some(callbacks));
 
-        let mut names = Vec::new();
+        let mut entities = Vec::new();
         while let Ok(entity) = rx.try_recv() {
-            names.push(entity.name);
+            entities.push(entity);
         }
         let built_from = reported.lock().expect("lock").remove(file);
-        (names, built_from.into_iter().flatten().collect())
+        (entities, built_from.into_iter().flatten().collect())
     }
 
     /// Issue #98: a parse run reports, for a project using Central Package
@@ -483,7 +494,8 @@ mod tests {
                 &["build.gradle", "hidden/build.gradle"],
             ),
         ] {
-            let (names, built_from) = parse_alone(&root, file);
+            let (names, mut built_from) = parse_alone(&root, file);
+            built_from.retain(|file| file.contains("build.gradle"));
             assert_eq!(names[0], expected, "{file}");
             assert_eq!(built_from, looked_at, "{file}");
         }
@@ -493,6 +505,113 @@ mod tests {
         ]);
         let (names, _) = parse_alone(&alone, "core/build.gradle");
         assert_eq!(names, ["unknown:core"]);
+    }
+
+    /// Issue #310: a Gradle project has the group and the version that its
+    /// build file or one above sets, else those of the `gradle.properties`
+    /// beside it, else those of the one at the root of its build, where the
+    /// nearest settings file is. It follows the files that may tell.
+    #[test]
+    fn a_gradle_project_follows_its_properties() {
+        let root = repository(&[
+            (".git/HEAD", ""),
+            (".gitignore", "hidden/gradle.properties\n"),
+            ("settings.gradle", "rootProject.name = 'lib'\n"),
+            ("gradle.properties", "group=org.qa\nversion=1.0\n"),
+            ("build.gradle", ""),
+            ("core/build.gradle", ""),
+            ("own/build.gradle", ""),
+            ("own/gradle.properties", "group=org.own\n"),
+            ("set/build.gradle", "group = 'org.set'\nversion = '3.0'\n"),
+            ("set/gradle.properties", "group=org.own\nversion=2.0\n"),
+            (
+                "plugins/build.gradle",
+                "subprojects { group = 'org.sub' }\n",
+            ),
+            ("plugins/gradle.properties", "group=org.own\nversion=2.0\n"),
+            ("plugins/aws/build.gradle", ""),
+            ("hidden/build.gradle", ""),
+            ("hidden/gradle.properties", "group=org.hidden\n"),
+            ("nested/settings.gradle.kts", ""),
+            ("nested/gradle.properties", "group=org.nested\n"),
+            ("nested/core/build.gradle", ""),
+        ]);
+        // With the directories whose properties, and whose settings, may tell.
+        for (file, name, version, properties, settings) in [
+            ("build.gradle", "org.qa:lib", "1.0", &[""][..], &[""][..]),
+            (
+                "core/build.gradle",
+                "org.qa:core",
+                "1.0",
+                &["core/", ""],
+                &["core/", ""],
+            ),
+            // Its own have no version.
+            (
+                "own/build.gradle",
+                "org.own:own",
+                "1.0",
+                &["own/", ""],
+                &["own/", ""],
+            ),
+            ("set/build.gradle", "org.set:set", "3.0", &[], &[]),
+            // The group of its subprojects comes last.
+            (
+                "plugins/build.gradle",
+                "org.own:plugins",
+                "2.0",
+                &["plugins/"],
+                &[],
+            ),
+            // Those between the project and the root are not its own.
+            (
+                "plugins/aws/build.gradle",
+                "org.sub:aws",
+                "1.0",
+                &["plugins/aws/", ""],
+                &["plugins/aws/", "plugins/", ""],
+            ),
+            (
+                "hidden/build.gradle",
+                "org.qa:hidden",
+                "1.0",
+                &["hidden/", ""],
+                &["hidden/", ""],
+            ),
+            (
+                "nested/core/build.gradle",
+                "org.nested:core",
+                "unknown",
+                &["nested/core/", "nested/"],
+                &["nested/core/", "nested/"],
+            ),
+        ] {
+            let (entities, mut built_from) = parse_entities_alone(&root, file);
+            assert_eq!(entities[0].name, name, "{file}");
+            assert_eq!(
+                entities[0].signature,
+                Some(format!("version: {version}, build_system: gradle")),
+                "{file}"
+            );
+            let in_each = |directories: &[&str], file: &str| {
+                let paths = directories
+                    .iter()
+                    .map(|directory| format!("{directory}{file}"));
+                paths.collect::<Vec<_>>()
+            };
+            let looked_at = BTreeSet::from_iter(
+                [
+                    in_each(properties, "gradle.properties"),
+                    in_each(settings, "settings.gradle"),
+                    in_each(settings, "settings.gradle.kts"),
+                ]
+                .concat(),
+            );
+            built_from.retain(|file| !file.contains("build.gradle"));
+            assert_eq!(built_from, Vec::from_iter(looked_at), "{file}");
+        }
+        let (names, _) = parse_alone(&root, "gradle.properties");
+        assert!(names.is_empty(), "no configuration file: {names:?}");
     }
 
     #[test]

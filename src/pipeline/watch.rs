@@ -543,6 +543,25 @@ mod tests {
         }
     }
 
+    /// Issue #310: so do the files that Gradle build files take their group
+    /// from.
+    #[test]
+    fn test_gradle_properties_count_without_indexed_config_files() {
+        let (dir, state) = watched_repo();
+        let root = dir.path();
+        for (file, is_relevant) in [
+            ("gradle.properties", true),
+            ("core/gradle.properties", true),
+            ("gradle/wrapper/gradle-wrapper.properties", false),
+        ] {
+            assert_eq!(
+                is_relevant_change(&root.join(file), root, &state, false),
+                is_relevant,
+                "{file}"
+            );
+        }
+    }
+
     #[test]
     fn test_watch_supported_files() {
         assert!(is_supported_file(Path::new("test.java"), true));
