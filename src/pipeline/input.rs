@@ -1,10 +1,12 @@
 //! Stage 1 — Input: source file discovery.
 //!
 //! Uses the `ignore` crate to walk a directory tree while respecting
-//! `.gitignore`, `.ignore`, and other standard ignore files.
+//! `.gitignore`, `.ignore`, and other standard ignore files, except those of
+//! the directories above the tree.
 
 use anyhow::Result;
-use ignore::WalkBuilder;
+use ignore::{DirEntry, WalkBuilder, gitignore::Gitignore};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -110,20 +112,113 @@ pub(crate) fn is_config_extension(ext: &str) -> bool {
     CONFIG_EXTENSIONS.contains(&ext)
 }
 
-/// Whether `entry` is a `.knot/` directory below the walk root: knot's own
-/// index state and model cache, never repository content (issue #60).
-fn is_knot_state_dir(entry: &ignore::DirEntry) -> bool {
-    entry.depth() > 0
-        && entry.file_type().is_some_and(|t| t.is_dir())
-        && entry.file_name() == STATE_DIR
+/// Whether `entry` is a `.knot/` directory: knot's own index state and model
+/// cache, never repository content (issue #60).
+fn is_knot_state_dir(entry: &DirEntry) -> bool {
+    entry.file_type().is_some_and(|t| t.is_dir()) && entry.file_name() == STATE_DIR
 }
 
-/// Whether `dir` is in a git (or Jujutsu) work tree: it or a directory above
-/// it holds the repository.
-fn is_in_git_work_tree(dir: &Path) -> bool {
-    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+/// The root of the git (or Jujutsu) work tree `dir` is in: the nearest
+/// directory, `dir` or one above it, that holds the repository.
+fn work_tree_root(dir: &Path) -> Option<&Path> {
     dir.ancestors()
-        .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+        .find(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+}
+
+/// A walk from `start`, which is `repo` or a directory above it, that follows
+/// the ignore files from `start` down. It reads `repo`, the directories below
+/// it and those leading to it, no other.
+fn walker(start: &Path, repo: &Path) -> WalkBuilder {
+    let repo_depth = repo
+        .strip_prefix(start)
+        .map_or(0, |below| below.components().count());
+    let repo = repo.to_path_buf();
+    let mut walker = WalkBuilder::new(start);
+    walker
+        .hidden(false)
+        .parents(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .filter_entry(move |entry| {
+            if entry.depth() > repo_depth {
+                !is_knot_state_dir(entry)
+            } else {
+                repo.starts_with(entry.path())
+            }
+        });
+    walker
+}
+
+/// The regular files under `repo_path` that no ignore file leaves out, as
+/// paths starting with `repo_path` as it was given.
+///
+/// The crate takes the `.ignore` files of all the directories above the start
+/// of a walk, up to `/`, or of none. So the walk starts at the root of the
+/// work tree, and takes none from above it (issue #295).
+fn unignored_files(repo_path: &Path) -> impl Iterator<Item = PathBuf> {
+    let repo = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let root = work_tree_root(&repo);
+    let mut walk = walker(root.unwrap_or(&repo), &repo)
+        .require_git(root.is_some())
+        .build();
+    let reached = walk.by_ref().flatten().any(|entry| entry.path() == repo);
+    let ignored = match root {
+        Some(root) if !reached => files_of_ignored(&repo, root),
+        _ => Vec::new(),
+    };
+    walk.flatten()
+        // The entry's own type: a symlink is not a file, whatever it
+        // points at.
+        .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
+        .map(DirEntry::into_path)
+        .chain(ignored)
+        .filter_map(move |file| Some(repo_path.join(file.strip_prefix(&repo).ok()?)))
+}
+
+/// The files of `repo` when the walk from `root`, the root of its work tree,
+/// does not reach it. As a rule its own repository ignores it, but someone
+/// named it on purpose. The ignore files from `root` down still apply to what
+/// it holds.
+///
+/// A walk of the crate from `repo` takes the `.gitignore` files up to `root`,
+/// but the `.ignore` files up to `/`. So it only tells what git leaves, and
+/// the `.ignore` files are read here. They have the last word, as in the
+/// crate: they leave out more, or bring back what git ignores.
+fn files_of_ignored(repo: &Path, root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut left_by_git: HashSet<PathBuf> = HashSet::new();
+    let mut ignore_files: HashMap<PathBuf, Gitignore> = HashMap::new();
+    let mut directories = vec![repo.to_path_buf()];
+    while let Some(dir) = directories.pop() {
+        // `repo`, or a directory that an `.ignore` file brings back.
+        if !left_by_git.contains(&dir) {
+            let walk = walker(&dir, &dir).parents(true).ignore(false).build();
+            left_by_git.extend(walk.flatten().map(DirEntry::into_path));
+        }
+        for above in dir.ancestors().take_while(|above| above.starts_with(root)) {
+            ignore_files
+                .entry(above.to_path_buf())
+                .or_insert_with(|| Gitignore::new(above.join(".ignore")).0);
+        }
+        for child in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (path, Ok(kind)) = (child.path(), child.file_type()) else {
+                continue;
+            };
+            let rule = dir
+                .ancestors()
+                .map_while(|above| ignore_files.get(above))
+                .map(|rules| rules.matched(&path, kind.is_dir()))
+                .find(|rule| !rule.is_none());
+            let left = rule.map_or_else(|| left_by_git.contains(&path), |rule| rule.is_whitelist());
+            if left && kind.is_file() {
+                files.push(path);
+            } else if left && kind.is_dir() && child.file_name() != STATE_DIR {
+                directories.push(path);
+            }
+        }
+    }
+    files
 }
 
 /// Recursively discover all supported source files under `repo_path`.
@@ -131,9 +226,13 @@ fn is_in_git_work_tree(dir: &Path) -> bool {
 /// Respects `.gitignore` and other ignore files found during traversal. In a
 /// git work tree, those of the directories above `repo_path` apply too, up to
 /// its root. A tree without git (a release tarball, a `git archive` export)
-/// follows its own `.gitignore` files all the same (issue #188), but none
-/// from outside it, which belong to something else (a home directory's
-/// dotfiles).
+/// follows its own `.gitignore` files all the same (issue #188). No ignore
+/// file above either tree counts, be it a `.gitignore` or an `.ignore` (issue
+/// #295): it belongs to something else (a home directory's dotfiles). The
+/// user's global gitignore applies everywhere. A `repo_path` that its own
+/// repository ignores is listed all the same, by the rules that match its
+/// files.
+///
 /// When `include_config_files` is `false`, configuration and K8s/Helm files
 /// (`.yml`, `.yaml`, `.json`, `.properties`, `.tpl`) are excluded, except for
 /// build-system files like `package.json` and `tsconfig.json`.
@@ -142,7 +241,8 @@ fn is_in_git_work_tree(dir: &Path) -> bool {
 /// to a file outside the repository cannot reach the index (issue #58), and
 /// `.knot/` directories are skipped.
 ///
-/// Returns absolute [`PathBuf`]s sorted for deterministic processing order.
+/// Returns paths starting with `repo_path` as given, sorted for deterministic
+/// processing order.
 pub fn discover_files(repo_path: &str, include_config_files: bool) -> Result<Vec<PathBuf>> {
     let files = list_indexable_files(repo_path, include_config_files)?;
     info!(
@@ -161,28 +261,8 @@ pub(crate) fn list_indexable_files(
     repo_path: &str,
     include_config_files: bool,
 ) -> Result<Vec<PathBuf>> {
-    use std::collections::HashSet;
-
-    let in_work_tree = is_in_git_work_tree(Path::new(repo_path));
-    let mut files: Vec<PathBuf> = WalkBuilder::new(repo_path)
-        .hidden(false)
-        .require_git(in_work_tree)
-        .parents(in_work_tree)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|entry| !is_knot_state_dir(entry))
-        .build()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-
-            // The entry's own type: a symlink is not a file, whatever it
-            // points at.
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                return None;
-            }
-            let path = entry.path().to_path_buf();
-
+    let mut files: Vec<PathBuf> = unignored_files(Path::new(repo_path))
+        .filter_map(|path| {
             // Exclude lock files and generated files by name
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && EXCLUDED_NAMES.contains(&name)
@@ -345,7 +425,7 @@ mod tests {
     #[test]
     fn test_discover_files_follows_gitignore_without_git() {
         let outer = tempdir().unwrap();
-        if is_in_git_work_tree(outer.path()) {
+        if work_tree_root(&outer.path().canonicalize().unwrap()).is_some() {
             return;
         }
         fs::write(outer.path().join(".gitignore"), "*\n").unwrap();
@@ -383,6 +463,227 @@ mod tests {
         // The same tree inside a work tree follows the ignore files above it.
         fs::create_dir(outer.path().join(".git")).unwrap();
         assert!(list_repo_relative(&root, false).is_empty());
+    }
+
+    /// Writes `files`, each a path below `root` and its content.
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (file, content) in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    /// Issue #295: of the ignore files, those of a repository count and none
+    /// above it, whatever tells its root: a `.git` directory, the `.git` file
+    /// of a worktree or a submodule, or a `.jj` directory.
+    #[test]
+    fn test_ignore_files_above_a_work_tree_do_not_count() {
+        for marker in ["repo/.git/HEAD", "repo/.git", "repo/.jj/repo/type"] {
+            let outer = tempdir().unwrap();
+            write_tree(
+                outer.path(),
+                &[
+                    (".ignore", "lib/\n*.gen.py\n!local.py\n"),
+                    (".gitignore", "main.py\n"),
+                    (marker, ""),
+                    ("repo/.gitignore", "local.py\n"),
+                    ("repo/.ignore", "data/\n"),
+                    ("repo/api.gen.py", ""),
+                    ("repo/data/set.py", ""),
+                    ("repo/lib/util.py", ""),
+                    ("repo/local.py", ""),
+                    ("repo/main.py", ""),
+                ],
+            );
+
+            assert_eq!(
+                list_repo_relative(&outer.path().join("repo"), false),
+                ["api.gen.py", "lib/util.py", "main.py"],
+                "{marker}"
+            );
+        }
+    }
+
+    /// Issue #295: a directory inside a work tree follows the ignore files
+    /// from the root of the tree down to it, and none above that root.
+    #[test]
+    fn test_directory_of_a_work_tree_follows_the_ignore_files_from_its_root() {
+        let outer = tempdir().unwrap();
+        write_tree(
+            outer.path(),
+            &[
+                (".ignore", "lib/\n"),
+                (".gitignore", "*.py\n"),
+                ("repo/.git/info/exclude", "local.py\n"),
+                ("repo/.gitignore", "/services/app/out/\n*.gen.py\n"),
+                ("repo/services/.ignore", "/app/data/\n"),
+                ("repo/services/app/.gitignore", "!kept.gen.py\n"),
+                ("repo/services/app/api.gen.py", ""),
+                ("repo/services/app/data/set.py", ""),
+                ("repo/services/app/kept.gen.py", ""),
+                ("repo/services/app/lib/util.py", ""),
+                ("repo/services/app/local.py", ""),
+                ("repo/services/app/main.py", ""),
+                ("repo/services/app/out/built.py", ""),
+                ("repo/services/app2/main.py", ""),
+            ],
+        );
+
+        assert_eq!(
+            list_repo_relative(&outer.path().join("repo/services/app"), false),
+            ["kept.gen.py", "lib/util.py", "main.py"]
+        );
+    }
+
+    /// The walk from the root of a work tree reads none of the directories
+    /// beside the one to list, so one that cannot be read gives no error.
+    #[cfg(unix)]
+    #[test]
+    fn test_directories_beside_the_one_to_list_are_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let root = root.path();
+        write_tree(
+            root,
+            &[
+                (".git/HEAD", ""),
+                ("beside/main.py", ""),
+                ("services/app/main.py", ""),
+                ("services/beside/main.py", ""),
+            ],
+        );
+        let set_mode = |mode: u32| {
+            for dir in ["beside", "services/beside"] {
+                fs::set_permissions(root.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+
+        set_mode(0o000);
+        let walked: Vec<_> = walker(root, &root.join("services/app")).build().collect();
+        set_mode(0o755);
+
+        let walked: Vec<PathBuf> = walked
+            .into_iter()
+            .map(|entry| entry.unwrap().into_path())
+            .collect();
+        assert_eq!(
+            walked,
+            ["", "services", "services/app", "services/app/main.py"].map(|path| root.join(path))
+        );
+    }
+
+    /// A directory its own repository ignores is listed all the same, being
+    /// named on purpose. The ignore files from the root of the tree down
+    /// apply to its files, and none above that root (issue #295).
+    #[test]
+    fn test_ignored_directory_is_listed_by_the_ignore_files_from_its_root() {
+        let outer = tempdir().unwrap();
+        write_tree(
+            outer.path(),
+            &[
+                ("repo/.git/info/exclude", "local.py\n"),
+                (
+                    "repo/.gitignore",
+                    "/scratch/\n*.gen.py\ndata/\nvendor/\n/scratch/lib/old.py\n",
+                ),
+                ("repo/.ignore", "!vendor/\n/scratch/tmp.py\nlegacy.py\n"),
+                ("repo/scratch/.gitignore", "!kept.gen.py\n"),
+                ("repo/scratch/.knot/state.py", ""),
+                ("repo/scratch/api.gen.py", ""),
+                ("repo/scratch/data/set.py", ""),
+                ("repo/scratch/kept.gen.py", ""),
+                ("repo/scratch/legacy.py", ""),
+                ("repo/scratch/lib/old.py", ""),
+                ("repo/scratch/lib/util.py", ""),
+                ("repo/scratch/local.py", ""),
+                ("repo/scratch/main.py", ""),
+                ("repo/scratch/tmp.py", ""),
+                // An `.ignore` file brings back what git ignores.
+                ("repo/scratch/vendor/api.gen.py", ""),
+                ("repo/scratch/vendor/dep.py", ""),
+                // The rules of git stop at a nested repository.
+                ("repo/scratch/clone/.git/HEAD", ""),
+                ("repo/scratch/clone/api.gen.py", ""),
+                ("repo/scratch/clone/legacy.py", ""),
+            ],
+        );
+        let scratch = outer.path().join("repo/scratch");
+        let listed = || {
+            (
+                list_repo_relative(&scratch, false),
+                list_repo_relative(&scratch.join("lib"), false),
+            )
+        };
+
+        let without = listed();
+        assert_eq!(
+            without.0,
+            [
+                "clone/api.gen.py",
+                "kept.gen.py",
+                "lib/util.py",
+                "main.py",
+                "vendor/dep.py"
+            ]
+        );
+        assert_eq!(without.1, ["util.py"]);
+        for rules in ["lib/\nutil.py\n", "*\n", "!*\n"] {
+            fs::write(outer.path().join(".ignore"), rules).unwrap();
+            assert_eq!(listed(), without, "with {rules:?} above the root");
+        }
+    }
+
+    /// The paths start with the directory as it was given, be it relative,
+    /// reached through a symlink or not in its shortest form.
+    #[cfg(unix)]
+    #[test]
+    fn test_paths_start_with_the_directory_as_given() {
+        let outer = tempdir().unwrap();
+        let outer = outer.path().canonicalize().unwrap();
+        write_tree(
+            &outer,
+            &[
+                ("repo/.git/HEAD", ""),
+                ("repo/.gitignore", "out/\n/ignored/\n"),
+                ("repo/src/app/lib/util.py", ""),
+                ("repo/src/app/main.py", ""),
+                ("repo/src/app/out/built.py", ""),
+                ("repo/ignored/lib/util.py", ""),
+                ("repo/ignored/main.py", ""),
+                ("repo/ignored/out/built.py", ""),
+                ("root/.git/HEAD", ""),
+                ("root/lib/util.py", ""),
+                ("root/main.py", ""),
+            ],
+        );
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count() - 1);
+        for dir in ["repo/src/app", "repo/ignored", "root"] {
+            let real = outer.join(dir);
+            let link = outer.join(format!("link-{}", dir.replace('/', "-")));
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let above = outer.join(format!("above-{}", dir.replace('/', "-")));
+            std::os::unix::fs::symlink(real.parent().unwrap(), &above).unwrap();
+            let (real, link) = (real.display(), link.display());
+            for given in [
+                format!("{real}"),
+                format!("{real}/"),
+                format!("{real}/."),
+                format!("{real}/lib/.."),
+                format!("{link}"),
+                format!("{link}/"),
+                format!("{}/{}", above.display(), dir.rsplit('/').next().unwrap()),
+                format!("{up}{}", real.to_string().trim_start_matches('/')),
+            ] {
+                let found = list_indexable_files(&given, false).unwrap();
+                let expected: Vec<PathBuf> = ["lib/util.py", "main.py"]
+                    .map(|file| Path::new(&given).join(file))
+                    .into();
+                // As text: two paths may be equal and written differently.
+                assert_eq!(format!("{found:?}"), format!("{expected:?}"));
+            }
+        }
     }
 
     #[test]
@@ -594,5 +895,35 @@ mod tests {
         let files = discover_files(repo_path, true).unwrap();
 
         assert_eq!(files, vec![dir.path().join("app.py")]);
+    }
+
+    /// A directory below one called `.knot`, or called so itself, is listed
+    /// when named, in a work tree as outside of one; the `.knot/` directories
+    /// it holds are not.
+    #[test]
+    fn test_directory_below_a_knot_state_dir_is_listed() {
+        let outer = tempdir().unwrap();
+        write_tree(
+            outer.path(),
+            &[
+                (".knot/clones/app/.knot/state.py", ""),
+                (".knot/clones/app/main.py", ""),
+            ],
+        );
+        for in_work_tree in [false, true] {
+            if in_work_tree {
+                fs::create_dir(outer.path().join(".git")).unwrap();
+            }
+            for (dir, expected) in [
+                (".knot/clones/app", "main.py"),
+                (".knot", "clones/app/main.py"),
+            ] {
+                assert_eq!(
+                    list_repo_relative(&outer.path().join(dir), false),
+                    [expected]
+                );
+            }
+            assert!(list_repo_relative(outer.path(), false).is_empty());
+        }
     }
 }
