@@ -2189,6 +2189,111 @@ rm -rf "$CATALOG_DIR"
 echo -e "${GREEN}✓ On what gradle/libs.versions.toml declares under that name, alone or in a bundle${NC}"
 
 echo ""
+echo "Scratch: what only a fixture or an example depends on is told apart (#311)..."
+FIXTURE_DIR="$(mktemp -d)"
+# fixture_package <directory> <name> [<dependency>]: a package.json.
+fixture_package() {
+    mkdir -p "$FIXTURE_DIR/$1"
+    printf '{ "name": "%s", "version": "1.0.0", "dependencies": {%s} }\n' "$2" "${3:+ \"$3\": \"^1.0.0\" }" > "$FIXTURE_DIR/$1/package.json"
+}
+# chunk_caller <directory> <name>: a file whose function <name> calls the library.
+chunk_caller() {
+    printf "const { chunk } = require('qa-fix-lodash');\nfunction %s() { return chunk([1]); }\nmodule.exports = { %s };\n" "$2" "$2" > "$FIXTURE_DIR/$1/index.js"
+}
+fixture_package lodash qa-fix-lodash
+printf 'function chunk(list) { return [list]; }\nmodule.exports = { chunk };\n' > "$FIXTURE_DIR/lodash/index.js"
+fixture_package shop qa-fix-shop
+printf 'function start() { return 1; }\nmodule.exports = { start };\n' > "$FIXTURE_DIR/shop/index.js"
+fixture_package shop/test/fixtures/sample qa-fix-sample qa-fix-lodash
+chunk_caller shop/test/fixtures/sample pages
+# The app depends on the shop alone, and calls what only its fixture may.
+fixture_package app qa-fix-app qa-fix-shop
+chunk_caller app list
+# repo_edges <repo>: "<TYPE> <repository>" of the edges leaving it.
+repo_edges() {
+    scratch_rows "MATCH (:Repository {name: '$1'})-[d]->(r:Repository) WITH type(d) + ' ' + r.name AS x RETURN x ORDER BY x"
+}
+# deps_of <repo> [flags...]: the repositories of the JSON answer.
+deps_of() {
+    "$KNOT_CLI_BIN" deps "$@" -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")'
+}
+# tree_and_line: the repositories the text on stdin lists, and the line after them.
+tree_and_line() {
+    grep -- '^+-- \|^Only ' | paste -sd'|' -
+}
+# expect_fixture_edge <when>: the shop is linked through its fixture alone.
+expect_fixture_edge() {
+    scratch_expect "$(repo_edges fix-shop)" "FIXTURES_DEPEND_ON fix-lodash" "the edge of the shop $1"
+    scratch_expect "$(deps_of fix-shop)|$(deps_of fix-lodash --reverse)|$(deps_of fix-app)" "||fix-shop" "knot deps $1"
+}
+# Whichever side is indexed last.
+for order in "app shop lodash" "lodash shop app"; do
+    forget fix-app fix-demos fix-lodash fix-shop
+    for repo in $order; do
+        scratch_index "$FIXTURE_DIR/$repo" "fix-$repo" --clean
+    done
+    expect_fixture_edge "indexing $order"
+done
+ONLY_ITS='Only its tests, fixtures and examples declare a build dependency on'
+ONLY_THEIRS='Only the tests, fixtures and examples of these declare a build dependency on it'
+scratch_expect "$("$KNOT_CLI_BIN" deps fix-shop 2>/dev/null | tree_and_line)" "$ONLY_ITS: \`fix-lodash\`" "the text of knot deps"
+scratch_expect "$("$KNOT_CLI_BIN" deps fix-lodash --reverse 2>/dev/null | tree_and_line)" "$ONLY_THEIRS: \`fix-shop\`" "the text of knot deps --reverse"
+"$KNOT_CLI_BIN" deps fix-shop 2>/dev/null | grep -q "declares no build dependencies on other projects" \
+    || scratch_fail "knot deps counts what the fixture declares as a declaration of the shop"
+"$KNOT_CLI_BIN" deps fix-lodash --reverse 2>/dev/null | grep -q "no indexed repository declares a build dependency on it" \
+    || scratch_fail "knot deps --reverse counts what the fixture declares as a declaration of the shop"
+scratch_expect "$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_repo_dependencies","arguments":{"repo_name":"fix-shop"}}}' \
+    | "$KNOT_MCP_BIN" 2>/dev/null | tail -n 1 | jq -r '.result.content[0].text' | tree_and_line)" "$ONLY_ITS: \`fix-lodash\`" "the text of list_repo_dependencies"
+# The call of the fixture is linked, and nothing of the fixture is to the app.
+chunk_callers() { echo "$(scratch_callers chunk fix-shop)|$(scratch_callers chunk fix-app)"; }
+scratch_expect_every_run "$FIXTURE_DIR/shop" fix-shop chunk_callers "pages|" test/fixtures/sample/index.js
+scratch_expect_every_run "$FIXTURE_DIR/lodash" fix-lodash chunk_callers "pages|" index.js
+scratch_expect_every_run "$FIXTURE_DIR/app" fix-app chunk_callers "pages|" index.js
+expect_fixture_edge "after a run of each file alone"
+# The shop declares it too, then no longer.
+fixture_package shop qa-fix-shop qa-fix-lodash
+scratch_index "$FIXTURE_DIR/shop" fix-shop
+scratch_expect "$(repo_edges fix-shop)" "DEPENDS_ON fix-lodash" "the edge once the shop declares it"
+scratch_expect "$(deps_of fix-shop)|$(deps_of fix-lodash --reverse)" "fix-lodash|fix-app,fix-shop" "knot deps once the shop declares it"
+"$KNOT_CLI_BIN" deps fix-shop 2>/dev/null | grep -q '^Only ' \
+    && scratch_fail "knot deps tells that only the fixture depends on what the shop declares"
+fixture_package shop qa-fix-shop
+scratch_index "$FIXTURE_DIR/shop" fix-shop
+expect_fixture_edge "once the shop declares it no longer"
+scratch_expect "$(chunk_callers)" "pages|" "the callers once the shop declares it no longer"
+# An edge of an earlier version, or one of each type, whichever side runs next.
+for repo in shop lodash; do
+    neo4j_query_rows "MATCH (a:Repository {name: 'fix-shop'})-[d:FIXTURES_DEPEND_ON]->(b) DELETE d CREATE (a)-[:DEPENDS_ON]->(b)" > /dev/null
+    scratch_index "$FIXTURE_DIR/$repo" "fix-$repo"
+    expect_fixture_edge "of an earlier version, after an unchanged run of the $repo"
+    neo4j_query_rows "MATCH (a:Repository {name: 'fix-shop'}), (b:Repository {name: 'fix-lodash'}) MERGE (a)-[:DEPENDS_ON]->(b)" > /dev/null
+    scratch_index "$FIXTURE_DIR/$repo" "fix-$repo"
+    expect_fixture_edge "stored in both types, after an unchanged run of the $repo"
+done
+# A repository of examples has their dependencies, as long as it holds nothing else.
+fixture_package demos/examples/basic qa-fix-basic qa-fix-lodash
+chunk_caller demos/examples/basic basic
+scratch_index "$FIXTURE_DIR/demos" fix-demos --clean
+scratch_expect "$(repo_edges fix-demos)" "DEPENDS_ON fix-lodash" "the edge of a repository of examples"
+scratch_expect "$(deps_of fix-demos)|$(scratch_callers chunk fix-demos)" "fix-lodash|basic" "knot deps and knot callers in a repository of examples"
+scratch_expect "$("$KNOT_CLI_BIN" deps fix-lodash --reverse 2>/dev/null | tree_and_line)" "+-- fix-demos|$ONLY_THEIRS: \`fix-shop\`" "a consumer of each kind"
+fixture_package demos qa-fix-demos qa-fix-shop
+scratch_index "$FIXTURE_DIR/demos" fix-demos
+scratch_expect "$(repo_edges fix-demos | paste -sd, -)" "DEPENDS_ON fix-shop,FIXTURES_DEPEND_ON fix-lodash" "the edges once the repository of examples has a package of its own"
+scratch_expect "$("$KNOT_CLI_BIN" deps fix-demos 2>/dev/null | tree_and_line)" "+-- fix-shop|$ONLY_ITS: \`fix-lodash\`" "a dependency of each kind"
+# Moved out of the examples, the manifest is that of the repository.
+mkdir "$FIXTURE_DIR/demos/packages"
+mv "$FIXTURE_DIR/demos/examples/basic" "$FIXTURE_DIR/demos/packages/basic"
+scratch_index "$FIXTURE_DIR/demos" fix-demos
+scratch_expect "$(repo_edges fix-demos | paste -sd, -)" "DEPENDS_ON fix-lodash,DEPENDS_ON fix-shop" "the edges once the manifest is moved out of the examples"
+# Nothing tells the edge of a fixture without its manifest.
+rm "$FIXTURE_DIR/shop/test/fixtures/sample/package.json"
+scratch_index "$FIXTURE_DIR/shop" fix-shop
+scratch_expect "$(repo_edges fix-shop)" "" "the edge once the manifest of the fixture is deleted"
+rm -rf "$FIXTURE_DIR"
+echo -e "${GREEN}✓ Its call stays linked, and it is a dependency of the repository once the repository declares it${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
