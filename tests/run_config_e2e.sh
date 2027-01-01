@@ -446,6 +446,37 @@ scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO',
 rm -rf "$CFG_SCRATCH"
 echo -e "${GREEN}✓ 1.10 and app.kubernetes.io/name are names${NC}"
 
+# TypeScript accepts both in this file, and `tsc --init` writes comments.
+echo ""
+echo "Test 12: a tsconfig.json with comments and trailing commas, without --include-config-files (#315)..."
+CFG_SCRATCH="$(mktemp -d)"
+CFG_SCRATCH_REPO="config_scratch_tsconfig_e2e_repo"
+mkdir "$CFG_SCRATCH"/{plain,comment,trailing,both,broken,empty}
+printf '{\n  "compilerOptions": {\n    "target": "es2022"\n  }\n}\n' > "$CFG_SCRATCH/plain/tsconfig.json"
+printf '{\n  // Options\n  "compilerOptions": {\n    "target": "es2022"\n  }\n}\n' > "$CFG_SCRATCH/comment/tsconfig.json"
+printf '{\n  "compilerOptions": {\n    "target": "es2022",\n  }\n}\n' > "$CFG_SCRATCH/trailing/tsconfig.json"
+cat > "$CFG_SCRATCH/both/tsconfig.json" <<'JSON'
+{
+  /* Visit https://aka.ms/tsconfig */
+  "compilerOptions": {
+    // "incremental": true,
+    "baseUrl": "https://qa.test/a,]", /* no comment in it */
+    "paths": { "@/*": ["./src/*", /* and */ ], },
+  }, // the end
+}
+JSON
+printf '{\n  "compilerOptions": {\n    "target" "es2022"\n  }\n}\n' > "$CFG_SCRATCH/broken/tsconfig.json"
+: > "$CFG_SCRATCH/empty/tsconfig.json"
+KNOT_REPO_PATH="$CFG_SCRATCH" KNOT_REPO_NAME="$CFG_SCRATCH_REPO" "$KNOT_INDEXER_BIN" --clean > "$CFG_SCRATCH.log" 2>&1 \
+    || scratch_fail "indexer failed on $CFG_SCRATCH_REPO"
+scratch_expect "$(scratch_rows "MATCH (e:Entity {repo_name: '$CFG_SCRATCH_REPO'}) WITH replace(e.fqn, '$CFG_SCRATCH_REPO:', '') + ' = ' + e.signature AS x RETURN x ORDER BY x")" \
+    "both/tsconfig.json:compilerOptions.baseUrl = https://qa.test/a,],both/tsconfig.json:compilerOptions.paths.@/*[0] = ./src/*,comment/tsconfig.json:compilerOptions.target = es2022,plain/tsconfig.json:compilerOptions.target = es2022,trailing/tsconfig.json:compilerOptions.target = es2022" \
+    "settings of each tsconfig.json"
+scratch_expect "$(sed -n 's/.*WARN \(.*tsconfig.json.*\)/\1/p' "$CFG_SCRATCH.log")" \
+    "Skipping broken/tsconfig.json: expected \`:\` at line 3 column 14" "warnings on a tsconfig.json"
+rm -rf "$CFG_SCRATCH" "$CFG_SCRATCH.log"
+echo -e "${GREEN}✓ They are read as TypeScript reads them, and the broken one is named in a warning${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Config Files E2E tests passed!${NC}"
