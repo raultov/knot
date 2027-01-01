@@ -71,6 +71,9 @@
 #     around the part of a class (issue #289)
 # 45. Rust callers follow the re-exports their names come through, one glob
 #     behind another, and the private imports of the module around (issue #303)
+# 46. Rust callers follow the traits of the type their value is named after:
+#     gained, lost or replaced, in any file, for what the type is used as, for
+#     `str` or for any type (issue #308)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1669,6 +1672,59 @@ expect_full_index_edges "$GLOB_DIR" "$GLOB_REPO" "the same names by another path
 echo -e "${GREEN}✓ Unchanged callers follow a glob, a name or a private import edited two modules away${NC}"
 
 echo ""
+echo "Test 46: Rust callers follow the traits of the type their value is named after (#308)..."
+NAMED_DIR="$WORK_DIR/rust_named_values"
+NAMED_REPO="incremental_rust_named_values_e2e_repo"
+mkdir -p "$NAMED_DIR/src"
+printf '[package]\nname = "qa"\nversion = "0.1.0"\n' > "$NAMED_DIR/Cargo.toml"
+printf 'pub mod %s;\n' alias by_alias by_deref by_text by_trait deep film load ops prelude run save store tape typed > "$NAMED_DIR/src/lib.rs"
+printf 'pub trait Load {\n    fn fetch(&self) {}\n}\n' > "$NAMED_DIR/src/load.rs"
+printf 'pub trait Save {\n    fn fetch(&self) {}\n}\n' > "$NAMED_DIR/src/save.rs"
+printf 'pub use crate::load::Load;\npub use crate::save::Save;\n' > "$NAMED_DIR/src/prelude.rs"
+printf 'pub type Reel = crate::store::Disk;\n' > "$NAMED_DIR/src/alias.rs"
+printf 'pub struct Tape;\n\nimpl Tape {\n    pub fn fetch(&self) {}\n}\n' > "$NAMED_DIR/src/tape.rs"
+# None of them names a trait, and `typed` alone names the type.
+named_caller() { # <name> <parameters> <body>
+    printf 'use crate::prelude::*;\n\npub fn %s(%s) {\n    %s\n}\n' "$1" "$2" "$3" > "$NAMED_DIR/src/$1.rs"
+}
+named_caller run "" "let disk = crate::store::open(); disk.fetch();"
+named_caller typed "disk: &crate::store::Disk" "disk.fetch();"
+named_caller by_alias "" "let reel = crate::store::open(); reel.fetch();"
+named_caller by_deref "" "let film = crate::store::open(); film.fetch();"
+named_caller by_trait "" "let deep = crate::store::open(); deep.fetch();"
+named_caller by_text "name: String" "name.fetch();"
+disk_with() { printf 'pub struct Disk;\n\npub fn open() -> Disk {\n    Disk\n}\n\n%s\n' "$1" > "$NAMED_DIR/src/store.rs"; }
+film_of() { printf 'pub struct Film;\n\nimpl std::ops::Deref for Film {\n    type Target = %s;\n\n    fn deref(&self) -> &Self::Target {\n        todo!()\n    }\n}\n' "$1" > "$NAMED_DIR/src/film.rs"; }
+deep_of() { printf 'pub trait Deep: %s {}\n' "$1" > "$NAMED_DIR/src/deep.rs"; }
+named_step() { # <callers of Load::fetch> <callers of Save::fetch> <what>
+    expect_full_index_edges "$NAMED_DIR" "$NAMED_REPO" "$3"
+    expect_callers "$1" qa::load::Load::fetch "$NAMED_REPO" "$3"
+    expect_callers "$2" qa::save::Save::fetch "$NAMED_REPO" "$3"
+}
+disk_with "impl crate::load::Load for Disk {}"
+film_of crate::store::Disk
+deep_of crate::load::Load
+printf 'impl crate::load::Load for str {}\n' > "$NAMED_DIR/src/ops.rs"
+named_step "by_alias,by_deref,by_text,by_trait,run,typed" "" "a full index"
+disk_with "impl crate::save::Save for Disk {}"
+named_step "by_text,by_trait" "by_alias,by_deref,run,typed" "another trait for the type"
+disk_with "impl crate::load::Load for Disk {}"
+named_step "by_alias,by_deref,by_text,by_trait,run,typed" "" "the first trait again"
+disk_with ""
+named_step "by_text,by_trait" "" "no trait for the type"
+printf 'impl crate::save::Save for crate::store::Disk {}\nimpl crate::save::Save for str {}\n' > "$NAMED_DIR/src/ops.rs"
+named_step "by_trait" "by_alias,by_deref,by_text,run,typed" "a trait in another file than the type"
+film_of crate::tape::Tape
+deep_of crate::save::Save
+named_step "" "by_alias,by_text,by_trait,run,typed" "another Deref target and another supertrait"
+expect_callers "by_deref" qa::tape::Tape::fetch "$NAMED_REPO" "another Deref target"
+printf 'impl<T> crate::load::Load for T {}\n' > "$NAMED_DIR/src/ops.rs"
+named_step "by_alias,by_text,run,typed" "by_trait" "a trait for any type"
+printf 'impl<T> crate::save::Save for T {}\n' > "$NAMED_DIR/src/ops.rs"
+named_step "" "by_alias,by_text,by_trait,run,typed" "another trait for any type"
+echo -e "${GREEN}✓ Every edit of an impl block, a Deref or a supertrait gives the callers of a full index${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1716,6 +1772,7 @@ echo "  ✓ Routes and clients follow the third file their constants are built f
 echo "  ✓ Routes follow the constants of their own module (#287)"
 echo "  ✓ Calls and members follow the classes of their own module or project (#289)"
 echo "  ✓ Rust callers follow the globs their names come through, at any depth (#303)"
+echo "  ✓ Rust callers follow the traits of the type their value is named after (#308)"
 echo ""
 
 exit 0
