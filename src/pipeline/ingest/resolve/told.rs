@@ -92,6 +92,12 @@ impl ValueTypes {
         index
     }
 
+    /// The type of the value that the entity `uuid` is, as its file tells it.
+    pub(super) fn of_value(&self, uuid: &Uuid) -> Option<&str> {
+        let types = &self.of_entities.get(uuid)?.types;
+        types.get("").map(String::as_str)
+    }
+
     /// Adds what the entity `uuid`, named `name`, of `file` tells by `facts`.
     fn add(&mut self, (uuid, name): (Uuid, &str), (file, line): (&str, usize), facts: &[String]) {
         let mut types = Types::new();

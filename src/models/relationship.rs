@@ -378,6 +378,11 @@ pub const GLOBAL_RECEIVER: &str = "::";
 /// nothing else is meant.
 pub const MACRO_RECEIVER: &str = "#define";
 
+/// What the receiver of a call of VCL starts with when its file tells what it
+/// is: the FQN of a VMOD (`vcc:std`), or that of what the object is made from
+/// (`vcc:directors::round_robin`).
+pub const VMOD_RECEIVER: &str = "vcc:";
+
 /// Legacy alias for backward compatibility (Call variant only).
 /// New code should use [`ReferenceIntent`] directly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,8 +399,8 @@ pub struct CallIntent {
     /// - the type of the object, when its file writes it: `Some("Client")`
     /// - [`UNKNOWN_RECEIVER`], [`BUILTIN_RECEIVER`], [`CREATION_RECEIVER`],
     ///   [`ATTRIBUTE_RECEIVER`], [`DECORATOR_RECEIVER`], [`OBJECT_RECEIVER`],
-    ///   [`IMPLICIT_OBJECT_RECEIVER`], [`GLOBAL_RECEIVER`] and
-    ///   [`MACRO_RECEIVER`]
+    ///   [`IMPLICIT_OBJECT_RECEIVER`], [`GLOBAL_RECEIVER`],
+    ///   [`MACRO_RECEIVER`] and [`VMOD_RECEIVER`]
     pub receiver: Option<String>,
 
     /// 1-based line number where this call occurs.

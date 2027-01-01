@@ -27,7 +27,7 @@ pub use language_family::LanguageFamily;
 pub use relationship::{
     ATTRIBUTE_RECEIVER, BUILTIN_RECEIVER, CREATION_RECEIVER, CallIntent, DECORATOR_RECEIVER,
     GLOBAL_RECEIVER, IMPLICIT_OBJECT_RECEIVER, MACRO_RECEIVER, OBJECT_RECEIVER, ReferenceIntent,
-    RelationshipType, UNKNOWN_RECEIVER,
+    RelationshipType, UNKNOWN_RECEIVER, VMOD_RECEIVER,
 };
 pub use repo_scope::RepoScope;
 pub use rust_file::RustFileFacts;

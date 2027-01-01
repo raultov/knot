@@ -10,7 +10,7 @@ use super::hierarchy::{
 use super::modules::is_of_modules;
 use super::named_types::{NamedType, enclosing_types, named_type, type_of_fqn};
 use super::projects::SeenType;
-use super::{bare_calls, cpp, receivers};
+use super::{bare_calls, cpp, receivers, varnish};
 use crate::models::{
     ATTRIBUTE_RECEIVER, CREATION_RECEIVER, CallIntent, EntityKind, IMPLICIT_OBJECT_RECEIVER,
     LanguageFamily, OBJECT_RECEIVER, as_declared,
@@ -257,24 +257,6 @@ fn lookup_local_fqn(
     find_entity_in_same_file(&declared, caller_file_path, ctx.uuid_to_file)
         .or_else(|| declared.first().copied())
         .filter(|uuid| !ctx.is_shadowed_dependency(uuid, class))
-}
-
-/// `true` when `needle` occurs in `fqn` as a run of whole FQN segments: each
-/// occurrence must start at the beginning of `fqn` or right after a `.` / `:`
-/// separator, and end at the end of `fqn` or right before one. So
-/// `LookupService.listOptions` matches `com.x.LookupService.listOptions` but
-/// neither `com.x.DefaultLookupService.listOptions` nor
-/// `com.x.LookupService.listOptionsAsync`.
-pub(crate) fn contains_on_segment_boundary(fqn: &str, needle: &str) -> bool {
-    let is_separator = |c: char| c == '.' || c == ':';
-    fqn.match_indices(needle).any(|(start, matched)| {
-        let left_ok = fqn[..start].chars().next_back().is_none_or(is_separator);
-        let right_ok = fqn[start + matched.len()..]
-            .chars()
-            .next()
-            .is_none_or(is_separator);
-        left_ok && right_ok
-    })
 }
 
 pub(crate) fn find_entity_in_same_file(
@@ -833,18 +815,6 @@ fn lookup_method_by_class_and_name(
     pick_deterministic_candidate(&candidates, Some((caller_file_path, ctx.uuid_to_file)))
 }
 
-fn resolve_static_receiver_call(
-    intent: &CallIntent,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let receiver = intent.receiver.as_deref()?;
-    if !receiver.chars().next().is_some_and(|c| c.is_uppercase()) {
-        return None;
-    }
-    resolve_on_named_type(receiver, intent, caller, ctx)
-}
-
 /// The method called on the type the caller's file names `type_name`, or on
 /// one of its supertypes.
 fn resolve_on_named_type(
@@ -956,110 +926,6 @@ fn is_external_type_receiver(receiver: &str, ctx: &ResolutionContext) -> bool {
             .any(|segment| ctx.name_to_uuids.contains_key(segment.trim()))
 }
 
-/// A call on a receiver of a Varnish file, by its name.
-fn resolve_named_receiver_call(
-    intent: &CallIntent,
-    caller_file_path: &str,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let receiver = intent.receiver.as_ref()?;
-    let (receiver_class, capitalized) = receiver_type_names(receiver);
-    // A dotted receiver names its type by more than its last segment
-    // (`models.Outer.Mid`): the longest suffix declaring the method wins,
-    // where the last segment alone (`Mid`) also matches a homonym nested in
-    // another type (`Other.Mid`, issue #132).
-    if let Some(uuid) = receiver_type_paths(receiver).find_map(|path| {
-        lookup_method_by_class_and_name(path, &intent.method, caller_file_path, ctx)
-    }) {
-        return Some(disambiguate_overload(uuid, intent, ctx));
-    }
-    let shadowed = |uuid: &Uuid| {
-        ctx.is_shadowed_dependency(uuid, receiver_class)
-            || ctx.is_shadowed_dependency(uuid, &capitalized)
-    };
-
-    if !receiver_class.is_empty() {
-        if let Some(uuid) = [receiver_class, &capitalized]
-            .into_iter()
-            .find_map(|class| lookup_local_fqn(class, &intent.method, caller_file_path, ctx))
-        {
-            return Some(disambiguate_overload(uuid, intent, ctx));
-        }
-
-        let needles = [
-            format!("{}.{}", receiver_class, intent.method),
-            format!("{}.{}", capitalized, intent.method),
-            format!("{}::{}", receiver_class, intent.method),
-            format!("{}::{}", capitalized, intent.method),
-        ];
-        // The predicate is deliberately loose about the module path
-        // (`pkg.alpha.Widget.render` and `pkg.beta.Widget.render` both match
-        // `Widget.render`), so several FQNs hit at once when a method name is
-        // reused across module paths. Collect every hit and rank them instead
-        // of returning the first one found, their order being randomized per
-        // process. It is strict about segment
-        // boundaries, though: `LookupService.listOptions` must never match
-        // `DefaultLookupService.listOptions` (issue #29).
-        let candidates: Vec<(&str, Uuid)> = ctx
-            .fqn_segments
-            .sharing_last_segment(&intent.method)
-            .filter(|(fqn, uuid)| {
-                needles
-                    .iter()
-                    .any(|needle| contains_on_segment_boundary(fqn, needle))
-                    && !shadowed(uuid)
-            })
-            .filter_map(|(fqn, uuid)| {
-                Some((fqn, first_callable(fqn, &uuid, caller_file_path, ctx)?))
-            })
-            .collect();
-        if let Some(uuid) =
-            pick_deterministic_candidate(&candidates, Some((caller_file_path, ctx.uuid_to_file)))
-        {
-            return Some(disambiguate_overload(uuid, intent, ctx));
-        }
-    }
-
-    if let Some(uuids) = ctx.name_to_uuids.get(&intent.method)
-        && let Some(u) = resolve_homonym_fallback(
-            uuids,
-            intent.arg_count,
-            Some(receiver.as_str()),
-            caller_file_path,
-            ctx,
-        )
-    {
-        return Some(u);
-    }
-
-    None
-}
-
-/// A call on nothing in a Varnish file.
-fn resolve_function_call(
-    intent: &CallIntent,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    let named = ctx
-        .name_to_uuids
-        .get(&intent.method)
-        .filter(|_| intent.receiver.is_none())?;
-    resolve_homonym_fallback(named, None, None, caller.file_path, ctx)
-}
-
-/// The call of a Varnish file.
-fn resolve_named_call(
-    intent: &CallIntent,
-    caller: &CallerScope<'_>,
-    ctx: &ResolutionContext,
-) -> Option<Uuid> {
-    resolve_implicit_this_call(intent, caller, ctx)
-        .or_else(|| resolve_static_receiver_call(intent, caller, ctx))
-        .or_else(|| resolve_named_receiver_call(intent, caller.file_path, ctx))
-        .or_else(|| resolve_function_call(intent, caller, ctx))
-}
-
 /// The method called on an object of all of `types`, the first one that has it
 /// being taken.
 fn on_types(
@@ -1093,7 +959,7 @@ pub(crate) fn resolve_single_call_intent(
         return resolve_super_call(intent, caller, ctx);
     }
     if caller.language == Language::Other {
-        return resolve_named_call(intent, caller, ctx);
+        return varnish::resolve_call(intent, caller.file_path, ctx);
     }
     let after = |marker: &str| {
         let qualifier = receiver?.strip_prefix(marker)?;
@@ -3637,40 +3503,6 @@ mod tests {
             (iface_uuid, RelationshipType::Calls),
             "Expected call to resolve to CatalogProvider.fetchItems, not HttpCatalogProvider.fetchItems"
         );
-    }
-
-    #[test]
-    fn test_contains_on_segment_boundary() {
-        let needle = "LookupService.listOptions";
-        assert!(contains_on_segment_boundary(
-            "com.x.LookupService.listOptions",
-            needle
-        ));
-        assert!(contains_on_segment_boundary(
-            "LookupService.listOptions",
-            needle
-        ));
-        assert!(contains_on_segment_boundary(
-            "crate::LookupService.listOptions",
-            needle
-        ));
-        assert!(contains_on_segment_boundary(
-            "pkg.LookupService.listOptions.<anonymous@3>.run",
-            needle
-        ));
-        assert!(!contains_on_segment_boundary(
-            "com.x.DefaultLookupService.listOptions",
-            needle
-        ));
-        assert!(!contains_on_segment_boundary(
-            "com.x.LookupService.listOptionsAsync",
-            needle
-        ));
-        // A later whole-segment occurrence still counts.
-        assert!(contains_on_segment_boundary(
-            "a.DefaultLookupService.listOptions.LookupService.listOptions",
-            needle
-        ));
     }
 
     /// Mock a `Call` intent from `LookupController.options` through an

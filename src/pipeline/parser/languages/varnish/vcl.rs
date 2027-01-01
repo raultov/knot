@@ -1,6 +1,8 @@
+use std::collections::HashMap;
+
 use super::dialect::is_fastly_vcl;
 use super::lexer::{Token, tokenize};
-use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
+use crate::models::{EntityKind, ParsedEntity, ReferenceIntent, VMOD_RECEIVER};
 
 /// Token stream wrapper for parser convenience.
 struct Parser<'a> {
@@ -16,20 +18,43 @@ struct Parser<'a> {
     file_path: &'a str,
     repo_name: &'a str,
     entities: Vec<ParsedEntity>,
-    /// Import alias map: alias -> module name
-    import_map: std::collections::HashMap<String, String>,
-    /// Instance table from `new` statements: instance_name -> true
-    instances: std::collections::HashSet<String>,
+    /// What the file calls functions and methods on ([`vmod_names`]).
+    vmods: HashMap<String, String>,
     line_offset: usize,
+}
+
+/// The FQNs of the VMODs that the file imports and of what it makes its
+/// objects from, by their names in it: `vcc:std` by `std`, and
+/// `vcc:directors::round_robin` by the `cluster` of
+/// `new cluster = directors.round_robin();`.
+fn vmod_names(tokens: &[Token]) -> HashMap<String, String> {
+    let is_code = |token: &&Token| !matches!(token, Token::Comment(_));
+    let code: Vec<&Token> = tokens.iter().filter(is_code).collect();
+    let mut names = HashMap::new();
+    for near in code.windows(4) {
+        let [Token::Ident(keyword), Token::Ident(name), third, fourth] = near else {
+            continue;
+        };
+        let (name, fqn) = match (keyword.as_str(), third, fourth) {
+            ("import", Token::Ident(word), Token::Ident(alias)) if word == "as" => {
+                (alias, format!("{VMOD_RECEIVER}{name}"))
+            }
+            ("import", ..) => (name, format!("{VMOD_RECEIVER}{name}")),
+            ("new", Token::Punct('='), Token::DottedPath(path)) if path.len() == 2 => {
+                let imported = names.get(&path[0]).cloned();
+                let vmod = imported.unwrap_or_else(|| format!("{VMOD_RECEIVER}{}", path[0]));
+                (name, format!("{vmod}::{}", path[1]))
+            }
+            _ => continue,
+        };
+        names.insert(name.clone(), fqn);
+    }
+    names
 }
 
 impl<'a> Parser<'a> {
     fn current(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
-    }
-
-    fn peek(&self, offset: usize) -> &Token {
-        self.tokens.get(self.pos + offset).unwrap_or(&Token::Eof)
     }
 
     fn advance(&mut self) {
@@ -87,59 +112,15 @@ pub(crate) fn extract_entities_vcl_with_offset(
         file_path,
         repo_name,
         entities: Vec::new(),
-        import_map: std::collections::HashMap::new(),
-        instances: std::collections::HashSet::new(),
+        vmods: vmod_names(&tokens),
         line_offset,
     };
-
-    // Pass 1: collect declarations
-    parser.collect_declarations();
-
-    // Reset position for pass 2
-    parser.pos = 0;
     parser.parse_file();
 
     parser.entities
 }
 
 impl Parser<'_> {
-    fn collect_import(&mut self) {
-        self.advance();
-        if let Some(module_name) = self.take_ident() {
-            let alias = self.take_alias().unwrap_or_else(|| module_name.clone());
-            self.import_map.insert(alias, module_name);
-        }
-        self.skip_semicolon();
-    }
-
-    fn collect_instance(&mut self) {
-        self.advance();
-        if let Some(inst_name) = self.take_ident() {
-            self.instances.insert(inst_name);
-        }
-        self.skip_until_semicolon();
-    }
-
-    /// Collects the names of the imports and the instances.
-    fn collect_declarations(&mut self) {
-        let saved_pos = self.pos;
-        self.pos = 0;
-        while !matches!(self.current(), Token::Eof) {
-            self.skip_comments();
-            if let Token::Ident(name) = self.current() {
-                let name = name.clone();
-                match name.as_str() {
-                    "import" => self.collect_import(),
-                    "new" => self.collect_instance(),
-                    _ => self.advance(),
-                }
-            } else {
-                self.advance();
-            }
-        }
-        self.pos = saved_pos;
-    }
-
     fn parse_file(&mut self) {
         let mut has_version = false;
         for t in self.tokens {
@@ -547,14 +528,15 @@ impl Parser<'_> {
         self.entities.push(entity);
     }
 
+    /// The body of a subroutine, from its `{` to its `}`. What it calls and the
+    /// ACLs it uses may be in any expression: a condition, an argument, a value
+    /// (issue #318).
     fn parse_sub_body(&mut self, refs: &mut Vec<ReferenceIntent>) {
         if !matches!(self.current(), Token::Punct('{')) {
             return;
         }
-        self.advance(); // skip {
-        let mut depth = 1;
-        while depth > 0 && !matches!(self.current(), Token::Eof) {
-            self.skip_comments();
+        let mut depth = 0;
+        while !matches!(self.current(), Token::Eof) {
             match self.current() {
                 Token::Punct('{') => {
                     depth += 1;
@@ -562,103 +544,53 @@ impl Parser<'_> {
                 }
                 Token::Punct('}') => {
                     depth -= 1;
-                    if depth > 0 {
-                        self.advance();
+                    self.advance();
+                    if depth == 0 {
+                        return;
                     }
                 }
-                Token::Ident(kw) if kw == "call" => {
-                    self.parse_call_statement(refs);
-                }
-                Token::Ident(kw) if kw == "set" => {
-                    self.parse_set_statement(refs);
-                }
-                Token::Ident(kw) if kw == "if" || kw == "elseif" || kw == "else" => {
-                    self.parse_if_statement(refs);
-                }
-                Token::Ident(kw) if kw == "unset" || kw == "return" => {
-                    self.skip_until_semicolon();
-                }
-                Token::Ident(kw) if kw == "new" => {
-                    self.parse_new_statement(refs);
-                }
-                Token::DottedPath(segs) => {
-                    let segs = segs.clone();
-                    self.parse_dotted_path_statement(segs, refs);
-                }
-                Token::Ident(prefix) => {
-                    let prefix = prefix.clone();
-                    self.parse_ident_statement(prefix, refs);
-                }
-                _ => {
-                    self.advance();
-                }
+                Token::Op(op) if op == "~" || op == "!~" => self.record_acl_ref(refs),
+                Token::DottedPath(_) => self.record_vmod_call(refs),
+                Token::Ident(keyword) => match keyword.as_str() {
+                    "call" => self.parse_call_statement(refs),
+                    "set" => self.parse_set_statement(refs),
+                    "new" => self.parse_new_statement(),
+                    _ => self.advance(),
+                },
+                _ => self.advance(),
             }
-        }
-        if matches!(self.current(), Token::Punct('}')) {
-            self.advance(); // skip }
         }
     }
 
     fn parse_call_statement(&mut self, refs: &mut Vec<ReferenceIntent>) {
         let line = self.line_of_pos(self.pos);
         self.advance();
-        if let Token::Ident(callee) = self.current() {
-            refs.push(ReferenceIntent::VclSubCall {
-                sub_name: callee.clone(),
-                line,
-            });
-            self.advance();
+        if let Some(sub_name) = self.take_ident() {
+            refs.push(ReferenceIntent::VclSubCall { sub_name, line });
         }
-        self.skip_semicolon();
     }
 
-    fn parse_dotted_path_statement(&mut self, segs: Vec<String>, refs: &mut Vec<ReferenceIntent>) {
-        let save = self.pos;
+    /// The function or the method called where the cursor is, `std.log(…)`. Its
+    /// arguments are left to read: they may hold others.
+    fn record_vmod_call(&mut self, refs: &mut Vec<ReferenceIntent>) {
+        let line = self.line_of_pos(self.pos);
+        let path = self.current().clone();
         self.advance();
-        if segs.len() == 2 && matches!(self.current(), Token::Punct('(')) {
-            self.record_method_call(segs[0].clone(), segs[1].clone(), save, refs);
-            self.skip_until_semicolon();
-            return;
-        }
-        self.skip_until_semicolon();
-    }
-
-    fn parse_ident_statement(&mut self, prefix: String, refs: &mut Vec<ReferenceIntent>) {
-        let save = self.pos;
-        self.advance();
-        if matches!(self.current(), Token::Punct('.'))
-            && let Token::Ident(method) = self.peek(1)
+        if let Token::DottedPath(path) = path
+            && let [receiver, method] = &path[..]
+            && matches!(self.current(), Token::Punct('('))
         {
-            let method_str = method.clone();
-            self.pos += 2; // skip .method
-            self.record_method_call(prefix, method_str, save, refs);
-            self.skip_until_semicolon();
+            let receiver = self.vmods.get(receiver).unwrap_or(receiver);
+            refs.push(ReferenceIntent::Call {
+                method: method.clone(),
+                receiver: Some(receiver.clone()),
+                line,
+                arg_count: None,
+            });
         }
     }
 
-    fn record_method_call(
-        &mut self,
-        prefix_str: String,
-        method_str: String,
-        save: usize,
-        refs: &mut Vec<ReferenceIntent>,
-    ) {
-        let line = self.line_of_pos(save);
-        let receiver =
-            if self.instances.contains(&prefix_str) || self.import_map.contains_key(&prefix_str) {
-                Some(prefix_str)
-            } else {
-                None
-            };
-        let arg_count = self.count_args();
-        refs.push(ReferenceIntent::Call {
-            method: method_str,
-            receiver,
-            line,
-            arg_count,
-        });
-    }
-
+    /// The target of a `set`, and the backend given to one (`req.backend_hint`).
     fn parse_set_statement(&mut self, refs: &mut Vec<ReferenceIntent>) {
         self.advance(); // skip 'set'
         // Read the target variable (e.g. req.backend_hint or bereq.backend)
@@ -667,182 +599,35 @@ impl Parser<'_> {
 
         if matches!(self.current(), Token::Punct('=')) {
             self.advance(); // skip '='
-            if let Token::Ident(val) = self.current() {
-                if target.contains("backend") {
-                    let line = self.line_of_pos(self.pos);
-                    refs.push(ReferenceIntent::VclBackendRef {
-                        backend_name: val.clone(),
-                        line,
-                    });
-                }
-                self.advance();
+            let line = self.line_of_pos(self.pos);
+            if target.contains("backend")
+                && let Some(backend_name) = self.take_ident()
+            {
+                refs.push(ReferenceIntent::VclBackendRef { backend_name, line });
             }
         }
-        self.skip_semicolon();
     }
 
     /// The ACL that an address is matched with, `client.ip ~ purgers`, whatever
     /// file declares it (issue #316). A regular expression is a string.
-    fn record_acl_ref_after_match_op(&mut self, refs: &mut Vec<ReferenceIntent>) {
+    fn record_acl_ref(&mut self, refs: &mut Vec<ReferenceIntent>) {
         self.advance();
         self.skip_comments();
         let line = self.line_of_pos(self.pos);
         if let Some(acl_name) = self.take_ident() {
             refs.push(ReferenceIntent::VclAclRef { acl_name, line });
-        } else if let Token::ShortString(_) = self.current() {
-            self.advance();
         }
     }
 
-    fn record_condition_method_call(&mut self, method: &str, refs: &mut Vec<ReferenceIntent>) {
-        let save = self.pos;
-        let m = method.to_string();
-        self.advance();
-        if matches!(self.current(), Token::Punct('.'))
-            && let Token::Ident(funcname) = self.current()
-        {
-            let line = self.line_of_pos(save);
-            let receiver = if self.instances.contains(&m) || self.import_map.contains_key(&m) {
-                Some(m)
-            } else {
-                None
-            };
-            let fn_name = funcname.clone();
-            self.advance();
-            if matches!(self.current(), Token::Punct('(')) {
-                let arg_count = self.count_args();
-                refs.push(ReferenceIntent::Call {
-                    method: fn_name,
-                    receiver,
-                    line,
-                    arg_count,
-                });
-            }
-        }
-    }
-
-    fn scan_if_condition(&mut self, refs: &mut Vec<ReferenceIntent>) {
-        while !matches!(self.current(), Token::Punct('{') | Token::Eof) {
-            match self.current() {
-                Token::Op(op) if op == "~" || op == "!~" => {
-                    self.record_acl_ref_after_match_op(refs);
-                }
-                Token::Ident(method) => {
-                    let m = method.clone();
-                    self.record_condition_method_call(&m, refs);
-                }
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-    }
-
-    fn parse_if_body(&mut self, refs: &mut Vec<ReferenceIntent>) {
-        if matches!(self.current(), Token::Punct('{')) {
-            self.advance();
-            let mut depth = 1;
-            while depth > 0 && !matches!(self.current(), Token::Eof) {
-                self.skip_comments();
-                match self.current() {
-                    Token::Punct('{') => {
-                        depth += 1;
-                        self.advance();
-                    }
-                    Token::Punct('}') => {
-                        depth -= 1;
-                        if depth > 0 {
-                            self.advance();
-                        }
-                    }
-                    Token::Ident(kw) => {
-                        let kw = kw.clone();
-                        match kw.as_str() {
-                            "set" => self.parse_set_statement(refs),
-                            "call" => self.parse_call_statement(refs),
-                            "if" | "elseif" | "else" => self.parse_if_statement(refs),
-                            _ => self.advance(),
-                        }
-                    }
-                    _ => {
-                        self.advance();
-                    }
-                }
-            }
-            if matches!(self.current(), Token::Punct('}')) {
-                self.advance();
-            }
-        }
-    }
-
-    fn parse_if_statement(&mut self, refs: &mut Vec<ReferenceIntent>) {
-        self.advance(); // skip 'if'/'elseif'/'else'
-        self.scan_if_condition(refs);
-        self.parse_if_body(refs);
-    }
-
-    fn parse_new_statement(&mut self, refs: &mut Vec<ReferenceIntent>) {
-        let start = self.pos;
+    /// The object that a `new` makes. What it is made from is a call like any
+    /// other.
+    fn parse_new_statement(&mut self) {
+        let line = self.line_of_pos(self.pos);
         self.advance(); // skip 'new'
-
         let Some(instance_name) = self.take_ident() else {
-            self.skip_until_semicolon();
             return;
         };
-
-        // skip '='
-        if matches!(self.current(), Token::Punct('=')) {
-            self.advance();
-        }
-
-        // module.constructor(...) → Call
-        match self.current() {
-            Token::DottedPath(segs) => {
-                if segs.len() == 2 {
-                    let mod_name = segs[0].clone();
-                    let ctor = segs[1].clone();
-                    self.advance();
-                    let line = self.line_of_pos(start);
-                    let arg_count = self.count_args();
-                    refs.push(ReferenceIntent::Call {
-                        method: ctor,
-                        receiver: Some(mod_name),
-                        line,
-                        arg_count,
-                    });
-                } else {
-                    self.advance();
-                }
-            }
-            Token::Ident(module) => {
-                let mod_name = module.clone();
-                self.advance();
-                if matches!(self.current(), Token::Punct('.')) {
-                    self.advance();
-                    if let Token::Ident(constructor) = self.current() {
-                        let ctor = constructor.clone();
-                        self.advance();
-                        let line = self.line_of_pos(start);
-                        let arg_count = self.count_args();
-                        refs.push(ReferenceIntent::Call {
-                            method: ctor,
-                            receiver: Some(mod_name),
-                            line,
-                            arg_count,
-                        });
-                    }
-                }
-            }
-            _ => {
-                self.advance();
-            }
-        }
-
-        self.skip_semicolon();
-
-        // Emit VclObjectInstance entity
-        let line = self.line_of_pos(start);
-        let entity = ParsedEntity::new(
+        let mut entity = ParsedEntity::new(
             instance_name.clone(),
             EntityKind::VclObjectInstance,
             format!("vcl:{}:{}", self.repo_name, instance_name),
@@ -855,7 +640,15 @@ impl Parser<'_> {
             None,
             self.repo_name,
         );
+        entity.value_types = self.told_of(&instance_name);
         self.entities.push(entity);
+    }
+
+    /// What the file tells of the VMOD or the object `name`, for those calling
+    /// on it without importing or making it.
+    fn told_of(&self, name: &str) -> Vec<String> {
+        let fqn = self.vmods.get(name);
+        fqn.map(|fqn| format!("={fqn}")).into_iter().collect()
     }
 
     fn parse_import(&mut self) {
@@ -880,6 +673,7 @@ impl Parser<'_> {
             };
 
             let docstring = self.preceding_comments(start_pos);
+            let told = self.told_of(&alias_str);
             let mut entity = ParsedEntity::new(
                 alias_str,
                 EntityKind::VclImport,
@@ -894,6 +688,7 @@ impl Parser<'_> {
                 self.repo_name,
             );
 
+            entity.value_types = told;
             entity
                 .reference_intents
                 .push(ReferenceIntent::VclVmodImport {
@@ -1012,45 +807,6 @@ impl Parser<'_> {
             Token::DottedPath(segs) => segs.join("."),
             _ => String::new(),
         }
-    }
-
-    fn count_args(&mut self) -> Option<usize> {
-        if !matches!(self.current(), Token::Punct('(')) {
-            return None;
-        }
-        self.advance(); // skip (
-        if matches!(self.current(), Token::Punct(')')) {
-            self.advance();
-            return Some(0);
-        }
-        let mut count = 1;
-        let mut depth = 1;
-        while depth > 0 {
-            match self.current() {
-                Token::Punct('(') => {
-                    depth += 1;
-                    self.advance();
-                }
-                Token::Punct(')') => {
-                    depth -= 1;
-                    if depth > 0 {
-                        self.advance();
-                    }
-                }
-                Token::Punct(',') if depth == 1 => {
-                    count += 1;
-                    self.advance();
-                }
-                Token::Eof => break,
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-        if matches!(self.current(), Token::Punct(')')) {
-            self.advance();
-        }
-        Some(count)
     }
 
     fn skip_semicolon(&mut self) {
@@ -1447,7 +1203,7 @@ sub vcl_deliver {
         assert!(deliver
             .reference_intents
             .iter()
-            .any(|r| matches!(r, ReferenceIntent::Call { method, receiver, .. } if method == "log" && receiver.as_deref() == Some("std"))));
+            .any(|r| matches!(r, ReferenceIntent::Call { method, receiver, .. } if method == "log" && receiver.as_deref() == Some("vcc:std"))));
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! - `log=Logger`, `getUsage()=Usage`: a member of a type, on that type;
 //! - `all[]=Logger`: what the container `all` holds;
 //! - `()=Usage`, `=Logger`: what a function returns, and what a constant is,
-//!   on themselves;
+//!   on themselves; `=vcc:std` and `=vcc:directors::round_robin`, in VCL, the
+//!   VMOD that an import is, and what an object is made from;
 //! - `::db=Database`: a variable of a module that is no entity, on the first
 //!   entity of the file, and `::Options.log=Logger` a member of a type that is
 //!   none;

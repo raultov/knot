@@ -1,4 +1,4 @@
-use crate::models::{EntityKind, ParsedEntity};
+use crate::models::{EntityKind, ParsedEntity, VMOD_RECEIVER};
 
 /// State threaded through the VCC directive handlers.
 struct VccState<'a> {
@@ -94,7 +94,7 @@ impl<'a> VccState<'a> {
         let entity = ParsedEntity::new(
             module_name.clone(),
             EntityKind::VccModule,
-            format!("vcc:{}", module_name),
+            format!("{VMOD_RECEIVER}{module_name}"),
             Some(format!(
                 "$Module {} {} {}",
                 name,
@@ -149,7 +149,7 @@ impl<'a> VccState<'a> {
         let entity = ParsedEntity::new(
             func_name.clone(),
             EntityKind::VccFunction,
-            format!("vcc:{}::{}", module, func_name),
+            format!("{VMOD_RECEIVER}{module}::{func_name}"),
             Some(sig),
             prose,
             "vcc",
@@ -181,7 +181,7 @@ impl<'a> VccState<'a> {
             format!("$Object {}({})", obj_name, ctor_params.join(", "))
         };
 
-        let fqn = format!("vcc:{}::{}", module, obj_name);
+        let fqn = format!("{VMOD_RECEIVER}{module}::{obj_name}");
         self.current_object = Some(obj_name.clone());
         self.current_object_fqn = Some(fqn.clone());
 

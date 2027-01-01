@@ -418,7 +418,6 @@ struct LookupMaps {
     extended_types: HashMap<Uuid, String>,
     modules: modules::ModuleIndex,
     class_member_index: HashMap<String, Vec<(String, Uuid)>>,
-    fqn_segments: context::FqnSegments,
     fqn_overloads: HashMap<String, Vec<Uuid>>,
     dependency_uuids: HashSet<Uuid>,
     local_type_names: HashSet<String>,
@@ -701,7 +700,6 @@ impl LookupMaps {
         let namespace_aliases = namespace_aliases(entities, &local_entities, &uuid_to_kind);
         let modules = modules::ModuleIndex::build(entities, &local_entities, &uuid_to_kind, &order);
         let class_member_index = context::build_class_member_index(&fqn_to_uuid);
-        let fqn_segments = context::FqnSegments::build(&fqn_to_uuid);
 
         let mut maps = Self {
             fqn_to_uuid,
@@ -721,7 +719,6 @@ impl LookupMaps {
             extended_types,
             modules,
             class_member_index,
-            fqn_segments,
             fqn_overloads,
             dependency_uuids,
             local_type_names,
@@ -884,7 +881,6 @@ impl LookupMaps {
             uuid_to_kind: Some(&self.uuid_to_kind),
             uuid_to_name: Some(&self.uuid_to_name),
             class_member_index: &self.class_member_index,
-            fqn_segments: &self.fqn_segments,
             fqn_overloads: &self.fqn_overloads,
             dependency_uuids: &self.dependency_uuids,
             local_type_names: &self.local_type_names,
@@ -1290,7 +1286,7 @@ fn resolve_page_or_vcl_intent(
             RelationshipType::Includes,
         ),
         ReferenceIntent::VclVmodImport { module, .. } => (
-            resolve_plain(module, entity, ctx, metrics),
+            declared_in_vcl(module, EntityKind::VccModule),
             RelationshipType::ImportsVmod,
         ),
         ReferenceIntent::VclUnusedRef { name, .. } => (
