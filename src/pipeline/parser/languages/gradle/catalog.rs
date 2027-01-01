@@ -8,11 +8,9 @@ use toml::{Table, Value};
 pub(crate) const CATALOG_FILE: &str = "gradle/libs.versions.toml";
 
 /// The name that `accessor` has in the catalog: `nacos.client` for
-/// `libs.nacos.client`, and for the `libs.nacos.client.get` of a call. None when
-/// it is of no catalog called `libs`.
+/// `libs.nacos.client`. None when it is of no catalog called `libs`.
 pub(crate) fn name_in_catalog(accessor: &str) -> Option<&str> {
-    let name = accessor.strip_prefix("libs.")?;
-    Some(name.strip_suffix(".get").unwrap_or(name))
+    accessor.strip_prefix("libs.")
 }
 
 /// What a catalog declares, nothing when its file is no TOML.
@@ -196,7 +194,6 @@ boot = { id = "org.springframework.boot", version.ref = "spring-boot" }
     fn an_accessor_names_something_of_the_catalog() {
         for (accessor, expected) in [
             ("libs.nacos.client", Some("nacos.client")),
-            ("libs.nacos.client.get", Some("nacos.client")),
             ("libs.bundles.web", Some("bundles.web")),
             ("testLibs.nacos.client", None),
             ("libs", None),

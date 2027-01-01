@@ -3,10 +3,15 @@
 //! Comments and the text of strings are left out: neither the words of a
 //! GroovyDoc nor the braces of a text block are code (issue #228). What a
 //! string interpolates (`"${name()}"`) is code, and is read apart.
+//!
+//! A Gradle build file in Kotlin is read here too, so that it says what one in
+//! Groovy does (issue #309): only the [`Language`] of the two differs.
 
 use std::ops::Range;
+use std::path::Path;
 
-use crate::pipeline::parser::utils::{is_capitalized, leading_string_literal};
+use crate::pipeline::parser::comments::comment_length;
+use crate::pipeline::parser::utils::is_capitalized;
 
 /// How many tokens a list of type arguments may have.
 const MAX_TYPE_ARGUMENTS: usize = 256;
@@ -25,8 +30,26 @@ const SYMBOLS: [&str; 34] = [
     "?:", "?=", "..", "<<",
 ];
 
+/// The language of a build file, which tells what its strings and its comments
+/// hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Language {
+    Groovy,
+    Kotlin,
+}
+
+impl Language {
+    pub(crate) fn of(file: &Path) -> Self {
+        match file.extension() {
+            Some(extension) if extension == "kts" => Self::Kotlin,
+            _ => Self::Groovy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    /// A name, between backticks or not, or a keyword.
     Word,
     Number,
     /// A string or a pattern, whole.
@@ -35,15 +58,15 @@ pub(super) enum Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Token<'s> {
+pub(crate) struct Token<'s> {
     pub(super) kind: Kind,
     pub(super) text: &'s str,
     /// The byte of the source it starts at.
     pub(super) at: usize,
     /// The line it starts on, the first one being 1.
-    pub(super) line: usize,
+    pub(crate) line: usize,
     /// Whether it is the first of its line.
-    pub(super) starts_line: bool,
+    pub(crate) starts_line: bool,
 }
 
 impl Token<'_> {
@@ -56,7 +79,7 @@ impl Token<'_> {
         self.line + self.text.matches('\n').count()
     }
 
-    pub(super) fn is(&self, symbol: &str) -> bool {
+    pub(crate) fn is(&self, symbol: &str) -> bool {
         self.kind == Kind::Symbol && self.text == symbol
     }
 
@@ -64,15 +87,28 @@ impl Token<'_> {
         self.kind == Kind::Word && self.text == word
     }
 
-    fn is_opening(&self) -> bool {
+    pub(crate) fn is_opening(&self) -> bool {
         self.kind == Kind::Symbol && matches!(self.text, "(" | "[" | "{")
+    }
+
+    /// What a string holds, as it is written: what it interpolates included,
+    /// but its own quotes without what escapes them. None for a pattern.
+    pub(crate) fn literal(&self) -> Option<String> {
+        let text = (self.kind == Kind::Text).then_some(self.text)?;
+        let quote = ["\"", "'"].into_iter().find(|q| text.starts_with(q))?;
+        let triple = quote.repeat(3);
+        if let Some(text) = text.strip_prefix(&triple) {
+            return Some(text.strip_suffix(&triple)?.trim().to_string());
+        }
+        let text = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        Some(text.replace(&format!("\\{quote}"), quote))
     }
 }
 
 /// Code read whole: a file, or what a string interpolates.
 #[derive(Debug, Default)]
-pub(super) struct Code<'s> {
-    pub(super) tokens: Vec<Token<'s>>,
+pub(crate) struct Code<'s> {
+    pub(crate) tokens: Vec<Token<'s>>,
     /// For each token being a bracket, the index of the one it goes with.
     pairs: Vec<Option<usize>>,
 }
@@ -83,34 +119,40 @@ impl<'s> Code<'s> {
         Self { tokens, pairs }
     }
 
-    pub(super) fn get(&self, index: usize) -> Option<&Token<'s>> {
+    /// The code of `source`, a file, without what its strings interpolate.
+    pub(crate) fn of_file(source: &'s str, language: Language) -> Self {
+        let tokens = Reader::of(source, language).code(false);
+        Self::of(tokens.unwrap_or_default())
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&Token<'s>> {
         self.tokens.get(index)
     }
 
     /// Whether the token at `index` is `symbol`.
-    pub(super) fn is(&self, index: usize, symbol: &str) -> bool {
+    pub(crate) fn is(&self, index: usize, symbol: &str) -> bool {
         self.get(index).is_some_and(|token| token.is(symbol))
     }
 
-    /// The word at `index`.
-    pub(super) fn word(&self, index: usize) -> Option<&'s str> {
+    /// The word at `index`, without the backticks it may be between.
+    pub(crate) fn word(&self, index: usize) -> Option<&'s str> {
         self.get(index)
             .filter(|token| token.kind == Kind::Word)
-            .map(|token| token.text)
+            .map(|token| token.text.trim_matches('`'))
     }
 
     /// The word at `index` when it is on the line of the token before it.
-    pub(super) fn word_beside(&self, index: usize) -> Option<&'s str> {
+    pub(crate) fn word_beside(&self, index: usize) -> Option<&'s str> {
         self.word(index).filter(|_| !self.tokens[index].starts_line)
     }
 
-    pub(super) fn before(&self, index: usize) -> Option<&Token<'s>> {
+    pub(crate) fn before(&self, index: usize) -> Option<&Token<'s>> {
         self.get(index.checked_sub(1)?)
     }
 
     /// Where what the bracket at `index` opens ends: the index of the one
     /// closing it, or the number of tokens when none does.
-    pub(super) fn closing(&self, index: usize) -> usize {
+    pub(crate) fn closing(&self, index: usize) -> usize {
         self.pairs
             .get(index)
             .copied()
@@ -125,7 +167,7 @@ impl<'s> Code<'s> {
 
     /// The index after the token at `index`, or after what it opens: a
     /// bracket, or the type arguments of `Map<K, V>`.
-    pub(super) fn after(&self, index: usize) -> usize {
+    pub(crate) fn after(&self, index: usize) -> usize {
         match self.get(index) {
             Some(token) if token.is_opening() => self.closing(index) + 1,
             Some(token) if token.is("<") && self.follows_type(index) => {
@@ -141,7 +183,7 @@ impl<'s> Code<'s> {
 
     /// The index after the type arguments, or the type parameters, the `<` at
     /// `index` opens. `None` for a comparison.
-    pub(super) fn after_type_arguments(&self, index: usize) -> Option<usize> {
+    pub(crate) fn after_type_arguments(&self, index: usize) -> Option<usize> {
         let mut depth = 0usize;
         for (at, token) in (index..)
             .zip(self.tokens.get(index..)?)
@@ -158,16 +200,21 @@ impl<'s> Code<'s> {
         None
     }
 
-    /// Whether the token at `index` is the first of a statement.
-    fn starts_statement(&self, index: usize) -> bool {
-        let is_end = |token: &Token<'_>| [";", "{", "}", "->"].iter().any(|end| token.is(end));
-        self.get(index).is_some_and(|token| token.starts_line)
-            || self.before(index).is_some_and(is_end)
+    /// Whether the token at `index` is the first of a statement. One goes on
+    /// after a line that ends with a `=`, a comma, a dot or `by`, and on one
+    /// that starts with a dot.
+    pub(crate) fn starts_statement(&self, index: usize) -> bool {
+        let (Some(before), Some(token)) = (self.before(index), self.get(index)) else {
+            return true;
+        };
+        let goes_on = matches!(before.text, "=" | "," | "." | "?." | "by")
+            || matches!(token.text, "." | "?.");
+        !goes_on && (token.starts_line || matches!(before.text, ";" | "{" | "}" | "->"))
     }
 
     /// The word naming the block that the brace at `open` opens: `if` for
     /// `if (…) {`, `allprojects` for `configure(allprojects) {`.
-    fn block_name(&self, open: usize) -> Option<&'s str> {
+    pub(crate) fn block_name(&self, open: usize) -> Option<&'s str> {
         let before = open.checked_sub(1)?;
         if !self.is(before, ")") {
             return self.word(before);
@@ -191,10 +238,15 @@ impl<'s> Code<'s> {
 
     /// The parts of what the bracket at `open` opens that commas separate,
     /// none when it holds nothing.
-    pub(super) fn parts(&self, open: usize) -> Vec<Range<usize>> {
-        let close = self.closing(open).min(self.tokens.len());
+    pub(crate) fn parts(&self, open: usize) -> Vec<Range<usize>> {
+        self.separated(open + 1..self.closing(open))
+    }
+
+    /// The parts of `tokens` that commas separate, none when it is empty.
+    pub(crate) fn separated(&self, tokens: Range<usize>) -> Vec<Range<usize>> {
+        let close = tokens.end.min(self.tokens.len());
         let mut parts = Vec::new();
-        let mut start = open + 1;
+        let mut start = tokens.start;
         let mut index = start;
         while index < close {
             if self.is(index, ",") {
@@ -207,6 +259,42 @@ impl<'s> Code<'s> {
             parts.push(start..close);
         }
         parts
+    }
+
+    /// The first string a statement sets `name` to (`group = 'org.qa'`,
+    /// `group 'org.qa'`), in no block or in those `enters` accepts the name of
+    /// ([`Self::block_name`]): the others set it for something else. With
+    /// `within`, only what a block of that name holds is read.
+    pub(crate) fn string_set(
+        &self,
+        name: &str,
+        within: Option<&str>,
+        enters: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let mut index = 0;
+        // Where the last block called `within` ends.
+        let mut end = 0;
+        while let Some(token) = self.get(index) {
+            let is_read = within.is_none() || index < end;
+            if is_read && self.word(index) == Some(name) && self.starts_statement(index) {
+                let value = self.get(index + 1 + usize::from(self.is(index + 1, "=")));
+                let value = value.and_then(Token::literal);
+                if value.is_some() {
+                    return value;
+                }
+            }
+            let block = token.is("{").then(|| self.block_name(index)).flatten();
+            let is_entered = block.is_some_and(&enters);
+            if is_entered && block == within {
+                end = end.max(self.closing(index));
+            }
+            index = if is_entered {
+                index + 1
+            } else {
+                self.after(index)
+            };
+        }
+        None
     }
 }
 
@@ -257,7 +345,7 @@ fn pairs(tokens: &[Token<'_>]) -> Vec<Option<usize>> {
 /// The code of `source`, that of the file first, then what each of its
 /// strings interpolates.
 pub(super) fn read(source: &str) -> Vec<Code<'_>> {
-    let mut reader = Reader::of(source);
+    let mut reader = Reader::of(source, Language::Groovy);
     let file = reader.code(false).unwrap_or_default();
     std::iter::once(file)
         .chain(reader.interpolated)
@@ -267,8 +355,8 @@ pub(super) fn read(source: &str) -> Vec<Code<'_>> {
 
 /// `source` with spaces in the place of its comments: the same lines, and what
 /// they hold at the same bytes.
-pub(crate) fn without_comments(source: &str) -> String {
-    let mut reader = Reader::of(source);
+pub(crate) fn without_comments(source: &str, language: Language) -> String {
+    let mut reader = Reader::of(source, language);
     reader.code(false);
     let mut code = String::with_capacity(source.len());
     for comment in reader.comments {
@@ -278,43 +366,6 @@ pub(crate) fn without_comments(source: &str) -> String {
     }
     code.push_str(&source[code.len()..]);
     code
-}
-
-/// The first string a statement of `source` sets `name` to (`group = 'org.qa'`,
-/// `group 'org.qa'`), in no block or in those `enters` accepts the name of
-/// ([`Code::block_name`]): the others set it for something else. With `within`,
-/// only what a block of that name holds is read.
-pub(crate) fn string_set(
-    source: &str,
-    name: &str,
-    within: Option<&str>,
-    enters: impl Fn(&str) -> bool,
-) -> Option<String> {
-    let code = Code::of(Reader::of(source).code(false).unwrap_or_default());
-    let mut index = 0;
-    // Where the last block called `within` ends.
-    let mut end = 0;
-    while let Some(token) = code.get(index) {
-        let is_read = within.is_none() || index < end;
-        if is_read && token.is_word(name) && code.starts_statement(index) {
-            let value = code.get(index + 1 + usize::from(code.is(index + 1, "=")));
-            let value = value.and_then(|value| leading_string_literal(value.text));
-            if value.is_some() {
-                return value;
-            }
-        }
-        let block = token.is("{").then(|| code.block_name(index)).flatten();
-        let is_entered = block.is_some_and(&enters);
-        if is_entered && block == within {
-            end = end.max(code.closing(index));
-        }
-        index = if is_entered {
-            index + 1
-        } else {
-            code.after(index)
-        };
-    }
-    None
 }
 
 /// How a kind of string is written.
@@ -366,6 +417,7 @@ const QUOTES: [Quotes; 6] = [
 
 struct Reader<'s> {
     source: &'s str,
+    language: Language,
     at: usize,
     line: usize,
     /// Whether nothing was read of the line yet.
@@ -386,9 +438,10 @@ struct Reader<'s> {
 }
 
 impl<'s> Reader<'s> {
-    fn of(source: &'s str) -> Self {
+    fn of(source: &'s str, language: Language) -> Self {
         Self {
             source,
+            language,
             at: 0,
             line: 1,
             starts_line: true,
@@ -447,12 +500,12 @@ impl<'s> Reader<'s> {
                 self.skip(length);
                 continue;
             }
-            if rest.starts_with("//") || (self.at == 0 && rest.starts_with("#!")) {
+            if self.at == 0 && rest.starts_with("#!") {
                 self.comment(rest.find('\n').unwrap_or(rest.len()));
                 continue;
             }
-            if let Some(comment) = rest.strip_prefix("/*") {
-                self.comment(comment.find("*/").map_or(rest.len(), |end| end + 4));
+            if let Some(length) = comment_length(rest, self.language == Language::Kotlin) {
+                self.comment(length);
                 continue;
             }
 
@@ -460,8 +513,8 @@ impl<'s> Reader<'s> {
             let starts_line = std::mem::take(&mut self.starts_line);
             let kind = if self.string(tokens.last(), starts_line) {
                 Kind::Text
-            } else if is_word_start(next) {
-                self.at += word_length(rest);
+            } else if let Some(length) = name_length(rest) {
+                self.at += length;
                 Kind::Word
             } else if next.is_ascii_digit() {
                 self.at += number_length(rest);
@@ -496,7 +549,7 @@ impl<'s> Reader<'s> {
         let rest = self.rest();
         let kind = QUOTES
             .iter()
-            .position(|quotes| rest.starts_with(quotes.opening))
+            .position(|quotes| self.has(quotes) && rest.starts_with(quotes.opening))
             .filter(|&kind| match QUOTES[kind].opening {
                 "/" => self.starts_pattern(previous, starts_line),
                 "$/" => self.at + 2 <= self.last_dollar_end,
@@ -504,6 +557,19 @@ impl<'s> Reader<'s> {
             })
             .filter(|&kind| self.at >= self.lone_until[kind]);
         kind.is_some_and(|kind| self.quoted(kind))
+    }
+
+    /// Whether the language writes strings, or characters, between `quotes`.
+    fn has(&self, quotes: &Quotes) -> bool {
+        self.language == Language::Groovy || matches!(quotes.opening, "\"\"\"" | "\"" | "'")
+    }
+
+    /// Whether a backslash between `quotes` escapes what follows it.
+    fn escapes(&self, quotes: &Quotes) -> bool {
+        match self.language {
+            Language::Groovy => quotes.opening != "$/",
+            Language::Kotlin => !quotes.spans_lines,
+        }
     }
 
     /// Whether a `/` after `previous` starts a pattern (`x =~ /\{.*/`) rather
@@ -535,7 +601,13 @@ impl<'s> Reader<'s> {
         loop {
             let rest = self.rest();
             if rest.starts_with(quotes.closing) {
-                self.at += quotes.closing.len();
+                self.at += match self.language {
+                    // The last three end it: `"""say "yes""""`.
+                    Language::Kotlin if quotes.spans_lines => {
+                        rest.len() - rest.trim_start_matches('"').len()
+                    }
+                    _ => quotes.closing.len(),
+                };
                 return true;
             }
             let Some(next) = rest.chars().next() else {
@@ -559,7 +631,7 @@ impl<'s> Reader<'s> {
             }
             match next {
                 '\n' if !quotes.spans_lines => break,
-                '\\' if quotes.opening != "$/" => {
+                '\\' if self.escapes(quotes) => {
                     // A pattern escapes its slashes alone: `/a\\\/b/`.
                     let is_pattern = quotes.opening == "/";
                     let escaped = rest[1..].chars().next();
@@ -593,6 +665,16 @@ impl<'s> Reader<'s> {
 
 fn is_word_start(c: char) -> bool {
     c.is_alphabetic() || c == '_' || c == '$'
+}
+
+/// The length of the name or the keyword `text` starts with, if it does. Kotlin
+/// writes any name between backticks: `java-library`.
+fn name_length(text: &str) -> Option<usize> {
+    if let Some(quoted) = text.strip_prefix('`') {
+        let end = quoted.find(['`', '\n'])?;
+        return quoted[end..].starts_with('`').then_some(end + 2);
+    }
+    text.starts_with(is_word_start).then(|| word_length(text))
 }
 
 fn word_length(text: &str) -> usize {
@@ -656,7 +738,8 @@ mod tests {
             ("a\r\n// b\r\nc", "a\r\n     \nc"),
             ("", ""),
         ] {
-            assert_eq!(without_comments(source), expected, "{source:?}");
+            let code = without_comments(source, Language::Groovy);
+            assert_eq!(code, expected, "{source:?}");
         }
     }
 
@@ -689,6 +772,45 @@ mod tests {
             ("n /= 2 // a/", &["n", "/=", "2"]),
             (r"~/a:\\/\\/.+/ b", &["~", r"/a:\\/\\/.+/", "b"]),
         ]);
+    }
+
+    /// Issue #309: comments of Kotlin nest, and its raw strings escape nothing
+    /// and may end with a quote. It has no patterns, and any name between
+    /// backticks.
+    #[test]
+    fn kotlin_is_read_by_its_own_rules() {
+        for (source, expected) in [
+            ("a /* b /* c */ d */ e", &["a", "e"][..]),
+            ("a /* b /* c */ d", &["a"]),
+            (r#"x = """{\""" }"#, &["x", "=", r#""""{\""""#, "}"]),
+            (
+                r#"x = """say "{"""" }"#,
+                &["x", "=", r#""""say "{"""""#, "}"],
+            ),
+            (r#"x = """""" }"#, &["x", "=", r#""""""""#, "}"]),
+            (
+                r#"x = "\"{" + '"' }"#,
+                &["x", "=", r#""\"{""#, "+", "'\"'", "}"],
+            ),
+            (
+                "a = b / c { d / e }",
+                &["a", "=", "b", "/", "c", "{", "d", "/", "e", "}"],
+            ),
+            ("x\n/ y { // z/", &["x", "/", "y", "{"]),
+            ("`java-library` { `a", &["`java-library`", "{", "`", "a"]),
+        ] {
+            let code = Code::of_file(source, Language::Kotlin);
+            let texts: Vec<&str> = code.tokens.iter().map(|token| token.text).collect();
+            assert_eq!(texts, expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_statement_may_span_lines() {
+        let code = &read("a = b\n.c(1,\n2)\nd = \ne; f { g } h\n?.i\nj by\nk { l -> m }.n")[0];
+        let starting = (0..code.tokens.len()).filter(|&index| code.starts_statement(index));
+        let words: Vec<&str> = starting.filter_map(|index| code.word(index)).collect();
+        assert_eq!(words, ["a", "d", "f", "g", "h", "j", "l", "m"]);
     }
 
     #[test]

@@ -6,8 +6,9 @@
 
 Traverse the `DEPENDS_ON` graph between indexed repositories. Knot auto-discovers
 cross-repository dependencies from build-system files (Maven `pom.xml`, Gradle
-`build.gradle`, Cargo `Cargo.toml`, npm `package.json`, etc.) and stores them as
-`:DEPENDS_ON` edges between `:Repository` nodes in Neo4j.
+`build.gradle` and `build.gradle.kts`, Cargo `Cargo.toml`, npm `package.json`,
+etc.) and stores them as `:DEPENDS_ON` edges between `:Repository` nodes in
+Neo4j.
 
 `knot deps` answers:
 - "Which repositories does this project depend on?"
@@ -122,7 +123,7 @@ declarations:
 ```bash
 # After running knot-indexer against /path/to/new-app
 knot deps new-app
-# Should list everything declared in pom.xml / build.gradle / Cargo.toml
+# Should list everything declared in pom.xml / build.gradle(.kts) / Cargo.toml
 ```
 
 ### 4. Diagnosing Circular Dependencies
@@ -190,7 +191,7 @@ knot explore "src/auth/verifier.ts" --repo auth-lib
 # 1. Snapshot current dependency graph
 knot deps monolith --depth 3 --output json > /tmp/deps-before.json
 
-# 2. Refactor pom.xml / build.gradle / Cargo.toml
+# 2. Refactor pom.xml / build.gradle(.kts) / Cargo.toml
 
 # 3. Re-index
 knot-indexer --repo-path /path/to/monolith
@@ -207,8 +208,8 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   `:Repository` node is created only when you run `knot-indexer` against that
   path. Use `knot repos` to see what is currently indexed.
 - **Build-system-driven**: Edge discovery comes from `pom.xml`,
-  `build.gradle`, `Cargo.toml`, and `package.json` — it does not crawl source
-  code for `import` statements.
+  `build.gradle`, `build.gradle.kts`, `Cargo.toml`, and `package.json` — it
+  does not crawl source code for `import` statements.
 - **Bidirectional linking**: Indexing **either** side of the relationship
   creates the `DEPENDS_ON` edge. Index the consumer and it links to already
   indexed libraries; index a library *after* its consumer and the reverse
@@ -352,11 +353,11 @@ field (including `@scope/name`, which is stored split as scope + package),
 Maven's `<groupId>:<artifactId>` (with the groupId of the `<parent>` when the
 project has none of its own), Gradle's `group` (the one the project sets, not
 that of a task or a publication, else the one that `subprojects` or
-`allprojects` sets in a `build.gradle` above it, else the one in the
+`allprojects` sets in a build file above it, else the one in the
 `gradle.properties` beside its build file, or at the root of the build) with
-the directory of `build.gradle` (at the repository root, the
-`rootProject.name` of `settings.gradle`, else the repository's directory),
-Cargo's `[package].name`, or MSBuild's `<PackageId>`.
+the directory of `build.gradle` or `build.gradle.kts` (at the repository root,
+the `rootProject.name` of `settings.gradle` or `settings.gradle.kts`, else the
+repository's directory), Cargo's `[package].name`, or MSBuild's `<PackageId>`.
 A declared dependency is matched within its own ecosystem: a Maven or Gradle
 one never links to a crate named like its group. The dashes-to-underscores
 conversion applies to Rust crates picked up without a nearest-crate anchor

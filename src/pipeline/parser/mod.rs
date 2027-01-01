@@ -374,19 +374,24 @@ impl<'a> FileCtx<'a> {
         is_listed.then(|| read_source(path).ok()).flatten()
     }
 
-    /// What the nearest file called `name` above the directory of this one
-    /// tells, `read` giving it from the source of each. Those looked at are
-    /// recorded as dependencies of this one.
-    fn told_above<T>(&self, name: &str, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    /// What the nearest of the files above the directory of this one tells,
+    /// `read` giving it from the path and the source of each: in a directory,
+    /// the first of `names` it has. Those looked for are recorded as
+    /// dependencies of this one.
+    fn told_above<T>(&self, names: &[&str], read: impl Fn(&Path, &str) -> Option<T>) -> Option<T> {
         let above = self.path.parent()?.parent()?;
-        let mut told = None;
-        let tells = |path: &Path| {
-            told = self.listed_source(path).and_then(|source| read(&source));
-            told.is_some()
-        };
-        let looked_at = run_files::nearest_file(above, &self.parse_cfg.repo_root, name, tells).1;
+        let mut looked_for = Vec::new();
+        let told = run_files::directories(above, &self.parse_cfg.repo_root).find_map(|dir| {
+            let (path, source) = names.iter().find_map(|name| {
+                let path = dir.join(name);
+                looked_for.push(path.clone());
+                let source = self.listed_source(&path)?;
+                Some((path, source))
+            })?;
+            read(&path, &source)
+        });
         self.run_files
-            .record_dependencies(&self.file_path, &looked_at);
+            .record_dependencies(&self.file_path, &looked_for);
         told
     }
 
@@ -570,12 +575,11 @@ fn dispatch_query_lang(ext: &str, ctx: &FileCtx<'_>) -> Result<Option<Vec<Parsed
         ),
         _ => return Ok(None),
     };
-    Ok(Some(ctx.extract_with_query(
-        query_file,
-        default_query,
-        language,
-        lang_name,
-    )?))
+    let mut entities = ctx.extract_with_query(query_file, default_query, language, lang_name)?;
+    if ext == "kts" {
+        entities.extend(gradle_files::entities_of_script(ctx));
+    }
+    Ok(Some(entities))
 }
 
 /// TypeScript family. TSX appends JSX-specific query rules (component
@@ -732,7 +736,7 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
             &ctx.file_path,
             &ctx.parse_cfg.repo_name,
         )),
-        "gradle" => Some(gradle_files::entities_of(ctx)),
+        "gradle" => Some(gradle_files::entities_of(ctx, true)),
         "jenkinsfile" => Some(languages::jenkins::extract_entities_jenkins(
             &ctx.source,
             &ctx.file_path,
@@ -771,7 +775,9 @@ fn dispatch_lexical_lang(ext: &str, ctx: &FileCtx<'_>) -> Option<Vec<ParsedEntit
 fn dispatch_toml(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
     let workspace_of = |named: Option<&str>| {
         let Some(directory) = named else {
-            return ctx.told_above("Cargo.toml", languages::toml::workspace_dependencies);
+            return ctx.told_above(&["Cargo.toml"], |_, manifest| {
+                languages::toml::workspace_dependencies(manifest)
+            });
         };
         let manifest = format!("./{directory}/Cargo.toml");
         let manifest = relative_module(&ctx.file_path, &manifest)?;

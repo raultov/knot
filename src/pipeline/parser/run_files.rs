@@ -139,6 +139,12 @@ impl RunFiles {
     }
 }
 
+/// The directory `dir` and those above it up to `root`, the nearest first. Both
+/// paths are absolute.
+pub(crate) fn directories<'p>(dir: &'p Path, root: &'p Path) -> impl Iterator<Item = &'p Path> {
+    dir.ancestors().take_while(move |dir| dir.starts_with(root))
+}
+
 /// The nearest file called `name` that `is_it` accepts, from the directory `dir`
 /// up to `root`, never above it, with every candidate looked at: the nearest
 /// first, the one found last. What the file being parsed says depends on all of
@@ -150,7 +156,7 @@ pub(crate) fn nearest_file(
     mut is_it: impl FnMut(&Path) -> bool,
 ) -> (Option<PathBuf>, Vec<PathBuf>) {
     let mut looked_at = Vec::new();
-    for dir in dir.ancestors().take_while(|dir| dir.starts_with(root)) {
+    for dir in directories(dir, root) {
         let candidate = dir.join(name);
         let found = is_it(&candidate);
         looked_at.push(candidate);
@@ -491,7 +497,11 @@ mod tests {
             (
                 "hidden/app/build.gradle",
                 "org.qa:app",
-                &["build.gradle", "hidden/build.gradle"],
+                &[
+                    "build.gradle",
+                    "hidden/build.gradle",
+                    "hidden/build.gradle.kts",
+                ],
             ),
         ] {
             let (names, mut built_from) = parse_alone(&root, file);
@@ -681,6 +691,136 @@ dependencies {
         }
         let (names, _) = parse_alone(&root, "gradle/libs.versions.toml");
         assert!(names.is_empty(), "no manifest: {names:?}");
+    }
+
+    /// Issue #309: a build may mix the languages of Gradle. In a directory with
+    /// both build files, Gradle takes the one in Groovy: the other is a script
+    /// as any of Kotlin.
+    #[test]
+    fn a_gradle_build_may_be_in_both_languages() {
+        let root = repository(&[
+            (".git/HEAD", ""),
+            ("build.gradle.kts", "subprojects { group = \"org.qa\" }\n"),
+            ("core/build.gradle", "plugins { id 'java' }\n"),
+            ("web/build.gradle.kts", "plugins { java }\n"),
+            ("old/build.gradle", "allprojects { group = 'org.old' }\n"),
+            ("old/app/build.gradle.kts", ""),
+            ("both/build.gradle", "group = 'org.both'\n"),
+            (
+                "both/build.gradle.kts",
+                "plugins { java }\nsubprojects { group = \"org.unread\" }\nfun helper() {}\n",
+            ),
+            ("both/app/build.gradle", ""),
+        ]);
+        for (file, expected, looked_at) in [
+            (
+                "core/build.gradle",
+                &["java", "org.qa:core"][..],
+                &["build.gradle", "build.gradle.kts"][..],
+            ),
+            (
+                "web/build.gradle.kts",
+                &["<module>", "java", "org.qa:web"],
+                &["build.gradle", "build.gradle.kts", "web/build.gradle"],
+            ),
+            (
+                "old/app/build.gradle.kts",
+                &["org.old:app"],
+                // Those of the root for the version alone.
+                &[
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "old/app/build.gradle",
+                    "old/build.gradle",
+                ],
+            ),
+            (
+                "both/build.gradle.kts",
+                &["<module>", "helper"],
+                &["both/build.gradle"],
+            ),
+            (
+                "both/app/build.gradle",
+                &["org.qa:app"],
+                &["both/build.gradle", "build.gradle", "build.gradle.kts"],
+            ),
+        ] {
+            let (names, build_files) = parse_script_alone(&root, file);
+            assert_eq!(names, expected, "{file}");
+            assert_eq!(build_files, looked_at, "{file}");
+        }
+    }
+
+    /// Issue #309: a build may name the build file of each project after its
+    /// directory, as that of JUnit does. One called `build` is read before it.
+    #[test]
+    fn a_kotlin_build_file_may_have_the_name_of_its_directory() {
+        const SCRIPT: &str = "plugins { java }\n";
+        let root = repository(&[
+            (".git/HEAD", ""),
+            ("build.gradle.kts", "subprojects { group = \"org.qa\" }\n"),
+            ("core/core.gradle.kts", SCRIPT),
+            ("core/docs.gradle.kts", SCRIPT),
+            ("web/build.gradle.kts", ""),
+            ("web/web.gradle.kts", SCRIPT),
+        ]);
+        for (file, expected, looked_at) in [
+            (
+                "core/core.gradle.kts",
+                &["<module>", "java", "org.qa:core"][..],
+                &[
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "core/build.gradle",
+                    "core/build.gradle.kts",
+                ][..],
+            ),
+            ("core/docs.gradle.kts", &["<module>", "java"], &[]),
+            (
+                "web/web.gradle.kts",
+                &["<module>", "java"],
+                &["web/build.gradle", "web/build.gradle.kts"],
+            ),
+        ] {
+            let (names, build_files) = parse_script_alone(&root, file);
+            assert_eq!(names, expected, "{file}");
+            assert_eq!(build_files, looked_at, "{file}");
+        }
+    }
+
+    /// [`parse_alone`] with the names sorted, and with the build files alone of
+    /// those `file` was built from.
+    fn parse_script_alone(root: &tempfile::TempDir, file: &str) -> (Vec<String>, Vec<String>) {
+        let (mut names, mut built_from) = parse_alone(root, file);
+        names.sort();
+        built_from.retain(|file| file.contains("build.gradle"));
+        (names, built_from)
+    }
+
+    /// Issue #309: the other scripts of the Kotlin DSL that configure a project
+    /// declare what a build file does, but no project. Those of the settings
+    /// and of an init script configure none.
+    #[test]
+    fn a_script_of_gradle_declares_no_project() {
+        const SCRIPT: &str = "plugins { java }\ngroup = \"org.qa\"\n";
+        let files = [
+            ("conventions.gradle.kts", true),
+            (
+                "buildSrc/src/main/kotlin/qa.settings-reader.gradle.kts",
+                true,
+            ),
+            ("settings.gradle.kts", false),
+            ("init.gradle.kts", false),
+            ("buildSrc/src/main/kotlin/qa.settings.gradle.kts", false),
+            ("tool.kts", false),
+        ];
+        let root = repository(&files.map(|(file, _)| (file, SCRIPT)));
+        for (file, is_of_project) in files {
+            let (names, built_from) = parse_alone(&root, file);
+            assert_eq!(names.contains(&"java".to_string()), is_of_project, "{file}");
+            assert!(!names.iter().any(|name| name.contains("org.qa")), "{file}");
+            assert!(built_from.is_empty(), "{file}: {built_from:?}");
+        }
     }
 
     #[test]

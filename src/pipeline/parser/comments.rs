@@ -378,6 +378,33 @@ pub(crate) fn strip_comment_markers(raw: &str) -> String {
         .join("\n")
 }
 
+/// The length of the comment `text` starts with, if it does: `// …` up to the
+/// end of its line, or `/* … */`, which may hold others when they `nest`, as
+/// those of Kotlin do.
+pub(crate) fn comment_length(text: &str, nest: bool) -> Option<usize> {
+    if text.starts_with("//") {
+        return Some(text.find('\n').unwrap_or(text.len()));
+    }
+    let mut rest = text.strip_prefix("/*")?;
+    let mut open = 1usize;
+    while open > 0 && !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("*/") {
+            open -= 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("/*")
+            && nest
+        {
+            open += 1;
+            rest = after;
+        } else {
+            let mut chars = rest.chars();
+            chars.next();
+            rest = chars.as_str();
+        }
+    }
+    Some(text.len() - rest.len())
+}
+
 /// XML documentation tags recognized by [`strip_xml_doc_tags`]. Tags whose
 /// name (ignoring `/` closers, `?` declarations, and attributes) is in this
 /// set are removed together with their angle brackets; unknown text in angle

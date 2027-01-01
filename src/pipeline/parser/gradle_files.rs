@@ -10,17 +10,51 @@ use super::languages::gradle::catalog::{CATALOG_FILE, Catalog, name_in_catalog};
 use super::languages::gradle::{
     Around, SETTINGS_FILES, extract_entities_gradle, root_project_name, set_for_subprojects,
 };
+use super::languages::groovy::Language;
 use super::languages::properties;
 use crate::models::ParsedEntity;
 
-/// The entities of the build file `ctx` is of.
-pub(super) fn entities_of(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+/// The build files a directory may have. Gradle reads the first it finds.
+const BUILD_FILES: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+
+/// What a Kotlin script declares to Gradle, besides what any script does:
+/// nothing unless it configures a project (issue #309).
+pub(super) fn entities_of_script(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
+    let Some(name) = ctx.filename.strip_suffix(".gradle.kts") else {
+        return Vec::new();
+    };
+    // `settings.gradle.kts`, or `qa.settings.gradle.kts` for a plugin.
+    if matches!(name.rsplit('.').next(), Some("settings" | "init")) {
+        return Vec::new();
+    }
+    let directory = ctx.path.parent().and_then(Path::file_name);
+    let read_before = match name {
+        "build" => &BUILD_FILES[..1],
+        // A build may name that of each project after it: `core/core.gradle.kts`.
+        _ if directory == Some(name.as_ref()) => &BUILD_FILES[..],
+        _ => return entities_of(ctx, false),
+    };
+    let read_before = read_before.iter().map(|file| ctx.path.with_file_name(file));
+    let read_before: Vec<PathBuf> = read_before.collect();
+    ctx.run_files
+        .record_dependencies(&ctx.file_path, &read_before);
+    let is_build_file = !read_before.iter().any(|file| ctx.run_files.is_listed(file));
+    if name == "build" && !is_build_file {
+        return Vec::new();
+    }
+    entities_of(ctx, is_build_file)
+}
+
+/// The entities of the script `ctx` is of, the build file of a project or
+/// another one.
+pub(super) fn entities_of(ctx: &FileCtx<'_>, is_build_file: bool) -> Vec<ParsedEntity> {
     extract_entities_gradle(
         &ctx.source,
         &ctx.file_path,
         &ctx.parse_cfg.repo_name,
         &GradleFiles {
             ctx,
+            is_build_file,
             catalog: OnceCell::new(),
         },
     )
@@ -29,6 +63,7 @@ pub(super) fn entities_of(ctx: &FileCtx<'_>) -> Vec<ParsedEntity> {
 /// The files around the build file `ctx` is of.
 struct GradleFiles<'c, 'a> {
     ctx: &'c FileCtx<'a>,
+    is_build_file: bool,
     /// The version catalog of the build, read once for all the names that the
     /// build file takes from it.
     catalog: OnceCell<Catalog>,
@@ -80,6 +115,10 @@ impl GradleFiles<'_, '_> {
 }
 
 impl Around for GradleFiles<'_, '_> {
+    fn is_build_file(&self) -> bool {
+        self.is_build_file
+    }
+
     /// The `rootProject.name` of the settings file beside it, or else the
     /// repository's directory, as Gradle does (issue #184).
     fn root_project(&self) -> Option<String> {
@@ -87,14 +126,14 @@ impl Around for GradleFiles<'_, '_> {
         let repo_root = &ctx.parse_cfg.repo_root;
         self.settings_in(repo_root)
             .iter()
-            .filter_map(|path| ctx.listed_source(path))
-            .find_map(|settings| root_project_name(&settings))
+            .find_map(|path| root_project_name(&ctx.listed_source(path)?, Language::of(path)))
             .or_else(|| Some(repo_root.file_name()?.to_str()?.to_string()))
     }
 
     fn set_above(&self, key: &str) -> Option<String> {
-        self.ctx
-            .told_above("build.gradle", |source| set_for_subprojects(source, key))
+        self.ctx.told_above(&BUILD_FILES, |path, source| {
+            set_for_subprojects(source, Language::of(path), key)
+        })
     }
 
     /// The one beside the build file comes before that of the root of the

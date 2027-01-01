@@ -1,4 +1,4 @@
-use super::groovy::without_comments;
+use super::groovy::{Language, without_comments};
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::parser::utils::leading_string_literal;
 
@@ -9,7 +9,7 @@ pub(crate) fn extract_entities_jenkins(
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
     // As in a Gradle file, what a comment holds declares nothing (issue #263).
-    let code = without_comments(source);
+    let code = without_comments(source, Language::Groovy);
 
     for (line_idx, (line, code)) in source.lines().zip(code.lines()).enumerate() {
         let line_num = line_idx + 1;

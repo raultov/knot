@@ -471,8 +471,8 @@ fn format_reverse_empty(
             "Cannot determine dependents of `{repo_name}`: the repository \
              has no matchable build identity, nor has a module of it {}.\n\
              Re-index it with a build manifest (pom.xml, build.gradle, \
-             Cargo.toml, package.json, or .csproj) so its identity can be \
-             matched against declared dependencies.\n",
+             build.gradle.kts, Cargo.toml, package.json, or .csproj) so its \
+             identity can be matched against declared dependencies.\n",
             identity_clause(identity)
         );
     };

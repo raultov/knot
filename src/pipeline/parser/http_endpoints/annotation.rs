@@ -7,6 +7,7 @@ use std::str::Chars;
 
 use super::constants::Scope;
 use super::value::{Piece, joined, properties_as_unknown, written};
+use crate::pipeline::parser::comments::comment_length;
 
 /// The language a text is written in, which tells what its strings and its
 /// comments hold.
@@ -125,7 +126,7 @@ pub(super) fn mask_comments(code: &str, language: JvmLanguage) -> (String, Vec<R
     let mut literals = Vec::new();
     let mut chars = code.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if let Some(length) = comment_length(&code[i..], language) {
+        if let Some(length) = comment_length(&code[i..], language == JvmLanguage::Kotlin) {
             let comment = code[i..i + length].bytes();
             out.extend(comment.map(|b| if b == b'\n' { '\n' } else { ' ' }));
             while chars.next_if(|(j, _)| *j < i + length).is_some() {}
@@ -142,32 +143,6 @@ pub(super) fn mask_comments(code: &str, language: JvmLanguage) -> (String, Vec<R
         }
     }
     (out, literals)
-}
-
-/// The length of the comment `text` starts with, if it does. Those of Kotlin
-/// nest.
-fn comment_length(text: &str, language: JvmLanguage) -> Option<usize> {
-    if text.starts_with("//") {
-        return Some(text.find('\n').unwrap_or(text.len()));
-    }
-    let mut rest = text.strip_prefix("/*")?;
-    let mut open = 1usize;
-    while open > 0 && !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("*/") {
-            open -= 1;
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("/*")
-            && language == JvmLanguage::Kotlin
-        {
-            open += 1;
-            rest = after;
-        } else {
-            let mut chars = rest.chars();
-            chars.next();
-            rest = chars.as_str();
-        }
-    }
-    Some(text.len() - rest.len())
 }
 
 /// Index of the `close` delimiter ending the group `text` follows.

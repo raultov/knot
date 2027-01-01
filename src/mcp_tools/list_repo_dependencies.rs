@@ -47,8 +47,9 @@
 //! - `reverse` toggles between forward and reverse dependency lookup.
 //!
 //! **Supported Build Systems:**
-//! Maven (pom.xml), Gradle (build.gradle), Cargo (Cargo.toml), npm (package.json),
-//! NuGet (`.csproj` + `Directory.Packages.props` for Central Package Management).
+//! Maven (pom.xml), Gradle (build.gradle, build.gradle.kts), Cargo (Cargo.toml),
+//! npm (package.json), NuGet (`.csproj` + `Directory.Packages.props` for Central
+//! Package Management).
 
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::*;
@@ -77,7 +78,7 @@ use crate::mcp_handler::KnotMcpHandler;
                    \n\nParameter guidance: 'repo_name' is required and must match the name used during indexing. \
                    'max_depth' defaults to 3 (1 = direct only) and applies to both directions — in reverse mode it follows dependents transitively. \
                    'reverse' toggles between forward and reverse dependency lookup. \
-                   \n\nSupports all build systems indexed by knot: Maven, Gradle, Cargo, npm, NuGet (`.csproj` + Central Package Management via `Directory.Packages.props`). C# repos that previously reported `build_system: \"none\"` now report `\"nuget\"` on re-index; `knot-indexer --clean` is recommended for immediate effect.",
+                   \n\nSupports all build systems indexed by knot: Maven, Gradle (`build.gradle` and `build.gradle.kts`), Cargo, npm, NuGet (`.csproj` + Central Package Management via `Directory.Packages.props`). C# repos that previously reported `build_system: \"none\"` now report `\"nuget\"` on re-index; `knot-indexer --clean` is recommended for immediate effect.",
     read_only_hint = true,
     destructive_hint = false,
     idempotent_hint = true,

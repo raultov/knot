@@ -73,6 +73,8 @@ const UNREFERRED_KINDS: &[&str] = &[
     "http_client_call",
     "project_identity",
     "build_dependency",
+    "build_plugin",
+    "build_task",
 ];
 
 /// The kind of a VCL file, and of the `include` lines naming one.
@@ -1138,6 +1140,9 @@ mod tests {
             ..old.clone()
         };
         let route = declaration("a.py", "GET /items", "http_endpoint", "");
+        // Named as many a file is, but by no code (issue #309).
+        let plugin = declaration("build.gradle.kts", "java", "build_plugin", "");
+        let task = declaration("build.gradle.kts", "helper", "build_task", "");
         let helper = BTreeSet::from(["helper".to_string()]);
         let none =
             |before: &[Declaration], after: &[Declaration]| changed(before, after).is_empty();
@@ -1146,7 +1151,7 @@ mod tests {
             &[old.clone(), keep.clone()]
         ));
         let heading = declaration("README.md", "helper", "markdown_section", "");
-        let after = [keep.clone(), route, heading];
+        let after = [keep.clone(), route, plugin, task, heading];
         assert!(none(std::slice::from_ref(&keep), &after));
         for after in [vec![], vec![new], vec![moved], vec![made_static]] {
             let changed = changed(std::slice::from_ref(&old), &after);

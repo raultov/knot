@@ -1,6 +1,6 @@
 //! Java, Kotlin and Groovy.
 
-use super::super::test_utils::{edges_of_repo, edges_of_tree};
+use super::super::test_utils::{edges_of_repo, edges_of_tree, lined_edges_of_tree};
 use super::calls;
 use crate::models::RelationshipType;
 
@@ -622,5 +622,36 @@ class Use {{ void run() {{ assertTrue(true); }} }}
             ["qa.Use.run -> qa.Base.assertTrue"],
             "{import}"
         );
+    }
+}
+
+/// Issue #309: no code names a task or a plugin of a build. A build file of
+/// Kotlin makes the calls the same script under another name does, whatever
+/// the tasks and the plugins it declares are called.
+#[test]
+fn a_kotlin_build_file_keeps_the_calls_of_a_script() {
+    const DECLARED: &str = "plugins {\n    java\n    shadow\n}\ntasks.register(\"deploy\") {\n    doLast { deploy() }\n}\n";
+    const FUNCTIONS: &str =
+        "fun deploy() {\n    upload()\n}\nfun upload() {}\njava { }\nshadow { }\n";
+    let calls = |file: &str, script: &str| {
+        let tree = format!(
+            "\n=== {file}\n{script}\n=== src/Main.kt\nfun main() {{\n    deploy()\n    shadow()\n}}\n=== src/Tool.groovy\ndef run() {{\n    shadow()\n}}\n"
+        );
+        lined_edges_of_tree(&tree, &RelationshipType::Calls)
+    };
+    for (script, deploy, upload, called) in [
+        (format!("{DECLARED}{FUNCTIONS}"), 8, 11, 1),
+        (format!("{FUNCTIONS}{DECLARED}"), 1, 4, 1),
+    ] {
+        let expected = |file: &str| {
+            [
+                format!("{file}:{called}#<module> -> {file}:{deploy}#deploy"),
+                format!("{file}:{deploy}#deploy -> {file}:{upload}#upload"),
+                format!("src/Main.kt:1#main -> {file}:{deploy}#deploy"),
+            ]
+        };
+        for file in ["script.kts", "build.gradle.kts"] {
+            assert_eq!(calls(file, &script), expected(file), "{script}");
+        }
     }
 }

@@ -313,10 +313,11 @@ impl ResolutionContext<'_> {
     /// Whether the language of `caller_file` calls that of `uuid` by name
     /// (issue #205): one of its own family, or a function exported to it. A
     /// file or an entity of an unknown language rules nothing out. No call
-    /// names a Rust module.
+    /// names a Rust module, nor a task or a plugin of a build (issue #309).
     pub(crate) fn is_of_callable_language(&self, uuid: &Uuid, caller_file: &str) -> bool {
+        use EntityKind::{BuildPlugin, BuildTask, RustModule};
         let kind = self.uuid_to_kind.and_then(|kinds| kinds.get(uuid));
-        if kind == Some(&EntityKind::RustModule) {
+        if matches!(kind, Some(RustModule | BuildTask | BuildPlugin)) {
             return false;
         }
         let (Some(caller), Some(target)) = (
