@@ -676,6 +676,67 @@ scratch_expect "$(scratch_manifest "$OVERRIDE_REPO" App.csproj build_dependency)
 rm -rf "$OVERRIDE_DIR"
 echo -e "${GREEN}✓ Serilog and Polly have the version App gives them, Dapper the central one${NC}"
 
+# Test 28: a build.gradle.kts is a build file, and still a Kotlin source
+echo ""
+echo "Test 28: a build.gradle.kts declares what a build.gradle does, and its functions (#309)..."
+KTS_DIR="$(mktemp -d)"
+KTS_REPO="build_systems_scratch_gradle_kts_e2e_repo"
+cat > "$KTS_DIR/build.gradle.kts" <<'KTS'
+plugins {
+    `java-library`
+    kotlin("jvm") version "2.1.0"
+    id("com.gradleup.shadow") version "8.3.0" apply false
+}
+
+group = "org.qakts"
+version = "1.0"
+
+dependencies {
+    api(platform("org.junit:junit-bom:5.11.0"))
+    implementation("org.slf4j:slf4j-api:2.0.16") { isTransitive = false }
+    implementation(project(":core"))
+    testImplementation(
+        group = "org.mockito",
+        name = "mockito-core",
+        version = "5.14.0",
+    )
+    runtimeOnly(kotlin("reflect"))
+    /* /* nested */ runtimeOnly("org.qakts:dead:1.0") */
+}
+
+// A task has the name of the function it calls.
+val deploy by tasks.registering {
+    group = "documentation"
+    doLast { deploy() }
+}
+
+tasks.register<Copy>("docs") {
+    from(docsDirectory())
+}
+
+fun deploy() {
+    println(docsDirectory())
+}
+
+fun docsDirectory() = "build/docs"
+KTS
+kts_build_file() {
+    local kind
+    for kind in project_identity build_plugin build_dependency build_task kotlin_function; do
+        scratch_manifest "$KTS_REPO" build.gradle.kts "$kind"
+    done
+    echo "deploy <- $(scratch_callers deploy "$KTS_REPO"), docsDirectory <- $(scratch_callers docsDirectory "$KTS_REPO")"
+}
+scratch_expect_every_run "$KTS_DIR" "$KTS_REPO" kts_build_file \
+"org.qakts:$(basename "$KTS_DIR")
+com.gradleup.shadow|java-library|org.jetbrains.kotlin.jvm
+api:org.junit:junit-bom:5.11.0|implementation:org.slf4j:slf4j-api:2.0.16|runtimeOnly:org.jetbrains.kotlin:kotlin-reflect|testImplementation:org.mockito:mockito-core:5.14.0
+deploy|docs
+deploy|docsDirectory
+deploy <- deploy, docsDirectory <- <module>,deploy" build.gradle.kts
+rm -rf "$KTS_DIR"
+echo -e "${GREEN}✓ Its project, plugins, dependencies and tasks are listed, and its functions keep their callers${NC}"
+
 echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All Build Systems E2E tests passed!${NC}"

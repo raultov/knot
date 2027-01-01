@@ -2294,6 +2294,72 @@ rm -rf "$FIXTURE_DIR"
 echo -e "${GREEN}✓ Its call stays linked, and it is a dependency of the repository once the repository declares it${NC}"
 
 echo ""
+echo "Scratch: a Gradle build in Kotlin is linked as one in Groovy (#309)..."
+KTS_DIR="$(mktemp -d)"
+# kts_build <lib|app> <groovy|kotlin>: writes the build of that side in that language.
+kts_build() {
+    rm -f "$KTS_DIR/$1"/*.gradle "$KTS_DIR/$1"/*.gradle.kts
+    case "$1 $2" in
+        "lib kotlin")
+            put_file "$KTS_DIR/lib/settings.gradle.kts" <<< 'rootProject.name = "qa-kts"'
+            put_file "$KTS_DIR/lib/build.gradle.kts" <<< $'plugins { `java-library` }\n\ngroup = "qa.kts"\nversion = "1.0"' ;;
+        "lib groovy")
+            put_file "$KTS_DIR/lib/settings.gradle" <<< "rootProject.name = 'qa-kts'"
+            put_file "$KTS_DIR/lib/build.gradle" <<< $'plugins { id \'java-library\' }\n\ngroup = \'qa.kts\'\nversion = \'1.0\'' ;;
+        "app kotlin")
+            put_file "$KTS_DIR/app/build.gradle.kts" <<< $'plugins { java }\n\ngroup = "qa.ktsapp"\n\ndependencies {\n    implementation("qa.kts:qa-kts:1.0")\n}' ;;
+        "app groovy")
+            put_file "$KTS_DIR/app/build.gradle" <<< $'plugins { id \'java\' }\n\ngroup = \'qa.ktsapp\'\n\ndependencies {\n    implementation \'qa.kts:qa-kts:1.0\'\n}' ;;
+    esac
+}
+put_file "$KTS_DIR/lib/src/main/java/qa/kts/Greeter.java" <<< 'package qa.kts; public class Greeter { public String greet(String name) { return "Hello " + name; } }'
+put_file "$KTS_DIR/app/src/main/java/qa/ktsapp/Main.java" <<< 'package qa.ktsapp; import qa.kts.Greeter; public class Main { public String run() { return new Greeter().greet("Ada"); } }'
+# From one language to the other, a build is indexed again incrementally.
+for languages in "kotlin kotlin" "kotlin groovy" "groovy kotlin"; do
+    read -r of_lib of_app <<< "$languages"
+    kts_build lib "$of_lib"
+    kts_build app "$of_app"
+    scratch_index "$KTS_DIR/lib" kts-lib
+    scratch_index "$KTS_DIR/app" kts-app
+    where="the library in $of_lib and the app in $of_app"
+    scratch_expect "$(identity kts-lib)|$(identity kts-app)" "gradle|qa.kts|qa-kts|gradle|qa.ktsapp|app" "the identities, $where"
+    scratch_expect "$("$KNOT_CLI_BIN" deps kts-app -o json 2>/dev/null | jq -r '[.[].repo_name] | join(",")')" "kts-lib" "knot deps, $where"
+    scratch_expect "$("$KNOT_CLI_BIN" callers qa.kts.Greeter.greet -r all 2>/dev/null | grep -oE 'run \(repo: [a-z-]+\)')" "run (repo: kts-app)" "callers of greet, $where"
+    expect_consumer kts-app kts-lib "DEPENDS_ON, $where" "$KTS_DIR/app"
+done
+# A subproject has the group of the root, whatever the language of each.
+put_file "$KTS_DIR/mix/build.gradle.kts" <<< $'subprojects {\n    group = "qa.mix.old"\n}'
+put_file "$KTS_DIR/mix/core/build.gradle" <<< "plugins { id 'java' }"
+put_file "$KTS_DIR/mixapp/gradle/libs.versions.toml" <<< $'[libraries]\nmix-core = "qa.mix:core:1.0"'
+put_file "$KTS_DIR/mixapp/build.gradle.kts" <<< $'dependencies {\n    implementation(platform(libs.mix.core))\n}'
+scratch_index "$KTS_DIR/mix" kts-mix --clean
+scratch_index "$KTS_DIR/mixapp" kts-mixapp --clean
+expect_mix() {
+    scratch_index "$KTS_DIR/mix" kts-mix
+    scratch_expect "$(depends_on kts-mixapp)" "$1" "DEPENDS_ON a subproject once $2"
+}
+expect_mix "" "its root in Kotlin gives it another group"
+put_file "$KTS_DIR/mix/build.gradle.kts" <<< $'subprojects {\n    group = "qa.mix"\n}'
+expect_mix kts-mix "the root alone is edited"
+rm "$KTS_DIR/mix/core/build.gradle"
+put_file "$KTS_DIR/mix/core/build.gradle.kts" <<< 'plugins { java }'
+expect_mix kts-mix "it is in Kotlin too"
+# With both files in a directory, Gradle reads the one in Groovy.
+put_file "$KTS_DIR/mix/build.gradle" <<< $'allprojects {\n    group = \'qa.mix.other\'\n}'
+expect_mix "" "a root in Groovy comes before that in Kotlin"
+rm "$KTS_DIR/mix/build.gradle"
+expect_mix kts-mix "the root in Groovy is deleted"
+put_file "$KTS_DIR/mix/core/build.gradle" <<< "group = 'qa.mix.own'"
+expect_mix "" "a build file in Groovy comes before its own"
+rm "$KTS_DIR/mix/core/build.gradle"
+expect_mix kts-mix "its own is the only one again"
+mv "$KTS_DIR/mix/core/build.gradle.kts" "$KTS_DIR/mix/core/core.gradle.kts"
+expect_mix kts-mix "its build file has the name of its directory"
+expect_consumer kts-mixapp kts-mix "DEPENDS_ON a subproject in Kotlin" "$KTS_DIR/mixapp"
+rm -rf "$KTS_DIR"
+echo -e "${GREEN}✓ qa.kts:qa-kts and qa.mix:core are linked, with their callers, whatever the languages of the builds${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All cross-repo E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
