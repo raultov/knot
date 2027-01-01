@@ -483,12 +483,196 @@ void run(Ctx *c) { auto mainBigDisk = c->get(); mainBigDisk->fetch(); }
     ),
 ];
 
-/// Every edit that leaves the calls of an unchanged file to another `fetch`, or
-/// to none, gives them the edges of a full index.
-#[test]
-fn a_value_is_bound_as_by_a_full_index() {
+/// How a class has the `fetch` of `$S` through what its module takes from
+/// others, or through a class without a name, `Sub` naming the class, and how
+/// that `fetch` is the one that others override.
+const THROUGH_OTHERS: &[(&str, &str)] = &[
+    (
+        "TypeScript, everything of a module",
+        r#"
+=== Load.ts
+export class Base { fetch() {} }
+=== Save.ts
+export class Base { fetch() {} }
+=== kinds.ts
+<|export * from "./$S";|>
+=== index.ts
+export * from "./kinds";
+=== BigDisk.ts
+import { Base } from "./index";
+export class BigDisk extends Base {}
+=== Sub.ts
+import { BigDisk } from "./BigDisk";
+export class Sub extends BigDisk { own() { this.fetch(); } }
+=== App.ts
+export function run(c: any) { const bigDisk = c.get(); bigDisk.fetch(); }
+"#,
+    ),
+    (
+        "TypeScript, a namespace",
+        r#"
+=== Load.ts
+export class Base { fetch() {} }
+=== Save.ts
+export class Base { fetch() {} }
+=== kinds.ts
+<|export * from "./$S";|>
+=== BigDisk.ts
+import * as kinds from "./kinds";
+export class BigDisk extends kinds.Base {}
+=== Sub.ts
+import { BigDisk } from "./BigDisk";
+export class Sub extends BigDisk { own() { this.fetch(); } }
+"#,
+    ),
+    (
+        "JavaScript, a class without a name",
+        r#"
+=== Load.js
+export class Load { fetch() {} }
+=== Save.js
+export class Save { fetch() {} }
+=== Mid.js
+import { Load } from "./Load";
+import { Save } from "./Save";
+export default class<| extends $S|> {}
+=== BigDisk.js
+import Mid from "./Mid";
+export class BigDisk extends Mid { own() { this.fetch(); } }
+=== App.js
+export function run(c) { const bigDisk = c.get(); bigDisk.fetch(); }
+"#,
+    ),
+    (
+        "JavaScript, a class without a name higher",
+        r#"
+=== Load.js
+export class Load { fetch() {} }
+=== Save.js
+export class Save { fetch() {} }
+=== Top.js
+import { Load } from "./Load";
+import { Save } from "./Save";
+export class Top<| extends $S|> {}
+=== Mid.js
+import { Top } from "./Top";
+module.exports = class extends Top {};
+=== BigDisk.js
+const Mid = require("./Mid");
+class BigDisk extends Mid { own() { this.fetch(); } }
+module.exports = BigDisk;
+"#,
+    ),
+    (
+        "Python, everything of a module",
+        r#"
+=== load.py
+class Base:
+    def fetch(self): pass
+=== save.py
+class Base:
+    def fetch(self): pass
+=== kinds.py
+<|from $s import *|>
+=== big_disk.py
+from kinds import *
+class BigDisk(Base):
+    pass
+=== sub.py
+from big_disk import BigDisk
+class Sub(BigDisk):
+    def own(self): self.fetch()
+"#,
+    ),
+    (
+        "Python, a package",
+        r#"
+=== shop/__init__.py
+<|from .$s import *|>
+=== shop/load.py
+class Base:
+    def fetch(self): pass
+=== shop/save.py
+class Base:
+    def fetch(self): pass
+=== disks.py
+import shop
+class BigDisk(shop.Base):
+    pass
+=== sub.py
+from disks import BigDisk
+class Sub(BigDisk):
+    def own(self): self.fetch()
+=== app.py
+def run(c):
+    big_disk = c.get()
+    big_disk.fetch()
+"#,
+    ),
+    (
+        "Python, the package around",
+        r#"
+=== shop/__init__.py
+=== shop/load.py
+class Base:
+    def fetch(self): pass
+=== shop/save.py
+class Base:
+    def fetch(self): pass
+=== shop/kinds/__init__.py
+<|from ..$s import *|>
+=== shop/disks.py
+from . import kinds
+class BigDisk(kinds.Base):
+    pass
+=== sub.py
+from shop.disks import BigDisk
+class Sub(BigDisk):
+    def own(self): self.fetch()
+"#,
+    ),
+    (
+        "C++, the methods of the class",
+        r#"
+=== Load.h
+class Load { public: virtual void fetch() = 0; };
+=== Save.h
+class Save { public: virtual void stop() = 0; };
+=== Disk.h
+#include "Load.h"
+#include "Save.h"
+class Disk<| : public $S|> { public: void fetch() {} };
+=== App.cpp
+#include "Load.h"
+void run(Ctx *c) { auto thing = c->get(); thing->fetch(); }
+"#,
+    ),
+    (
+        "C++, the methods of a class below",
+        r#"
+=== Load.h
+class Load { public: virtual void fetch() = 0; };
+=== Save.h
+class Save { public: virtual void stop() = 0; };
+=== Mid.h
+#include "Load.h"
+#include "Save.h"
+class Mid<| : public $S|> { };
+=== Disk.h
+#include "Mid.h"
+class Disk : public Mid { public: void fetch() {} };
+=== App.cpp
+#include "Load.h"
+void run(Ctx *c) { auto thing = c->get(); thing->fetch(); }
+"#,
+    ),
+];
+
+/// What the edits of each of `forms` leave aside: the calls of an unchanged file
+/// that a full index takes to another `fetch`, or to none.
+fn left_by_edits(forms: &[(&str, &str)]) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (form, files) in FORMS {
+    for (form, files) in forms {
         let [load, save, none] =
             [Some("Load"), Some("Save"), None].map(|supertype| tree_with(files, supertype));
         let mut without = load.clone();
@@ -514,5 +698,17 @@ fn a_value_is_bound_as_by_a_full_index() {
             wrong.push(format!("{form}: no edit changes a call"));
         }
     }
+    wrong
+}
+
+#[test]
+fn a_value_is_bound_as_by_a_full_index() {
+    let wrong = left_by_edits(FORMS);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_supertype_is_followed_through_others() {
+    let wrong = left_by_edits(THROUGH_OTHERS);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

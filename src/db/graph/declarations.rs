@@ -314,8 +314,8 @@ pub trait DeclarationExt {
         repo_name: &str,
         file_paths: &[String],
     ) -> Result<Supertypes>;
-    /// Those of `names` that a type of `repo_name` has.
-    async fn declared_types(&self, repo_name: &str, names: &[String]) -> Result<Vec<String>>;
+    /// Those of `names` that a type of one of `repo_names` has.
+    async fn declared_types(&self, repo_names: &[String], names: &[String]) -> Result<Vec<String>>;
     /// The source files each file of `repo_name` compiles with it
     /// ([`Declaration::included_sources`]).
     async fn included_sources(&self, repo_name: &str) -> Result<Vec<(String, Vec<String>)>>;
@@ -470,7 +470,7 @@ impl DeclarationExt for GraphDb {
         Ok(supertypes)
     }
 
-    async fn declared_types(&self, repo_name: &str, names: &[String]) -> Result<Vec<String>> {
+    async fn declared_types(&self, repo_names: &[String], names: &[String]) -> Result<Vec<String>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
@@ -480,11 +480,11 @@ impl DeclarationExt for GraphDb {
             .collect();
         self.column_strings(
             query(
-                "MATCH (e:Entity {repo_name: $repo_name})
-                 WHERE e.name IN $names AND e.kind IN $kinds
+                "MATCH (e:Entity)
+                 WHERE e.repo_name IN $repo_names AND e.name IN $names AND e.kind IN $kinds
                  RETURN DISTINCT e.name AS name",
             )
-            .param("repo_name", repo_name)
+            .param("repo_names", repo_names)
             .param("names", names)
             .param("kinds", kinds),
             "name",

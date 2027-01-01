@@ -119,7 +119,7 @@ pub(super) fn rerun(before: &Tree, after: &Tree) -> [BTreeSet<String>; 3] {
         .iter()
         .filter(|e| TYPE_KINDS.contains(&e.kind.to_string().as_str()));
     let types = types.map(|e| e.name.clone()).collect();
-    changed.add_supertype_edits(supertype_edits(&linked, &reindexed), &types, &reindexed);
+    changed.add_supertype_edits(supertype_edits(&linked, &reindexed), &types);
 
     let root = tempfile::tempdir().expect("a temporary directory");
     let mut state = IndexState::default();

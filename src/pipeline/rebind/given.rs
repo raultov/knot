@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use super::{Mentioned, identifiers, is_jvm, names_of_path, type_name};
 use crate::models::value_types::names_told;
-use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
+use crate::models::{EntityKind, ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
 use crate::pipeline::parser::languages::javascript::{
     ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE, undeclared, written,
@@ -117,9 +117,13 @@ impl Given {
 pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Given> {
     let file = entity.file_path.as_str();
     let mut given = Vec::new();
+    let gives = |of| match is_unnamed_export(&entity.name, file) {
+        true => Given::module(file, packages, of),
+        false => Given::name(type_name(entity), of),
+    };
     let supertypes = supertypes_of(entity);
     if !supertypes.is_empty() {
-        given.push(Given::name(type_name(entity), supertypes));
+        given.push(gives(supertypes));
     }
     let renamed = entity.rust_file.reexports.iter();
     given.extend(renamed.clone().filter_map(|fact| names_given(fact)));
@@ -149,11 +153,7 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
         let original = entity.original_export_name.as_deref();
         let original = original.filter(|name| !matches!(*name, DEFAULT_EXPORT | WHOLE_MODULE));
         of.names.extend(original.map(str::to_string));
-        given.push(if entity.name == DEFAULT_EXPORT {
-            Given::module(file, packages, of)
-        } else {
-            Given::name(&entity.name, of)
-        });
+        given.push(gives(of));
     }
     // A Rust file tells which types are used as others.
     let family = LanguageFamily::of_file(file).filter(|it| *it != LanguageFamily::Rust);
@@ -162,7 +162,21 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
         let of_values: Vec<Given> = of_names.map(|given| given.for_values(family)).collect();
         given.extend(of_values);
     }
+    // In C++, a call on a value of no known type goes to the method that all
+    // those of its name override: others do once a class has other supertypes.
+    if let Some(class) = entity.enclosing_class.as_deref()
+        && matches!(entity.kind, EntityKind::CppMethod | EntityKind::ObjcMethod)
+    {
+        let of = Given::name(class, Mentioned::default()).what;
+        given.push(Given::name(&entity.name, of));
+    }
     given
+}
+
+/// Whether what `file` declares as `name` is the default export of its module,
+/// written without a name: others know it by the module alone.
+pub(super) fn is_unnamed_export(name: &str, file: &str) -> bool {
+    name == DEFAULT_EXPORT && LanguageFamily::of_file(file) == Some(LanguageFamily::JavaScript)
 }
 
 /// The name others call what a file gives as `given` by: `stop` for
@@ -192,15 +206,10 @@ fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given 
         return Given::name(called_as(function), of);
     }
     if LanguageFamily::of_file(file) == Some(LanguageFamily::Python) {
-        let (directory, path) = relative_start(file, path).unwrap_or((String::new(), path));
-        let around = directory.rsplit('/').next();
-        let path = around.into_iter().chain(path.split('.'));
-        let last = path.rev().filter(|segment| !segment.is_empty());
-        let mut last = last.map(str::to_string);
+        let mut last = last_segments(path, file).into_iter();
         if name == WHOLE_MODULE {
             of.modules.extend(last.next());
         } else {
-            // What a module has may be a module too.
             of.names.extend(last.next());
             of.modules
                 .extend(of.names.iter().cloned().chain(last.next()));
@@ -213,6 +222,17 @@ fn taken_from(name: &str, path: &str, file: &str, packages: &Packages) -> Given 
     } else {
         Given::name(name, of)
     }
+}
+
+/// The last segment of `path`, one that a Python `file` imports, and the one
+/// before it: what a module has may be a module too. A relative path starts at
+/// the package it is written from.
+fn last_segments(path: &str, file: &str) -> Vec<String> {
+    let (directory, path) = relative_start(file, path).unwrap_or((String::new(), path));
+    let around = directory.rsplit('/').next();
+    let path = around.into_iter().chain(path.split('.'));
+    let last = path.rev().filter(|segment| !segment.is_empty());
+    last.take(2).map(str::to_string).collect()
 }
 
 /// What a Rust file gives another name to by `fact`, one of its re-exports:
@@ -239,28 +259,41 @@ fn values_given(fact: &str) -> Option<Given> {
 }
 
 /// The simple names of the supertypes `entity` is written with, those they
-/// have where they are declared included, and the modules it has the default
-/// export of as one. None for a Rust type: no call binds through the traits
-/// it implements.
+/// have where they are declared included, and the modules it takes them from.
+/// None for a Rust type: no call binds through the traits it implements.
 pub(super) fn supertypes_of(entity: &ResolutionEntity) -> Mentioned {
+    let file = entity.file_path.as_str();
     let intents = entity.reference_intents.iter();
     let written = intents
-        .filter(|_| !entity.file_path.ends_with(".rs"))
-        .filter_map(supertype_name);
+        .filter(|_| !file.ends_with(".rs"))
+        .filter_map(supertype_path);
     let mut supertypes = Mentioned::default();
-    for name in written {
+    for path in written {
+        let name = path.rsplit(['.', ':']).next().unwrap_or(path);
         if let Some(scope) = entity.import_scope.as_deref() {
-            let default = scope.imported_name_of(&name) == Some(DEFAULT_EXPORT);
-            let sources = scope.module_sources_of(&name);
-            for source in sources.filter(|_| default) {
-                let module = segment_of_specifier(&entity.file_path, source);
-                supertypes.modules.insert(module);
-            }
-            supertypes.names.extend(imported_as(scope, &name));
+            supertypes.modules.extend(modules_giving(path, scope, file));
+            supertypes.names.extend(imported_as(scope, name));
         }
-        supertypes.names.insert(name);
+        supertypes.names.insert(name.to_string());
     }
     supertypes
+}
+
+/// The modules that `file`, which has the imports `scope`, takes what it writes
+/// as `path` from: what one gives under that name may be what another declares.
+fn modules_giving(path: &str, scope: &ImportScope, file: &str) -> Vec<String> {
+    let (root, rest) = path.split_once('.').unwrap_or((path, ""));
+    let sources = scope.module_sources_of(root);
+    if LanguageFamily::of_file(file) == Some(LanguageFamily::Python) {
+        let sources = sources.map(|source| format!("{source}.{rest}"));
+        sources
+            .flat_map(|source| last_segments(&source, file))
+            .collect()
+    } else {
+        sources
+            .map(|source| segment_of_specifier(file, source))
+            .collect()
+    }
 }
 
 /// The simple name of what a file with the imports `scope` calls `name`, when
@@ -279,8 +312,9 @@ fn imported_as(scope: &ImportScope, name: &str) -> Option<String> {
     (original != name && !original.is_empty()).then(|| original.to_string())
 }
 
-/// The simple name of the supertype `intent` names, if it names one.
-fn supertype_name(intent: &ReferenceIntent) -> Option<String> {
+/// The path of the supertype `intent` names, if it names one, without what its
+/// type parameters stand for.
+fn supertype_path(intent: &ReferenceIntent) -> Option<&str> {
     let (ReferenceIntent::Extends { parent: name, .. }
     | ReferenceIntent::Implements {
         interface: name, ..
@@ -288,6 +322,5 @@ fn supertype_name(intent: &ReferenceIntent) -> Option<String> {
     else {
         return None;
     };
-    let name = name.split(['<', '[', '(']).next()?;
-    name.rsplit(['.', ':']).next().map(str::to_string)
+    name.split(['<', '[', '(']).next()
 }

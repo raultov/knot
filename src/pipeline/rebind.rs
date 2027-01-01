@@ -35,7 +35,7 @@ use tokio::sync::mpsc;
 use tracing::info;
 use uuid::Uuid;
 
-use given::{Given, Packages, given_by, segment_of_specifier, supertypes_of};
+use given::{Given, Packages, given_by, is_unnamed_export, segment_of_specifier, supertypes_of};
 use reexports::{Brought, Elsewhere, elsewhere, is_reexport};
 
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
@@ -222,19 +222,16 @@ impl DeclaredBefore {
             changed.follow_rust_files(&rust, &before, &after, self.after_unfinished_run);
         }
         let edits = supertype_edits(&self.supertypes, reindexed);
-        // A supertype no file declares was not linked before either.
-        let added: Vec<String> = edits
-            .values()
-            .flat_map(|edit| edit.added.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let declared: HashSet<String> = graph_db
-            .declared_types(repo_name, &added)
-            .await?
-            .into_iter()
-            .collect();
-        changed.add_supertype_edits(edits, &declared, reindexed);
+        let added: BTreeSet<&String> = edits.values().flat_map(|edit| &edit.added).collect();
+        let added: Vec<String> = added.into_iter().cloned().collect();
+        // One that no file of the repository or of its libraries declares was not
+        // linked before either.
+        let mut declared = HashSet::new();
+        if !added.is_empty() {
+            let repo_names = scope_of(graph_db, cfg).await;
+            declared.extend(graph_db.declared_types(&repo_names, &added).await?);
+        }
+        changed.add_supertype_edits(edits, &declared);
         Ok(changed)
     }
 }
@@ -469,18 +466,17 @@ impl ChangedDeclarations {
         }
     }
 
-    /// Record the types of `reindexed` whose supertypes were edited, `declared`
-    /// being the names among those added that a type of the repository has.
-    fn add_supertype_edits(
-        &mut self,
-        edits: SupertypeEdits,
-        declared: &HashSet<String>,
-        reindexed: &[ResolutionEntity],
-    ) {
+    /// Record the types whose supertypes were edited, `declared` being the names
+    /// among those added that a type of the repository or of a library has.
+    fn add_supertype_edits(&mut self, edits: SupertypeEdits, declared: &HashSet<String>) {
         for ((file, name), edit) in edits {
-            if edit.removed || edit.added.iter().any(|name| declared.contains(name)) {
+            if !edit.removed && !edit.added.iter().any(|name| declared.contains(name)) {
+                continue;
+            }
+            if is_unnamed_export(&name, &file) {
+                self.changed_modules.insert(file);
+            } else {
                 self.rebase_values(&name, LanguageFamily::of_file(&file));
-                self.add_overrides(&name, reindexed);
             }
         }
     }
@@ -571,17 +567,6 @@ impl ChangedDeclarations {
         }
     }
 
-    /// Record the methods of `reindexed` that the C++ type `name` declares:
-    /// a call on a value of unknown type binds to the one they all override.
-    fn add_overrides(&mut self, name: &str, reindexed: &[ResolutionEntity]) {
-        let members = reindexed.iter().filter(|entity| {
-            entity.enclosing_class.as_deref() == Some(name)
-                && LanguageFamily::of_file(&entity.file_path) == Some(LanguageFamily::C)
-        });
-        let names = members.map(|member| member.name.clone());
-        self.mentioned.names.extend(names);
-    }
-
     /// Complete `compiled` with what includes them or is included by them, at
     /// any depth, `included` being what each file includes (issue #212).
     fn follow_included(&mut self, included: &[(String, Vec<String>)]) {
@@ -649,7 +634,7 @@ impl ChangedDeclarations {
         // `<module>` stands for the file, and `default` for the export of one
         // ([`Self::add_modules`]).
         if declaration.name.starts_with('<')
-            || (declaration.name == DEFAULT_EXPORT && family == Some(LanguageFamily::JavaScript))
+            || is_unnamed_export(&declaration.name, &declaration.file_path)
         {
             return;
         }
@@ -1889,7 +1874,8 @@ mod tests {
         }
     }
 
-    /// A supertype is followed under the name its own file gives it.
+    /// A supertype is followed under the name its own file gives it, and through
+    /// the module it is taken from.
     #[test]
     fn a_supertype_imported_under_another_name_is_followed() {
         let scope = |scope: ImportScope| Some(std::sync::Arc::new(scope));
@@ -1901,7 +1887,12 @@ mod tests {
             ..ImportScope::default()
         };
         for (file, imports, names_of_it, modules) in [
-            ("a.ts", javascript("Base"), &["B", "Base"][..], &[][..]),
+            (
+                "a.ts",
+                javascript("Base"),
+                &["B", "Base"][..],
+                &["base"][..],
+            ),
             ("a.ts", javascript("default"), &["B"], &["base"]),
             (
                 "a.kt",
@@ -1919,7 +1910,7 @@ mod tests {
                     ..ImportScope::default()
                 },
                 &["B", "Base"],
-                &[],
+                &["Base", "models"],
             ),
         ] {
             let class = ResolutionEntity {
