@@ -249,9 +249,9 @@ pub(crate) fn extract_helm_template(
                 start
             };
             if let Some(end) = source[content_start..].find("}}") {
-                let content = source[content_start..content_start + end].trim();
+                let action = &source[content_start..content_start + end];
                 extract_template_refs(
-                    content,
+                    without_trim_marker(action),
                     file_path,
                     repo_name,
                     chart_name,
@@ -268,6 +268,15 @@ pub(crate) fn extract_helm_template(
     }
 
     entities
+}
+
+/// What an `action` of a Go template holds, without the `-` that trims the
+/// text after it (`{{ .Values.port -}}`): one that follows a space (issue
+/// #317).
+fn without_trim_marker(action: &str) -> &str {
+    let content = action.strip_suffix('-');
+    let content = content.filter(|content| content.ends_with(char::is_whitespace));
+    content.unwrap_or(action).trim()
 }
 
 fn values_ref_parts(content: &str, chart_name: &str) -> (String, String, String) {
@@ -294,8 +303,8 @@ fn scoped_var_ref_parts(content: &str, scope: &str, chart_name: &str) -> (String
     let var_name = content.trim();
     let var_name = var_name.split('|').next().unwrap_or(var_name).trim();
     let name = var_name.rsplit('.').next().unwrap_or(var_name);
-    let fqn = format!("helm:template:{}{}{}", chart_name, scope, var_name);
-    let dedup_key = format!("{}{}", scope, var_name);
+    let fqn = format!("helm:template:{}{}.{}", chart_name, scope, var_name);
+    let dedup_key = format!("{}.{}", scope, var_name);
     (name.to_string(), fqn, dedup_key)
 }
 
@@ -577,6 +586,31 @@ spec:
 
         let release_var = vars.iter().find(|v| v.name == "Name");
         assert!(release_var.is_some());
+    }
+
+    /// Issue #317: the `-` of `-}}` trims the text after the action, and is no
+    /// part of the variable, which is the same one with it and without it.
+    #[test]
+    fn test_trim_marker_is_no_part_of_a_variable() {
+        let source = "a: {{ .Values.port -}}\nb: {{- .Values.port }}\nc: {{ .Values.name\t-}}\n\
+                      d: {{ .Release.Name -}}\ne: {{- .Chart.Version -}}\n\
+                      f: {{ include \"app.labels\" . -}}\ng: {{ .Values.tag | quote -}}\n";
+        let variables = extract_helm_template(source, "templates/a.yaml", "test-repo", "app");
+        let named: Vec<(&str, &str)> = variables
+            .iter()
+            .map(|e| (e.name.as_str(), e.fqn.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("port", "helm:template:app.Values.port"),
+                ("name", "helm:template:app.Values.name"),
+                ("Name", "helm:template:app.Release.Name"),
+                ("Version", "helm:template:app.Chart.Version"),
+                ("app.labels", "helm:template:app.include.app.labels"),
+                ("tag", "helm:template:app.Values.tag"),
+            ]
+        );
     }
 
     #[test]
