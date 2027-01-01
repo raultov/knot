@@ -1999,6 +1999,55 @@ rm -rf "$MODULE_DIR"
 echo -e "${GREEN}✓ On a Maven module, a Gradle subproject, an npm, a Cargo and a NuGet package, with their calls${NC}"
 
 echo ""
+echo "Scratch: a value whose type another file gives has the method of a library (#320)..."
+VALUE_DIR="$(mktemp -d)"
+crate "$VALUE_DIR/lib" qa-value-lib
+crate "$VALUE_DIR/app" qa-value-app
+printf '\n[dependencies]\nqa-value-lib = "1"\n' >> "$VALUE_DIR/app/Cargo.toml"
+cat > "$VALUE_DIR/lib/src/lib.rs" <<'RS'
+pub struct Gauge;
+impl Gauge {
+    pub fn named() -> Gauge { Gauge }
+    pub async fn try_start() -> Result<Self, ()> { Ok(Self) }
+    pub fn ping(&self) {}
+    pub fn level(&self) {}
+}
+pub struct Tank;
+impl Tank {
+    pub fn filled() -> Tank { Tank }
+    pub fn level(&self) {}
+}
+pub fn open() -> Gauge { Gauge }
+RS
+printf 'pub fn helper() -> qa_value_lib::Gauge { qa_value_lib::Gauge::named() }\n' > "$VALUE_DIR/app/src/helpers.rs"
+cat > "$VALUE_DIR/app/src/lib.rs" <<'RS'
+pub mod helpers;
+use qa_value_lib::{Gauge, Tank};
+fn local() -> Gauge { Gauge::named() }
+pub fn a_typed(m: &Gauge) { m.ping(); }
+pub fn b_function_of_this_file() { let m = local(); m.ping(); }
+pub fn c_associated_function() { let m = Gauge::named(); m.ping(); }
+pub async fn d_awaited_result() { let m = Gauge::try_start().await.unwrap(); m.ping(); }
+pub fn e_library_function() { let m = qa_value_lib::open(); m.ping(); }
+pub fn f_function_of_another_file() { let m = helpers::helper(); m.ping(); }
+pub fn gauge_level() { let m = Gauge::named(); m.level(); }
+pub fn tank_level() { let m = Tank::filled(); m.level(); }
+RS
+scratch_index "$VALUE_DIR/lib" value-lib --clean
+value_callers() {
+    local method
+    for method in Gauge::ping Gauge::level Tank::level; do
+        echo "$method: $(scratch_callers "$method" value-lib)"
+    done
+}
+# Two types have a `level`: its name does not tell which one a call means.
+scratch_expect_every_run "$VALUE_DIR/app" value-app value_callers \
+    $'Gauge::ping: a_typed,b_function_of_this_file,c_associated_function,d_awaited_result,e_library_function,f_function_of_another_file\nGauge::level: \nTank::level: ' \
+    src/lib.rs
+rm -rf "$VALUE_DIR"
+echo -e "${GREEN}✓ On the only ping of the library, and on no level when two types have one${NC}"
+
+echo ""
 echo "Scratch: which repository a dependency is on when several build it (#296)..."
 PICK_DIR="$(mktemp -d)"
 mkdir -p "$PICK_DIR/lib/api" "$PICK_DIR/lib/web" "$PICK_DIR/app" "$PICK_DIR/known"
