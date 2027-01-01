@@ -4,7 +4,8 @@
 //! `non_calls.rs` to avoid duplicating mock-factory functions across
 //! every file.
 
-use super::resolve_reference_intents;
+use super::resolve_reference_intents_with_mappings;
+use crate::db::graph::EntityMappings;
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 use crate::pipeline::parser::test_utils::parse_repo;
 use uuid::Uuid;
@@ -109,6 +110,25 @@ pub(crate) fn lined_edges_of_tree(tree: &str, rel_type: &RelationshipType) -> Ve
     })
 }
 
+/// The edges that the files of `tree` have to those of `libraries`, each one
+/// the tree of a repository that its own depends on, indexed before it:
+/// `<caller FQN> -> <target FQN>`.
+pub(crate) fn edges_to_libraries(
+    tree: &str,
+    libraries: &[&str],
+    rel_type: &RelationshipType,
+) -> Vec<String> {
+    let entities_of = |tree: &&str| entities_of(&files_of_tree(tree));
+    let libraries: Vec<Vec<ResolutionEntity>> = libraries.iter().map(entities_of).collect();
+    let mut entities = entities_of(&tree);
+    let mappings = EntityMappings::of_libraries(&libraries);
+    resolve_reference_intents_with_mappings(&mut entities, mappings);
+    let targets = libraries.concat();
+    edges_between(&entities, &targets, rel_type, |caller, target| {
+        format!("{} -> {}", caller.fqn, target.fqn)
+    })
+}
+
 /// The files (path, content) written in `tree`.
 pub(crate) fn files_of_tree(tree: &str) -> Vec<(&str, &str)> {
     let files = tree
@@ -124,15 +144,29 @@ fn edges_named(
     rel_type: &RelationshipType,
     named: impl Fn(&ResolutionEntity, &ResolutionEntity) -> String,
 ) -> Vec<String> {
+    let mut entities = entities_of(files);
+    resolve_reference_intents_with_mappings(&mut entities, EntityMappings::default());
+    edges_between(&entities, &entities, rel_type, named)
+}
+
+fn entities_of(files: &[(&str, &str)]) -> Vec<ResolutionEntity> {
     let parsed = parse_repo(files);
-    let mut entities: Vec<ResolutionEntity> = parsed.iter().map(ResolutionEntity::from).collect();
-    resolve_reference_intents(&mut entities);
-    let mut edges: Vec<String> = entities
+    parsed.iter().map(ResolutionEntity::from).collect()
+}
+
+/// The edges of type `rel_type` from `callers` to `targets`, sorted.
+fn edges_between(
+    callers: &[ResolutionEntity],
+    targets: &[ResolutionEntity],
+    rel_type: &RelationshipType,
+    named: impl Fn(&ResolutionEntity, &ResolutionEntity) -> String,
+) -> Vec<String> {
+    let mut edges: Vec<String> = callers
         .iter()
         .flat_map(|caller| caller.relationships.iter().map(move |edge| (caller, edge)))
         .filter(|(_, (_, rel))| rel == rel_type)
         .filter_map(|(caller, (target, _))| {
-            let target = entities.iter().find(|entity| entity.uuid == *target)?;
+            let target = targets.iter().find(|entity| entity.uuid == *target)?;
             Some(named(caller, target))
         })
         .collect();

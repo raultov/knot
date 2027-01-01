@@ -195,7 +195,8 @@ pub(crate) struct RustIndex {
     files: HashMap<String, RustFileFacts>,
     /// The entities compiled for the tests alone.
     tests: HashSet<Uuid>,
-    /// The FQNs of the functions and macros of the dependencies.
+    /// The FQNs of what the dependencies give to be called: their functions,
+    /// methods and macros. [`fqn_of`] reads them.
     dependency_fqns: HashMap<Uuid, String>,
     /// How each file names what its crates declare.
     targets: Targets,
@@ -234,7 +235,7 @@ impl RustNames {
         let is_called = |uuid: &Uuid| {
             matches!(
                 kind_of(uuid),
-                Some(EntityKind::RustFunction | EntityKind::RustMacroDef)
+                Some(EntityKind::RustFunction | EntityKind::RustMethod | EntityKind::RustMacroDef)
             )
         };
         let is_foreign = |uuid: &Uuid| mappings.dependency_uuids.contains(uuid);
@@ -494,6 +495,14 @@ impl<'a> Reached<'a> {
     }
 }
 
+/// The FQN of a local entity, or of what a dependency gives to be called:
+/// [`ResolutionContext::fqn_of`] has none for the entities of other
+/// repositories (issue #320).
+fn fqn_of<'a>(uuid: &Uuid, ctx: &'a ResolutionContext<'_>) -> Option<&'a str> {
+    let of_dependency = || ctx.rust.dependency_fqns.get(uuid).map(String::as_str);
+    ctx.fqn_of(uuid).or_else(of_dependency)
+}
+
 fn kind_is(uuid: &Uuid, kind: &EntityKind, ctx: &ResolutionContext<'_>) -> bool {
     ctx.kind_of(uuid) == Some(kind)
 }
@@ -543,9 +552,7 @@ fn fqns_named<'a>(
 ) -> Vec<&'a str> {
     let named = ctx.name_to_uuids.get(name).into_iter().flatten();
     let kept = named.filter(|uuid| accepts(uuid));
-    let of_dependency = |uuid| ctx.rust.dependency_fqns.get(uuid).map(String::as_str);
-    kept.filter_map(|uuid| ctx.fqn_of(uuid).or_else(|| of_dependency(uuid)))
-        .collect()
+    kept.filter_map(|uuid| fqn_of(uuid, ctx)).collect()
 }
 
 /// What a reference of the Rust `entity` names and the edge it makes, `None`
@@ -899,12 +906,12 @@ fn only_value_method(name: &str, caller: &Caller<'_>, ctx: &ResolutionContext<'_
     let is_single = |methods: &&Vec<Uuid>| {
         let paths = methods
             .iter()
-            .map(|uuid| ctx.fqn_of(uuid).map(within_package));
+            .map(|uuid| fqn_of(uuid, ctx).map(within_package));
         paths.collect::<HashSet<_>>().len() == 1
     };
     let is_of_crate = |uuid: &Uuid| ctx.fqn_of(uuid).map(crate_of) == Some(crate_of(caller.fqn));
     let is_reached = |uuid: &&Uuid| {
-        let fqn = ctx.fqn_of(uuid);
+        let fqn = fqn_of(uuid, ctx);
         fqn.is_some_and(|fqn| caller.reaches(fqn, name, ctx))
     };
     let found = [of_file, methods];

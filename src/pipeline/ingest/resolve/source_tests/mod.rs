@@ -4,6 +4,7 @@
 mod cpp;
 mod javascript;
 mod jvm;
+mod libraries;
 mod locals;
 mod long_names;
 mod modules;

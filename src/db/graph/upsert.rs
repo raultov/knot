@@ -213,7 +213,54 @@ struct SupertypeRow {
     parent: String,
 }
 
+#[cfg(test)]
+impl EntityMappings {
+    /// What the graph gives the run of a repository that depends on those
+    /// holding `libraries`, each one the entities of a repository.
+    pub(crate) fn of_libraries(libraries: &[Vec<ResolutionEntity>]) -> Self {
+        let repositories = libraries.iter().enumerate();
+        let rows = repositories.flat_map(|(place, entities)| {
+            let repo_name = format!("library-{place}");
+            let row = move |entity| MappingRow::of(entity, &repo_name);
+            entities.iter().map(row)
+        });
+        Self::from_rows(rows.collect(), "")
+    }
+}
+
 impl MappingRow {
+    /// The row of `entity`, once stored as one of `repo_name`.
+    #[cfg(test)]
+    fn of(entity: &ResolutionEntity, repo_name: &str) -> Self {
+        let entity = entity.clone();
+        Self {
+            uuid: entity.uuid,
+            name: entity.name,
+            fqn: entity.fqn,
+            kind: entity.kind.to_string(),
+            repo_name: repo_name.to_string(),
+            file_path: entity.file_path,
+            start_line: entity.start_line,
+            end_line: entity.end_line,
+            scope_lines: entity.scope_lines,
+            signature: entity.signature,
+            internal_linkage: entity.internal_linkage,
+            is_test_context: entity.is_test_context,
+            included_sources: entity.included_sources,
+            rust_file: RustFileFacts {
+                // Known for the batch only.
+                imported: Vec::new(),
+                ..entity.rust_file
+            },
+            default_export: entity.default_export,
+            given_names: entity.given_names,
+            value_types: entity.value_types,
+            alias_module_path: entity.alias_module_path,
+            original_export_name: entity.original_export_name,
+            in_class: entity.enclosing_class.is_some(),
+        }
+    }
+
     fn order(&self, local_repo: &str) -> impl Ord {
         (
             self.repo_name != local_repo,
@@ -1083,27 +1130,15 @@ fn build_entity_params(group: &[&EmbeddedEntity]) -> Vec<HashMap<String, BoltTyp
 #[cfg(test)]
 mod tests {
     fn mapping_row(repo: &str, file: &str, line: usize, fqn: &str) -> super::MappingRow {
+        let name = fqn.rsplit('.').next().unwrap_or(fqn);
+        let kind = EntityKind::CSharpClass;
+        let class = ParsedEntity::new(
+            name, kind, fqn, None, None, "csharp", file, line, line, None, repo,
+        );
         super::MappingRow {
+            // Two rows may be of one place.
             uuid: Uuid::new_v4(),
-            name: fqn.rsplit('.').next().unwrap_or(fqn).to_string(),
-            fqn: fqn.to_string(),
-            kind: "csharp_class".to_string(),
-            repo_name: repo.to_string(),
-            file_path: file.to_string(),
-            start_line: line,
-            end_line: 0,
-            scope_lines: None,
-            signature: None,
-            internal_linkage: false,
-            is_test_context: false,
-            included_sources: Vec::new(),
-            rust_file: super::RustFileFacts::default(),
-            default_export: None,
-            given_names: Vec::new(),
-            value_types: Vec::new(),
-            alias_module_path: None,
-            original_export_name: None,
-            in_class: false,
+            ..super::MappingRow::of(&ResolutionEntity::from(&class), repo)
         }
     }
 
@@ -1265,7 +1300,7 @@ mod tests {
         relationship_groups,
     };
     use crate::db::graph::test_utils::{connect_test_db, create_embedded_test_entity};
-    use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
+    use crate::models::{EntityKind, ParsedEntity, RelationshipType, ResolutionEntity};
     use neo4rs::BoltType;
     use std::collections::HashMap;
     use uuid::Uuid;
