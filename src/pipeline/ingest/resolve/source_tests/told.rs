@@ -429,6 +429,28 @@ void created() { Engine e; auto *m = new motor_t(); m->start(); }
     );
 }
 
+/// An alias may lead, through a type of the repository, to more names than are
+/// written where it is used: `Missing.Deep` for `Deep`.
+#[test]
+fn a_call_on_what_a_type_does_not_declare_is_no_other_call() {
+    let tree = "
+=== Outer.cs
+namespace Qa;
+public class Outer { }
+public class One { public void Go() { } }
+public class Two { public void Go() { } }
+=== Use.cs
+using Deep = Qa.Outer.Missing.Deep;
+namespace Qa.App;
+public class Use
+{
+    public void Alias() { Deep.Make().Go(); }
+    public void Written() { Qa.Outer.Missing.Deep.Make().Go(); }
+}
+";
+    assert_eq!(calls(tree), [""; 0]);
+}
+
 /// What a constant is may be told by a function of a third file.
 #[test]
 fn a_constant_is_what_a_function_of_another_file_gives() {

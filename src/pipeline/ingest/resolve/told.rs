@@ -274,7 +274,8 @@ impl<'a> Reader<'a> {
         match named_type(&path, scope, self.ctx)? {
             NamedType::Indexed(class) => Some((indexed(class), first_call)),
             NamedType::MemberOf { owner, members } => {
-                Some((indexed(owner), first_call - members.len()))
+                let read = first_call.checked_sub(members.len())?;
+                Some((indexed(owner), read))
             }
             NamedType::External => {
                 names_type(&path).then_some((Value::Typed(ValueType::Library(path)), first_call))
