@@ -470,6 +470,21 @@ rm -rf "$VOLUMES_DIR"
 echo -e "${GREEN}✓ Each one is linked to the ConfigMap, the Secret or the Service it names${NC}"
 
 echo ""
+echo "Test 16: a '-}}' that trims what follows is no part of the variable (#317)..."
+TRIM_DIR="$(mktemp -d)"
+TRIM_REPO="helm_scratch_trim_e2e_repo"
+mkdir "$TRIM_DIR/templates"
+printf 'apiVersion: v2\nname: trimmed\nversion: 0.1.0\n' > "$TRIM_DIR/Chart.yaml"
+printf 'a: "{{ .Values.plainKey }}"\nb: "{{ .Values.endKey -}}"\nc: "{{- .Values.endKey -}}"\nd: "{{ .Release.Name -}}"\n' \
+    > "$TRIM_DIR/templates/config.yaml"
+scratch_index "$TRIM_DIR" "$TRIM_REPO" --include-config-files --clean
+scratch_expect "$(values_fqns "$TRIM_REPO" templates/config.yaml)" \
+    "helm_template_var|helm:template:trimmed.Release.Name,helm_template_var|helm:template:trimmed.Values.endKey,helm_template_var|helm:template:trimmed.Values.plainKey" \
+    "variables of the template"
+rm -rf "$TRIM_DIR"
+echo -e "${GREEN}✓ .Values.endKey is one variable, whatever the spaces around it${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All K8s/Helm E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
