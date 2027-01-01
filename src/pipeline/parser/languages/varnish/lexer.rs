@@ -45,8 +45,6 @@ struct Lexer {
     chars: Vec<char>,
     pos: usize,
     in_attr_block: bool,
-    /// When true, `#` starts a line comment (VTC context).
-    hash_comments: bool,
 }
 
 impl Lexer {
@@ -55,17 +53,6 @@ impl Lexer {
             chars: source.chars().collect(),
             pos: 0,
             in_attr_block: false,
-            hash_comments: false,
-        }
-    }
-
-    #[cfg(test)]
-    fn new_hash_comments(source: &str) -> Self {
-        Self {
-            chars: source.chars().collect(),
-            pos: 0,
-            in_attr_block: false,
-            hash_comments: true,
         }
     }
 
@@ -95,14 +82,10 @@ impl Lexer {
     fn scan_token(&mut self) -> Token {
         let c = self.chars[self.pos];
 
-        if self.hash_comments && c == '#' {
-            return self.scan_hash_comment();
-        }
-
         match c {
             '/' => {
                 if self.peek(1) == Some('/') {
-                    self.scan_slash_comment()
+                    self.scan_line_comment(2)
                 } else if self.peek(1) == Some('*') {
                     self.scan_block_comment()
                 } else {
@@ -110,10 +93,7 @@ impl Lexer {
                     Token::Punct('/')
                 }
             }
-            '#' => {
-                self.advance();
-                Token::Punct('#')
-            }
+            '#' => self.scan_line_comment(1),
             '"' => {
                 if self.peek(1) == Some('"') && self.peek(2) == Some('"') {
                     self.scan_triple_string()
@@ -194,18 +174,10 @@ impl Lexer {
         Token::LongString(content)
     }
 
-    fn scan_slash_comment(&mut self) -> Token {
-        self.pos += 2; // skip //
-        let start = self.pos;
-        while self.pos < self.chars.len() && self.chars[self.pos] != '\n' {
-            self.pos += 1;
-        }
-        let s: String = self.chars[start..self.pos].iter().collect();
-        Token::Comment(s)
-    }
-
-    fn scan_hash_comment(&mut self) -> Token {
-        self.pos += 1; // skip #
+    /// A comment up to the end of its line, after the `marker` characters that
+    /// start it: `#` or `//`.
+    fn scan_line_comment(&mut self, marker: usize) -> Token {
+        self.pos += marker;
         let start = self.pos;
         while self.pos < self.chars.len() && self.chars[self.pos] != '\n' {
             self.pos += 1;
@@ -492,12 +464,6 @@ fn parse_byte_unit(s: &str) -> Option<ByteUnit> {
     }
 }
 
-/// Tokenize source with hash comments (# for line comments, VTC context).
-#[cfg(test)]
-pub(crate) fn tokenize_hash_comments(source: &str) -> Vec<Token> {
-    Lexer::new_hash_comments(source).tokenize()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,7 +571,7 @@ mod tests {
 
     #[test]
     fn test_gotcha_10_hash_comment() {
-        let tokens = tokenize_hash_comments("# this is a comment\nident");
+        let tokens = tokenize("# this is a comment\nident");
         assert!(
             tokens
                 .iter()

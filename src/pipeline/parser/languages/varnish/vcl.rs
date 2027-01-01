@@ -80,13 +80,14 @@ pub(crate) fn extract_entities_vcl_with_offset(
     repo_name: &str,
     line_offset: usize,
 ) -> Vec<ParsedEntity> {
+    let tokens = tokenize(source);
+
     // Fastly dialect guard
-    if is_fastly_vcl(source) {
+    if is_fastly_vcl(&tokens) {
         tracing::debug!("Skipping Fastly VCL file: {}", file_path);
         return Vec::new();
     }
 
-    let tokens = tokenize(source);
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
@@ -1512,6 +1513,27 @@ sub vcl_init {
         let entities = extract_entities_vcl("@#$%@#$\n", "test.vcl", "test-repo");
         // Should not panic; just return what it can
         assert!(entities.is_empty() || !entities.is_empty()); // just verifying no panic
+    }
+
+    /// The `if` of a `#` comment took the code after it for its body, and a
+    /// `sub` in one was a subroutine.
+    #[test]
+    fn test_hash_comments_are_no_code() {
+        let source = "# sub none { }\nsub vcl_recv {\n  # Happens before we check if we have this.\n}\n\
+                      # Called when\nsub vcl_deliver { }\n";
+        let entities = extract_entities_vcl(source, "test.vcl", "test-repo");
+        let subs = entities
+            .iter()
+            .filter(|e| e.kind != EntityKind::VclVersion)
+            .map(|e| (e.name.as_str(), e.docstring.as_deref()));
+        let subs: Vec<_> = subs.collect();
+        assert_eq!(
+            subs,
+            [
+                ("vcl_recv", Some(" sub none { }")),
+                ("vcl_deliver", Some(" Called when"))
+            ]
+        );
     }
 
     #[test]
