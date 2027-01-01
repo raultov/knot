@@ -37,13 +37,15 @@ use reexports::{Brought, Elsewhere, elsewhere, is_reexport};
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
 use crate::config::Config;
 use crate::db::graph::{
-    Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, StoredEdge, Supertypes, ToldTypes,
-    with_owners,
+    Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, RustFiles, StoredEdge, Supertypes,
+    ToldTypes, with_owners,
 };
 use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
 use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
-use crate::pipeline::ingest::{NpmPackage, RootsOfFiles, imported_package, scope_of};
+use crate::pipeline::ingest::{
+    NpmPackage, RootsOfFiles, imported_package, scope_of, simple_name, snake_to_camel,
+};
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
 use crate::pipeline::parser::languages::rust::{OR, USED_AS};
 use crate::pipeline::parser::{FileReadCallback, ParseCallbacks, ParseConfig, parse_files_stream};
@@ -205,11 +207,10 @@ impl DeclaredBefore {
         if !changed.compiled.is_empty() {
             changed.follow_included(&graph_db.included_sources(repo_name).await?);
         }
-        if changed.reexports {
+        if changed.needs_rust_files() {
             let repo_names = scope_of(graph_db, cfg).await;
             let rust = graph_db.rust_files(repo_name, &repo_names).await?;
-            let elsewhere = elsewhere(&rust, &before, &after, self.after_unfinished_run);
-            changed.follow_reexports(elsewhere);
+            changed.follow_rust_files(&rust, &before, &after, self.after_unfinished_run);
         }
         let edits = supertype_edits(&self.supertypes, reindexed);
         // A supertype no file declares was not linked before either.
@@ -284,15 +285,21 @@ fn is_rust(entity: &ResolutionEntity) -> bool {
 struct Mentioned {
     names: BTreeSet<String>,
     modules: BTreeSet<String>,
+    /// The Rust types whose values have other methods, by their names: a call
+    /// may tell the type by the name of the variable alone, `price_rules` for
+    /// `PriceRules` (issue #308).
+    values: BTreeSet<String>,
 }
 
 impl Mentioned {
     fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.modules.is_empty()
+        self.names.is_empty() && self.modules.is_empty() && self.values.is_empty()
     }
 
     fn meets(&self, other: &Self) -> bool {
-        !self.names.is_disjoint(&other.names) || !self.modules.is_disjoint(&other.modules)
+        !self.names.is_disjoint(&other.names)
+            || !self.modules.is_disjoint(&other.modules)
+            || !self.values.is_disjoint(&other.values)
     }
 
     /// Those of `self` that are not in `other`, which they join.
@@ -300,6 +307,7 @@ impl Mentioned {
         self.names.retain(|name| other.names.insert(name.clone()));
         let modules = &mut other.modules;
         self.modules.retain(|name| modules.insert(name.clone()));
+        self.values.retain(|name| other.values.insert(name.clone()));
         self
     }
 }
@@ -327,6 +335,7 @@ fn given_from<'a>(
             let new = made.what.joining(rebased);
             from.names.extend(new.names);
             from.modules.extend(new.modules);
+            from.values.extend(new.values);
         }
         given = others;
     }
@@ -364,6 +373,10 @@ pub(crate) struct ChangedDeclarations {
     /// Whether a Rust file re-exports something else, until what its paths
     /// lead to is known ([`elsewhere`]).
     reexports: bool,
+    /// The traits a Rust file implements, or no longer, for any type or for a
+    /// primitive one, until the methods they give it are known
+    /// ([`default_methods`]).
+    traits_of_any: BTreeSet<String>,
     brought: Brought,
 }
 
@@ -395,13 +408,33 @@ impl ChangedDeclarations {
         changed
     }
 
+    /// Whether only the other Rust files tell some of what changed.
+    fn needs_rust_files(&self) -> bool {
+        self.reexports || !self.traits_of_any.is_empty()
+    }
+
+    /// Record what the files of the run, which declared `before` and declare
+    /// `after`, change through the others of the index, `rust` being all of
+    /// them as the run left them.
+    fn follow_rust_files(
+        &mut self,
+        rust: &RustFiles,
+        before: &BTreeSet<Declaration>,
+        after: &BTreeSet<Declaration>,
+        after_unfinished_run: bool,
+    ) {
+        let traits = std::mem::take(&mut self.traits_of_any);
+        self.mentioned.names.extend(default_methods(rust, &traits));
+        if std::mem::take(&mut self.reexports) {
+            self.follow_reexports(elsewhere(rust, before, after, after_unfinished_run));
+        }
+    }
+
     /// Record what the re-exports of the Rust files lead to otherwise.
     fn follow_reexports(&mut self, elsewhere: Elsewhere) {
-        self.reexports = false;
         self.mentioned.names.extend(elsewhere.names);
         for name in &elsewhere.types {
-            self.rebase(name);
-            self.mentioned.names.insert(value_of(name));
+            self.rebase_values(name);
         }
         self.brought = elsewhere.brought;
     }
@@ -420,12 +453,24 @@ impl ChangedDeclarations {
     /// Record that a Rust file no longer says `fact`, or says it now
     /// ([`crate::models::RustFileFacts::persisted`]).
     fn add_fact(&mut self, fact: &str) {
-        let (given, _) = fact.split_once('=').unwrap_or((fact, ""));
-        // What the values of a type are used as, or the traits it has.
-        let used = Some(given).filter(|path| path.ends_with(USED_AS));
-        let implementing = fact.split_once(" for ").map(|(_, self_type)| self_type);
-        for name in used.into_iter().chain(implementing).flat_map(names_of_path) {
-            self.rebase(name);
+        let (given, told) = fact.split_once('=').unwrap_or((fact, ""));
+        match told.split_once(" for ") {
+            // A type has a trait, or no longer.
+            Some((of_trait, of_type)) if given.is_empty() => {
+                names_of_path(of_type).for_each(|name| self.rebase_values(name));
+                // Others call the methods of `str` or of any type without
+                // naming it.
+                if !simple_name(of_type).starts_with(char::is_uppercase) {
+                    let traits = names_of_path(of_trait).map(str::to_string);
+                    self.traits_of_any.extend(traits);
+                }
+            }
+            // A method of that block is mentioned by its own name.
+            Some((_, of_type)) => names_of_path(of_type).for_each(|name| self.rebase(name)),
+            None if given.ends_with(USED_AS) => {
+                names_of_path(given).for_each(|name| self.rebase_values(name));
+            }
+            None => {}
         }
         self.mentioned.names.extend(names_of_fact(fact));
     }
@@ -599,6 +644,14 @@ impl ChangedDeclarations {
         self.rebased.names.insert(name.to_string());
     }
 
+    /// Record that the values of the Rust type `name` have other methods: the
+    /// files naming one after it are bound again too.
+    fn rebase_values(&mut self, name: &str) {
+        self.rebase(name);
+        self.mentioned.values.insert(name.to_string());
+        self.rebased.values.insert(name.to_string());
+    }
+
     fn is_empty(&self) -> bool {
         self.mentioned.is_empty()
             && self.changed_modules.is_empty()
@@ -606,7 +659,7 @@ impl ChangedDeclarations {
             && self.compiled.is_empty()
             && self.compiled_otherwise.is_empty()
             && !self.csharp_projects
-            && !self.reexports
+            && !self.needs_rust_files()
             && self.brought.is_empty()
     }
 }
@@ -730,17 +783,17 @@ fn names_of_path(path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// What a value of the Rust type `name` is often called, which tells its type
-/// where nothing else does: `price_rules` for `PriceRules`.
-fn value_of(name: &str) -> String {
-    let mut value = String::new();
-    for letter in name.chars() {
-        if letter.is_uppercase() && !value.is_empty() {
-            value.push('_');
-        }
-        value.extend(letter.to_lowercase());
-    }
-    value
+/// The names of the default methods that the files of `rust` declare in the
+/// `traits`: what an `impl` block gives its type without writing it.
+fn default_methods(rust: &RustFiles, traits: &BTreeSet<String>) -> BTreeSet<String> {
+    let facts = rust.files.iter().map(|found| &found.file.facts);
+    let facts = facts.flat_map(|facts| &facts.trait_methods);
+    let methods = facts.filter_map(|fact| fact.split_once('='));
+    let of_traits = methods.filter(|(method, told)| {
+        !method.is_empty() && !told.contains(" for ") && traits.contains(simple_name(told))
+    });
+    let names = of_traits.map(|(method, _)| simple_name(method).to_string());
+    names.collect()
 }
 
 fn file_name(path: &str) -> &str {
@@ -756,6 +809,7 @@ struct Mentions<'a> {
     /// packages.
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
+    values: &'a BTreeSet<String>,
     compiled: &'a BTreeSet<String>,
     compiled_otherwise: &'a BTreeSet<String>,
     csharp_projects: bool,
@@ -778,6 +832,7 @@ impl<'a> Mentions<'a> {
             words,
             symbols,
             modules: &changed.mentioned.modules,
+            values: &changed.mentioned.values,
             compiled: &changed.compiled,
             compiled_otherwise: &changed.compiled_otherwise,
             csharp_projects: changed.csharp_projects,
@@ -786,8 +841,9 @@ impl<'a> Mentions<'a> {
     }
 
     /// Whether `text`, the content of `file` (repo-relative), mentions a
-    /// changed name or imports a changed module, or is compiled with other
-    /// files or in other crates, or is one of C# when its projects changed.
+    /// changed name or a value of a changed type, or imports a changed module,
+    /// or is compiled with other files or in other crates, or is one of C# when
+    /// its projects changed.
     fn found_in(&self, text: &str, file: &str) -> bool {
         self.compiled.contains(file_name(file))
             || self.compiled_otherwise.contains(file)
@@ -796,7 +852,15 @@ impl<'a> Mentions<'a> {
             || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
             || (!self.modules.is_empty() && self.imported_by(text, file))
+            || (!self.values.is_empty() && self.has_value_in(text, file))
             || self.brought.is_used_in(text, file)
+    }
+
+    /// Whether `text`, the content of `file`, has a name the resolver takes for
+    /// that of a value of one of the types.
+    fn has_value_in(&self, text: &str, file: &str) -> bool {
+        file.ends_with(".rs")
+            && identifiers(text).any(|word| self.values.contains(&snake_to_camel(word)))
     }
 
     /// Whether `text`, the content of `file`, imports a changed module.
@@ -1050,6 +1114,14 @@ mod tests {
 
     fn mentions(changed: &ChangedDeclarations, file: &str, text: &str) -> bool {
         Mentions::of(changed).found_in(text, file)
+    }
+
+    /// The first entity of a Rust file that says `facts`.
+    fn saying(facts: &[&str]) -> Declaration {
+        Declaration {
+            rust_facts: facts.iter().map(|fact| fact.to_string()).collect(),
+            ..declaration("src/a.rs", "qa::a::first", "rust_function", "()")
+        }
     }
 
     /// Issues #192 and #193: a declaration added, removed, moved to another
@@ -1581,6 +1653,7 @@ mod tests {
         let known = |names_known: &[&str], modules: &[&str]| Mentioned {
             names: names(names_known),
             modules: names(modules),
+            ..Mentioned::default()
         };
         for (changed, expected) in [
             (known(&["helper"], &[]), known(&["assist", "plus"], &[])),
@@ -1730,6 +1803,7 @@ mod tests {
             let expected = Mentioned {
                 names: names(names_of_it),
                 modules: names(modules),
+                ..Mentioned::default()
             };
             assert_eq!(supertypes_of(&class), expected, "{file}");
         }
@@ -1866,19 +1940,46 @@ mod tests {
             names.sort();
             assert_eq!(names, expected, "{fact}");
         }
-        let with = |facts: &[&str]| Declaration {
-            rust_facts: facts.iter().map(|fact| fact.to_string()).collect(),
-            ..declaration("src/lib.rs", "helper", "rust_function", "()")
-        };
-        let changed = changed(&[with(&["c_add", "c_sub"])], &[with(&["c_add"])]);
+        let changed = changed(&[saying(&["c_add", "c_sub"])], &[saying(&["c_add"])]);
         assert!(changed.mentioned.names.contains("c_sub"));
         assert!(!changed.mentioned.names.contains("c_add"));
     }
 
+    /// Issue #308: a call may tell the type of a value by its name alone, so a
+    /// trait that the type gains or loses changes the values named after it. A
+    /// method of an `impl` block does not: it is mentioned by its own name.
     #[test]
-    fn a_value_is_called_as_its_type() {
-        for (name, expected) in [("Disk", "disk"), ("PriceRules", "price_rules"), ("T", "t")] {
-            assert_eq!(value_of(name), expected);
+    fn a_trait_changes_the_values_named_after_its_type() {
+        let load = "=qa::Load for qa::PriceRules";
+        let save = "=qa::Save for qa::PriceRules";
+        let used = "qa::PriceRules::&=qa::Tape";
+        let method = "qa::PriceRules::fetch=qa::Load for qa::PriceRules";
+        for (before, after, expected) in [
+            (&[][..], &[load][..], true),
+            (&[load], &[], true),
+            (&[load], &[save], true),
+            (&[], &[used], true),
+            (&[load], &[load, method], false),
+            (&[load, method], &[load], false),
+        ] {
+            let changed = changed(&[saying(before)], &[saying(after)]);
+            for (file, text, is_value) in [
+                (
+                    "src/b.rs",
+                    "let price_rules = open(); price_rules.get();",
+                    true,
+                ),
+                ("src/b.rs", "self._price_rules.get();", true),
+                ("src/b.rs", "let rules = open(); rules.get();", false),
+                ("b.py", "price_rules.get()", false),
+            ] {
+                let found = mentions(&changed, file, text);
+                assert_eq!(
+                    found,
+                    expected && is_value,
+                    "{before:?} -> {after:?}: {text}"
+                );
+            }
         }
     }
 
@@ -1901,18 +2002,18 @@ mod tests {
         ];
         let load = declaration("src/a.rs", "qa::a::load", "rust_function", "()");
         let mut added = changed(&[], &[load]);
-        let given = |rebased: &mut Mentioned| {
-            given_from(entities.iter(), &Packages::default(), rebased).names
-        };
-        assert_eq!(given(&mut added.rebased), names(&["open", "start"]));
-        let with = |facts: &[&str]| Declaration {
-            rust_facts: facts.iter().map(|fact| fact.to_string()).collect(),
-            ..declaration("src/a.rs", "qa::a::Tape", "rust_struct", "")
-        };
-        for fact in ["qa::a::Tape::&=qa::Film", "=qa::Store for qa::a::Tape"] {
-            let mut said = changed(&[with(&[])], &[with(&[fact])]);
-            said.rebased.names.remove("lib");
-            assert_eq!(given(&mut said.rebased), names(&["Reel"]), "{fact}");
+        let given =
+            |rebased: &mut Mentioned| given_from(entities.iter(), &Packages::default(), rebased);
+        assert_eq!(given(&mut added.rebased).names, names(&["open", "start"]));
+        for (fact, values) in [
+            ("qa::a::Tape::&=qa::Film", &["Reel"][..]),
+            ("=qa::Store for qa::a::Tape", &["Reel"]),
+            ("qa::a::Tape::load=qa::Store for qa::a::Tape", &[]),
+        ] {
+            let mut said = changed(&[saying(&[])], &[saying(&[fact])]);
+            let given = given(&mut said.rebased);
+            assert_eq!(given.names, names(&["Reel"]), "{fact}");
+            assert_eq!(given.values, names(values), "{fact}");
         }
     }
 }

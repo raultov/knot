@@ -564,8 +564,8 @@ mod tests {
         let [old, new] = [&old, &reindexed]
             .map(|entities| with_owners(entities.iter().map(Placed::from).collect()));
         let mut changed = ChangedDeclarations::between(&old, &new);
-        if changed.reexports {
-            changed.follow_reexports(elsewhere(&indexed(&is), &old, &new, false));
+        if changed.needs_rust_files() {
+            changed.follow_rust_files(&indexed(&is), &old, &new, false);
         }
 
         let root = tempfile::tempdir().expect("a temporary directory");
@@ -716,21 +716,81 @@ mod tests {
     #[test]
     fn what_is_brought_in_is_bound_as_by_a_full_index() {
         for (form, files) in FORMS {
-            let tree = tree(files);
-            let [alpha, beta, none] =
-                [Some("alpha"), Some("beta"), None].map(|module| naming(module, &tree));
-            for (edit, before, after) in [
-                ("switched", &alpha, &beta),
-                ("removed", &alpha, &none),
-                ("added", &none, &alpha),
-            ] {
-                let [bound, other, left] = rerun(before, after);
-                assert!(!other.is_empty(), "{form}, {edit}: nothing to bind again");
-                assert!(
-                    left.is_empty(),
-                    "{form}, {edit}: {left:?} left, {bound:?} bound"
-                );
-            }
+            binds_as_a_full_index(form, files);
+        }
+    }
+
+    /// Checks that the unchanged files of the [`tree`] of `files` get the edges
+    /// of a full index once the module `$M` is another one, is no longer named,
+    /// or is again.
+    fn binds_as_a_full_index(form: &str, files: &str) {
+        let tree = tree(files);
+        let [alpha, beta, none] =
+            [Some("alpha"), Some("beta"), None].map(|module| naming(module, &tree));
+        for (edit, before, after) in [
+            ("switched", &alpha, &beta),
+            ("removed", &alpha, &none),
+            ("added", &none, &alpha),
+        ] {
+            let [bound, other, left] = rerun(before, after);
+            assert!(!other.is_empty(), "{form}, {edit}: nothing to bind again");
+            assert!(
+                left.is_empty(),
+                "{form}, {edit}: {left:?} left, {bound:?} bound"
+            );
+        }
+    }
+
+    /// How a value that `run` calls has the methods the module `$M` declares:
+    /// what the files it does not name hold.
+    const TRAITS: &[(&str, &str)] = &[
+        (
+            "a block of the type",
+            "inner: pub struct Tape; impl crate::$M::Store for Tape {}",
+        ),
+        (
+            "a block in another file than the type",
+            "inner: pub mod kinds; impl crate::$M::Store for kinds::Tape {} \
+                 | src/inner/kinds.rs: pub struct Tape;",
+        ),
+        (
+            "a block of what the type derefs to",
+            "inner: pub mod kinds; impl crate::$M::Store for kinds::Film {} \
+                 | src/inner/kinds.rs: pub struct Film; pub struct Tape; \
+                 impl std::ops::Deref for Tape { type Target = Film; }",
+        ),
+        (
+            "a block of the type an alias names",
+            "inner: pub mod kinds; impl crate::$M::Store for kinds::Film {} \
+                 | src/inner/kinds.rs: pub struct Film; pub type Tape = Film;",
+        ),
+        (
+            "a block of any type",
+            "inner: pub struct Tape; impl<T> crate::$M::Store for T {}",
+        ),
+        (
+            "a block of a primitive type",
+            "inner: impl crate::$M::Store for str {} \
+                 | app: use crate::prelude::*; pub fn run(it: &String) { it.load(); }",
+        ),
+        ("a supertrait", "inner: pub trait Tape: crate::$M::Store {}"),
+        (
+            "what the type derefs to, an alias",
+            "inner: pub mod kinds; pub type Film = crate::$M::Disk; \
+                 | src/inner/kinds.rs: pub struct Tape; \
+                 impl std::ops::Deref for Tape { type Target = super::Film; } \
+                 | app: pub fn run() { let tape = make(); tape.spin(); }",
+        ),
+    ];
+
+    /// Issue #308: what a trait gives the values named after a type, once the
+    /// type has another trait, has it no longer, or has it again.
+    #[test]
+    fn what_a_trait_gives_is_bound_as_by_a_full_index() {
+        let scope = "prelude: pub use crate::alpha::*; pub use crate::beta::*; \
+             | app: use crate::prelude::*; pub fn run() { let tape = make(); tape.load(); }";
+        for (form, files) in TRAITS {
+            binds_as_a_full_index(form, &format!("{scope} | {files}"));
         }
     }
 

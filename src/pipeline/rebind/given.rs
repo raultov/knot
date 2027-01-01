@@ -11,6 +11,7 @@ use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_st
 use crate::pipeline::parser::languages::javascript::{
     ANY_PART, DEFAULT_EXPORT, PARTS, WHOLE_MODULE, undeclared, written,
 };
+use crate::pipeline::parser::languages::rust::USED_AS;
 
 /// The npm packages of a repository.
 #[derive(Debug, Default)]
@@ -104,7 +105,8 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
         given.push(Given::name(&entity.name, supertypes));
     }
     let renamed = entity.rust_file.reexports.iter();
-    given.extend(renamed.filter_map(|fact| names_given(fact)));
+    given.extend(renamed.clone().filter_map(|fact| names_given(fact)));
+    given.extend(renamed.filter_map(|fact| values_given(fact)));
     let names = entity.given_names.iter();
     let names = names.filter_map(|fact| fact.split_once('='));
     // What a file writes for a prototype is no name of another one.
@@ -203,6 +205,20 @@ fn names_given(fact: &str) -> Option<Given> {
         ..Mentioned::default()
     };
     (!of.names.is_empty()).then(|| Given::name(name, of))
+}
+
+/// What a trait given to `Tape` changes for the values of `Reel`, which are
+/// used as its own, for `qa::Reel::&=qa::Tape` (issue #308).
+fn values_given(fact: &str) -> Option<Given> {
+    let names = names_given(fact).filter(|_| fact.contains(USED_AS))?;
+    let values = |names: Mentioned| Mentioned {
+        values: names.names,
+        ..Mentioned::default()
+    };
+    Some(Given {
+        what: values(names.what),
+        of: values(names.of),
+    })
 }
 
 /// The simple names of the supertypes `entity` is written with, those they

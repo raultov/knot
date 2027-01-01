@@ -732,7 +732,7 @@ fn hierarchy_root<'a>(caller: &CallerScope<'a>, ctx: &ResolutionContext) -> Opti
 }
 
 /// `price_rules` → `PriceRules`.
-pub(super) fn snake_to_camel(segment: &str) -> String {
+pub(crate) fn snake_to_camel(segment: &str) -> String {
     segment
         .split('_')
         .map(|part| {
