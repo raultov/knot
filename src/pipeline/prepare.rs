@@ -176,6 +176,7 @@ fn call_names(entity: &ParsedEntity, cap: usize) -> Vec<String> {
             | ReferenceIntent::RustTypedCall { method, .. } => method.as_str(),
             ReferenceIntent::RustPathCall { path, .. } => path.as_str(),
             ReferenceIntent::TypeReference { type_name, .. } => type_name.as_str(),
+            ReferenceIntent::PatternReference { name, .. } => name.as_str(),
             ReferenceIntent::Extends { parent, .. } => parent.as_str(),
             ReferenceIntent::Implements { interface, .. } => interface.as_str(),
             _ => continue,
@@ -757,11 +758,18 @@ mod tests {
         assert!(embed_text.contains("Calls: normalize email, new, use change password"));
 
         entity.language = "csharp".to_string();
-        entity.reference_intents = vec![ReferenceIntent::TypeReference {
-            type_name: "Qa.Orders.Setup::Topology.Helpers".to_string(),
-            line: 1,
-        }];
-        assert!(build_embed_text(&entity).contains("Calls: topology helpers\n"));
+        entity.reference_intents = vec![
+            ReferenceIntent::TypeReference {
+                type_name: "Qa.Orders.Setup::Topology.Helpers".to_string(),
+                line: 1,
+            },
+            ReferenceIntent::PatternReference {
+                name: "MaxRetries".to_string(),
+                is_type_first: false,
+                line: 2,
+            },
+        ];
+        assert!(build_embed_text(&entity).contains("Calls: topology helpers, max retries\n"));
     }
 
     /// BDD contract: the embed text is a deterministic pure function of the

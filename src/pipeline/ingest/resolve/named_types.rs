@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::calls::{CallerScope, Language, lookup_in_type_hierarchy};
 use super::context::ResolutionContext;
 use super::cpp;
-use super::hierarchy::{class_in, nested_class};
+use super::hierarchy::{class_in, nested_class, superclasses};
 use super::modules::{Denoted, Used};
 use super::projects::SeenType;
 use crate::models::{EntityKind, ImportScope};
@@ -308,6 +308,17 @@ fn type_used<'a>(
         })
 }
 
+/// The namespaces around `caller`, the innermost first, then `""` for the file.
+/// The types around it are among them: they hold no `using`.
+fn namespaces_around<'a>(
+    caller: &CallerScope<'a>,
+    scope: &'a ImportScope,
+) -> impl Iterator<Item = &'a str> {
+    scopes_around(caller.enclosing_class_fqn)
+        .chain(scopes_around(scope.package.as_deref()))
+        .chain([""])
+}
+
 /// The types whose static members and nested types code of C# names alone at
 /// `caller`: those a `using static` of each namespace around it names, the
 /// innermost first, and then those of the whole file.
@@ -317,16 +328,55 @@ pub(super) fn static_usings<'a>(
     ctx: &'a ResolutionContext<'_>,
 ) -> impl Iterator<Item = Vec<SeenType<'a>>> {
     let file = caller.file_path;
-    let namespaces = scopes_around(caller.enclosing_class_fqn)
-        .chain(scopes_around(scope.package.as_deref()))
-        .chain([""]);
-    namespaces.map(move |namespace| {
+    namespaces_around(caller, scope).map(move |namespace| {
         let used = scope.static_usings.iter();
         let used = used.filter_map(|used| used.split_once("::"));
         used.filter(|(around, _)| *around == namespace)
             .filter_map(|used| type_used(used, scope, file, ctx))
             .collect()
     })
+}
+
+/// The constant of C# that `name`, alone in a pattern at `caller`, stands for,
+/// unless it is a type (issue #307). The nearest of them is meant: what each
+/// type around declares or inherits, the innermost first, then what each
+/// namespace around declares and its `using`s bring. With `is_type_first`, a
+/// type of any of these scopes comes before a constant.
+pub(super) fn constant_in_pattern(
+    name: &str,
+    is_type_first: bool,
+    caller: &CallerScope<'_>,
+    ctx: &ResolutionContext<'_>,
+) -> Option<Uuid> {
+    let scope = ctx.import_scopes.get(caller.file_path)?;
+    // What has that name in a scope: a constant, or none inside for a type.
+    let named_in = |around: SeenType<'_>| {
+        let fqn = match around.fqn {
+            "" => name.to_string(),
+            around => format!("{around}.{name}"),
+        };
+        let mut declared = ctx.declared_as(&fqn, around.from);
+        declared.find_map(|uuid| match ctx.kind_of(&uuid) {
+            Some(EntityKind::CSharpConstant) => Some(Some(uuid)),
+            _ => is_type(&uuid, ctx).then_some(None),
+        })
+    };
+    let of_types = enclosing_types(caller, ctx).flat_map(|class| superclasses(class, ctx));
+    // An alias is that of a type.
+    let alias = scope.imported(name).map(|_| None);
+    let namespaces = namespaces_around(caller, scope).zip(static_usings(caller, scope, ctx));
+    let of_namespaces = namespaces.flat_map(|(namespace, used)| {
+        // Nothing tells which namespace the other `using`s are in.
+        let brought = scope.wildcards.iter().filter(move |_| namespace.is_empty());
+        let fqns = std::iter::once(namespace).chain(brought.map(String::as_str));
+        fqns.map(|fqn| caller.sees(fqn)).chain(used)
+    });
+    of_types
+        .filter_map(named_in)
+        .chain(alias)
+        .chain(of_namespaces.filter_map(named_in))
+        .min_by_key(|constant| is_type_first && constant.is_some())
+        .flatten()
 }
 
 /// C#: an alias of the file, then a type of the namespaces around the caller,

@@ -1383,6 +1383,91 @@ fn test_declaration_pattern_emits_qualified_not_bare() {
     );
 }
 
+/// The types that `statement` names in a method, and what its patterns name:
+/// `is Limit` for what is a type first, `case Limit` for the nearest.
+fn named_in(statement: &str) -> Vec<String> {
+    let entities = extract(&format!(
+        "class Use {{ int Own; void Run(object x, bool b) {{ {statement} }} }}"
+    ));
+    let run = find_entity(&entities, "Run", &EntityKind::CSharpMethod);
+    let named = run.reference_intents.iter().filter_map(|it| match it {
+        ReferenceIntent::TypeReference { type_name, .. } => Some(type_name.clone()),
+        ReferenceIntent::PatternReference {
+            name,
+            is_type_first,
+            ..
+        } => {
+            let read = if *is_type_first { "is" } else { "case" };
+            Some(format!("{read} {name}"))
+        }
+        _ => None,
+    });
+    named.collect()
+}
+
+/// Issue #307: a name alone in a pattern may be that of a constant of another
+/// file. One that is all of `x is Limit` is a type first, wherever the grammar
+/// ends the pattern.
+#[test]
+fn test_names_alone_in_patterns_are_told_from_types() {
+    for (statement, named) in [
+        ("b = x is Limit;", &["is Limit"][..]),
+        ("b = x is Limit && b;", &["is Limit"]),
+        ("b = b && x is Limit || b;", &["is Limit"]),
+        (
+            "b = x is Low || x is High || x is Limit;",
+            &["is Low", "is High", "is Limit"],
+        ),
+        ("b = x is not Limit && b;", &["case Limit"]),
+        ("b = x is Low or High && b;", &["case Low", "case High"]),
+        (
+            "b = x is (Low or High) and not Limit;",
+            &["case Low", "case High", "case Limit"],
+        ),
+        (
+            "switch (x) { case Low: case High when x is Limit: break; }",
+            &["case Low", "case High", "is Limit"],
+        ),
+        (
+            "b = x switch { Low => b, High when b => b, _ => b };",
+            &["case Low", "case High"],
+        ),
+        (
+            "b = x is { Size: Low, Owner: { Size: not High } };",
+            &["case Low", "case High"],
+        ),
+        ("b = x is [Low, High];", &["case Low", "case High"]),
+        (
+            "b = x is (Low, (High, _)) && b;",
+            &["case Low", "case High"],
+        ),
+        (
+            "b = x is Box(Low, Size: High);",
+            &["Box", "case Low", "case High"],
+        ),
+        (
+            "b = x is Qa.Box<int>(Low, High) box;",
+            &["Qa.Box", "Qa", "case Low", "case High"],
+        ),
+        // Types, and constants written with their path.
+        ("b = x is Box box;", &["Box"]),
+        ("b = x is Box<Item>;", &["Box", "Item"]),
+        ("b = x is Limits.Low;", &["Limits.Low", "Limits"]),
+        (
+            "b = x is Low || x is Limits.High || x is Box<int> || b;",
+            &["is Low", "Limits", "Box"],
+        ),
+        ("b = x is nameof(Box);", &["Box"]),
+        ("b = (x as Box) == y;", &["Box"]),
+        // The file tells that these are values.
+        ("b = x is Own;", &[]),
+        ("const int Limit = 1; b = x is not Limit;", &[]),
+        ("b = x is 1 && Limit == b && Run(Low, High);", &[]),
+    ] {
+        assert_eq!(named_in(statement), named, "{statement}");
+    }
+}
+
 #[test]
 fn test_enum_member_name_is_not_a_type_reference() {
     let code = "namespace App;\npublic enum LightingEffect { Solid, Breathing, Cycle, Off }";

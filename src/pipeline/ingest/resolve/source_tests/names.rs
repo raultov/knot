@@ -205,6 +205,7 @@ class Box<Item>
 {
     Item Get() => default;
     Item Make() { return new Item(); }
+    bool Has(object it) => it is Item || it is not Item || it is Item;
 }
 class Drawer
 {
@@ -631,6 +632,297 @@ namespace Qa.Other { class Use { void A() { Link(); } } }
             "Qa.Setup.Use.D -> Qa.Topology.Far.Inherited",
         ]
     );
+}
+
+/// Issue #307: a name alone in a pattern of C# may be that of a constant which
+/// a `using static` or a superclass brings.
+#[test]
+fn a_pattern_of_csharp_names_a_constant_of_another_file() {
+    let tree = "
+=== Limits.cs
+namespace Qa.Shared;
+public static class Limits { public const int Limit = 5; }
+public class Gauge { protected const int Limit = 6; }
+=== Billing.cs
+namespace Qa.Billing;
+public class Limit { }
+=== Static.cs
+using static Qa.Shared.Limits;
+namespace Qa.App;
+public class Static
+{
+    public bool Is(int x) { return x is Limit; }
+    public bool Case(int x) { switch (x) { case Limit: return true; default: return false; } }
+    public bool Written(int x) { return x is Qa.Shared.Limits.Limit; }
+}
+=== Inherited.cs
+using Qa.Shared;
+namespace Qa.App;
+public class Inherited : Gauge { public bool IsNot(int x) { return x is not Limit; } }
+";
+    assert_eq!(
+        references(tree),
+        [
+            "Qa.App.Inherited -> Qa.Shared.Gauge",
+            "Qa.App.Inherited -> Qa.Shared.Gauge.Limit",
+            "Qa.App.Inherited.IsNot -> Qa.Shared.Gauge.Limit",
+            "Qa.App.Static -> Qa.Shared.Limits.Limit",
+            "Qa.App.Static.Case -> Qa.Shared.Limits.Limit",
+            "Qa.App.Static.Is -> Qa.Shared.Limits.Limit",
+            "Qa.App.Static.Written -> Qa.Shared.Limits.Limit",
+        ]
+    );
+}
+
+/// Classes and constants named `Limit`: `Qa.Billing.Limit` is the only class of
+/// that name.
+const LIMITS: &str = "
+=== Billing.cs
+namespace Qa.Billing;
+public class Limit { }
+=== Shared.cs
+namespace Qa.Shared;
+public static class Limits { public const int Limit = 1; }
+public static class Others { public const int Limit = 2; }
+public class Gauge { protected const int Limit = 3; }
+=== Meter.cs
+namespace Qa.Shared;
+public class Meter : Gauge { }
+=== Split.A.cs
+namespace Qa.Shared;
+public partial class Split { public void Reset() { } }
+=== Split.B.cs
+namespace Qa.Shared;
+public partial class Split : Base { }
+=== Split.C.cs
+namespace Qa.Shared;
+public partial class Split { protected const int Limit = 4; }
+=== ILimited.cs
+namespace Qa.Shared;
+public interface ILimited { const int Limit = 5; }";
+
+/// What `Limit` is for the method `RUN` of `code`, beside [`LIMITS`]: in
+/// `x is Limit`, and in `case Limit:`.
+fn limits_meant(code: &str) -> [String; 2] {
+    let is = "bool Run(object x) { return x is Limit; }";
+    let case = "bool Run(object x) { switch (x) { case Limit: return true; } return false; }";
+    [is, case].map(|run| {
+        let edges = references(&format!("{LIMITS}\n{}", code.replace("RUN", run)));
+        let named = edges.iter().filter_map(|edge| edge.split_once(".Run -> "));
+        let named: Vec<&str> = named.map(|(_, target)| target).collect();
+        named.join(",")
+    })
+}
+
+/// A constant is that of the innermost scope having one: what each type around
+/// declares or inherits, then what the `using`s of each namespace bring.
+#[test]
+fn a_pattern_of_csharp_names_the_nearest_constant() {
+    for (code, meant) in [
+        // Inherited, from two levels up and from a class in parts.
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.App;\nclass Use : Meter { RUN }",
+            "Qa.Shared.Gauge.Limit",
+        ),
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.App;\nclass Use : Split { RUN }",
+            "Qa.Shared.Split.Limit",
+        ),
+        // Of another part of the class.
+        (
+            "=== Use.A.cs\nnamespace Qa.App;\npartial class Use { const int Limit = 1; }\n=== Use.B.cs\nnamespace Qa.App;\npartial class Use { RUN }",
+            "Qa.App.Use.Limit",
+        ),
+        // Of an outer class, which declares or inherits it.
+        (
+            "=== Use.A.cs\nnamespace Qa.App;\npartial class Outer { const int Limit = 1; }\n=== Use.B.cs\nnamespace Qa.App;\npartial class Outer { class Use { RUN } }",
+            "Qa.App.Outer.Limit",
+        ),
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.App;\nclass Outer : Meter { class Use { RUN } }",
+            "Qa.Shared.Gauge.Limit",
+        ),
+        // An inherited one hides that of an outer class, and that of a `using static`.
+        (
+            "=== Use.cs\nusing Qa.Shared;\nusing static Qa.Shared.Limits;\nnamespace Qa.App;\nclass Outer : Split\n{\n    class Use : Meter { RUN }\n}",
+            "Qa.Shared.Gauge.Limit",
+        ),
+        // The `using static` of a namespace hides that of the file.
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nnamespace Qa.App { using static Qa.Shared.Others; class Use { RUN } }",
+            "Qa.Shared.Others.Limit",
+        ),
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nnamespace Qa.App { using static Qa.Shared.Meter; class Use { RUN } }",
+            "Qa.Shared.Limits.Limit",
+        ),
+        // A class does not have the constants of the interfaces it implements.
+        (
+            "=== Use.cs\nusing Qa.Shared;\nusing static Qa.Shared.Limits;\nnamespace Qa.App;\nclass Use : ILimited { RUN }",
+            "Qa.Shared.Limits.Limit",
+        ),
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.App;\ninterface Use : ILimited { RUN }",
+            "Qa.Shared.ILimited.Limit",
+        ),
+    ] {
+        assert_eq!(limits_meant(code), [meant; 2], "{code}");
+    }
+}
+
+/// `x is Limit` is a type wherever one of that name is in scope, and any other
+/// pattern what the innermost scope has. The only class of that name in the
+/// repository comes last.
+#[test]
+fn a_pattern_of_csharp_may_name_a_type() {
+    let (class, constant) = ("Qa.Billing.Limit", "Qa.Shared.Gauge.Limit");
+    for (code, meant) in [
+        // A superclass is nearer than any namespace.
+        (
+            "=== Use.cs\nusing Qa.Shared;\nusing Qa.Billing;\nnamespace Qa.App;\nclass Use : Gauge { RUN }",
+            [class, constant],
+        ),
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.Billing;\nclass Use : Gauge { RUN }",
+            [class, constant],
+        ),
+        // The own namespace is nearer than a `using static` of the file, not
+        // than one of an inner namespace.
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nnamespace Qa.Billing;\nclass Use { RUN }",
+            [class, class],
+        ),
+        (
+            "=== Use.cs\nnamespace Qa.Billing.Setup { using static Qa.Shared.Limits; class Use { RUN } }",
+            [class, "Qa.Shared.Limits.Limit"],
+        ),
+        // An alias, also of a type that is outside the repository, or that is
+        // named from the namespace around.
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nusing Limit = Qa.Shared.Meter;\nnamespace Qa.App;\nclass Use { RUN }",
+            ["Qa.Shared.Meter"; 2],
+        ),
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nnamespace Qa.Shared.App { using Limit = Meter; class Use { RUN } }",
+            ["Qa.Shared.Meter"; 2],
+        ),
+        (
+            "=== Use.cs\nusing static Qa.Shared.Limits;\nusing Limit = System.Int32;\nnamespace Qa.App;\nclass Use { RUN }",
+            ["", ""],
+        ),
+        (
+            "=== Use.cs\nusing Qa.Shared;\nusing Limit = Qa.Shared.Meter;\nnamespace Qa.App;\nclass Use : Gauge { RUN }",
+            ["Qa.Shared.Meter", constant],
+        ),
+        // Neither a constant nor a type is in scope.
+        (
+            "=== Use.cs\nusing Qa.Shared;\nnamespace Qa.App;\nclass Use { RUN }",
+            [class, class],
+        ),
+        (
+            "=== Use.cs\nnamespace Qa.App;\nclass Use { RUN }\n=== Other.cs\nnamespace Qa.Other;\nclass Limit { }",
+            ["", ""],
+        ),
+    ] {
+        assert_eq!(limits_meant(code), meant, "{code}");
+    }
+}
+
+/// Only a constant is meant by a pattern: whatever else is called so does not
+/// stop the lookup of the type.
+#[test]
+fn a_pattern_of_csharp_names_no_other_member() {
+    for member in [
+        "protected int Limit { get; set; }",
+        "protected int Limit;",
+        "protected static readonly int Limit = 1;",
+        "protected int Limit() { return 1; }",
+    ] {
+        let code = format!(
+            "=== Page.cs\nnamespace Qa.App;\nclass Page {{ {member} }}\n=== Use.cs\nnamespace Qa.App;\nclass Use : Page {{ RUN }}"
+        );
+        assert_eq!(limits_meant(&code), ["Qa.Billing.Limit"; 2], "{member}");
+    }
+}
+
+/// A type names what those nested in it do, which is read from where it is.
+#[test]
+fn a_pattern_of_a_nested_type_of_csharp_is_read_from_it() {
+    let tree = format!(
+        "{LIMITS}
+=== Use.cs
+using Qa.Shared;
+namespace Qa.App;
+public class Outer
+{{
+    private class Inner : Gauge
+    {{
+        private bool Run(int x) {{ return x is not Limit; }}
+        private bool Ready => 3 is Limit;
+    }}
+}}
+"
+    );
+    let mut edges = references(&tree);
+    edges.retain(|edge| edge.contains("Limit"));
+    assert_eq!(
+        edges,
+        [
+            "Qa.App.Outer -> Qa.Shared.Gauge.Limit",
+            "Qa.App.Outer.Inner -> Qa.Shared.Gauge.Limit",
+            "Qa.App.Outer.Inner.Run -> Qa.Shared.Gauge.Limit",
+        ]
+    );
+}
+
+/// Each name of a pattern of C#, whatever it is in, is a constant or a type.
+#[test]
+fn every_name_of_a_pattern_of_csharp_is_read() {
+    for body in [
+        "return x is Low or High or Circle;",
+        "return x is not Low and not (High or Circle);",
+        "return x is Low || x is High || x is Circle;",
+        "return x is Low && y && x is High && y && x is Circle && y;",
+        "return x is not Low && x is not High && x is not Circle;",
+        "return x is Low ? y : x is High ? y : x is Circle;",
+        "switch (x) { case Low: case High when y: case Circle: return true; } return y;",
+        "return x switch { Low => y, High when y => y, Circle => y, _ => y };",
+        "return x is { Size: Low, Owner: { Size: not High }, Shape: Circle };",
+        "return x is [Low, High, Circle];",
+        "return (x, x, x) switch { (Low, High, Circle) => y, _ => y };",
+        "return x is (Low, _) && x is ((High, _), Circle);",
+        "return x is Circle(Low, High);",
+        "return x is Circle(Low, Size: High) && y;",
+        "return x is Circle(Low, High) circle;",
+    ] {
+        let tree = format!(
+            "
+=== Shared.cs
+namespace Qa.Shared;
+public class Gauge {{ protected const int Low = 1; protected const int High = 2; }}
+public class Circle {{ }}
+=== Other.cs
+namespace Qa.Other;
+public class Low {{ }}
+public class High {{ }}
+=== Use.cs
+using Qa.Shared;
+namespace Qa.App;
+class Use : Gauge {{ bool Run(object x, bool y) {{ {body} }} }}
+"
+        );
+        let edges = references(&tree);
+        let named = edges.iter().filter_map(|edge| edge.split_once(".Run -> "));
+        assert_eq!(
+            named.map(|(_, target)| target).collect::<Vec<_>>(),
+            [
+                "Qa.Shared.Circle",
+                "Qa.Shared.Gauge.High",
+                "Qa.Shared.Gauge.Low"
+            ],
+            "{body}"
+        );
+    }
 }
 
 /// The base of a Python class is what its module or its import says, even one

@@ -71,7 +71,9 @@ pub(crate) fn collect_orphaned_references(
     let (of_entities, of_calls) = (merged(&covered.entities), merged(&covered.calls));
     intents.retain(|(intent, at)| {
         let covered = match intent {
-            ReferenceIntent::TypeReference { .. } => &of_entities,
+            ReferenceIntent::TypeReference { .. } | ReferenceIntent::PatternReference { .. } => {
+                &of_entities
+            }
             _ => &of_calls,
         };
         !holds(covered, *at)

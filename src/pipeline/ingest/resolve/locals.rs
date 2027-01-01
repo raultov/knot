@@ -55,12 +55,12 @@ impl LocalDeclarations {
         }
     }
 
-    /// The name and the FQN of the innermost type `function` declares that the
-    /// line `line` is in.
-    pub(super) fn type_in(&self, function: &ResolutionEntity, line: usize) -> Option<(&str, &str)> {
-        let types = self.types.get(&function.file_path)?;
-        // One on the first line of the function may be around it.
-        let first = types.partition_point(|declared| declared.lines.0 <= function.start_line);
+    /// The name and the FQN of the innermost type that `entity`, a function or a
+    /// type, declares and the line `line` is in.
+    pub(super) fn type_in(&self, entity: &ResolutionEntity, line: usize) -> Option<(&str, &str)> {
+        let types = self.types.get(&entity.file_path)?;
+        // One on the first line of `entity` may be around it.
+        let first = types.partition_point(|declared| declared.lines.0 <= entity.start_line);
         let started = types[first..].iter();
         started
             .take_while(|declared| declared.lines.0 <= line)

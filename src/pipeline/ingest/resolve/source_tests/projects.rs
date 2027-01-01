@@ -569,6 +569,43 @@ public class Page
     );
 }
 
+/// Issue #307: and the constants that a pattern names are those of its own
+/// project, which a `using static` or a superclass brings.
+#[test]
+fn csharp_patterns_name_the_constants_of_their_own_project() {
+    let project = |name: &str| {
+        format!(
+            "
+=== src/{name}/{name}.csproj
+<Project Sdk=\"Microsoft.NET.Sdk\"></Project>
+=== src/{name}/Limits.cs
+namespace Qa;
+
+public static class Limits {{ public const int Low = 1; }}
+public class Gauge {{ protected const int High = 2; }}
+=== src/{name}/Page.cs
+using static Qa.Limits;
+
+namespace Qa;
+
+public class Page : Gauge
+{{
+    bool Run(int x) {{ return x is Low or High; }}
+}}"
+        )
+    };
+    let tree = project("App") + &project("Core");
+    let mut named = edges_from(&tree, &RelationshipType::References, "src/Core", "src/");
+    named.retain(|edge| edge.contains(".Run -> "));
+    assert_eq!(
+        named,
+        [
+            "Core/Page.cs#Qa.Page.Run -> Core/Limits.cs#Qa.Gauge.High",
+            "Core/Page.cs#Qa.Page.Run -> Core/Limits.cs#Qa.Limits.Low",
+        ]
+    );
+}
+
 #[test]
 fn groovy_code_calls_the_class_of_its_module() {
     let module = |name: &str, base: &str| {

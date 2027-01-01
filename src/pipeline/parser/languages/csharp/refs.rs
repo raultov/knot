@@ -14,6 +14,7 @@
 //! | `identifier`, `member_access_expression` as an argument, an assigned value… | `PassedFunction`, kept for a method |
 //! | `attribute name:` | `Call { receiver: "[]" }` (mirrors the Java annotation pass) |
 //! | parameter / returns / property / variable types | `TypeReference` ([`super::named`]) |
+//! | name alone in a pattern (`case Limit:`, `x is Limit`) | `PatternReference` ([`super::named`]) |
 //! | `using_directive` | `TypeReference` (the whole path) |
 //! | outermost `member_access_expression` / `qualified_name` chain of plain identifiers with a capitalized penultimate segment, not an invocation callee | `TypeReference { type_name: "<dotted path>" }` |
 //!
@@ -188,18 +189,15 @@ pub(crate) fn extract_attribute_references(
     }
 }
 
-/// The types `node` names: those of signatures, of members and of expressions
-/// ([`named_types`]).
+/// The types `node` names, those of signatures, of members and of expressions,
+/// and the names alone in its patterns ([`named_types`]).
 pub(crate) fn extract_type_references_csharp(
     node: Node<'_>,
     source: &[u8],
     types: &DeclaredTypes,
     out: &mut Vec<ReferenceIntent>,
 ) {
-    named_types(node, source, types, &mut |type_name, named| {
-        let line = named.start_position().row + 1;
-        out.push(ReferenceIntent::TypeReference { type_name, line });
-    });
+    named_types(node, source, types, &mut |named, _| out.push(named));
 }
 
 /// Collect ALL reference intents from the entire AST, paired with byte
@@ -212,11 +210,7 @@ pub(crate) fn collect_all_reference_intents_csharp(
     types: &DeclaredTypes,
     out: &mut Vec<(ReferenceIntent, usize)>,
 ) {
-    named_types(root, source, types, &mut |type_name, named| {
-        let line = named.start_position().row + 1;
-        let reference = ReferenceIntent::TypeReference { type_name, line };
-        out.push((reference, named.start_byte()));
-    });
+    named_types(root, source, types, &mut |named, at| out.push((named, at)));
     collect_all_calls_csharp(root, source, types, out);
     passed_functions(root, source, types, &mut |passed, at| {
         out.push((passed, at));

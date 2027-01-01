@@ -1073,6 +1073,22 @@ fn caller_scope<'a>(
     }
 }
 
+/// The context the names of a pattern on the line `line` of `entity` are
+/// resolved from. A type of C# has the references of those nested in it too:
+/// each is made in the innermost one.
+fn pattern_scope<'a>(
+    entity: &'a ResolutionEntity,
+    line: usize,
+    ctx: &'a ResolutionContext<'_>,
+) -> calls::CallerScope<'a> {
+    let mut caller = caller_scope(entity, line, ctx);
+    if let Some((class, fqn)) = ctx.modules.locals.type_in(entity, line) {
+        caller.enclosing_class = Some(class);
+        caller.enclosing_class_fqn = Some(fqn);
+    }
+    caller
+}
+
 /// The function handed over by a value `call` would call (issue #237).
 fn resolve_passed(
     call: &ReferenceIntent,
@@ -1108,6 +1124,9 @@ fn resolve_intent(
         return (target, rel_type);
     }
     let line = intent.line();
+    let type_named = |name: &str, caller: calls::CallerScope<'_>| {
+        resolve_type_name(name, entity, &caller, ctx, metrics)
+    };
     match intent {
         ReferenceIntent::Call {
             method,
@@ -1140,13 +1159,7 @@ fn resolve_intent(
             resolve_member_access(&access, entity, ctx)
         }
         ReferenceIntent::Extends { parent, .. } => (
-            resolve_type_name(
-                parent,
-                entity,
-                &outer_scope(entity, line, ctx),
-                ctx,
-                metrics,
-            ),
+            type_named(parent, outer_scope(entity, line, ctx)),
             RelationshipType::Extends,
         ),
         // A Rust type is linked to its traits from the `impl` blocks of every
@@ -1155,25 +1168,26 @@ fn resolve_intent(
             (None, RelationshipType::Implements)
         }
         ReferenceIntent::Implements { interface, .. } => (
-            resolve_type_name(
-                interface,
-                entity,
-                &outer_scope(entity, line, ctx),
-                ctx,
-                metrics,
-            ),
+            type_named(interface, outer_scope(entity, line, ctx)),
             RelationshipType::Implements,
         ),
         ReferenceIntent::TypeReference { type_name, .. } => (
-            resolve_type_name(
-                type_name,
-                entity,
-                &caller_scope(entity, line, ctx),
-                ctx,
-                metrics,
-            ),
+            type_named(type_name, caller_scope(entity, line, ctx)),
             RelationshipType::References,
         ),
+        ReferenceIntent::PatternReference {
+            name,
+            is_type_first,
+            ..
+        } => {
+            let caller = pattern_scope(entity, line, ctx);
+            let constant = named_types::constant_in_pattern(name, *is_type_first, &caller, ctx);
+            let target = match constant {
+                Some(_) => counted(constant, metrics),
+                None => type_named(name, caller),
+            };
+            (target, RelationshipType::References)
+        }
         // A Kubernetes resource is named by its FQN (issue #113).
         ReferenceIntent::ValueReference { value_name, .. }
             if value_name.starts_with(K8S_FQN_PREFIX) =>

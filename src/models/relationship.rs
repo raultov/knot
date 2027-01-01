@@ -64,6 +64,18 @@ pub enum ReferenceIntent {
         /// Line number where the reference appears.
         line: usize,
     },
+    /// C#: a name alone in a pattern, that of a type or of a constant. Which one
+    /// it is depends on what other files declare (issue #307).
+    /// Examples: `case Limit:`, `x is not Limit`, `x is Limit`
+    PatternReference {
+        /// The name.
+        name: String,
+        /// Whether a type of that name comes before any constant, as in
+        /// `x is Limit`. In any other pattern, the nearest of them is meant.
+        is_type_first: bool,
+        /// Line number where the reference appears.
+        line: usize,
+    },
     /// A class, function, or value is used as an argument in a keyword argument.
     /// Examples: `parser.add_argument(..., action=EnumAction)`, `callback=my_handler`
     /// This distinguishes from TypeReference (imports) to enable tracking
@@ -229,6 +241,7 @@ impl ReferenceIntent {
             | Self::Extends { line, .. }
             | Self::Implements { line, .. }
             | Self::TypeReference { line, .. }
+            | Self::PatternReference { line, .. }
             | Self::ValueReference { line, .. }
             | Self::DomElementReference { line, .. }
             | Self::CssClassUsage { line, .. }

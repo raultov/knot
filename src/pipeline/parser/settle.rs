@@ -57,6 +57,7 @@ fn is_nameable(entity: &ParsedEntity) -> bool {
 fn names_something(intent: &mut ReferenceIntent, stands_for: impl Fn(&str) -> StandsFor) -> bool {
     let path = match intent {
         ReferenceIntent::TypeReference { type_name, .. } => type_name,
+        ReferenceIntent::PatternReference { name, .. } => name,
         ReferenceIntent::ValueReference { value_name, .. } => value_name,
         ReferenceIntent::Extends { parent, .. } => parent,
         ReferenceIntent::Implements { interface, .. } => interface,
@@ -124,7 +125,10 @@ fn is_to_itself(intent: &ReferenceIntent, entity: &ParsedEntity) -> bool {
     let is_one_name = matches!(entity.language.as_str(), "javascript" | "typescript");
     let is_type = entity.kind.is_type_like() || is_one_name && is_nameable(entity);
     match intent {
-        ReferenceIntent::TypeReference { type_name, .. } => is_type && is_own(type_name),
+        ReferenceIntent::TypeReference {
+            type_name: name, ..
+        }
+        | ReferenceIntent::PatternReference { name, .. } => is_type && is_own(name),
         ReferenceIntent::ValueReference { value_name, .. } => *value_name == entity.name,
         // Python reads the base of `class User(User)` before binding its name.
         ReferenceIntent::Extends { parent, .. } => entity.language != "python" && is_own(parent),
