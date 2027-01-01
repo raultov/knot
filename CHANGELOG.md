@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.41.1
 
 - **Fixed(csharp)**: A name alone in a pattern, `x is Limit` or `case Limit:`, was taken for a class even when it is a constant of another file (#307). With `using static Qa.Shared.Limits;`, or in a subclass of the class declaring `Limit`, the reference went to an unrelated `Qa.Billing.Limit`, and the constant looked unused. It goes to the constant or the type of the innermost scope that has one, as in C#. A name before `&&` or `||` (`x is Circle && y`) is read too: ILSpy has 118 more references, jellyfin 82 and EF Core 34.
 - **Fixed(csharp)**: An alias of a type that its outer type does not declare stopped the whole run: `using Deep = Qa.Outer.Missing.Deep;` with a call `Deep.Make().Go()`, as when a generator writes the rest of `Outer`.
