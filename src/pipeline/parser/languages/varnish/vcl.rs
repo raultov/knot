@@ -275,7 +275,6 @@ impl Parser<'_> {
 
             let mut refs: Vec<ReferenceIntent> = Vec::new();
             while !matches!(self.current(), Token::Punct('}') | Token::Eof) {
-                self.skip_comments();
                 match self.current() {
                     Token::Punct('.') => {
                         self.advance();
@@ -352,7 +351,6 @@ impl Parser<'_> {
         if matches!(self.current(), Token::Punct('{')) {
             self.advance(); // skip {
             while !matches!(self.current(), Token::Punct('}') | Token::Eof) {
-                self.skip_comments();
                 match self.current() {
                     Token::AttrName(attr) if attr == ".request" => {
                         // gotcha 2: adjacent string concatenation for .request
@@ -436,7 +434,6 @@ impl Parser<'_> {
         if matches!(self.current(), Token::Punct('{')) {
             self.advance(); // skip {
             while !matches!(self.current(), Token::Punct('}') | Token::Eof) {
-                self.skip_comments();
                 if matches!(self.current(), Token::ShortString(_)) {
                     self.advance();
                     if matches!(self.current(), Token::Punct('/')) {
@@ -1008,6 +1005,19 @@ backend b {
                 .iter()
                 .any(|e| e.kind == EntityKind::VclAcl && e.name == "foo")
         );
+    }
+
+    /// The brace after a comment was left out with it, so that the declaration
+    /// took the next one for its own.
+    #[test]
+    fn test_a_comment_may_be_the_last_of_a_declaration() {
+        let source = "backend one {\n  .host = \"a\"; # The only one.\n}\n\
+                      probe two {\n  .url = \"/\"; // Any.\n}\n\
+                      acl three {\n/* {{ ips }} */\n}\n\
+                      sub four {\n  # Nothing yet.\n}\nsub five { }\n";
+        let entities = extract_entities_vcl(source, "test.vcl", "test-repo");
+        let names: Vec<&str> = entities.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["test.vcl", "one", "two", "three", "four", "five"]);
     }
 
     /// Every entity was at the line of the first token, the line breaks between

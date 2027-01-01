@@ -421,7 +421,8 @@ echo -e "${GREEN}✓ 28. wrap spans line 3 only; log, pool and add are extracted
 
 # [29] VCL: a comment of any style is no code, nor is a file Fastly's for a
 # word in one. An "if" in a `#` comment took the rest of the file for its
-# body, and the word "error" left the whole file out.
+# body, the word "error" left the whole file out, and one before the brace of a
+# declaration made it end at the brace of the next.
 echo ""
 echo "29. VCL comments, and the line of each entity..."
 VCL_SCRATCH="$(mktemp -d)"
@@ -436,7 +437,11 @@ vcl 4.1;
 
 # Default backend definition.
 backend default {
-    .host = "127.0.0.1";
+    .host = "127.0.0.1"; # This machine.
+}
+
+acl purge {
+    /* {{ ips }} */
 }
 
 sub vcl_recv {
@@ -454,7 +459,7 @@ printf 'varnishtest "lines"\nvarnish v1 -vcl {\n\t# only if\n\tsub one {\n\t}\n}
     > "$VCL_SCRATCH/lines.vtc"
 scratch_index "$VCL_SCRATCH" "$VCL_SCRATCH_REPO" --clean
 scratch_expect "$(vcl_scratch_lines "$VCL_SCRATCH_REPO" | tr ',' '\n' | grep -v vcl_version | paste -sd,)" \
-    "default.vcl:16-18 vcl_builtin_sub vcl_deliver,default.vcl:5-7 vcl_backend default,default.vcl:9-14 vcl_builtin_sub vcl_recv,lines.vtc:1-1 vtc_test_case lines,lines.vtc:10-10 vcl_subroutine three,lines.vtc:2-2 vtc_varnish_instance v1,lines.vtc:4-5 vcl_subroutine one,lines.vtc:7-7 vcl_subroutine two,lines.vtc:7-7 vtc_varnish_instance v2,lines.vtc:8-8 vtc_varnish_instance v3" \
+    "default.vcl:13-18 vcl_builtin_sub vcl_recv,default.vcl:20-22 vcl_builtin_sub vcl_deliver,default.vcl:5-7 vcl_backend default,default.vcl:9-11 vcl_acl purge,lines.vtc:1-1 vtc_test_case lines,lines.vtc:10-10 vcl_subroutine three,lines.vtc:2-2 vtc_varnish_instance v1,lines.vtc:4-5 vcl_subroutine one,lines.vtc:7-7 vcl_subroutine two,lines.vtc:7-7 vtc_varnish_instance v2,lines.vtc:8-8 vtc_varnish_instance v3" \
     "entities of the files"
 rm -rf "$VCL_SCRATCH"
 echo -e "${GREEN}✓ 29. What the comments say is no code, and each entity is at its own lines${NC}"
