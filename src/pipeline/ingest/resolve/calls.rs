@@ -714,7 +714,7 @@ fn hierarchy_root<'a>(caller: &CallerScope<'a>, ctx: &ResolutionContext) -> Opti
 }
 
 /// `price_rules` → `PriceRules`.
-pub(crate) fn snake_to_camel(segment: &str) -> String {
+pub(super) fn snake_to_camel(segment: &str) -> String {
     segment
         .split('_')
         .map(|part| {
@@ -724,6 +724,15 @@ pub(crate) fn snake_to_camel(segment: &str) -> String {
             })
         })
         .collect()
+}
+
+/// The names that the type of the value `name` may have in `file`, where that
+/// name alone tells it: `PriceRules` for `priceRules` or `_price_rules`.
+pub(crate) fn types_named_after(name: &str, file: &str) -> Vec<String> {
+    match Language::of_file(file) {
+        Language::Cpp => cpp::types_named_as(name),
+        _ => vec![snake_to_camel(name)],
+    }
 }
 
 /// The method of the type around the caller, or of its supertypes, a call on

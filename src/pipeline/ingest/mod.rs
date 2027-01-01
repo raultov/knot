@@ -8,7 +8,7 @@ mod batch;
 mod resolve;
 
 pub use batch::ingest_batch;
-pub(crate) use resolve::calls::snake_to_camel;
+pub(crate) use resolve::calls::types_named_after;
 pub(crate) use resolve::cross_repo::{
     find_declaring_consumers, find_own_dependencies, resolve_declared_dependencies,
 };

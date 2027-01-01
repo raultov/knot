@@ -5,7 +5,7 @@
 /// (issue #205). Rust and C also call each other, and Python and JavaScript
 /// call Rust, through the functions a Rust file declares as foreign or
 /// exports (`RustFileFacts::ffi_names`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LanguageFamily {
     JavaScript,
     Jvm,

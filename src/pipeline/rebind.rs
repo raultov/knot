@@ -20,6 +20,10 @@
 
 mod given;
 mod reexports;
+#[cfg(test)]
+mod test_utils;
+#[cfg(test)]
+mod value_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,11 +44,11 @@ use crate::db::graph::{
     Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, RustFiles, StoredEdge, Supertypes,
     ToldTypes, with_owners,
 };
-use crate::models::value_types::{imports_naming, is_import, names_told, root_of};
-use crate::models::{LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
+use crate::models::value_types::{OF_FILE, imports_naming, is_import, names_told, root_of};
+use crate::models::{EntityKind, LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
 use crate::pipeline::files::{read_source, to_repo_relative};
 use crate::pipeline::ingest::{
-    NpmPackage, RootsOfFiles, imported_package, scope_of, simple_name, snake_to_camel,
+    NpmPackage, RootsOfFiles, imported_package, scope_of, simple_name, types_named_after,
 };
 use crate::pipeline::parser::languages::javascript::{DEFAULT_EXPORT, WHOLE_MODULE};
 use crate::pipeline::parser::languages::rust::{OR, USED_AS};
@@ -230,12 +234,7 @@ impl DeclaredBefore {
             .await?
             .into_iter()
             .collect();
-        for (name, edit) in edits {
-            if edit.removed || edit.added.iter().any(|name| declared.contains(name)) {
-                changed.rebase(&name);
-                changed.add_overrides(&name, reindexed);
-            }
-        }
+        changed.add_supertype_edits(edits, &declared, reindexed);
         Ok(changed)
     }
 }
@@ -249,35 +248,43 @@ struct SupertypeEdit {
     added: BTreeSet<String>,
 }
 
-/// The [`SupertypeEdit`] of each type of `reindexed`, by name, those with none
-/// aside.
-fn supertype_edits(
-    stored: &Supertypes,
-    reindexed: &[ResolutionEntity],
-) -> BTreeMap<String, SupertypeEdit> {
+/// Those of several types, by the file and the name of each.
+type SupertypeEdits = BTreeMap<(String, String), SupertypeEdit>;
+
+/// The [`SupertypeEdit`] of each type of `reindexed`, those with none aside.
+fn supertype_edits(stored: &Supertypes, reindexed: &[ResolutionEntity]) -> SupertypeEdits {
     // Several entities may share an FQN: a type and its `impl` blocks.
     let mut written = Supertypes::new();
     let mut names: HashMap<(&str, &str), &str> = HashMap::new();
     for entity in reindexed {
-        names.insert((&entity.file_path, &entity.fqn), &entity.name);
+        names.insert((&entity.file_path, &entity.fqn), type_name(entity));
         written
             .entry((entity.file_path.clone(), entity.fqn.clone()))
             .or_default()
             .extend(supertypes_of(entity).names);
     }
     let none = BTreeSet::new();
-    let mut edits: BTreeMap<String, SupertypeEdit> = BTreeMap::new();
+    let mut edits = SupertypeEdits::new();
     for (key, written) in &written {
         let stored = stored.get(key).unwrap_or(&none);
         if stored != written
             && let Some(name) = names.get(&(key.0.as_str(), key.1.as_str()))
         {
-            let edit = edits.entry(name.to_string()).or_default();
+            let edit = edits.entry((key.0.clone(), name.to_string())).or_default();
             edit.removed |= !stored.is_subset(written);
             edit.added.extend(written.difference(stored).cloned());
         }
     }
     edits
+}
+
+/// The name of the type that `entity` is, or is a part of: `Motor(Extra)` is one
+/// of the class `Motor` of Objective-C.
+fn type_name(entity: &ResolutionEntity) -> &str {
+    match entity.kind {
+        EntityKind::ObjcCategory => &entity.fqn,
+        _ => &entity.name,
+    }
 }
 
 fn is_rust(entity: &ResolutionEntity) -> bool {
@@ -290,10 +297,10 @@ fn is_rust(entity: &ResolutionEntity) -> bool {
 struct Mentioned {
     names: BTreeSet<String>,
     modules: BTreeSet<String>,
-    /// The Rust types whose values have other methods, by their names: a call
-    /// may tell the type by the name of the variable alone, `price_rules` for
-    /// `PriceRules` (issue #308).
-    values: BTreeSet<String>,
+    /// The types whose values have other methods, by their languages and names:
+    /// a call may tell the type by the name of the variable alone, `price_rules`
+    /// or `priceRules` for `PriceRules` (issues #308, #313).
+    values: BTreeSet<(LanguageFamily, String)>,
 }
 
 impl Mentioned {
@@ -312,7 +319,7 @@ impl Mentioned {
         self.names.retain(|name| other.names.insert(name.clone()));
         let modules = &mut other.modules;
         self.modules.retain(|name| modules.insert(name.clone()));
-        self.values.retain(|name| other.values.insert(name.clone()));
+        self.values.retain(|of| other.values.insert(of.clone()));
         self
     }
 }
@@ -399,6 +406,10 @@ impl ChangedDeclarations {
         for declaration in before.symmetric_difference(after) {
             changed.add(declaration);
         }
+        let types = [before, after].map(types_of);
+        for (name, [file, ..]) in types[0].symmetric_difference(&types[1]) {
+            changed.rebase_values(name, LanguageFamily::of_file(file));
+        }
         let facts = |declarations: &BTreeSet<Declaration>| -> BTreeSet<String> {
             let facts = declarations.iter().flat_map(|found| &found.rust_facts);
             facts.cloned().collect()
@@ -439,7 +450,7 @@ impl ChangedDeclarations {
     fn follow_reexports(&mut self, elsewhere: Elsewhere) {
         self.mentioned.names.extend(elsewhere.names);
         for name in &elsewhere.types {
-            self.rebase_values(name);
+            self.rebase_values(name, Some(LanguageFamily::Rust));
         }
         self.brought = elsewhere.brought;
     }
@@ -448,9 +459,28 @@ impl ChangedDeclarations {
     /// tells it: another one, or one another import brings (issue #235).
     fn add_told_types(&mut self, before: &[ToldTypes], after: &[ToldTypes]) {
         let (before, after) = (facts_by_name(before), facts_by_name(after));
-        for (_, _, names) in before.symmetric_difference(&after) {
+        for ((file, _, fact), _, names) in before.symmetric_difference(&after) {
+            // `::Engine=Motor` in C++: what `engine` is changes too.
+            let family = LanguageFamily::of_file(file);
+            let is_type = fact.starts_with(OF_FILE) && family == Some(LanguageFamily::C);
             for name in names {
-                self.rebase(name);
+                self.rebase_values(name, family.filter(|_| is_type));
+            }
+        }
+    }
+
+    /// Record the types of `reindexed` whose supertypes were edited, `declared`
+    /// being the names among those added that a type of the repository has.
+    fn add_supertype_edits(
+        &mut self,
+        edits: SupertypeEdits,
+        declared: &HashSet<String>,
+        reindexed: &[ResolutionEntity],
+    ) {
+        for ((file, name), edit) in edits {
+            if edit.removed || edit.added.iter().any(|name| declared.contains(name)) {
+                self.rebase_values(&name, LanguageFamily::of_file(&file));
+                self.add_overrides(&name, reindexed);
             }
         }
     }
@@ -458,11 +488,12 @@ impl ChangedDeclarations {
     /// Record that a Rust file no longer says `fact`, or says it now
     /// ([`crate::models::RustFileFacts::persisted`]).
     fn add_fact(&mut self, fact: &str) {
+        let rust = Some(LanguageFamily::Rust);
         let (given, told) = fact.split_once('=').unwrap_or((fact, ""));
         match told.split_once(" for ") {
             // A type has a trait, or no longer.
             Some((of_trait, of_type)) if given.is_empty() => {
-                names_of_path(of_type).for_each(|name| self.rebase_values(name));
+                names_of_path(of_type).for_each(|name| self.rebase_values(name, rust));
                 // Others call the methods of `str` or of any type without
                 // naming it.
                 if !simple_name(of_type).starts_with(char::is_uppercase) {
@@ -473,7 +504,7 @@ impl ChangedDeclarations {
             // A method of that block is mentioned by its own name.
             Some((_, of_type)) => names_of_path(of_type).for_each(|name| self.rebase(name)),
             None if given.ends_with(USED_AS) => {
-                names_of_path(given).for_each(|name| self.rebase_values(name));
+                names_of_path(given).for_each(|name| self.rebase_values(name, rust));
             }
             None => {}
         }
@@ -522,7 +553,7 @@ impl ChangedDeclarations {
                 if matches!(*name, WHOLE_MODULE | DEFAULT_EXPORT) {
                     is_changed = true;
                 } else {
-                    self.rebase(given::called_as(name));
+                    self.rebase_values(given::called_as(name), LanguageFamily::of_file(file));
                 }
             }
             if is_changed {
@@ -656,12 +687,15 @@ impl ChangedDeclarations {
         self.rebased.names.insert(name.to_string());
     }
 
-    /// Record that the values of the Rust type `name` have other methods: the
-    /// files naming one after it are bound again too.
-    fn rebase_values(&mut self, name: &str) {
+    /// Record that the values of the type `name` have other methods: the files of
+    /// its `family` of languages naming one after it are bound again too.
+    fn rebase_values(&mut self, name: &str, family: Option<LanguageFamily>) {
         self.rebase(name);
-        self.mentioned.values.insert(name.to_string());
-        self.rebased.values.insert(name.to_string());
+        if let Some(family) = family {
+            let values = (family, name.to_string());
+            self.mentioned.values.insert(values.clone());
+            self.rebased.values.insert(values);
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -730,6 +764,33 @@ struct OfModule<'a> {
     default_exports: BTreeSet<&'a str>,
     /// What it gives that others declare: the paths of each name, in order.
     given: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+/// The names of the types that `declarations` hold, and those a module gives the
+/// ones it takes from another, each with what tells it from another type. Those
+/// of Rust are left out: a value has the methods its `impl` blocks give it.
+fn types_of(declarations: &BTreeSet<Declaration>) -> BTreeSet<(&str, [&str; 5])> {
+    let types = declarations.iter().filter(|declared| {
+        let is_type = TYPE_KINDS.contains(&declared.kind.as_str());
+        (is_type || !declared.alias_module_path.is_empty()) && !declared.file_path.ends_with(".rs")
+    });
+    types
+        .map(|declared| {
+            // As in [`type_name`].
+            let name = match declared.kind.as_str() {
+                OBJC_CATEGORY_KIND => &declared.fqn,
+                _ => &declared.name,
+            };
+            let told = [
+                &declared.file_path,
+                &declared.fqn,
+                &declared.kind,
+                &declared.alias_module_path,
+                &declared.original_export_name,
+            ];
+            (name.as_str(), told.map(String::as_str))
+        })
+        .collect()
 }
 
 /// The modules `declarations` tell of, by their files.
@@ -821,7 +882,7 @@ struct Mentions<'a> {
     /// packages.
     symbols: Vec<&'a str>,
     modules: &'a BTreeSet<String>,
-    values: &'a BTreeSet<String>,
+    values: BTreeMap<LanguageFamily, HashSet<&'a str>>,
     compiled: &'a BTreeSet<String>,
     compiled_otherwise: &'a BTreeSet<String>,
     csharp_projects: bool,
@@ -840,11 +901,15 @@ impl<'a> Mentions<'a> {
                 None => symbols.push(name.as_str()),
             }
         }
+        let mut values: BTreeMap<LanguageFamily, HashSet<&str>> = BTreeMap::new();
+        for (family, name) in &changed.mentioned.values {
+            values.entry(*family).or_default().insert(name);
+        }
         Self {
             words,
             symbols,
             modules: &changed.mentioned.modules,
-            values: &changed.mentioned.values,
+            values,
             compiled: &changed.compiled,
             compiled_otherwise: &changed.compiled_otherwise,
             csharp_projects: changed.csharp_projects,
@@ -864,15 +929,21 @@ impl<'a> Mentions<'a> {
             || identifiers(text).any(|word| self.words.contains(word))
             || self.symbols.iter().any(|symbol| text.contains(symbol))
             || (!self.modules.is_empty() && self.imported_by(text, file))
-            || (!self.values.is_empty() && self.has_value_in(text, file))
+            || self.has_value_in(text, file)
             || self.brought.is_used_in(text, file)
     }
 
     /// Whether `text`, the content of `file`, has a name the resolver takes for
     /// that of a value of one of the types.
     fn has_value_in(&self, text: &str, file: &str) -> bool {
-        file.ends_with(".rs")
-            && identifiers(text).any(|word| self.values.contains(&snake_to_camel(word)))
+        let family = LanguageFamily::of_file(file);
+        let changed = family.and_then(|family| self.values.get(&family));
+        changed.is_some_and(|changed| {
+            let types = identifiers(text).flat_map(|word| types_named_after(word, file));
+            types
+                .into_iter()
+                .any(|name| changed.contains(name.as_str()))
+        })
     }
 
     /// Whether `text`, the content of `file`, imports a changed module.
@@ -1714,7 +1785,9 @@ mod tests {
             (known(&["unknown"], &["none"]), known(&[], &[])),
         ] {
             let mut rebased = changed.clone();
-            let given = given_from(entities.iter(), &packages, &mut rebased);
+            let mut given = given_from(entities.iter(), &packages, &mut rebased);
+            // Those named after them are told apart.
+            given.values.clear();
             assert_eq!(given, expected, "{changed:?}");
         }
     }
@@ -1774,7 +1847,8 @@ mod tests {
         ];
         let edit = |fqn: &str, removed: bool, added: &[&str]| {
             let added = added.iter().map(|name| name.to_string()).collect();
-            (fqn.to_string(), SupertypeEdit { removed, added })
+            let edited = ("app.py".to_string(), fqn.to_string());
+            (edited, SupertypeEdit { removed, added })
         };
         assert_eq!(
             supertype_edits(&stored, &reindexed),
@@ -1787,6 +1861,32 @@ mod tests {
         let mut changed = ChangedDeclarations::default();
         changed.rebase("Moved");
         assert!(mentions(&changed, "a.py", "class A(Moved): pass"));
+    }
+
+    /// Issue #313: a value of no written type is one of the class it is named
+    /// after, in the languages that can use that class.
+    #[test]
+    fn a_type_changes_the_values_named_after_it() {
+        for (of_type, kind, file, text, expected) in [
+            ("a.ts", "class", "b.js", "bigDisk.fetch()", true),
+            ("a.ts", "class", "b.ts", "this._big_disk.fetch()", true),
+            ("a.ts", "class", "b.ts", "bigDisks.fetch()", false),
+            ("a.ts", "class", "b.py", "big_disk.fetch()", false),
+            ("a.ts", "function", "b.ts", "bigDisk.fetch()", false),
+            ("a.py", "python_class", "b.py", "big_disk.fetch()", true),
+            ("q/A.java", "interface", "q/b.kt", "bigDisk.fetch()", true),
+            ("a.cs", "csharp_class", "b.cs", "_bigDisk.Fetch()", true),
+            ("a.hpp", "cpp_class", "b.cpp", "m_bigDisk->fetch()", true),
+            ("a.hpp", "cpp_class", "b.mm", "[mainBigDisk fetch]", true),
+            ("a.cs", "csharp_class", "b.cs", "mainBigDisk.Fetch()", false),
+            ("a.rs", "rust_struct", "b.rs", "big_disk.fetch()", false),
+        ] {
+            let declared = declaration(of_type, "BigDisk", kind, "");
+            let declared = std::slice::from_ref(&declared);
+            for changed in [changed(&[], declared), changed(declared, &[])] {
+                assert_eq!(mentions(&changed, file, text), expected, "{file}: {text}");
+            }
+        }
     }
 
     /// A supertype is followed under the name its own file gives it.
@@ -2040,7 +2140,10 @@ mod tests {
             let mut said = changed(&[saying(&[])], &[saying(&[fact])]);
             let given = given(&mut said.rebased);
             assert_eq!(given.names, names(&["Reel"]), "{fact}");
-            assert_eq!(given.values, names(values), "{fact}");
+            let values = values
+                .iter()
+                .map(|it| (LanguageFamily::Rust, it.to_string()));
+            assert_eq!(given.values, values.collect(), "{fact}");
         }
     }
 }

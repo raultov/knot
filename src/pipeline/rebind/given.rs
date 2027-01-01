@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Mentioned, identifiers, is_jvm, names_of_path};
+use super::{Mentioned, identifiers, is_jvm, names_of_path, type_name};
 use crate::models::value_types::names_told;
 use crate::models::{ImportScope, LanguageFamily, ReferenceIntent, ResolutionEntity};
 use crate::pipeline::ingest::{NpmPackage, is_below, relative_module, relative_start};
@@ -93,6 +93,23 @@ impl Given {
         };
         Self { what, of }
     }
+
+    /// The same for the values named after what is given in files of `family`:
+    /// those of a type have other methods when those of its supertypes have
+    /// (issue #313).
+    fn for_values(&self, family: LanguageFamily) -> Self {
+        let values = |known: &Mentioned| Mentioned {
+            values: known.names.iter().map(|it| (family, it.clone())).collect(),
+            ..Mentioned::default()
+        };
+        Self {
+            what: values(&self.what),
+            of: Mentioned {
+                modules: self.of.modules.clone(),
+                ..values(&self.of)
+            },
+        }
+    }
 }
 
 /// What `entity` gives, itself or for its file: a type inherits from its
@@ -102,7 +119,7 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
     let mut given = Vec::new();
     let supertypes = supertypes_of(entity);
     if !supertypes.is_empty() {
-        given.push(Given::name(&entity.name, supertypes));
+        given.push(Given::name(type_name(entity), supertypes));
     }
     let renamed = entity.rust_file.reexports.iter();
     given.extend(renamed.clone().filter_map(|fact| names_given(fact)));
@@ -137,6 +154,13 @@ pub(super) fn given_by(entity: &ResolutionEntity, packages: &Packages) -> Vec<Gi
         } else {
             Given::name(&entity.name, of)
         });
+    }
+    // A Rust file tells which types are used as others.
+    let family = LanguageFamily::of_file(file).filter(|it| *it != LanguageFamily::Rust);
+    if let Some(family) = family {
+        let of_names = given.iter().filter(|given| !given.what.names.is_empty());
+        let of_values: Vec<Given> = of_names.map(|given| given.for_values(family)).collect();
+        given.extend(of_values);
     }
     given
 }
@@ -211,14 +235,7 @@ fn names_given(fact: &str) -> Option<Given> {
 /// used as its own, for `qa::Reel::&=qa::Tape` (issue #308).
 fn values_given(fact: &str) -> Option<Given> {
     let names = names_given(fact).filter(|_| fact.contains(USED_AS))?;
-    let values = |names: Mentioned| Mentioned {
-        values: names.names,
-        ..Mentioned::default()
-    };
-    Some(Given {
-        what: values(names.what),
-        of: values(names.of),
-    })
+    Some(names.for_values(LanguageFamily::Rust))
 }
 
 /// The simple names of the supertypes `entity` is written with, those they

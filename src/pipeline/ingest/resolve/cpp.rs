@@ -204,7 +204,7 @@ pub(super) fn member_named_after(
 /// The names the type of the value `name` may have: `Client` and `client` for
 /// `m_client`, then, for a name of several words, the last ones: `Signal` for
 /// `mWaitSignal`.
-fn types_named_as(name: &str) -> Vec<String> {
+pub(super) fn types_named_as(name: &str) -> Vec<String> {
     let name = name.rsplit("::").next().unwrap_or(name).trim_matches('_');
     let prefixes = ["m_", "s_", "g_"];
     let bare = prefixes.iter().find_map(|prefix| name.strip_prefix(prefix));
