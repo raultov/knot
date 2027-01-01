@@ -476,14 +476,13 @@ Enable `knot` to target multiple repositories in a single query across `search_h
 - ✅ Parallel relationship resolution via `par_iter_mut()` — linear speedup with core count
 
 **Benchmarking Framework:**
-- ✅ Three-level performance validation: Criterion unit benchmarks + E2E metrics + CI baseline tracking
+- ✅ Three-level performance validation: Criterion unit benchmarks + E2E metrics + CI regression tracking
 - ✅ `benches/pipeline_bench.rs` — parse/prepare throughput per language
 - ✅ `benches/graph_upsert_bench.rs` — Neo4j UNWIND batching validation
 - ✅ `benches/channel_backpressure_bench.rs` — bounded channel overhead
 - ✅ `tests/benchmark_e2e.sh` — full pipeline metrics with `/usr/bin/time` RSS capture
-- ✅ `scripts/compare_perf_metrics.sh` — baseline comparison with tolerance gates (±5% time, ±10% memory)
-- ✅ `test-performance` job in CI — runs after E2E, fails on regression, updates baseline on main/master merges
-- ✅ `.perf_metrics/baseline.json` — committed baseline (updated on main/master only)
+- ✅ `scripts/compare_perf_metrics.sh` — comparison with tolerance gates
+- ✅ `test-performance` job in CI — runs after E2E, fails on regression
 - ✅ `.perf_metrics/threshold_tolerances.json` — configurable tolerance thresholds
 - ✅ 521 unit tests passing | clippy clean | fmt applied
 

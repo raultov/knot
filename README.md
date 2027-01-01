@@ -243,8 +243,8 @@ point them at any repository you have indexed to measure your own codebase.
 - **Scalable**: Configurable batch processing. A full index peaks at about 1.3 GB of memory with the default model, for 2,000 entities as for 10,000, and at 1.7 GB with BGE-base
 - **Performance Benchmarking**: Multi-level validation framework
   - *Unit benchmarks*: Criterion-based benchmarks for parse, embed, and graph write throughput (`benches/`)
-  - *E2E benchmarks*: Full pipeline metrics capture with per-stage timing (`tests/benchmark_e2e.sh`)
-  - *CI regression tracking*: Automated baseline comparison against tolerance thresholds (`scripts/compare_perf_metrics.sh`)
+  - *E2E benchmarks*: Time and peak memory of full indexes, one build against another (`tests/benchmark_e2e.sh`)
+  - *CI regression tracking*: Every change is timed against the last release, on the same machine, and fails when it is over the tolerances (`scripts/compare_perf_metrics.sh`)
   - *Token efficiency*: LLM token cost of knot answers vs reading source files (`scripts/token_savings_benchmark.py`) — see [Token Efficiency](#-token-efficiency--measured-not-claimed)
 
 ---
@@ -1337,12 +1337,25 @@ cargo bench --bench channel_backpressure_bench  # Bounded channel overhead
 
 **Level 2 — E2E Integration Benchmarks:**
 ```bash
-# Full pipeline metrics with memory and per-stage timing
-./tests/benchmark_e2e.sh --focus rust_e2e --output-dir /tmp/perf_results
+# The build to compare with: here the last release, for Linux
+gh release download --repo raultov/knot --pattern knot-x86_64-unknown-linux-gnu.tar.xz --dir /tmp/last-release
+tar -xJf /tmp/last-release/knot-x86_64-unknown-linux-gnu.tar.xz -C /tmp/last-release --strip-components 1
 
-# Compare against baseline (fails CI if tolerance exceeded)
-scripts/compare_perf_metrics.sh /tmp/perf_results .perf_metrics/baseline.json
+# Builds the checkout, then times full indexes with both builds in turns (--focus knot: that suite only)
+./tests/benchmark_e2e.sh --base /tmp/last-release --output-dir /tmp/perf_results
+
+# Fails when a suite is over the tolerances, and when one was not compared
+scripts/compare_perf_metrics.sh /tmp/perf_results
 ```
+
+No baseline is stored: the times of another machine tell little. Both builds
+index the same trees into the same databases, one after the other, and a suite
+is judged by the median of its rounds (3, or `PERF_ROUNDS`). The suites are the
+E2E fixtures of `rust`, `java`, `kotlin` and `python`, and `knot`, a part of
+knot's own sources with about 1,250 entities. One fails when it takes over 20%
+and 1 s longer, or over 15% and 100 MiB more memory. A slowdown that is worth
+its price needs larger tolerances (`.perf_metrics/threshold_tolerances.json`)
+until the next release.
 
 **Level 3 — Token Efficiency Benchmark:**
 ```bash
@@ -1359,9 +1372,7 @@ repositories in the config already indexed, and optionally `tiktoken` for exact
 token counts. See [Token Efficiency](#-token-efficiency--measured-not-claimed)
 for the published results.
 
-**Baseline files:** `.perf_metrics/baseline.json` stores the last known good metrics (committed, updated on main/master merges). Tolerance thresholds in `.perf_metrics/threshold_tolerances.json` control regression gates (±5% time, ±10% memory by default).
-
-**CI Integration:** The `test-performance` job in `.github/workflows/ci.yml` runs after all E2E correctness tests pass, comparing results against baseline and fails the build on regression.
+**CI Integration:** The `test-performance` job in `.github/workflows/ci.yml` runs after all E2E correctness tests pass, compares the commit with the last release published before it and fails the build on regression.
 
 ---
 

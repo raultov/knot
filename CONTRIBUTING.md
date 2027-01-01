@@ -72,11 +72,11 @@ To validate optimizations and detect regressions:
 cargo bench --bench pipeline_bench
 cargo bench --bench graph_upsert_bench
 
-# 2. Run E2E integration benchmarks (captures full pipeline metrics)
-./tests/benchmark_e2e.sh --focus rust_e2e --output-dir /tmp/perf_results
+# 2. Time full indexes with your build and another one, such as the last release
+./tests/benchmark_e2e.sh --base <directory of the other knot-indexer> --output-dir /tmp/perf_results
 
-# 3. Compare against the baseline to ensure no regressions
-scripts/compare_perf_metrics.sh /tmp/perf_results .perf_metrics/baseline.json
+# 3. Compare the two builds to ensure no regressions
+scripts/compare_perf_metrics.sh /tmp/perf_results
 ```
 
 ## Architecture Overview
