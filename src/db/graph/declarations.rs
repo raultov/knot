@@ -286,8 +286,18 @@ impl From<&ResolutionEntity> for Declaration {
     }
 }
 
-/// The simple names of the supertypes of each type, by its file and FQN.
-pub type Supertypes = HashMap<(String, String), BTreeSet<String>>;
+/// A type that others are linked to as their supertype: its simple name, and
+/// where it is declared.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Supertype {
+    pub name: String,
+    pub fqn: String,
+    pub file_path: String,
+    pub repo_name: String,
+}
+
+/// The supertypes of each type, by its file and FQN.
+pub type Supertypes = HashMap<(String, String), BTreeSet<Supertype>>;
 
 #[expect(
     async_fn_in_trait,
@@ -450,7 +460,10 @@ impl DeclarationExt for GraphDb {
                      WHERE e.repo_name = $repo_name AND e.file_path IN $file_paths
                        AND e.language <> 'rust'
                      RETURN DISTINCT e.file_path AS file_path,
-                            coalesce(e.fqn, e.name) AS fqn, s.name AS supertype",
+                            coalesce(e.fqn, e.name) AS fqn, s.name AS supertype,
+                            coalesce(s.fqn, s.name) AS supertype_fqn,
+                            s.file_path AS supertype_file,
+                            s.repo_name AS supertype_repo",
                 )
                 .param("repo_name", repo_name)
                 .param("file_paths", file_paths),
@@ -458,14 +471,16 @@ impl DeclarationExt for GraphDb {
             .await
             .context("Failed to read the supertypes of the files to re-index")?;
         while let Some(row) = rows.next().await.context("Failed to fetch a supertype")? {
-            if let (Ok(file_path), Ok(fqn), Ok(supertype)) =
-                (row.get("file_path"), row.get("fqn"), row.get("supertype"))
-            {
-                supertypes
-                    .entry((file_path, fqn))
-                    .or_default()
-                    .insert(supertype);
-            }
+            let column = |name: &str| row.get::<String>(name).unwrap_or_default();
+            supertypes
+                .entry((column("file_path"), column("fqn")))
+                .or_default()
+                .insert(Supertype {
+                    name: column("supertype"),
+                    fqn: column("supertype_fqn"),
+                    file_path: column("supertype_file"),
+                    repo_name: column("supertype_repo"),
+                });
         }
         Ok(supertypes)
     }

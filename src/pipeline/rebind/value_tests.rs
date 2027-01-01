@@ -668,6 +668,172 @@ void run(Ctx *c) { auto thing = c->get(); thing->fetch(); }
     ),
 ];
 
+/// How a class extends one `Base` or another, which has the `fetch` of `$S`:
+/// `App` has a value named after the class, and `Typed` names it.
+const SAME_NAME: &[(&str, &str)] = &[
+    (
+        "TypeScript",
+        r#"
+=== Load.ts
+export class Base { fetch() {} }
+=== Save.ts
+export class Base { fetch() {} }
+=== BigDisk.ts
+import { Base } from "./$S";
+export class BigDisk<| extends Base|> {}
+=== Sub.ts
+import { BigDisk } from "./BigDisk";
+export class Sub extends BigDisk {}
+=== Typed.ts
+import { Sub } from "./Sub";
+export function typed(d: Sub) { d.fetch(); }
+=== App.ts
+export function run(c: any) { const bigDisk = c.get(); bigDisk.fetch(); }
+"#,
+    ),
+    (
+        "JavaScript, a class without a name",
+        r#"
+=== Load.js
+export class Base { fetch() {} }
+=== Save.js
+export class Base { fetch() {} }
+=== Mid.js
+import { Base } from "./$S";
+export default class<| extends Base|> {}
+=== Typed.js
+import Mid from "./Mid";
+export class Typed extends Mid { own() { this.fetch(); } }
+"#,
+    ),
+    (
+        "Python",
+        r#"
+=== load.py
+class Base:
+    def fetch(self): pass
+=== save.py
+class Base:
+    def fetch(self): pass
+=== big_disk.py
+from $s import Base
+class BigDisk<|(Base)|>:
+    pass
+=== app.py
+def run(c):
+    big_disk = c.get()
+    big_disk.fetch()
+"#,
+    ),
+    (
+        "Java, an import",
+        r#"
+=== load/Base.java
+package load; public class Base { public void fetch() {} }
+=== save/Base.java
+package save; public class Base { public void fetch() {} }
+=== q/BigDisk.java
+package q; import $s.Base; public class BigDisk<| extends Base|> { }
+=== q/Typed.java
+package q; public class Typed { void typed(BigDisk d) { d.fetch(); } }
+=== q/App.java
+package q; public class App { void run(Ctx c) { var bigDisk = c.get(); bigDisk.fetch(); } }
+"#,
+    ),
+    (
+        "Java, a package and a path",
+        r#"
+=== load/Base.java
+package load; public class Base { public void fetch() {} }
+=== save/Base.java
+package save; public class Base { public void fetch() {} }
+=== q/BigDisk.java
+package q; import $s.*; public class BigDisk<| extends Base|> { }
+=== q/Other.java
+package q; public class Other<| extends $s.Base|> { }
+=== q/App.java
+package q; public class App { void run(Ctx c) { var bigDisk = c.get(); bigDisk.fetch(); var other = c.get(); other.fetch(); } }
+"#,
+    ),
+    (
+        "Kotlin",
+        r#"
+=== load/Base.kt
+package load
+open class Base { fun fetch() {} }
+=== save/Base.kt
+package save
+open class Base { fun fetch() {} }
+=== q/BigDisk.kt
+package q
+import $s.Base
+class BigDisk<| : Base()|>
+=== q/App.kt
+package q
+fun run(c: Ctx) { val bigDisk = c.get(); bigDisk.fetch() }
+"#,
+    ),
+    (
+        "Groovy",
+        r#"
+=== load/Base.groovy
+package load
+class Base { void fetch() {} }
+=== save/Base.groovy
+package save
+class Base { void fetch() {} }
+=== q/BigDisk.groovy
+package q
+import $s.Base
+class BigDisk<| extends Base|> { }
+=== q/App.groovy
+package q
+class App { void run(c) { def bigDisk = c.get(); bigDisk.fetch() } }
+"#,
+    ),
+    (
+        "C#",
+        r#"
+=== Load.cs
+namespace Load { public class Base { public void Fetch() {} } }
+=== Save.cs
+namespace Save { public class Base { public void Fetch() {} } }
+=== BigDisk.cs
+using $S;
+namespace Q { public class BigDisk<| : Base|> { } }
+=== App.cs
+namespace Q { public class App { void Run(Ctx c) { var bigDisk = c.Get(); bigDisk.Fetch(); } } }
+"#,
+    ),
+    (
+        "C++",
+        r#"
+=== Load.h
+namespace Load { class Base { public: void fetch() {} }; }
+=== Save.h
+namespace Save { class Base { public: void fetch() {} }; }
+=== disk.h
+#include "Load.h"
+#include "Save.h"
+class BigDisk<| : public $S::Base|> {};
+=== App.cpp
+#include "disk.h"
+void run(Ctx *c) { auto bigDisk = c->get(); bigDisk->fetch(); }
+"#,
+    ),
+    (
+        "Java, one of no repository",
+        r#"
+=== load/Base.java
+package load; public class Base { public void fetch() {} }
+=== q/BigDisk.java
+package q; import $s.Base; public class BigDisk<| extends Base|> { }
+=== q/App.java
+package q; public class App { void run(Ctx c) { var bigDisk = c.get(); bigDisk.fetch(); } }
+"#,
+    ),
+];
+
 /// What the edits of each of `forms` leave aside: the calls of an unchanged file
 /// that a full index takes to another `fetch`, or to none.
 fn left_by_edits(forms: &[(&str, &str)]) -> Vec<String> {
@@ -710,5 +876,13 @@ fn a_value_is_bound_as_by_a_full_index() {
 #[test]
 fn a_supertype_is_followed_through_others() {
     let wrong = left_by_edits(THROUGH_OTHERS);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A supertype written as before is another one once its import names another
+/// module, which only its binding tells.
+#[test]
+fn a_supertype_is_told_from_one_of_the_same_name() {
+    let wrong = left_by_edits(SAME_NAME);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

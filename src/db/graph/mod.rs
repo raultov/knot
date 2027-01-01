@@ -39,7 +39,7 @@ pub struct GraphDb {
 pub use connection::ConnectExt;
 pub(crate) use connection::{MAX_RANGE_KEY_BYTES, MAX_TEXT_KEY_BYTES};
 pub use declarations::{
-    Declaration, DeclarationExt, DeclaringFile, RustFiles, StoredEdge, Supertypes,
+    Declaration, DeclarationExt, DeclaringFile, RustFiles, StoredEdge, Supertype, Supertypes,
 };
 pub(crate) use declarations::{Placed, ToldTypes, with_owners};
 pub use delete::DeleteExt;

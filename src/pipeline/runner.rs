@@ -39,7 +39,7 @@ use crate::pipeline::{
     },
     prepare::prepare_entities,
     progress::{IndexingStage, ProgressEvent, ProgressTracker},
-    rebind::{DeclaredBefore, UnchangedFiles, keep_new_edges},
+    rebind::{DeclaredBefore, Rebinding, Rebound, UnchangedFiles, keep_new_edges},
     run_lock::RunLock,
     state::{FileDependencies, IndexState, ReadHashes},
 };
@@ -190,22 +190,18 @@ async fn run_pipeline_inner(
     if files_to_parse.is_empty() && deleted_files.is_empty() {
         return Ok(RunMetrics::new(0));
     }
-    let unchanged = UnchangedFiles {
-        paths: &unchanged_files,
-        state: index_state,
-        parse_cfg: parse_config_of(cfg),
-        threads: parse_threads(cfg),
-    };
-    let rebound = match declared_before {
-        Some(before) => {
-            before
-                .rebind(&resolution_entities, unchanged, graph_db, cfg)
-                .await?
-        }
-        None => Vec::new(),
-    };
+    let rebinding = before.map(|before| Rebinding {
+        before,
+        unchanged: UnchangedFiles {
+            paths: &unchanged_files,
+            state: index_state,
+            parse_cfg: parse_config_of(cfg),
+            threads: parse_threads(cfg),
+        },
+    });
+    let rebinding = rebinding.as_ref();
     let metrics =
-        resolve_with_rebound(resolution_entities, rebound, graph_db, cfg, progress).await?;
+        resolve_with_rebound(resolution_entities, rebinding, graph_db, cfg, progress).await?;
     update_index_state(
         index_state,
         ParsedFiles {
@@ -325,16 +321,21 @@ async fn link_repositories(
 /// Resolves the references of the re-indexed files, `entities`, together with
 /// those of the unchanged files the run may have bound otherwise (issues
 /// #192, #193), and writes the relationships of the first and what differs
-/// for the second.
+/// for the second. `rebinding` tells them, `None` when the run indexed every
+/// file.
 async fn resolve_with_rebound(
     mut entities: Vec<ResolutionEntity>,
-    rebound: Vec<ResolutionEntity>,
+    rebinding: Option<&Rebinding<'_>>,
     graph_db: &GraphDb,
     cfg: &Config,
     progress: &ProgressTracker,
 ) -> Result<RunMetrics> {
     let reindexed = entities.len();
-    entities.extend(rebound);
+    let mut rebound = match rebinding {
+        Some(rebinding) => rebinding.rebind(&entities, graph_db, cfg).await?,
+        None => Rebound::default(),
+    };
+    entities.append(&mut rebound.entities);
     let metrics = resolve_relationships(&mut entities, graph_db, cfg).await?;
     // The run indexed no entity of the unchanged files.
     metrics
@@ -344,6 +345,16 @@ async fn resolve_with_rebound(
         keep_new_edges(&mut entities[reindexed..], graph_db).await?;
     }
     save_relationships(&entities, graph_db, progress).await?;
+    if let Some(rebinding) = rebinding {
+        let mut others = rebinding
+            .rebind_to_homonyms(&entities, &rebound, graph_db, cfg)
+            .await?;
+        if !others.is_empty() {
+            resolve_relationships(&mut others, graph_db, cfg).await?;
+            keep_new_edges(&mut others, graph_db).await?;
+            save_relationships(&others, graph_db, progress).await?;
+        }
+    }
     link_trait_impls(graph_db, cfg).await?;
     Ok(metrics)
 }

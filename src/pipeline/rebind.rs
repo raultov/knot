@@ -25,6 +25,7 @@ mod test_utils;
 #[cfg(test)]
 mod value_tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,8 +42,8 @@ use reexports::{Brought, Elsewhere, elsewhere, is_reexport};
 use crate::cli_tools::kinds::{PROSE_KINDS, TYPE_KINDS};
 use crate::config::Config;
 use crate::db::graph::{
-    Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, RustFiles, StoredEdge, Supertypes,
-    ToldTypes, with_owners,
+    Declaration, DeclarationExt, GraphDb, Placed, RepoQueryExt, RustFiles, StoredEdge, Supertype,
+    Supertypes, ToldTypes, with_owners,
 };
 use crate::models::value_types::{OF_FILE, imports_naming, is_import, names_told, root_of};
 use crate::models::{EntityKind, LanguageFamily, ParsedEntity, RelationshipType, ResolutionEntity};
@@ -104,6 +105,14 @@ const UNNAMED_EDGES: &[&str] = &[
 /// Python's constructor: a call of the class, or of a subclass, binds to it.
 const PYTHON_CONSTRUCTOR: &str = "__init__";
 
+/// The unchanged files that a run binds again.
+#[derive(Debug, Default)]
+pub(crate) struct Rebound {
+    pub(crate) entities: Vec<ResolutionEntity>,
+    /// What others give something from among what changed for them.
+    rebased: Mentioned,
+}
+
 /// What the files an incremental run re-indexes or removes declared before it.
 pub(crate) struct DeclaredBefore {
     declarations: BTreeSet<Declaration>,
@@ -160,33 +169,10 @@ impl DeclaredBefore {
         before != after || (self.after_unfinished_run && !after.is_empty())
     }
 
-    /// The entities of the `unchanged` files to bind again, `reindexed` being
-    /// those the run indexed.
-    pub(crate) async fn rebind(
-        self,
-        reindexed: &[ResolutionEntity],
-        unchanged: UnchangedFiles<'_>,
-        graph_db: &GraphDb,
-        cfg: &Config,
-    ) -> Result<Vec<ResolutionEntity>> {
-        let repo_name = &cfg.repo_name;
-        let changed = self.changed_by(reindexed, graph_db, cfg).await?;
-        if changed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let identities = graph_db.find_project_identities(repo_name).await?;
-        let packages = identities.iter();
-        let packages = packages
-            .filter_map(|p| NpmPackage::of(&p.fqn, &p.file_path, &p.given_names))
-            .collect();
-        let packages = Packages(packages);
-        referring_to(changed, reindexed, &packages, &unchanged).await
-    }
-
     /// What the run changed, `reindexed` being the entities it indexed: every
     /// one of them after an unfinished run.
     async fn changed_by(
-        self,
+        &self,
         reindexed: &[ResolutionEntity],
         graph_db: &GraphDb,
         cfg: &Config,
@@ -196,9 +182,9 @@ impl DeclaredBefore {
         let after: BTreeSet<Declaration> =
             with_owners(reindexed.iter().map(Placed::from).collect());
         let before = if self.after_unfinished_run {
-            self.declarations.difference(&after).cloned().collect()
+            Cow::Owned(self.declarations.difference(&after).cloned().collect())
         } else {
-            self.declarations
+            Cow::Borrowed(&self.declarations)
         };
         let mut changed = ChangedDeclarations::between(&before, &after);
         changed.csharp_projects = has_other_csharp_projects;
@@ -251,7 +237,7 @@ type SupertypeEdits = BTreeMap<(String, String), SupertypeEdit>;
 /// The [`SupertypeEdit`] of each type of `reindexed`, those with none aside.
 fn supertype_edits(stored: &Supertypes, reindexed: &[ResolutionEntity]) -> SupertypeEdits {
     // Several entities may share an FQN: a type and its `impl` blocks.
-    let mut written = Supertypes::new();
+    let mut written: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let mut names: HashMap<(&str, &str), &str> = HashMap::new();
     for entity in reindexed {
         names.insert((&entity.file_path, &entity.fqn), type_name(entity));
@@ -260,19 +246,27 @@ fn supertype_edits(stored: &Supertypes, reindexed: &[ResolutionEntity]) -> Super
             .or_default()
             .extend(supertypes_of(entity).names);
     }
-    let none = BTreeSet::new();
     let mut edits = SupertypeEdits::new();
     for (key, written) in &written {
-        let stored = stored.get(key).unwrap_or(&none);
-        if stored != written
+        let stored = stored.get(key).into_iter().flatten();
+        let stored: BTreeSet<String> = stored.map(|supertype| supertype.name.clone()).collect();
+        if stored != *written
             && let Some(name) = names.get(&(key.0.as_str(), key.1.as_str()))
         {
             let edit = edits.entry((key.0.clone(), name.to_string())).or_default();
             edit.removed |= !stored.is_subset(written);
-            edit.added.extend(written.difference(stored).cloned());
+            edit.added.extend(written.difference(&stored).cloned());
         }
     }
     edits
+}
+
+/// The npm packages of `repo_name`.
+async fn packages_in(graph_db: &GraphDb, repo_name: &str) -> Result<Packages> {
+    let identities = graph_db.find_project_identities(repo_name).await?;
+    let packages = identities.iter();
+    let packages = packages.filter_map(|p| NpmPackage::of(&p.fqn, &p.file_path, &p.given_names));
+    Ok(Packages(packages.collect()))
 }
 
 /// The name of the type that `entity` is, or is a part of: `Motor(Extra)` is one
@@ -470,15 +464,46 @@ impl ChangedDeclarations {
     /// among those added that a type of the repository or of a library has.
     fn add_supertype_edits(&mut self, edits: SupertypeEdits, declared: &HashSet<String>) {
         for ((file, name), edit) in edits {
-            if !edit.removed && !edit.added.iter().any(|name| declared.contains(name)) {
-                continue;
-            }
-            if is_unnamed_export(&name, &file) {
-                self.changed_modules.insert(file);
-            } else {
-                self.rebase_values(&name, LanguageFamily::of_file(&file));
+            if edit.removed || edit.added.iter().any(|name| declared.contains(name)) {
+                self.rebase_type(&name, &file);
             }
         }
+    }
+
+    /// What changed for others once the types of `entities` are linked: those
+    /// with a supertype that is one of `before` by its name, and another one
+    /// `after`. What is `rebased` is known already.
+    fn to_homonyms(
+        before: &Supertypes,
+        after: &Supertypes,
+        entities: &[ResolutionEntity],
+        rebased: &Mentioned,
+    ) -> Self {
+        let none = BTreeSet::new();
+        let mut changed = Self::default();
+        for entity in entities {
+            let key = (entity.file_path.clone(), entity.fqn.clone());
+            let Some(before) = before.get(&key) else {
+                continue;
+            };
+            let written = supertypes_of(entity).names;
+            let kept = before.iter().map(|supertype| &supertype.name);
+            let kept: BTreeSet<&String> = kept.filter(|name| written.contains(*name)).collect();
+            let of_kept = |all: &BTreeSet<Supertype>| -> BTreeSet<Supertype> {
+                let all = all
+                    .iter()
+                    .filter(|supertype| kept.contains(&supertype.name));
+                all.cloned().collect()
+            };
+            let name = type_name(entity);
+            let family = LanguageFamily::of_file(&entity.file_path);
+            let is_known =
+                family.is_some_and(|it| rebased.values.contains(&(it, name.to_string())));
+            if !is_known && of_kept(before) != of_kept(after.get(&key).unwrap_or(&none)) {
+                changed.rebase_type(name, &entity.file_path);
+            }
+        }
+        changed
     }
 
     /// Record that a Rust file no longer says `fact`, or says it now
@@ -670,6 +695,15 @@ impl ChangedDeclarations {
     fn rebase(&mut self, name: &str) {
         self.mentioned.names.insert(name.to_string());
         self.rebased.names.insert(name.to_string());
+    }
+
+    /// Record that the type `name` of `file` has other supertypes.
+    fn rebase_type(&mut self, name: &str, file: &str) {
+        if is_unnamed_export(name, file) {
+            self.changed_modules.insert(file.to_string());
+        } else {
+            self.rebase_values(name, LanguageFamily::of_file(file));
+        }
     }
 
     /// Record that the values of the type `name` have other methods: the files of
@@ -981,14 +1015,87 @@ pub(crate) struct UnchangedFiles<'a> {
     pub(crate) threads: usize,
 }
 
-/// The entities of the unchanged files referring to what the run `changed`,
-/// `reindexed` being those it indexed.
+impl UnchangedFiles<'_> {
+    /// The files that none of `entities` is of.
+    fn without_those_of(&self, entities: &[ResolutionEntity]) -> Vec<PathBuf> {
+        let read: HashSet<&str> = entities.iter().map(|e| e.file_path.as_str()).collect();
+        let root = &self.parse_cfg.repo_root;
+        let others = self.paths.iter();
+        let others = others.filter(|path| !read.contains(to_repo_relative(path, root).as_str()));
+        others.cloned().collect()
+    }
+
+    fn only<'a>(&'a self, paths: &'a [PathBuf]) -> UnchangedFiles<'a> {
+        UnchangedFiles {
+            paths,
+            state: self.state,
+            parse_cfg: self.parse_cfg.clone(),
+            threads: self.threads,
+        }
+    }
+}
+
+/// The binding again of the references of the files that a run left as they
+/// were, by what those it indexed declared `before`.
+pub(crate) struct Rebinding<'a> {
+    pub(crate) before: &'a DeclaredBefore,
+    pub(crate) unchanged: UnchangedFiles<'a>,
+}
+
+impl Rebinding<'_> {
+    /// The unchanged files to bind again, `reindexed` being the entities the run
+    /// indexed.
+    pub(crate) async fn rebind(
+        &self,
+        reindexed: &[ResolutionEntity],
+        graph_db: &GraphDb,
+        cfg: &Config,
+    ) -> Result<Rebound> {
+        let changed = self.before.changed_by(reindexed, graph_db, cfg).await?;
+        if changed.is_empty() {
+            return Ok(Rebound::default());
+        }
+        let packages = packages_in(graph_db, &cfg.repo_name).await?;
+        referring_to(changed, reindexed, &packages, &self.unchanged).await
+    }
+
+    /// The entities of the other unchanged files to bind again, once the edges of
+    /// `entities`, those the run indexed and those of the files of `rebound`, are
+    /// stored: a supertype written as before may be another one of its name, which
+    /// its edge alone tells.
+    pub(crate) async fn rebind_to_homonyms(
+        &self,
+        entities: &[ResolutionEntity],
+        rebound: &Rebound,
+        graph_db: &GraphDb,
+        cfg: &Config,
+    ) -> Result<Vec<ResolutionEntity>> {
+        let before = &self.before.supertypes;
+        let files: BTreeSet<&String> = before.keys().map(|(file, _)| file).collect();
+        let files: Vec<String> = files.into_iter().cloned().collect();
+        let repo_name = &cfg.repo_name;
+        let after = graph_db.supertypes_in_files(repo_name, &files).await?;
+        let known = &rebound.rebased;
+        let changed = ChangedDeclarations::to_homonyms(before, &after, entities, known);
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let others = self.unchanged.without_those_of(entities);
+        let others = self.unchanged.only(&others);
+        let packages = packages_in(graph_db, repo_name).await?;
+        let rebound = referring_to(changed, entities, &packages, &others).await?;
+        Ok(rebound.entities)
+    }
+}
+
+/// The unchanged files referring to what the run `changed`, `reindexed` being
+/// the entities it indexed.
 async fn referring_to(
     mut changed: ChangedDeclarations,
     reindexed: &[ResolutionEntity],
     packages: &Packages,
     unchanged: &UnchangedFiles<'_>,
-) -> Result<Vec<ResolutionEntity>> {
+) -> Result<Rebound> {
     changed.name_modules(packages);
     let compiled_otherwise = changed.compiled_otherwise.clone();
     let mut rebased = std::mem::take(&mut changed.rebased);
@@ -1027,7 +1134,7 @@ async fn referring_to(
             "Binding again the references of {read} unchanged file(s) mentioning a changed declaration"
         );
     }
-    Ok(entities)
+    Ok(Rebound { entities, rebased })
 }
 
 /// Once the references of `entities`, those of the unchanged files a run
@@ -1811,18 +1918,32 @@ mod tests {
         ResolutionEntity::from(&entity)
     }
 
+    /// The supertypes that the types of `app.py` are linked to, each by its name
+    /// and its file.
+    fn linked(types: &[(&str, &str, &str)]) -> Supertypes {
+        let types = types.iter().map(|(fqn, supertype, file)| {
+            let supertype = Supertype {
+                name: supertype.to_string(),
+                fqn: supertype.to_string(),
+                file_path: file.to_string(),
+                repo_name: "repo".to_string(),
+            };
+            let key = ("app.py".to_string(), fqn.to_string());
+            (key, BTreeSet::from([supertype]))
+        });
+        types.collect()
+    }
+
     /// A type given other supertypes changes what its subtypes inherit; one
     /// written as before does not, a supertype no file declares being only a
     /// name to look up.
     #[test]
     fn supertypes_are_compared_with_the_linked_ones() {
-        let stored: Supertypes = [("Same", "Base"), ("Moved", "Old"), ("Dropped", "Base")]
-            .into_iter()
-            .map(|(fqn, supertype)| {
-                let key = ("app.py".to_string(), fqn.to_string());
-                (key, BTreeSet::from([supertype.to_string()]))
-            })
-            .collect();
+        let stored = linked(&[
+            ("Same", "Base", "a.py"),
+            ("Moved", "Old", "a.py"),
+            ("Dropped", "Base", "a.py"),
+        ]);
         let reindexed = [
             parsed("Same", &["models.Base"]),
             parsed("Moved", &["New"]),
@@ -1846,6 +1967,29 @@ mod tests {
         let mut changed = ChangedDeclarations::default();
         changed.rebase("Moved");
         assert!(mentions(&changed, "a.py", "class A(Moved): pass"));
+    }
+
+    /// One written as before is another type when it is linked elsewhere, or no
+    /// longer. What the run told already is left out.
+    #[test]
+    fn a_supertype_linked_elsewhere_is_another_one() {
+        let before = linked(&[("Same", "Base", "a.py"), ("Moved", "Old", "a.py")]);
+        let reindexed = [parsed("Same", &["Base"]), parsed("Moved", &["New"])];
+        let none = Mentioned::default();
+        let known = Mentioned {
+            values: BTreeSet::from([(LanguageFamily::Python, "Same".to_string())]),
+            ..Mentioned::default()
+        };
+        let moved = ("Moved", "New", "a.py");
+        for (after, rebased, expected) in [
+            (linked(&[("Same", "Base", "a.py"), moved]), &none, &[][..]),
+            (linked(&[("Same", "Base", "b.py"), moved]), &none, &["Same"]),
+            (linked(&[moved]), &none, &["Same"]),
+            (linked(&[("Same", "Base", "b.py"), moved]), &known, &[]),
+        ] {
+            let changed = ChangedDeclarations::to_homonyms(&before, &after, &reindexed, rebased);
+            assert_eq!(changed.rebased.names, names(expected), "{after:?}");
+        }
     }
 
     /// Issue #313: a value of no written type is one of the class it is named

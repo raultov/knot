@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::{ChangedDeclarations, Packages, UnchangedFiles, referring_to, supertype_edits};
 use crate::cli_tools::kinds::TYPE_KINDS;
 use crate::db::graph::{
-    DeclaringFile, Placed, RustFile, RustFiles, Supertypes, ToldTypes, with_owners,
+    DeclaringFile, Placed, RustFile, RustFiles, Supertype, Supertypes, ToldTypes, with_owners,
 };
 use crate::models::{EntityKind, RelationshipType, ResolutionEntity};
 use crate::pipeline::ingest::resolve_reference_intents;
@@ -48,7 +48,7 @@ fn edges(entities: &[ResolutionEntity]) -> BTreeMap<String, BTreeSet<String>> {
 /// The supertypes that the types of `entities`, linked by a full index, have in
 /// the `files`, as the graph gives them.
 fn linked_supertypes(entities: &[ResolutionEntity], is_read: impl Fn(&str) -> bool) -> Supertypes {
-    let names: HashMap<_, _> = entities.iter().map(|e| (e.uuid, &e.name)).collect();
+    let types: HashMap<_, _> = entities.iter().map(|e| (e.uuid, e)).collect();
     let mut supertypes = Supertypes::new();
     for entity in entities {
         let file = &entity.file_path;
@@ -59,10 +59,16 @@ fn linked_supertypes(entities: &[ResolutionEntity], is_read: impl Fn(&str) -> bo
             )
         });
         for (supertype, _) in linked.filter(|_| is_read(file) && !file.ends_with(".rs")) {
+            let supertype = types[supertype];
             supertypes
                 .entry((file.clone(), entity.fqn.clone()))
                 .or_default()
-                .insert(names[supertype].clone());
+                .insert(Supertype {
+                    name: supertype.name.clone(),
+                    fqn: supertype.fqn.clone(),
+                    file_path: supertype.file_path.clone(),
+                    repo_name: String::new(),
+                });
         }
     }
     supertypes
@@ -114,7 +120,8 @@ pub(super) fn rerun(before: &Tree, after: &Tree) -> [BTreeSet<String>; 3] {
     for entities in [&mut was, &mut is] {
         resolve_reference_intents(entities);
     }
-    let linked = linked_supertypes(&was, |file| !is_unchanged(file));
+    let [linked, relinked] =
+        [&was, &is].map(|entities| linked_supertypes(entities, |file| !is_unchanged(file)));
     let types = is
         .iter()
         .filter(|e| TYPE_KINDS.contains(&e.kind.to_string().as_str()));
@@ -150,7 +157,15 @@ pub(super) fn rerun(before: &Tree, after: &Tree) -> [BTreeSet<String>; 3] {
     let packages = Packages::default();
     let bound = referring_to(changed, &reindexed, &packages, &unchanged);
     let bound = runtime.block_on(bound).expect("the files bound again");
-    let bound: BTreeSet<String> = bound.into_iter().map(|e| e.file_path).collect();
+    let mut entities = [reindexed, bound.entities].concat();
+    let changed = ChangedDeclarations::to_homonyms(&linked, &relinked, &entities, &bound.rebased);
+    let others = unchanged.without_those_of(&entities);
+    let unchanged = unchanged.only(&others);
+    let others = referring_to(changed, &entities, &packages, &unchanged);
+    let others = runtime.block_on(others).expect("the other files");
+    entities.extend(others.entities);
+    let bound = entities.into_iter().map(|e| e.file_path);
+    let bound: BTreeSet<String> = bound.filter(|file| is_unchanged(file)).collect();
 
     let [was, is] = [&was, &is].map(|entities| edges(entities));
     let other = is.iter().filter(|(file, _)| is_unchanged(file));

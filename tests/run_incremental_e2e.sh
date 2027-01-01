@@ -78,7 +78,8 @@
 #     every other language: replaced, removed, added, or edited a level up, and
 #     so for the type itself, deleted and added (issue #313)
 # 48. Calls follow a superclass that everything of a module brings, one of a
-#     class exported without a name, and one of a library
+#     class exported without a name, one of a library, and one replaced by
+#     another of the same name
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1801,7 +1802,7 @@ expect_value_calls Load "another superclass a level up"
 echo -e "${GREEN}✓ Every edit of a superclass, and of the class itself, gives the callers of a full index${NC}"
 
 echo ""
-echo "Test 48: calls follow the superclasses of whole modules, of classes without a name and of libraries..."
+echo "Test 48: calls follow the superclasses of whole modules, of classes without a name, of libraries and of the same name..."
 THROUGH_DIR="$WORK_DIR/through"
 THROUGH_LIB="$WORK_DIR/through_lib"
 THROUGH_REPO="incremental_through_e2e_repo"
@@ -1810,6 +1811,8 @@ for module in load save; do
     printf 'export class Base { fetch() {} }\n' > "$THROUGH_DIR/star/$module.ts"
     printf 'export class Of_%s { drain() {} }\n' "$module" > "$THROUGH_DIR/unnamed/$module.js"
     printf 'class Base:\n    def pull(self): pass\n' > "$THROUGH_DIR/shop/$module.py"
+    mkdir -p "$THROUGH_DIR/vats/$module"
+    printf 'package qa.%s;\npublic class Vat {\n  public void pour() {}\n}\n' "$module" > "$THROUGH_DIR/vats/$module/Vat.java"
 done
 printf 'import { Base } from "./kinds";\nexport class Disk extends Base {}\n' > "$THROUGH_DIR/star/disk.ts"
 printf 'import { Disk } from "./disk";\nexport function star(d: Disk) { d.fetch(); }\n' > "$THROUGH_DIR/star/app.ts"
@@ -1821,11 +1824,14 @@ back_pom through-app "<dependencies><dependency><groupId>qa.back</groupId><artif
 printf 'package qa.back;\npublic class Tank {\n  public void flow() {}\n}\n' > "$THROUGH_LIB/Tank.java"
 printf 'package qa.app;\npublic class Typed {\n  public void typed(Hose h) { h.flow(); }\n}\n' > "$THROUGH_DIR/Typed.java"
 printf 'package qa.app;\npublic class Named {\n  public void named(Ctx c) { var hose = c.get(); hose.flow(); }\n}\n' > "$THROUGH_DIR/Named.java"
+printf 'package qa.app;\npublic class SmallJar extends Jar {\n  public void small() { pour(); }\n}\n' > "$THROUGH_DIR/SmallJar.java"
+printf 'package qa.app;\npublic class Cellar {\n  public void cellar(Ctx c) { var jar = c.get(); jar.pour(); }\n}\n' > "$THROUGH_DIR/Cellar.java"
 through_modules() { # <load or save> <what the class of the library's one extends>
     printf 'export * from "./%s";\n' "$1" > "$THROUGH_DIR/star/kinds.ts"
     printf 'import { Of_%s } from "./%s";\nexport default class extends Of_%s {}\n' "$1" "$1" "$1" > "$THROUGH_DIR/unnamed/mid.js"
     printf 'from .%s import *\n' "$1" > "$THROUGH_DIR/shop/__init__.py"
     printf 'package qa.app;\nimport qa.back.Tank;\npublic class Hose %s{}\n' "$2" > "$THROUGH_DIR/Hose.java"
+    printf 'package qa.app;\nimport qa.%s.Vat;\npublic class Jar extends Vat {}\n' "$1" > "$THROUGH_DIR/Jar.java"
 }
 # The file each of the calls goes to.
 through_calls() {
@@ -1835,17 +1841,21 @@ through_calls() {
 index_repo "$THROUGH_LIB" "$THROUGH_REPO-lib" --clean
 through_modules load ""
 expect_full_index_edges "$THROUGH_DIR" "$THROUGH_REPO" "a full index"
-[ "$(through_calls)" = "package shop/load.py
+[ "$(through_calls)" = "cellar vats/load/Vat.java
+package shop/load.py
+small vats/load/Vat.java
 star star/load.ts
 unnamed unnamed/load.js" ] || fail "a full index: got the calls" "$(through_calls)"
 through_modules save "extends Tank "
 expect_full_index_edges "$THROUGH_DIR" "$THROUGH_REPO" "other superclasses"
-[ "$(through_calls)" = "named Tank.java
+[ "$(through_calls)" = "cellar vats/save/Vat.java
+named Tank.java
 package shop/save.py
+small vats/save/Vat.java
 star star/save.ts
 typed Tank.java
 unnamed unnamed/save.js" ] || fail "other superclasses: got the calls" "$(through_calls)"
-echo -e "${GREEN}✓ A superclass is followed through modules, classes without a name and libraries${NC}"
+echo -e "${GREEN}✓ A superclass is followed through modules, classes without a name, libraries and its namesakes${NC}"
 
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1897,7 +1907,7 @@ echo "  ✓ Calls and members follow the classes of their own module or project 
 echo "  ✓ Rust callers follow the globs their names come through, at any depth (#303)"
 echo "  ✓ Rust callers follow the traits of the type their value is named after (#308)"
 echo "  ✓ Callers follow the superclass of the type their value is named after, in every language (#313)"
-echo "  ✓ Calls follow the superclasses that whole modules, classes without a name and libraries give"
+echo "  ✓ Calls follow the superclasses that whole modules, classes without a name and libraries give, or one of the same name"
 echo ""
 
 exit 0
