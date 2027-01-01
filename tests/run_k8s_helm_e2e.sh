@@ -485,6 +485,32 @@ rm -rf "$TRIM_DIR"
 echo -e "${GREEN}✓ .Values.endKey is one variable, whatever the spaces around it${NC}"
 
 echo ""
+echo "Test 17: a resource added after those that name it is linked to them..."
+LATER_DIR="$(mktemp -d)"
+LATER_REPO="k8s_scratch_later_e2e_repo"
+printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: shell}\nspec:\n  volumes:\n    - {name: a, configMap: {name: web-config}}\n' \
+    > "$LATER_DIR/pod.yaml"
+printf 'apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: front}\nspec:\n  defaultBackend: {service: {name: web}}\n' \
+    > "$LATER_DIR/ingress.yaml"
+later_references() { scratch_edges "$LATER_REPO" REFERENCES | sed 's|k8s:default/||g'; }
+later_resources() {
+    printf 'apiVersion: v1\nkind: ConfigMap\nmetadata: {name: web-config}\n---\napiVersion: v1\nkind: Service\nmetadata: {name: %s}\n' "$1" \
+        > "$LATER_DIR/later.yaml"
+}
+scratch_index "$LATER_DIR" "$LATER_REPO" --include-config-files --clean
+scratch_expect "$(later_references)" "" "references to resources no file declares"
+later_resources web
+scratch_index "$LATER_DIR" "$LATER_REPO" --include-config-files
+scratch_expect "$(later_references)" "Ingress/front REFERENCES Service/web,Pod/shell REFERENCES ConfigMap/web-config" \
+    "references once later.yaml declares them"
+later_resources api
+scratch_index "$LATER_DIR" "$LATER_REPO" --include-config-files
+scratch_expect "$(later_references)" "Pod/shell REFERENCES ConfigMap/web-config" \
+    "references once the Service has another name"
+rm -rf "$LATER_DIR"
+echo -e "${GREEN}✓ The Pod and the Ingress follow the resources of a file indexed after them${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All K8s/Helm E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"

@@ -80,6 +80,9 @@ const UNREFERRED_KINDS: &[&str] = &[
 /// The kind of a VCL file, and of the `include` lines naming one.
 const VCL_FILE_KIND: &str = "vcl_version";
 
+/// What the kinds of the resources of Kubernetes start with.
+const K8S_KINDS: &str = "k8s_";
+
 /// The kinds of a part of a class of Objective-C, and of its properties.
 const OBJC_CATEGORY_KIND: &str = "objc_category";
 const OBJC_PROPERTY_KIND: &str = "objc_property";
@@ -602,6 +605,13 @@ impl ChangedDeclarations {
                 let name = path.rsplit('/').next().map(str::to_string);
                 self.mentioned.names.extend(name);
             }
+            return;
+        }
+        if kind.starts_with(K8S_KINDS)
+            && let Some((_, resource)) = declaration.name.split_once(' ')
+        {
+            // `Service web`, which the others write as `web`.
+            self.mentioned.names.insert(resource.to_string());
             return;
         }
         let family = LanguageFamily::of_file(&declaration.file_path);
@@ -1165,6 +1175,18 @@ mod tests {
         let local = changed(std::slice::from_ref(&old), &[made_local]);
         assert_eq!(local.mentioned.names, helper);
         assert_eq!(changed(&[], &[old]).mentioned.names, helper);
+    }
+
+    /// The name of a Kubernetes resource starts with its kind, which those
+    /// using it do not write beside it.
+    #[test]
+    fn a_kubernetes_resource_is_mentioned_by_its_own_name() {
+        let service = Declaration {
+            name: "Service web".to_string(),
+            ..declaration("web.yaml", "k8s:default/Service/web", "k8s_service", "")
+        };
+        let changed = changed(&[], &[service]);
+        assert_eq!(changed.mentioned.names, names(&["web"]));
     }
 
     /// Issue #297: the Rust files that other crates compile are bound again, and
