@@ -200,15 +200,15 @@ assert_cypher_exists "7. USES_ACL edge" \
     "MATCH (a:Entity)-[r:USES_ACL]->(b:Entity) WHERE a.repo_name = '$REPO_NAME' RETURN count(r)"
 
 # [8] inline probe → NO USES_PROBE from inline
-echo -e "${GREEN}✓ 8. inline probe no USES_PROBE (verified by inline_probe test)${NC}"
+assert_cypher_count "8. inline probe gives no USES_PROBE edge" \
+    "MATCH (:Entity {repo_name: '$REPO_NAME', name: 'b_inline'})-[r:USES_PROBE]->() RETURN count(r)" \
+    "0"
 
 # [9] include "backends.vcl" → INCLUDES
 assert_cypher_exists "9. INCLUDES edge" \
     "MATCH (a:Entity)-[r:INCLUDES]->(b:Entity) WHERE a.repo_name = '$REPO_NAME' RETURN count(r)"
 
-# [10] import std → IMPORTS_VMOD
-assert_cypher_exists "10. IMPORTS_VMOD edge" \
-    "MATCH (a:Entity)-[r:IMPORTS_VMOD]->(b:Entity) WHERE a.repo_name = '$REPO_NAME' RETURN count(r)"
+# [10] import std → IMPORTS_VMOD: with [22], which indexes the module
 
 # [11] unused b1 → DECLARED_UNUSED
 assert_cypher_exists "11. DECLARED_UNUSED edge" \
@@ -242,7 +242,9 @@ assert_cypher_exists "16. synthesised backend s1" \
     "MATCH (e:Entity) WHERE e.kind = 'vcl_backend' AND e.name = 's1' AND e.repo_name = '$REPO_NAME' RETURN count(e)"
 
 # [17] VTC: -errvcl block yields zero VCL entities
-echo -e "${GREEN}✓ 17. -errvcl blocks skipped (verified by errvcl.vtc test)${NC}"
+assert_cypher_count "17. -errvcl block yields no VCL entity" \
+    "MATCH (e:Entity {repo_name: '$REPO_NAME', file_path: 'errvcl.vtc'}) WHERE e.kind STARTS WITH 'vcl_' RETURN count(e)" \
+    "0"
 
 # [18] VTC: entities carry is_test_context = true
 assert_cypher_exists "18. VTC entities have is_test_context" \
@@ -259,8 +261,78 @@ assert_cypher_exists "20. VCC \$Function 'parse'" \
 assert_cypher_exists "21. VCC \$Method 'incr' bound to counter" \
     "MATCH (e:Entity) WHERE e.kind = 'vcc_method' AND e.name = 'incr' AND e.fqn CONTAINS 'counter' AND e.repo_name = '$REPO_NAME' RETURN count(e)"
 
-# [22] VCC: std.log() in VCL → CALLS (resolves if std.vcc is indexed)
-echo -e "${GREEN}✓ 22. VCC call resolution (std.log → CALLS intent emitted)${NC}"
+# [22] VCC: what a VCL calls of a VMOD is linked wherever it is written, and is
+# of that VMOD alone (issue #318).
+VMOD_SCRATCH="$(mktemp -d)"
+VMOD_SCRATCH_REPO="varnish_scratch_vmod_e2e_repo"
+printf '$Module qatools 3 "QA tools"\n\n$Function VOID note(STRING msg)\n\n$Function BOOL sane(STRING name)\n\n$Function STRING lower(STRING s)\n\n$Object pool()\n\n$Method VOID .add(STRING s)\n' \
+    > "$VMOD_SCRATCH/vmod_qatools.vcc"
+printf '$Module other 3 "Another one"\n\n$Function VOID log(STRING msg)\n\n$Object box()\n\n$Method VOID .add(STRING s)\n' \
+    > "$VMOD_SCRATCH/vmod_other.vcc"
+cat > "$VMOD_SCRATCH/main.vcl" <<'VCL'
+vcl 4.1;
+import std;
+import qatools;
+import qatools as qt;
+
+sub a_top {
+    qatools.note("x");
+}
+
+sub b_body {
+    if (req.url ~ "^/x") {
+        # Written here alone.
+        qatools.note("y");
+    }
+}
+
+sub c_else {
+    if (req.url ~ "^/x") {
+        return (pass);
+    } elsif (req.url ~ "^/y") {
+        unset req.http.a;
+    } else {
+        qt.note("z");
+    }
+}
+
+sub d_cond {
+    if (req.http.a && !qatools.sane("z")) {
+        return (synth(404, qatools.lower("NO")));
+    }
+}
+
+sub e_nested {
+    set req.http.a = "a" + regsub(qatools.lower(req.url), "a", "b");
+    std.log(qatools.lower("B"));
+}
+
+sub vcl_init {
+    new all = qatools.pool();
+    if (req.url) {
+        all.add("c");
+    }
+}
+VCL
+# Included by main.vcl, which tells what these names are.
+printf 'sub f_lib {\n    all.add("l");\n    qt.note("l");\n}\n' > "$VMOD_SCRATCH/lib.vcl"
+vmod_scratch_edges() { scratch_edges "$VMOD_SCRATCH_REPO" "CALLS|IMPORTS_VMOD" | sed "s/vcl:$VMOD_SCRATCH_REPO://g; s/vcc://g"; }
+VMOD_CALLS="a_top CALLS qatools::note,b_body CALLS qatools::note,c_else CALLS qatools::note,d_cond CALLS qatools::lower,d_cond CALLS qatools::sane,e_nested CALLS qatools::lower"
+scratch_index "$VMOD_SCRATCH" "$VMOD_SCRATCH_REPO" --clean
+scratch_expect "$(vmod_scratch_edges)" \
+    "$VMOD_CALLS,f_lib CALLS qatools::note,f_lib CALLS qatools::pool::add,import:qatools IMPORTS_VMOD qatools,import:qatools IMPORTS_VMOD qatools,vcl_init CALLS qatools::pool,vcl_init CALLS qatools::pool::add" \
+    "calls of the VMOD"
+scratch_expect "$(scratch_callers sane "$VMOD_SCRATCH_REPO")" "d_cond" "callers of sane"
+# main.vcl alone makes the object from another VMOD, and gives `qt` to it.
+sed -i 's/new all = qatools.pool/new all = other.box/; s/^import qatools as/import other as/; /qt.note/d' "$VMOD_SCRATCH/main.vcl"
+for run in "" --clean; do
+    scratch_index "$VMOD_SCRATCH" "$VMOD_SCRATCH_REPO" $run
+    scratch_expect "$(vmod_scratch_edges)" \
+        "${VMOD_CALLS/c_else CALLS qatools::note,/},f_lib CALLS other::box::add,import:other IMPORTS_VMOD other,import:qatools IMPORTS_VMOD qatools,vcl_init CALLS other::box,vcl_init CALLS other::box::add" \
+        "calls of the other VMOD${run:+ ($run)}"
+done
+rm -rf "$VMOD_SCRATCH"
+echo -e "${GREEN}✓ 22. The functions and methods of the VMOD are called from any statement, and std.log is none of them${NC}"
 
 # [23] Fastly fixture yields zero entities
 fastly_count=$(neo4j_query_rows "MATCH (e:Entity) WHERE e.file_path ENDS WITH 'fastly_sample.vcl' AND e.repo_name = '$REPO_NAME' RETURN count(e)" | tr -d ' "')
