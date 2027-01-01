@@ -8,7 +8,9 @@ mod batch;
 mod resolve;
 
 pub use batch::ingest_batch;
-pub(crate) use resolve::cross_repo::{find_declaring_consumers, resolve_declared_dependencies};
+pub(crate) use resolve::cross_repo::{
+    find_declaring_consumers, find_own_dependencies, resolve_declared_dependencies,
+};
 pub(crate) use resolve::module_paths::{
     IMPORTED_AS, NpmPackage, PACKAGE_ENTRY, imported_package, is_below, relative_module,
 };

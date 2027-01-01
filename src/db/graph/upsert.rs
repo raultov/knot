@@ -565,7 +565,17 @@ pub trait UpsertExt {
         version: &str,
     ) -> Result<()>;
     async fn upsert_repository_node(&self, repo_name: &str) -> Result<()>;
-    async fn upsert_repo_dependency(&self, from_repo: &str, to_repo: &str) -> Result<()>;
+    /// Link `from_repo` to `to_repo`, on which it depends, or only its tests,
+    /// fixtures and examples do ([`RepoDependency::by_fixtures`]). The edge
+    /// takes the place of one of the other type.
+    ///
+    /// [`RepoDependency::by_fixtures`]: super::RepoDependency::by_fixtures
+    async fn upsert_repo_dependency(
+        &self,
+        from_repo: &str,
+        to_repo: &str,
+        by_fixtures: bool,
+    ) -> Result<()>;
     /// Persist the embedding-model marker on the repository's `:Repository`
     /// node. Deliberately its own method (not a widened
     /// `upsert_repository*`): the marker must not depend on cross-repo
@@ -911,23 +921,39 @@ impl UpsertExt for GraphDb {
         self.upsert_repository(repo_name, "none", "", "", "").await
     }
 
-    /// Create a DEPENDS_ON relationship between two repositories.
-    async fn upsert_repo_dependency(&self, from_repo: &str, to_repo: &str) -> Result<()> {
+    /// One statement writes the edge and deletes the other: with two, another
+    /// run could find neither, and take `to_repo` for none of the repositories
+    /// that its references may name.
+    async fn upsert_repo_dependency(
+        &self,
+        from_repo: &str,
+        to_repo: &str,
+        by_fixtures: bool,
+    ) -> Result<()> {
+        let (rel_type, other) = if by_fixtures {
+            ("FIXTURES_DEPEND_ON", "DEPENDS_ON")
+        } else {
+            ("DEPENDS_ON", "FIXTURES_DEPEND_ON")
+        };
+        let cypher = format!(
+            "MATCH (from:Repository {{name: $from_repo}})
+             MATCH (to:Repository {{name: $to_repo}})
+             MERGE (from)-[:{rel_type}]->(to)
+             WITH from, to
+             MATCH (from)-[other:{other}]->(to)
+             DELETE other"
+        );
         self.graph
             .run(
-                query(
-                    "MATCH (from:Repository {name: $from_repo})
-                     MATCH (to:Repository {name: $to_repo})
-                     MERGE (from)-[:DEPENDS_ON]->(to)",
-                )
-                .param("from_repo", from_repo)
-                .param("to_repo", to_repo),
+                query(&cypher)
+                    .param("from_repo", from_repo)
+                    .param("to_repo", to_repo),
             )
             .await
             .context(format!(
-                "Failed to create DEPENDS_ON relationship from '{from_repo}' to '{to_repo}'"
+                "Failed to create {rel_type} relationship from '{from_repo}' to '{to_repo}'"
             ))?;
-        info!("Created DEPENDS_ON: {from_repo} -> {to_repo}");
+        info!("Created {rel_type}: {from_repo} -> {to_repo}");
         Ok(())
     }
     /// Persist the embedding-model marker on this repository's `:Repository`

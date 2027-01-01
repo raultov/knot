@@ -246,17 +246,8 @@ async fn run_deps_command(
             utils::print_stdout(&serde_json::to_string_pretty(&json_result).unwrap_or_default());
         }
         OutputFormat::Table | OutputFormat::Markdown => {
-            let diagnostics = if json_result.as_array().is_some_and(|a| a.is_empty()) {
-                Some(cli_tools::collect_deps_diagnostics(repo_name, reverse, graph_db).await?)
-            } else {
-                None
-            };
-            let formatted = cli_tools::format_deps_output_with_diagnostics(
-                repo_name,
-                reverse,
-                &json_result,
-                diagnostics.as_ref(),
-            );
+            let formatted =
+                cli_tools::describe_deps(repo_name, reverse, &json_result, graph_db).await?;
             utils::print_with_pager(&formatted);
         }
     }

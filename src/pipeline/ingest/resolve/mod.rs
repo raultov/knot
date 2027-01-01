@@ -38,8 +38,8 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::graph::{
-    DEPENDENCY_DEPTH, DeclaredSupertypes, EntityMappings, GraphDb, RelationshipChunk, RepoQueryExt,
-    RustFile, RustType, StoredEntity, SupertypeContextExt, UpsertExt,
+    DeclaredSupertypes, EntityMappings, GraphDb, RelationshipChunk, RustFile, RustType,
+    StoredEntity, SupertypeContextExt, UpsertExt,
 };
 use crate::models::{
     CallIntent, EntityKind, ImportScope, LanguageFamily, ReferenceIntent, RelationshipType,
@@ -78,11 +78,11 @@ pub async fn resolve_and_save_relationships_with_progress(
     Ok(metrics)
 }
 
-/// The repositories `cfg`'s build files make it depend on, up to
-/// [`DEPENDENCY_DEPTH`] levels away.
+/// The repositories `cfg`'s build files make it depend on, those of its
+/// fixtures included.
 async fn auto_dependencies(graph_db: &GraphDb, cfg: &Config) -> Vec<String> {
     graph_db
-        .find_repo_dependencies(&cfg.repo_name, DEPENDENCY_DEPTH)
+        .dependencies_of_scope(std::slice::from_ref(&cfg.repo_name), None)
         .await
         .unwrap_or_default()
 }

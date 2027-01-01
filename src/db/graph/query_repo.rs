@@ -73,8 +73,6 @@ fn repo_identity(row: &neo4rs::Row) -> RepoIdentity {
     reason = "async trait method is required for the db interfaces"
 )]
 pub trait RepoQueryExt {
-    async fn find_repo_dependencies(&self, repo_name: &str, max_depth: u32) -> Result<Vec<String>>;
-    async fn find_repo_dependents(&self, repo_name: &str, max_depth: u32) -> Result<Vec<String>>;
     async fn find_build_dependencies(&self, repo_name: &str) -> Result<Vec<BuildDependencyRow>>;
     /// [`RepoQueryExt::find_build_dependencies`] of several repositories, each
     /// after the one declaring it. Used by cross-repo linking so a consumer
@@ -83,6 +81,9 @@ pub trait RepoQueryExt {
         &self,
         repo_names: &[String],
     ) -> Result<Vec<(String, BuildDependencyRow)>>;
+    /// The build manifests of `repo_names`, each after its repository: the
+    /// files with a `project_identity` or a `build_dependency` entity.
+    async fn find_manifests(&self, repo_names: &[String]) -> Result<Vec<(String, String)>>;
     async fn find_repository_identity(&self, repo_name: &str) -> Result<Option<RepoIdentity>>;
     /// The identity of every repository, after its name.
     async fn find_repository_identities(&self) -> Result<Vec<(String, RepoIdentity)>>;
@@ -95,11 +96,14 @@ pub trait RepoQueryExt {
         needles: &[String],
         exclude_repo: &str,
     ) -> Result<Vec<(String, BuildDependencyRow)>>;
-    /// The `DEPENDS_ON` edges from `repo_names`, as (consumer, dependency).
-    async fn find_direct_dependencies(
+    /// The edges of either type within `max_depth` hops of `repo_names`, to the
+    /// repositories they depend on or, `reverse`, from those depending on them.
+    async fn find_dependency_edges(
         &self,
         repo_names: &[String],
-    ) -> Result<Vec<(String, String)>>;
+        max_depth: u32,
+        reverse: bool,
+    ) -> Result<Vec<RepoDependency>>;
     /// The embedding-model markers of the requested repositories.
     ///
     /// An empty `repo_names` slice ⇒ every `:Repository` node. Repositories
@@ -112,17 +116,8 @@ pub trait RepoQueryExt {
     ) -> Result<Vec<crate::startup_guard::RepoEmbedMarker>>;
     /// Whether the graph holds any entity of `repo_name`.
     async fn holds_repo(&self, repo_name: &str) -> Result<bool>;
-    /// Shared traversal behind [`RepoQueryExt::find_repo_dependencies`] and
-    /// [`RepoQueryExt::find_repo_dependents`]: the two directions differ only
-    /// in the edge pattern.
-    async fn traverse_depends_on(
-        &self,
-        repo_name: &str,
-        max_depth: u32,
-        reverse: bool,
-    ) -> Result<Vec<String>>;
-    /// The `DEPENDS_ON` edges reached by [`RepoQueryExt::traverse_depends_on`],
-    /// as `(parent, child)` pairs oriented away from `repo_name`.
+    /// The `DEPENDS_ON` edges within `max_depth` hops of `repo_name`, in one
+    /// direction, as `(parent, child)` pairs oriented away from it.
     async fn depends_on_edges(
         &self,
         repo_name: &str,
@@ -141,13 +136,28 @@ pub struct RepoIdentity {
     pub version: String,
 }
 
-/// A `build_dependency` entity: a dependency as one manifest declares it.
+/// The `build_dependency` entities of a repository with one name: a dependency
+/// as its manifests declare it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BuildDependencyRow {
     pub name: String,
-    /// The language of the manifest (`xml` for a `pom.xml`, `gradle`,
+    /// The language of the manifests (`xml` for a `pom.xml`, `gradle`,
     /// `toml`, …), which tells how to read `name` (issue #186).
     pub language: String,
+    /// Their repo-relative paths.
+    pub manifests: Vec<String>,
+}
+
+/// An edge between two repositories.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RepoDependency {
+    pub consumer: String,
+    /// The repository it depends on.
+    pub on: String,
+    /// Whether only the tests, the fixtures and the examples of `consumer` do:
+    /// a `FIXTURES_DEPEND_ON` edge, where that of the repository itself is a
+    /// `DEPENDS_ON` (issue #311). There is never one of each.
+    pub by_fixtures: bool,
 }
 
 /// A `project_identity` entity: what one manifest declares the project to be.
@@ -173,8 +183,9 @@ pub struct BuiltArtifact {
 }
 
 impl GraphDb {
-    /// The `repo_name`, `dep_name` and `language` columns of `q`, which reads
-    /// `build_dependency` entities; `context` describes a failure to run it.
+    /// The `repo_name`, `dep_name`, `language` and `manifests` columns of `q`,
+    /// which reads `build_dependency` entities; `context` describes a failure
+    /// to run it.
     async fn declared_dependencies(
         &self,
         q: neo4rs::Query,
@@ -184,8 +195,12 @@ impl GraphDb {
         let mut declared = Vec::new();
         while let Some(row) = rows.next().await.context(context)? {
             if let (Ok(repo_name), Ok(name)) = (row.get("repo_name"), row.get("dep_name")) {
-                let language = row.get("language").unwrap_or_default();
-                declared.push((repo_name, BuildDependencyRow { name, language }));
+                let dependency = BuildDependencyRow {
+                    name,
+                    language: row.get("language").unwrap_or_default(),
+                    manifests: row.get("manifests").unwrap_or_default(),
+                };
+                declared.push((repo_name, dependency));
             }
         }
         Ok(declared)
@@ -193,17 +208,6 @@ impl GraphDb {
 }
 
 impl RepoQueryExt for GraphDb {
-    /// Find all repositories that this repo depends on (transitive, up to max_depth).
-    async fn find_repo_dependencies(&self, repo_name: &str, max_depth: u32) -> Result<Vec<String>> {
-        self.traverse_depends_on(repo_name, max_depth, false).await
-    }
-
-    /// Find all repositories that depend on this repo (reverse lookup,
-    /// transitive, up to max_depth).
-    async fn find_repo_dependents(&self, repo_name: &str, max_depth: u32) -> Result<Vec<String>> {
-        self.traverse_depends_on(repo_name, max_depth, true).await
-    }
-
     /// All persisted `build_dependency` entities of a repository, including
     /// those from manifests that the current incremental batch did not
     /// reparse.
@@ -224,13 +228,30 @@ impl RepoQueryExt for GraphDb {
         let q = query(
             "MATCH (e:Entity)
              WHERE e.kind = 'build_dependency' AND e.repo_name IN $repo_names
-             RETURN DISTINCT e.repo_name AS repo_name, e.name AS dep_name,
-                    coalesce(e.language, '') AS language
+             RETURN e.repo_name AS repo_name, e.name AS dep_name,
+                    coalesce(e.language, '') AS language,
+                    collect(DISTINCT e.file_path) AS manifests
              ORDER BY repo_name, dep_name, language",
         )
         .param("repo_names", repo_names.to_vec());
         self.declared_dependencies(q, "Failed to query persisted build dependencies")
             .await
+    }
+
+    async fn find_manifests(&self, repo_names: &[String]) -> Result<Vec<(String, String)>> {
+        let q = query(
+            "MATCH (e:Entity)
+             WHERE e.kind IN ['project_identity', 'build_dependency']
+               AND e.repo_name IN $repo_names
+             RETURN DISTINCT e.repo_name AS repo_name, e.file_path AS manifest",
+        )
+        .param("repo_names", repo_names.to_vec());
+        self.column_pairs(
+            q,
+            ["repo_name", "manifest"],
+            "Failed to query the manifests of repositories",
+        )
+        .await
     }
 
     /// The build-system identity recorded on a `:Repository` node, or `None`
@@ -371,8 +392,9 @@ impl RepoQueryExt for GraphDb {
              WHERE e.name CONTAINS needle
                AND e.kind = 'build_dependency'
                AND e.repo_name <> $exclude_repo
-             RETURN DISTINCT e.repo_name AS repo_name, e.name AS dep_name,
-                    coalesce(e.language, '') AS language
+             RETURN e.repo_name AS repo_name, e.name AS dep_name,
+                    coalesce(e.language, '') AS language,
+                    collect(DISTINCT e.file_path) AS manifests
              ORDER BY repo_name, dep_name, language",
         )
         .param("needles", needles.to_vec())
@@ -381,23 +403,35 @@ impl RepoQueryExt for GraphDb {
             .await
     }
 
-    async fn find_direct_dependencies(
+    async fn find_dependency_edges(
         &self,
         repo_names: &[String],
-    ) -> Result<Vec<(String, String)>> {
-        let q = query(
-            "MATCH (consumer:Repository)-[:DEPENDS_ON]->(on:Repository)
-             WHERE consumer.name IN $repo_names
-             RETURN consumer.name AS consumer, on.name AS repo_name
-             ORDER BY consumer, repo_name",
-        )
-        .param("repo_names", repo_names.to_vec());
-        self.column_pairs(
-            q,
-            ["consumer", "repo_name"],
-            "Failed to query the DEPENDS_ON edges of repositories",
-        )
-        .await
+        max_depth: u32,
+        reverse: bool,
+    ) -> Result<Vec<RepoDependency>> {
+        let context = "Failed to query the edges between repositories";
+        let start = if reverse { "on" } else { "consumer" };
+        let cypher = format!(
+            "MATCH p = (consumer:Repository)
+                       -[:DEPENDS_ON|FIXTURES_DEPEND_ON*1..{max_depth}]->(on:Repository)
+             WHERE {start}.name IN $repo_names
+             UNWIND relationships(p) AS d
+             WITH DISTINCT d
+             RETURN startNode(d).name AS consumer, endNode(d).name AS repo_name,
+                    type(d) = 'FIXTURES_DEPEND_ON' AS by_fixtures
+             ORDER BY consumer, repo_name, by_fixtures"
+        );
+        let q = query(&cypher).param("repo_names", repo_names.to_vec());
+        let mut rows = self.graph.execute(q).await.context(context)?;
+        let mut edges = Vec::new();
+        while let Some(row) = rows.next().await.context(context)? {
+            edges.push(RepoDependency {
+                consumer: row.get("consumer")?,
+                on: row.get("repo_name")?,
+                by_fixtures: row.get("by_fixtures")?,
+            });
+        }
+        Ok(edges)
     }
 
     async fn repo_embed_markers(
@@ -451,41 +485,6 @@ impl RepoQueryExt for GraphDb {
             )
             .await?;
         Ok(!first.is_empty())
-    }
-
-    /// Traverse the `DEPENDS_ON` graph from `repo_name` up to `max_depth`
-    /// hops, in the requested direction (forward = dependencies of the repo,
-    /// reverse = repositories that depend on it).
-    ///
-    /// One shared builder keeps the forward and reverse queries in lockstep
-    /// (same depth semantics, same self-exclusion, same ordering) — the two
-    /// directions differ only in the edge pattern, so two handwritten
-    /// builders would be a drift hazard and a near-duplicate pair.
-    async fn traverse_depends_on(
-        &self,
-        repo_name: &str,
-        max_depth: u32,
-        reverse: bool,
-    ) -> Result<Vec<String>> {
-        let edges = self.depends_on_edges(repo_name, max_depth, reverse).await?;
-        let names: Vec<String> = edges
-            .into_iter()
-            .map(|(_, child)| child)
-            .filter(|child| child != repo_name)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-
-        info!(
-            "Found {} {} of '{repo_name}' (depth {max_depth})",
-            names.len(),
-            if reverse {
-                "dependents"
-            } else {
-                "dependencies"
-            }
-        );
-        Ok(names)
     }
 
     /// The `DEPENDS_ON` edges on the paths of at most `max_depth` hops from
@@ -688,7 +687,134 @@ fn most_common_language(languages: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{most_common_language, primary_language};
+    use std::collections::BTreeSet;
+
+    use super::{
+        GraphDb, RepoDependency, RepoQueryExt, most_common_language, primary_language, query,
+    };
+    use crate::db::graph::test_utils::{
+        ALLOWED_REPOS_PREFIX, connect_test_db, wipe_allowed_repos_graph, write_allowed_repos_graph,
+    };
+    use crate::db::graph::{DeleteExt, UpsertExt};
+
+    /// `name`, as a repository of the test graph.
+    fn repo(name: &str) -> String {
+        format!("{ALLOWED_REPOS_PREFIX}{name}")
+    }
+
+    /// `<edges> | <listed> | <scope>` of `name`: the repositories it is linked
+    /// to, those of its fixtures alone in brackets, those `knot deps` lists, and
+    /// those its code may name.
+    async fn told_from(graph_db: &GraphDb, name: &str) -> String {
+        let root = [repo(name)];
+        let edges = graph_db.find_dependency_edges(&root, 1, false).await;
+        let edges = edges.expect("the edges").into_iter().map(|edge| {
+            if edge.by_fixtures {
+                format!("[{}]", edge.on)
+            } else {
+                edge.on
+            }
+        });
+        let listed = graph_db.depends_on_edges(&root[0], 3, false).await;
+        let listed = listed.expect("the pairs").into_iter().map(|(_, on)| on);
+        let listed: BTreeSet<String> = listed.collect();
+        let scope = graph_db.dependencies_of_scope(&root, None).await;
+        [
+            Vec::from_iter(edges),
+            Vec::from_iter(listed),
+            scope.expect("the scope"),
+        ]
+        .map(|names| names.join(" "))
+        .join(" | ")
+        .replace(ALLOWED_REPOS_PREFIX, "")
+    }
+
+    /// Issue #311: `app` depends on `lib` and `other`, and `gone` on `lib` and
+    /// `app`. The edge between two repositories has the type last written.
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn test_two_repositories_have_one_edge() {
+        let graph_db = connect_test_db().await;
+        write_allowed_repos_graph(&graph_db).await;
+        let link = async |consumer: &str, on: &str, by_fixtures: bool| {
+            let (consumer, on) = (repo(consumer), repo(on));
+            let linked = graph_db.upsert_repo_dependency(&consumer, &on, by_fixtures);
+            linked.await.expect("the edge is written");
+        };
+        link("gone", "app", false).await;
+        link("app", "other", true).await;
+        let of_fixtures = told_from(&graph_db, "app").await;
+        let of_consumer = told_from(&graph_db, "gone").await;
+        let into_other = [repo("other")];
+        let into_other = graph_db.find_dependency_edges(&into_other, 1, true).await;
+        link("app", "other", false).await;
+        let own = told_from(&graph_db, "app").await;
+        link("app", "other", true).await;
+        for on in [repo("lib"), repo("other")] {
+            let deleted = graph_db.delete_repo_dependency(&repo("app"), &on).await;
+            deleted.expect("the edge is deleted");
+        }
+        let deleted = told_from(&graph_db, "app").await;
+        wipe_allowed_repos_graph(&graph_db).await;
+
+        assert_eq!(of_fixtures, "lib [other] | lib | lib other");
+        // What the fixtures of `app` depend on is nothing to `gone`.
+        assert_eq!(of_consumer, "app lib | app lib | app lib");
+        let edge = RepoDependency {
+            consumer: repo("app"),
+            on: repo("other"),
+            by_fixtures: true,
+        };
+        assert_eq!(into_other.expect("the edges"), [edge]);
+        assert_eq!(own, "lib other | lib other | lib other");
+        assert_eq!(deleted, " |  | ");
+    }
+
+    /// Issue #311: a dependency comes with every manifest declaring it, from
+    /// either query, and one that declares none is a manifest too.
+    #[ignore = "requires the E2E Neo4j (AGENTS.md, \"Ignored tests\")"]
+    #[tokio::test]
+    async fn test_dependencies_come_with_their_manifests() {
+        let graph_db = connect_test_db().await;
+        wipe_allowed_repos_graph(&graph_db).await;
+        let write = "UNWIND [['project_identity', 'shop', 'package.json'],
+                 ['build_dependency', 'npm:lodash:^4', 'test/package.json'],
+                 ['build_dependency', 'npm:lodash:^4', 'examples/package.json'],
+                 ['build_dependency', 'npm:react:^19', 'test/package.json'],
+                 ['config_property', 'npm:lodash', 'config/lodash.json']] AS row
+             CREATE (:Entity {uuid: $repo + row[1] + row[2], repo_name: $repo, kind: row[0],
+                 name: row[1], file_path: row[2], language: 'json'})";
+        let write = query(write).param("repo", repo("shop"));
+        let written = graph_db.graph.run(write).await;
+        written.expect("the test graph is written");
+        let repos = [repo("shop")];
+        let declared = graph_db.find_declared_dependencies(&repos).await;
+        // Both needles are in the name of one dependency.
+        let needles = ["npm:lodash:", "lodash:^4"].map(str::to_string);
+        let naming = graph_db.find_dependency_candidates(&needles, "").await;
+        let manifests = graph_db.find_manifests(&repos).await;
+        wipe_allowed_repos_graph(&graph_db).await;
+
+        let told = |rows: anyhow::Result<Vec<(String, super::BuildDependencyRow)>>| {
+            let mut rows = rows.expect("the dependencies");
+            rows.retain(|(consumer, _)| *consumer == repo("shop"));
+            let rows = rows.into_iter().map(|(_, mut dependency)| {
+                dependency.manifests.sort();
+                format!("{} {}", dependency.name, dependency.manifests.join(" "))
+            });
+            Vec::from_iter(rows)
+        };
+        let lodash = "npm:lodash:^4 examples/package.json test/package.json";
+        assert_eq!(told(declared), [lodash, "npm:react:^19 test/package.json"]);
+        assert_eq!(told(naming), [lodash]);
+        let mut manifests = manifests.expect("the manifests");
+        manifests.sort();
+        let files = ["examples/package.json", "package.json", "test/package.json"];
+        assert_eq!(
+            manifests,
+            files.map(|file| (repo("shop"), file.to_string()))
+        );
+    }
 
     fn langs(counts: &[(&str, usize)]) -> Vec<String> {
         counts

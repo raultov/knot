@@ -35,7 +35,8 @@ const UNPUBLISHED_DIRECTORIES: [&str; 17] = [
 
 /// Whether `manifest`, a repo-relative path, is that of a fixture or of an
 /// example. These are often named like a real package, whose place they must
-/// not take.
+/// not take, and what they depend on is no dependency of the repository (issue
+/// #311).
 pub(super) fn is_unpublished(manifest: &str) -> bool {
     let directories = manifest.rsplit_once('/').map_or("", |(path, _)| path);
     directories
@@ -173,6 +174,7 @@ mod tests {
         BuildDependencyRow {
             name: name.to_string(),
             language: language.to_string(),
+            manifests: Vec::new(),
         }
     }
 

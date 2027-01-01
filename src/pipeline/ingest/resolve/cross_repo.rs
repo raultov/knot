@@ -7,8 +7,8 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::db::graph::{
-    BuildDependencyRow, DeleteExt, GraphDb, ProjectIdentityRow, RepoIdentity, RepoQueryExt,
-    UpsertExt,
+    BuildDependencyRow, DeleteExt, GraphDb, ProjectIdentityRow, RepoDependency, RepoIdentity,
+    RepoQueryExt, UpsertExt,
 };
 use crate::models::{EntityKind, ResolutionEntity};
 use builders::{Builders, is_unpublished};
@@ -44,13 +44,23 @@ pub async fn link_cross_repo_dependencies(
     link_dependencies(&cfg.repo_name, &artifacts, graph_db).await
 }
 
-/// A `DEPENDS_ON` edge: the consumer, and the repository it depends on.
+/// The ends of an edge: the consumer, and the repository it depends on.
 type Edge<'a> = (&'a str, &'a str);
 
-/// Gives `repo_name`, which builds `artifacts`, the `DEPENDS_ON` edges its
-/// declarations tell, and gives theirs to the repositories that declare one of
-/// them, or did until this run. Net contract: after a run of either side of a
-/// dependency, the edges are those a run of the consumer gives (issue #296).
+/// What tells an edge. Of several, the first in this order counts: what the
+/// consumer itself declares, then the first by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Told<'a> {
+    /// See [`RepoDependency::by_fixtures`].
+    by_fixtures: bool,
+    /// The name of the dependency, as it is declared.
+    declared_as: &'a str,
+}
+
+/// Gives `repo_name`, which builds `artifacts`, the edges its declarations
+/// tell, and gives theirs to the repositories that declare one of them, or did
+/// until this run. Net contract: after a run of either side of a dependency,
+/// the edges are those a run of the consumer gives (issue #296).
 ///
 /// All of it is read from the graph, not from what the run indexed: the
 /// manifests it did not re-parse are what makes re-indexing a consumer create
@@ -61,50 +71,105 @@ async fn link_dependencies(
     graph_db: &GraphDb,
 ) -> Result<()> {
     let declaring = find_declaring(repo_name, artifacts, graph_db).await?;
-    let linked = graph_db.depends_on_edges(repo_name, 1, true).await?;
+    let linked = graph_db
+        .find_dependency_edges(&[repo_name.to_string()], 1, true)
+        .await?;
     let consumers: BTreeSet<String> = declaring
         .into_iter()
         .flatten()
         .map(|(consumer, _)| consumer)
-        .chain(linked.into_iter().map(|(_, consumer)| consumer))
+        .chain(linked.into_iter().map(|edge| edge.consumer))
         .chain([repo_name.to_string()])
         .collect();
     let consumers: Vec<String> = consumers.into_iter().collect();
 
     let declared = graph_db.find_declared_dependencies(&consumers).await?;
     let builders = find_builders(declared.iter().map(|(_, named)| named), graph_db).await?;
-    let told = told_edges(&declared, &builders);
-    let stored = graph_db.find_direct_dependencies(&consumers).await?;
-    let stored: BTreeSet<Edge> = stored.iter().map(|(a, b)| (&**a, &**b)).collect();
-
-    let stale = stored.iter().filter(|edge| !told.contains_key(edge));
-    for (consumer, on) in changeable(repo_name, artifacts, &builders, stale.copied()) {
-        graph_db.delete_repo_dependency(consumer, on).await?;
-        info!("Cross-repo link removed: '{consumer}' -> '{on}' (no dependency is on it)");
-    }
-    for ((consumer, on), named) in told.iter().filter(|(edge, _)| !stored.contains(edge)) {
-        graph_db.upsert_repo_dependency(consumer, on).await?;
-        info!("Cross-repo link: '{consumer}' -> '{on}' (via build dependency: {named})");
+    let with_own = with_own_manifest(graph_db.find_manifests(&consumers).await?);
+    let told = told_edges(&declared, &builders, &with_own);
+    let stored = graph_db.find_dependency_edges(&consumers, 1, false).await?;
+    for ((consumer, on), told) in changes(repo_name, artifacts, &builders, &told, &stored) {
+        if let Some(told) = told {
+            graph_db
+                .upsert_repo_dependency(consumer, on, told.by_fixtures)
+                .await?;
+            info!(
+                "Cross-repo link: '{consumer}' -> '{on}' (via build dependency: {})",
+                told.declared_as
+            );
+        } else {
+            graph_db.delete_repo_dependency(consumer, on).await?;
+            info!("Cross-repo link removed: '{consumer}' -> '{on}' (no dependency is on it)");
+        }
     }
     Ok(())
 }
 
-/// The edges that what each repository has `declared` tells, with the first
-/// dependency telling each.
+/// The repositories with a manifest outside their tests, fixtures and examples.
+/// `manifests` gives all of theirs, each after its repository.
+fn with_own_manifest(manifests: Vec<(String, String)>) -> BTreeSet<String> {
+    let own = manifests
+        .into_iter()
+        .filter(|(_, manifest)| !is_unpublished(manifest));
+    own.map(|(repo_name, _)| repo_name).collect()
+}
+
+/// Whether `dependency` is none of `consumer` itself: only its tests, fixtures
+/// and examples declare it (issue #311). A repository that is not one of those
+/// `with_own` manifests holds examples alone, and has their dependencies.
+fn is_of_fixtures(
+    consumer: &str,
+    dependency: &BuildDependencyRow,
+    with_own: &BTreeSet<String>,
+) -> bool {
+    with_own.contains(consumer) && dependency.manifests.iter().all(|file| is_unpublished(file))
+}
+
+/// The edges that what each repository has `declared` tells.
 fn told_edges<'a>(
     declared: &'a [(String, BuildDependencyRow)],
     builders: &'a Builders,
-) -> BTreeMap<Edge<'a>, &'a str> {
-    let mut told = BTreeMap::new();
+    with_own: &BTreeSet<String>,
+) -> BTreeMap<Edge<'a>, Told<'a>> {
+    let mut edges = BTreeMap::new();
     for (consumer, dependency) in declared {
         if let Some(on) = builders.repository_of(consumer, dependency)
             && on != consumer
         {
-            told.entry((consumer.as_str(), on))
-                .or_insert(dependency.name.as_str());
+            let told = Told {
+                by_fixtures: is_of_fixtures(consumer, dependency, with_own),
+                declared_as: &dependency.name,
+            };
+            let first = edges.entry((consumer.as_str(), on)).or_insert(told);
+            *first = told.min(*first);
         }
     }
-    told
+    edges
+}
+
+/// What a run of `repo_name`, which builds `artifacts`, writes for the edges
+/// `stored` to be those `told`: each one that is missing, that nothing tells any
+/// more or that is of the other type, with what tells it now.
+fn changes<'a>(
+    repo_name: &str,
+    artifacts: &BTreeSet<String>,
+    builders: &Builders,
+    told: &BTreeMap<Edge<'a>, Told<'a>>,
+    stored: &'a [RepoDependency],
+) -> BTreeMap<Edge<'a>, Option<Told<'a>>> {
+    let ends = |edge: &'a RepoDependency| (edge.consumer.as_str(), edge.on.as_str());
+    let wrong = stored.iter().filter(|edge| {
+        let told = told.get(&ends(edge));
+        told.is_none_or(|told| told.by_fixtures != edge.by_fixtures)
+    });
+    let wrong = changeable(repo_name, artifacts, builders, wrong.map(ends));
+    let stored: BTreeSet<Edge> = stored.iter().map(ends).collect();
+    let missing = told.keys().filter(|edge| !stored.contains(edge));
+    wrong
+        .into_iter()
+        .chain(missing.copied())
+        .map(|edge| (edge, told.get(&edge).copied()))
+        .collect()
 }
 
 /// Those of `edges` that a run of `repo_name`, which builds `artifacts`, can
@@ -418,6 +483,19 @@ pub(crate) async fn resolve_declared_dependencies(
         .collect())
 }
 
+/// What `repo_name` itself declares: not what only its fixtures do
+/// ([`is_of_fixtures`]).
+pub(crate) async fn find_own_dependencies(
+    repo_name: &str,
+    graph_db: &GraphDb,
+) -> Result<Vec<BuildDependencyRow>> {
+    let mut declared = graph_db.find_build_dependencies(repo_name).await?;
+    let manifests = graph_db.find_manifests(&[repo_name.to_string()]).await?;
+    let with_own = with_own_manifest(manifests);
+    declared.retain(|dependency| !is_of_fixtures(repo_name, dependency, &with_own));
+    Ok(declared)
+}
+
 /// What the other repositories declare that names one of the `artifacts`
 /// `repo_name` builds, each after the repository declaring it. Another one may
 /// build it too: [`Builders::repository_of`] tells which it is on.
@@ -451,7 +529,8 @@ async fn find_declaring(
 }
 
 /// Indexed repositories that depend on `repo_name`, known as `identity`, or on
-/// a module of it, mapped to the first declared name that resolves to it.
+/// a module of it, mapped to the first declared name that resolves to it. One
+/// whose fixtures alone do is none of them ([`is_of_fixtures`]).
 ///
 /// `Ok(None)` means the question is **unanswerable**: neither this repository
 /// nor a module of it has a matchable build identity (`reverse_sweep_needle`
@@ -476,13 +555,13 @@ pub(crate) async fn find_declaring_consumers(
     };
 
     let builders = find_builders(declaring.iter().map(|(_, named)| named), graph_db).await?;
-    let mut consumers = BTreeMap::new();
-    for (consumer, dependency) in declaring {
-        if builders.repository_of(&consumer, &dependency) == Some(repo_name) {
-            consumers.entry(consumer).or_insert(dependency.name);
-        }
-    }
-    Ok(Some(consumers))
+    let consumers: Vec<String> = declaring.iter().map(|(name, _)| name.clone()).collect();
+    let with_own = with_own_manifest(graph_db.find_manifests(&consumers).await?);
+    let consumers = told_edges(&declaring, &builders, &with_own)
+        .into_iter()
+        .filter(|((_, on), told)| *on == repo_name && !told.by_fixtures)
+        .map(|((consumer, _), told)| (consumer.to_string(), told.declared_as.to_string()));
+    Ok(Some(consumers.collect()))
 }
 
 #[cfg(test)]
@@ -822,16 +901,18 @@ mod tests {
     /// literal in `find_build_dependencies` /
     /// `find_dependency_candidates` (`src/db/graph/query_repo.rs`) — if the
     /// `EntityKind` string table ever drifts, those queries would silently
-    /// return nothing.
+    /// return nothing. So would `find_manifests`, which reads both.
     #[test]
     fn test_build_dependency_kind_string_matches_cypher_literal() {
         assert_eq!(EntityKind::BuildDependency.to_string(), "build_dependency");
+        assert_eq!(EntityKind::ProjectIdentity.to_string(), "project_identity");
     }
 
     fn probes(language: &str, name: &str) -> Vec<(&'static str, String, String)> {
         let dependency = BuildDependencyRow {
             name: name.to_string(),
             language: language.to_string(),
+            manifests: Vec::new(),
         };
         dependency_lookup_probes(&dependency)
             .into_iter()
@@ -995,11 +1076,16 @@ mod tests {
             let dependency = BuildDependencyRow {
                 name: name.to_string(),
                 language: "xml".to_string(),
+                manifests: vec!["pom.xml".to_string()],
             };
             ("app".to_string(), dependency)
         });
-        let told = told_edges(&declared, &builders);
-        assert_eq!(told, BTreeMap::from([(("app", "fork"), "qa:api:1.0")]));
+        let told = told_edges(&declared, &builders, &BTreeSet::new());
+        let api_1 = Told {
+            by_fixtures: false,
+            declared_as: "qa:api:1.0",
+        };
+        assert_eq!(told, BTreeMap::from([(("app", "fork"), api_1)]));
 
         let api = BTreeSet::from(["maven:qa:api".to_string()]);
         let stale = [("app", "lib"), ("app", "other")];
@@ -1010,6 +1096,99 @@ mod tests {
         assert_eq!(changed("app", &BTreeSet::new()), stale);
         assert_eq!(changed("other", &BTreeSet::new()), [("app", "other")]);
         assert_eq!(changed("unrelated", &BTreeSet::new()), []);
+    }
+
+    // ─── What only fixtures and examples declare (issue #311) ──────────────
+
+    /// The root manifest of `shop` declares nothing, that of `app` what its
+    /// fixture does, and `demos` holds an example alone. The fixture of `site`
+    /// and the package itself depend on two packages of one repository.
+    #[test]
+    fn a_dependency_of_fixtures_alone_is_told_apart() {
+        const FIXTURE: &str = "test/fixtures/sample/package.json";
+        const EXAMPLE: &str = "Examples/basic/package.json";
+        let built = ["lodash", "aa-lodash-fp"].map(|name| BuiltArtifact {
+            repo_name: "lodash".to_string(),
+            fqn: format!("npm:{name}"),
+            file_path: format!("packages/{name}/package.json"),
+            is_private: false,
+        });
+        let builders = Builders::of([], built);
+        let declared = [
+            ("shop", "npm:lodash:^4", vec![FIXTURE]),
+            ("app", "npm:lodash:^4", vec![FIXTURE, "package.json"]),
+            ("demos", "npm:lodash:^4", vec![EXAMPLE]),
+            ("site", "npm:aa-lodash-fp:^4", vec![FIXTURE]),
+            ("site", "npm:lodash:^4", vec!["packages/site/package.json"]),
+        ];
+        let manifests = declared
+            .iter()
+            .flat_map(|(repo, _, manifests)| manifests.iter().map(move |file| (*repo, *file)))
+            .chain([("shop", "package.json"), ("demos", FIXTURE)])
+            .map(|(repo, file)| (repo.to_string(), file.to_string()));
+        let with_own = with_own_manifest(manifests.collect());
+        let declared = declared.map(|(consumer, name, manifests)| {
+            let dependency = BuildDependencyRow {
+                name: name.to_string(),
+                language: "json".to_string(),
+                manifests: manifests.into_iter().map(str::to_string).collect(),
+            };
+            (consumer.to_string(), dependency)
+        });
+        let expected = [
+            ("app", false),
+            ("demos", false),
+            ("shop", true),
+            ("site", false),
+        ]
+        .map(|(consumer, by_fixtures)| {
+            let told = Told {
+                by_fixtures,
+                declared_as: "npm:lodash:^4",
+            };
+            ((consumer, "lodash"), told)
+        });
+        let told = told_edges(&declared, &builders, &with_own);
+        assert_eq!(told, BTreeMap::from(expected));
+    }
+
+    /// The edge from `shop` to `lodash` is one of its fixtures, and it has none
+    /// to `react`. A run of either side gives it the type it has, once, and one
+    /// of another repository leaves it as it is, unless there is none.
+    #[test]
+    fn an_edge_takes_the_type_that_is_told() {
+        let told = Told {
+            by_fixtures: true,
+            declared_as: "npm:lodash:^4",
+        };
+        let edge = |on: &str, by_fixtures: bool| RepoDependency {
+            consumer: "shop".to_string(),
+            on: on.to_string(),
+            by_fixtures,
+        };
+        let (own, of_fixtures) = (edge("lodash", false), edge("lodash", true));
+        let linked = Some((("shop", "lodash"), Some(told)));
+        let removed = Some((("shop", "react"), None));
+        for (run_of, stored, expected) in [
+            ("shop", vec![own.clone()], linked),
+            ("lodash", vec![own.clone()], linked),
+            ("app", vec![own.clone()], None),
+            ("app", vec![], linked),
+            ("lodash", vec![of_fixtures.clone()], None),
+            ("lodash", vec![own, of_fixtures.clone()], linked),
+            (
+                "shop",
+                vec![of_fixtures.clone(), edge("react", true)],
+                removed,
+            ),
+            ("app", vec![of_fixtures, edge("react", true)], None),
+        ] {
+            let told = BTreeMap::from([(("shop", "lodash"), told)]);
+            let no_artifact = BTreeSet::new();
+            let changed = changes(run_of, &no_artifact, &Builders::default(), &told, &stored);
+            let expected: BTreeMap<_, _> = expected.into_iter().collect();
+            assert_eq!(changed, expected, "a run of {run_of} on {stored:?}");
+        }
     }
 
     // ─── Reverse sweep needles ─────────────────────────────────────────────

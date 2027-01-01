@@ -30,6 +30,8 @@
 //! - Returns a Markdown tree of dependency repository names.
 //! - When `reverse: true`, returns repositories that depend ON the target
 //!   (transitive, up to `max_depth`).
+//! - Repositories linked through tests, fixtures and examples alone are not in
+//!   the tree: a line after it names the direct ones.
 //! - Empty results are explained in the response text with a three-way
 //!   classification: the repository is not indexed; it declares no build
 //!   dependencies; it declares N dependencies of which some RESOLVE to an
@@ -68,6 +70,7 @@ use crate::mcp_handler::KnotMcpHandler;
                    Use reverse mode for impact analysis before making breaking changes in shared libraries. \
                    \n\nBehaviour & Return: Read-only graph traversal with no side effects. \
                    Returns a Markdown tree of repository names, each under the one it was reached from. Empty results mean no DEPENDS_ON relationships exist for that repo. \
+                   Repositories linked through tests, fixtures and examples alone are not in the tree: a line after it names the direct ones. \
                    Empty lookups are explained in the response text with a three-way classification: \
                    declares-but-resolves-without-edge (stale graph, re-index hint), declares-but-nothing-resolves (not indexed), \
                    or nothing declared; the reverse direction names consumers that declare the repo without an edge yet. \
@@ -139,20 +142,9 @@ impl ListRepoDependenciesTool {
         // dependencies declared but no indexed repo resolves, repo not
         // indexed, or genuinely no declared dependencies. Never a bare
         // "No dependencies found."
-        let diagnostics = if json_result.as_array().is_some_and(|a| a.is_empty()) {
-            cli_tools::collect_deps_diagnostics(repo_name, reverse, graph_db)
-                .await
-                .ok()
-        } else {
-            None
-        };
-
-        let mut formatted = cli_tools::format_deps_output_with_diagnostics(
-            repo_name,
-            reverse,
-            &json_result,
-            diagnostics.as_ref(),
-        );
+        let mut formatted = cli_tools::describe_deps(repo_name, reverse, &json_result, graph_db)
+            .await
+            .map_err(|e| CallToolError::from_message(format!("Query error: {e}")))?;
         if let Some(notice) = depth_notice {
             formatted.push('\n');
             formatted.push_str(&notice);

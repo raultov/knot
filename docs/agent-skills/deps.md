@@ -50,6 +50,13 @@ here `my-app` declares `auth-lib` and `billing-api`, and `crypto-core` comes
 through `auth-lib`. A repository reached by several paths is listed once,
 under its shortest one (`--depth 1` lists the direct dependencies only).
 
+What only the tests, fixtures and examples of the repository depend on is not in
+the tree. A line after it names those repositories:
+
+```
+Only its tests, fixtures and examples declare a build dependency on: `mock-kit`
+```
+
 ### JSON
 
 ```json
@@ -62,6 +69,7 @@ under its shortest one (`--depth 1` lists the direct dependencies only).
 
 `depth` counts the hops from the queried repository; `via` names the
 repository a transitive one is reached through (`null` for a direct one).
+What only tests, fixtures and examples depend on is left out.
 
 ### Reverse with `--reverse`
 
@@ -71,6 +79,8 @@ repository a transitive one is reached through (`null` for a direct one).
 +-- my-app
 +-- admin-portal
 +-- mobile-app
+
+Only the tests, fixtures and examples of these declare a build dependency on it: `playground`
 ```
 
 ## When to Use Deps
@@ -139,6 +149,11 @@ dependency declares it. Name the method: `knot callers "TokenVerifier"` lists
 who references the class itself, not the calls to its methods. To see the
 callers in every consumer, search the library instead
 (`--repo auth-lib`).
+
+The calls made from the tests, fixtures and examples of `my-app` into what only
+they depend on are resolved in the same way, and found from `my-app`. This goes
+no further: what the fixtures of `auth-lib` depend on is not looked up for
+`my-app`.
 
 ## Workflow Patterns
 
@@ -234,6 +249,12 @@ diff /tmp/deps-before.json /tmp/deps-after.json
   directory such as `test`, `fixtures`, `examples` or `demo`, or a nested
   `package.json` with `"private": true`, does not stand for the package it
   names, unless the repository is known by it.
+- **Dependencies of fixtures and examples are told apart**: when only manifests
+  under those directories declare a dependency, its edge is `FIXTURES_DEPEND_ON`
+  instead of `DEPENDS_ON`: a line after the tree names it, and the JSON leaves it
+  out. Another manifest declaring it makes it a dependency like any other. A
+  repository with no other manifest is one of examples, and has their
+  dependencies.
 - **Helm chart dependencies are not linked**: no repository is identified by
   its chart, so a chart dependency resolves to nothing. This is a known
   limitation (candidate for a follow-up fix).
@@ -283,7 +304,8 @@ Other empty-result explanations:
 - `Repository \`X\` is not indexed.` — the queried name has no `:Repository`
   node; check the spelling against `knot repos`.
 - `No dependencies found: \`X\` declares no build dependencies on other
-  projects` — its manifests declare none, or only some on its own modules.
+  projects` — its manifests declare none, or only some on its own modules, or
+  only those of its tests, fixtures and examples do.
 - `Cannot determine dependents of \`X\`: the repository has no matchable build
   identity, nor has a module of it` — the reverse lookup cannot answer because
   no manifest gives a usable build-system identity (e.g.

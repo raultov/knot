@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use neo4rs::query;
 
-use super::{GraphDb, RepoQueryExt};
+use super::{GraphDb, RepoDependency, RepoQueryExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,8 +229,9 @@ pub fn rank_root_candidates(mut candidates: Vec<RootCandidate>) -> Vec<RootCandi
 /// round-trip, via `type(r)` in the projection.
 ///
 /// Produced-and-consumed edges only: `CONTAINS` (containment, not use) and
-/// `DEPENDS_ON` (repository level, served by `knot deps`) are deliberately
-/// absent, and `GENERIC_BOUND` is never built by the pipeline.
+/// `DEPENDS_ON` and `FIXTURES_DEPEND_ON` (repository level, served by `knot
+/// deps`) are deliberately absent, and `GENERIC_BOUND` is never built by the
+/// pipeline.
 pub fn find_references_rel_labels() -> &'static str {
     "CALLS|EXTENDS|IMPLEMENTS|REFERENCES|MACRO_CALLS|REFERENCES_DOM|USES_CSS_CLASS\
      |IMPORTS_SCRIPT|IMPORTS_STYLESHEET|USES_BACKEND|USES_PROBE|USES_ACL\
@@ -926,16 +927,17 @@ pub struct ReferenceOptions<'a> {
     pub allowed_repos: Option<&'a [String]>,
 }
 
-/// How many `DEPENDS_ON` levels the calls of a repository are resolved
+/// How many levels of dependencies the calls of a repository are resolved
 /// through.
-pub(crate) const DEPENDENCY_DEPTH: u32 = 3;
+const DEPENDENCY_DEPTH: u32 = 3;
 
-/// The repositories reached from `root` in at most `max_depth` of the
-/// `DEPENDS_ON` `edges` (repository, dependency). With `allowed`, only those
-/// it names, and only through those it names.
+/// The repositories reached from `root` in at most `max_depth` of the `edges`,
+/// those of fixtures being followed from `root` alone: what the fixtures of a
+/// dependency depend on is nothing to its consumers (issue #311). With
+/// `allowed`, only those it names, and only through those it names.
 fn reachable_dependencies(
     root: &str,
-    edges: &[(String, String)],
+    edges: &[RepoDependency],
     max_depth: u32,
     allowed: Option<&[String]>,
 ) -> std::collections::BTreeSet<String> {
@@ -943,13 +945,14 @@ fn reachable_dependencies(
     let mut level = vec![root];
     for _ in 0..max_depth {
         let mut next = Vec::new();
-        for (parent, child) in edges {
-            if level.contains(&parent.as_str())
-                && child != root
-                && allowed.is_none_or(|names| names.contains(child))
-                && reached.insert(child.clone())
+        for edge in edges {
+            if level.contains(&edge.consumer.as_str())
+                && (edge.consumer == root || !edge.by_fixtures)
+                && edge.on != root
+                && allowed.is_none_or(|names| names.contains(&edge.on))
+                && reached.insert(edge.on.clone())
             {
-                next.push(child.as_str());
+                next.push(edge.on.as_str());
             }
         }
         level = next;
@@ -958,30 +961,23 @@ fn reachable_dependencies(
 }
 
 impl GraphDb {
-    /// The repositories those of `repo_names` depend on, themselves aside,
-    /// within `allowed` when given ([`reachable_dependencies`]); none for the
-    /// scope of every repository.
-    async fn dependencies_of_scope(
+    /// The repositories whose entities the code of `repo_names` may name: those
+    /// they depend on, themselves aside, within `allowed` when given
+    /// ([`reachable_dependencies`]); none for the scope of every repository.
+    pub(crate) async fn dependencies_of_scope(
         &self,
         repo_names: &[String],
         allowed: Option<&[String]>,
     ) -> Result<Vec<String>> {
-        let mut dependencies = std::collections::BTreeSet::new();
-        for repo_name in repo_names {
-            let edges = self
-                .depends_on_edges(repo_name, DEPENDENCY_DEPTH, false)
-                .await?;
-            dependencies.extend(reachable_dependencies(
-                repo_name,
-                &edges,
-                DEPENDENCY_DEPTH,
-                allowed,
-            ));
-        }
-        Ok(dependencies
-            .into_iter()
+        let edges = self
+            .find_dependency_edges(repo_names, DEPENDENCY_DEPTH, false)
+            .await?;
+        let dependencies: std::collections::BTreeSet<String> = repo_names
+            .iter()
+            .flat_map(|root| reachable_dependencies(root, &edges, DEPENDENCY_DEPTH, allowed))
             .filter(|name| !repo_names.contains(name))
-            .collect())
+            .collect();
+        Ok(dependencies.into_iter().collect())
     }
 
     /// Shared Cypher execution for both caller-bridge depths (`depth2`
@@ -2127,7 +2123,7 @@ fn partition_reference_rows(rows: &[serde_json::Value], results: &mut serde_json
 
 #[cfg(test)]
 mod tests {
-    use super::{GraphDb, QueryExt, ReferenceOptions};
+    use super::{GraphDb, QueryExt, ReferenceOptions, RepoDependency};
     use crate::db::graph::test_utils::{
         ALLOWED_REPOS_PREFIX, connect_test_db, wipe_allowed_repos_graph, write_allowed_repos_graph,
     };
@@ -2630,6 +2626,14 @@ mod tests {
         );
     }
 
+    fn repo_dependency(consumer: &str, on: &str, by_fixtures: bool) -> RepoDependency {
+        RepoDependency {
+            consumer: consumer.to_string(),
+            on: on.to_string(),
+            by_fixtures,
+        }
+    }
+
     /// `app` depends on `mid` and `lib`, `mid` on `deep`, `deep` on `lib` and
     /// `far`, `far` on `beyond`, and `lib` back on `app`.
     #[test]
@@ -2643,7 +2647,7 @@ mod tests {
             ("far", "beyond"),
             ("lib", "app"),
         ]
-        .map(|(parent, child)| (parent.to_string(), child.to_string()));
+        .map(|(consumer, on)| repo_dependency(consumer, on, false));
         let reach = |allowed: Option<&[&str]>| {
             let allowed: Option<Vec<String>> =
                 allowed.map(|names| names.iter().map(|name| name.to_string()).collect());
@@ -2657,6 +2661,29 @@ mod tests {
         assert_eq!(reach(Some(&["mid", "deep"])), "deep,mid");
         assert_eq!(reach(Some(&["deep", "far"])), "", "only through mid");
         assert_eq!(reach(Some(&[])), "");
+    }
+
+    /// Issue #311: `app` depends on `shop`, and `shop` on `core`. Only the
+    /// fixtures of `shop` depend on `lodash`, which depends on `base`, as only
+    /// its own do on `jest`.
+    #[test]
+    fn reachable_dependencies_follows_the_fixtures_of_the_root_alone() {
+        let edges = [
+            ("app", "shop", false),
+            ("shop", "core", false),
+            ("shop", "lodash", true),
+            ("lodash", "base", false),
+            ("lodash", "jest", true),
+        ]
+        .map(|(consumer, on, by_fixtures)| repo_dependency(consumer, on, by_fixtures));
+        for (root, expected) in [
+            ("app", ["core", "shop"].as_slice()),
+            ("shop", &["base", "core", "lodash"]),
+            ("lodash", &["base", "jest"]),
+        ] {
+            let reached = super::reachable_dependencies(root, &edges, 3, None);
+            assert_eq!(Vec::from_iter(reached), expected, "from {root}");
+        }
     }
 
     #[test]

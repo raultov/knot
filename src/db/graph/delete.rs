@@ -13,7 +13,7 @@ pub trait DeleteExt {
     async fn delete_by_repo(&self, repo_name: &str) -> Result<()>;
     async fn delete_by_file_paths(&self, repo_name: &str, file_paths: &[String]) -> Result<()>;
     async fn delete_repository(&self, repo_name: &str) -> Result<()>;
-    /// Delete the `DEPENDS_ON` edge from `from_repo` to `to_repo`.
+    /// Delete the edge from `from_repo` to `to_repo`, whatever its type.
     async fn delete_repo_dependency(&self, from_repo: &str, to_repo: &str) -> Result<()>;
 }
 
@@ -81,7 +81,7 @@ impl DeleteExt for GraphDb {
         Ok(())
     }
 
-    /// Delete a Repository node and its DEPENDS_ON edges when a repo is cleaned.
+    /// Delete a Repository node and its edges when a repo is cleaned.
     async fn delete_repository(&self, repo_name: &str) -> Result<()> {
         warn!(
             "Deleting :Repository node for repo '{}' from Neo4j",
@@ -106,7 +106,8 @@ impl DeleteExt for GraphDb {
         self.graph
             .run(
                 query(
-                    "MATCH (:Repository {name: $from_repo})-[d:DEPENDS_ON]->
+                    "MATCH (:Repository {name: $from_repo})
+                           -[d:DEPENDS_ON|FIXTURES_DEPEND_ON]->
                            (:Repository {name: $to_repo})
                      DELETE d",
                 )
@@ -114,9 +115,7 @@ impl DeleteExt for GraphDb {
                 .param("to_repo", to_repo),
             )
             .await
-            .with_context(|| {
-                format!("Failed to delete DEPENDS_ON from '{from_repo}' to '{to_repo}'")
-            })
+            .with_context(|| format!("Failed to delete the edge from '{from_repo}' to '{to_repo}'"))
     }
 }
 

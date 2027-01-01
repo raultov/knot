@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
-use crate::db::graph::{GraphDb, RepoIdentity, RepoQueryExt};
-use crate::pipeline::ingest::{find_declaring_consumers, resolve_declared_dependencies};
+use crate::db::graph::{GraphDb, RepoDependency, RepoIdentity, RepoQueryExt};
+use crate::pipeline::ingest::{
+    find_declaring_consumers, find_own_dependencies, resolve_declared_dependencies,
+};
 
 /// Default dependency-graph depth when the caller does not ask for one.
 /// Must equal the `default` advertised by the MCP schema
@@ -121,8 +123,7 @@ pub async fn collect_deps_diagnostics(
             ),
         }
     } else {
-        let declared = graph_db
-            .find_build_dependencies(repo_name)
+        let declared = find_own_dependencies(repo_name, graph_db)
             .await
             .unwrap_or_default();
         let classified = resolve_declared_dependencies(repo_name, &declared, graph_db)
@@ -159,6 +160,49 @@ pub async fn run_deps(
         .depends_on_edges(repo_name, max_depth, reverse)
         .await?;
     Ok(serde_json::json!(dependency_tree(repo_name, &edges)))
+}
+
+/// The human-readable answer whose rows are `result` ([`run_deps`]): their
+/// tree, or why there is none, and then the repositories linked through tests,
+/// fixtures and examples alone, which are no rows (issue #311).
+pub async fn describe_deps(
+    repo_name: &str,
+    reverse: bool,
+    result: &serde_json::Value,
+    graph_db: &Arc<GraphDb>,
+) -> anyhow::Result<String> {
+    let diagnostics = if result.as_array().is_some_and(|rows| rows.is_empty()) {
+        Some(collect_deps_diagnostics(repo_name, reverse, graph_db).await?)
+    } else {
+        None
+    };
+    let mut output =
+        format_deps_output_with_diagnostics(repo_name, reverse, result, diagnostics.as_ref());
+    let edges = graph_db
+        .find_dependency_edges(&[repo_name.to_string()], 1, reverse)
+        .await?;
+    output.push_str(&format_fixture_edges(&edges, reverse));
+    Ok(output)
+}
+
+/// The line naming the repositories at the other end of the `edges` that only
+/// tests, fixtures and examples make; nothing without any.
+fn format_fixture_edges(edges: &[RepoDependency], reverse: bool) -> String {
+    let names: Vec<&str> = edges
+        .iter()
+        .filter(|edge| edge.by_fixtures)
+        .map(|edge| if reverse { &edge.consumer } else { &edge.on })
+        .map(String::as_str)
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    let declaring = if reverse {
+        "Only the tests, fixtures and examples of these declare a build dependency on it"
+    } else {
+        "Only its tests, fixtures and examples declare a build dependency on"
+    };
+    format!("\n{declaring}: `{}`\n", names.join("`, `"))
 }
 
 /// The repositories `edges` reach from `root`, ordered by name, each with its
@@ -526,6 +570,36 @@ mod tests {
              +-- cdp\n        \
              +-- core\n"
         );
+    }
+
+    /// Issue #311: they are in no tree, so a line of their own names them.
+    #[test]
+    fn what_only_fixtures_depend_on_is_named_apart() {
+        let edges = |ends: &[(&str, &str, bool)]| -> Vec<RepoDependency> {
+            let edge = |(consumer, on, by_fixtures): &(&str, &str, bool)| RepoDependency {
+                consumer: (*consumer).to_string(),
+                on: (*on).to_string(),
+                by_fixtures: *by_fixtures,
+            };
+            ends.iter().map(edge).collect()
+        };
+        let from_shop = edges(&[
+            ("shop", "core", false),
+            ("shop", "jest", true),
+            ("shop", "lodash", true),
+        ]);
+        assert_eq!(
+            format_fixture_edges(&from_shop, false),
+            "\nOnly its tests, fixtures and examples declare a build dependency on: \
+             `jest`, `lodash`\n"
+        );
+        let to_lodash = edges(&[("app", "lodash", false), ("shop", "lodash", true)]);
+        assert_eq!(
+            format_fixture_edges(&to_lodash, true),
+            "\nOnly the tests, fixtures and examples of these declare a build dependency on it: \
+             `shop`\n"
+        );
+        assert_eq!(format_fixture_edges(&to_lodash[..1], true), "");
     }
 
     // --- resolve_max_depth (advertised-bound contract) ---

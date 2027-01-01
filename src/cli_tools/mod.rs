@@ -18,7 +18,7 @@ pub mod subgraph;
 
 pub use deps::{
     DEFAULT_MAX_DEPTH, DeclaredDependency, DeclaringConsumer, DepsDiagnostics, DepsDirection,
-    MAX_DEPTH_CEILING, collect_deps_diagnostics, format_deps_output,
+    MAX_DEPTH_CEILING, collect_deps_diagnostics, describe_deps, format_deps_output,
     format_deps_output_with_diagnostics, resolve_max_depth, run_deps,
 };
 pub use endpoints::{format_endpoints_output, format_list_endpoints_markdown, run_list_endpoints};

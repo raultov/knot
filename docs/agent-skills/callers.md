@@ -22,9 +22,9 @@ Find all places where a specific entity is used, referenced, extended, or implem
   - Accepts a single name (`my-repo`), a comma-separated list (`"repo-a,repo-b"`), or the sentinel `all`/`*` (every indexed repo); MCP also accepts a JSON array `["repo-a", "repo-b"]`
   - Use when working with multiple indexed repositories
   - When no entity of the scope has the name, it is looked up in the
-    repositories the scope depends on (`knot deps`), and only the references
-    made from the scope are listed, with a note saying so
-    (`resolution.in_dependencies_of` in the JSON)
+    repositories that the scope depends on, or that its tests, fixtures and
+    examples do (`knot deps`), and only the references made from the scope are
+    listed, with a note saying so (`resolution.in_dependencies_of` in the JSON)
 
 - **`--kinds <spec>`**: Entity-kind scope for target resolution (optional; MCP `kinds`)
   - Default: **code-only** — documentation, configuration, build-system and

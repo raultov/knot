@@ -47,10 +47,11 @@ pub use http_links::{
     HttpClientCallRow, HttpEndpointRow, HttpLinkExt, HttpLinkInputs, RelinkSummary, RepoHttpFacts,
 };
 pub use incoming::{IncomingEdge, IncomingEdgeExt, RestoredEdges};
-pub(crate) use query::{DEPENDENCY_DEPTH, ensure_scope_is_named, retain_allowed_rows};
 pub use query::{QueryExt, ReferenceOptions};
+pub(crate) use query::{ensure_scope_is_named, retain_allowed_rows};
 pub use query_repo::{
-    BuildDependencyRow, BuiltArtifact, ProjectIdentityRow, RepoIdentity, RepoQueryExt,
+    BuildDependencyRow, BuiltArtifact, ProjectIdentityRow, RepoDependency, RepoIdentity,
+    RepoQueryExt,
 };
 pub use query_subgraph::SubgraphQueryExt;
 pub use supertypes::{OutsideDeclaration, SupertypeContextExt};

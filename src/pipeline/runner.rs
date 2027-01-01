@@ -299,7 +299,7 @@ async fn link_repositories(
     graph_db: &GraphDb,
     cfg: &Config,
 ) -> Result<()> {
-    // Cross-repo dependency linking: upsert Repository nodes and create DEPENDS_ON edges.
+    // Cross-repo dependency linking: upsert Repository nodes and the edges between them.
     // Must run BEFORE relationship resolution so that auto-discovered dependencies
     // are available for cross-repo call resolution.
     //
