@@ -406,6 +406,70 @@ rm -rf "$KEYS_DIR"
 echo -e "${GREEN}✓ pages.404, pages.500, flags.0x1F and flags.True are named as written${NC}"
 
 echo ""
+echo "Test 15: the volumes of a CronJob and a Pod, projected volumes and a default backend (#314)..."
+VOLUMES_DIR="$(mktemp -d)"
+VOLUMES_REPO="k8s_scratch_volumes_e2e_repo"
+cat > "$VOLUMES_DIR/all.yaml" <<'MANIFEST'
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: cfg}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: sec}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly}
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          volumes:
+            - {name: a, configMap: {name: cfg}}
+            - {name: b, secret: {secretName: sec}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: shell}
+spec:
+  volumes:
+    - {name: a, configMap: {name: cfg}}
+    - {name: b, secret: {secretName: sec}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: projected}
+spec:
+  template:
+    spec:
+      volumes:
+        - name: all
+          projected:
+            sources:
+              - configMap: {name: cfg}
+              - secret: {name: sec}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: front}
+spec:
+  defaultBackend:
+    service: {name: web, port: {number: 80}}
+MANIFEST
+scratch_index "$VOLUMES_DIR" "$VOLUMES_REPO" --include-config-files --clean
+scratch_expect "$(scratch_edges "$VOLUMES_REPO" REFERENCES | sed 's|k8s:default/||g')" \
+    "CronJob/nightly REFERENCES ConfigMap/cfg,CronJob/nightly REFERENCES Secret/sec,Deployment/projected REFERENCES ConfigMap/cfg,Deployment/projected REFERENCES Secret/sec,Ingress/front REFERENCES Service/web,Pod/shell REFERENCES ConfigMap/cfg,Pod/shell REFERENCES Secret/sec" \
+    "references of the resources"
+rm -rf "$VOLUMES_DIR"
+echo -e "${GREEN}✓ Each one is linked to the ConfigMap, the Secret or the Service it names${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All K8s/Helm E2E tests passed!${NC}"
 echo -e "${GREEN}========================================${NC}"
