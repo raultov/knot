@@ -17,6 +17,7 @@ mod receivers;
 mod rust;
 mod rust_targets;
 mod told;
+mod varnish;
 
 use super::test_utils::edges_of_repo;
 use crate::models::RelationshipType;

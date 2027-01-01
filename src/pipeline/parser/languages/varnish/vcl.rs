@@ -16,8 +16,6 @@ struct Parser<'a> {
     file_path: &'a str,
     repo_name: &'a str,
     entities: Vec<ParsedEntity>,
-    /// Pass-1 declaration table: name -> (kind, start_line)
-    declarations: std::collections::HashMap<String, (EntityKind, usize)>,
     /// Import alias map: alias -> module name
     import_map: std::collections::HashMap<String, String>,
     /// Instance table from `new` statements: instance_name -> true
@@ -89,7 +87,6 @@ pub(crate) fn extract_entities_vcl_with_offset(
         file_path,
         repo_name,
         entities: Vec::new(),
-        declarations: std::collections::HashMap::new(),
         import_map: std::collections::HashMap::new(),
         instances: std::collections::HashSet::new(),
         line_offset,
@@ -106,16 +103,6 @@ pub(crate) fn extract_entities_vcl_with_offset(
 }
 
 impl Parser<'_> {
-    /// Collects names of all declarations (subs, backends, probes, ACLs, imports, instances).
-    fn declare_named_block(&mut self, kind: EntityKind) {
-        let line = self.line_of_pos(self.pos);
-        self.advance();
-        if let Some(decl_name) = self.take_ident() {
-            self.declarations.insert(decl_name, (kind, line));
-        }
-        self.skip_until_brace_depth_0();
-    }
-
     fn collect_import(&mut self) {
         self.advance();
         if let Some(module_name) = self.take_ident() {
@@ -128,15 +115,12 @@ impl Parser<'_> {
     fn collect_instance(&mut self) {
         self.advance();
         if let Some(inst_name) = self.take_ident() {
-            self.instances.insert(inst_name.clone());
-            self.declarations.insert(
-                inst_name,
-                (EntityKind::VclObjectInstance, self.line_of_pos(self.pos)),
-            );
+            self.instances.insert(inst_name);
         }
         self.skip_until_semicolon();
     }
 
+    /// Collects the names of the imports and the instances.
     fn collect_declarations(&mut self) {
         let saved_pos = self.pos;
         self.pos = 0;
@@ -145,10 +129,6 @@ impl Parser<'_> {
             if let Token::Ident(name) = self.current() {
                 let name = name.clone();
                 match name.as_str() {
-                    "sub" => self.declare_named_block(EntityKind::VclSubroutine),
-                    "backend" => self.declare_named_block(EntityKind::VclBackend),
-                    "probe" => self.declare_named_block(EntityKind::VclProbe),
-                    "acl" => self.declare_named_block(EntityKind::VclAcl),
                     "import" => self.collect_import(),
                     "new" => self.collect_instance(),
                     _ => self.advance(),
@@ -318,10 +298,9 @@ impl Parser<'_> {
                 match self.current() {
                     Token::Punct('.') => {
                         self.advance();
-                        if let Token::Ident(_) = self.current() {
-                            self.advance();
+                        if let Some(attribute) = self.take_ident() {
                             self.skip_to_after(&[Token::Punct('=')]);
-                            self.parse_backend_attr_value(&mut refs);
+                            self.parse_backend_attr_value(&attribute, &mut refs);
                         } else {
                             self.advance();
                         }
@@ -354,46 +333,29 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_backend_attr_value(&mut self, refs: &mut Vec<ReferenceIntent>) {
-        match self.current() {
-            // .probe = myprobe; → UsesProbe
-            Token::Ident(ident) if self.is_known_probe(ident) => {
-                let line = self.line_of_pos(self.pos);
-                refs.push(ReferenceIntent::VclProbeRef {
-                    probe_name: ident.clone(),
-                    line,
-                });
-                self.advance();
-            }
-            // .via = tunnel; → UsesBackend
-            Token::Ident(ident)
-                if self
-                    .declarations
-                    .get(ident)
-                    .is_some_and(|(k, _)| *k == EntityKind::VclBackend) =>
-            {
-                let line = self.line_of_pos(self.pos);
-                refs.push(ReferenceIntent::VclBackendRef {
-                    backend_name: ident.clone(),
-                    line,
-                });
-                self.advance();
-            }
+    /// The value of an `attribute` of a backend. It may name what another file
+    /// declares, a probe or the backend it is reached through (issue #316).
+    fn parse_backend_attr_value(&mut self, attribute: &str, refs: &mut Vec<ReferenceIntent>) {
+        let line = self.line_of_pos(self.pos);
+        if matches!(self.current(), Token::Punct('{')) {
             // .probe = { ... } → inline probe
-            Token::Punct('{') => {
-                self.skip_until_brace_depth_0();
+            self.skip_until_brace_depth_0();
+        } else if let Some(name) = self.take_ident() {
+            match attribute {
+                "probe" => refs.push(ReferenceIntent::VclProbeRef {
+                    probe_name: name,
+                    line,
+                }),
+                "via" => refs.push(ReferenceIntent::VclBackendRef {
+                    backend_name: name,
+                    line,
+                }),
+                _ => {}
             }
-            _ => {
-                self.advance();
-            }
+        } else {
+            self.advance();
         }
         self.skip_semicolon();
-    }
-
-    fn is_known_probe(&self, name: &str) -> bool {
-        self.declarations
-            .get(name)
-            .is_some_and(|(k, _)| *k == EntityKind::VclProbe)
     }
 
     fn parse_probe(&mut self) {
@@ -719,21 +681,14 @@ impl Parser<'_> {
         self.skip_semicolon();
     }
 
+    /// The ACL that an address is matched with, `client.ip ~ purgers`, whatever
+    /// file declares it (issue #316). A regular expression is a string.
     fn record_acl_ref_after_match_op(&mut self, refs: &mut Vec<ReferenceIntent>) {
         self.advance();
-        if let Token::Ident(ident) = self.current() {
-            if self
-                .declarations
-                .get(ident)
-                .is_some_and(|(k, _)| *k == EntityKind::VclAcl)
-            {
-                let line = self.line_of_pos(self.pos);
-                refs.push(ReferenceIntent::VclAclRef {
-                    acl_name: ident.clone(),
-                    line,
-                });
-            }
-            self.advance();
+        self.skip_comments();
+        let line = self.line_of_pos(self.pos);
+        if let Some(acl_name) = self.take_ident() {
+            refs.push(ReferenceIntent::VclAclRef { acl_name, line });
         } else if let Token::ShortString(_) = self.current() {
             self.advance();
         }

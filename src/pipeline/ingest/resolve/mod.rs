@@ -22,6 +22,7 @@ pub(crate) mod rust_targets;
 mod standard_methods;
 mod told;
 pub mod trait_impls;
+mod varnish;
 
 #[cfg(test)]
 mod source_tests;
@@ -1242,6 +1243,10 @@ fn resolve_page_or_vcl_intent(
     ctx: &ResolutionContext<'_>,
     metrics: &RunMetrics,
 ) -> (Option<Uuid>, RelationshipType) {
+    let declared_in_vcl = |name: &str, kind: EntityKind| {
+        let target = varnish::declared(name, &kind, &entity.file_path, ctx);
+        counted(target, metrics)
+    };
     match intent {
         ReferenceIntent::DomElementReference { element_id, .. } => (
             resolve_web_reference(element_id, EntityKind::HtmlId, entity, ctx, metrics),
@@ -1269,15 +1274,15 @@ fn resolve_page_or_vcl_intent(
             resolve_call(call, entity, ctx)
         }
         ReferenceIntent::VclBackendRef { backend_name, .. } => (
-            resolve_plain(backend_name, entity, ctx, metrics),
+            declared_in_vcl(backend_name, EntityKind::VclBackend),
             RelationshipType::UsesBackend,
         ),
         ReferenceIntent::VclProbeRef { probe_name, .. } => (
-            resolve_plain(probe_name, entity, ctx, metrics),
+            declared_in_vcl(probe_name, EntityKind::VclProbe),
             RelationshipType::UsesProbe,
         ),
         ReferenceIntent::VclAclRef { acl_name, .. } => (
-            resolve_plain(acl_name, entity, ctx, metrics),
+            declared_in_vcl(acl_name, EntityKind::VclAcl),
             RelationshipType::UsesAcl,
         ),
         ReferenceIntent::VclInclude { path, .. } => (
