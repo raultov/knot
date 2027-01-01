@@ -144,14 +144,21 @@ fn yaml_str<'a>(v: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|val| val.as_str())
 }
 
-fn push_container_summaries(spec: &serde_yaml::Value, parts: &mut Vec<String>) {
-    if let Some(template_spec) = yaml_path(spec, &["template", "spec"]) {
-        for container in yaml_seq(template_spec, "containers") {
-            if let (Some(name), Some(image)) =
-                (yaml_str(container, "name"), yaml_str(container, "image"))
-            {
-                parts.push(format!("container: {} ({})", name, image));
-            }
+/// What `yaml` says of its pods: in the template of a workload, in that of the
+/// jobs a CronJob makes, or in the Pod itself (issue #314).
+fn pod_spec(yaml: &serde_yaml::Value) -> Option<&serde_yaml::Value> {
+    let is_pod = yaml_str(yaml, "kind") == Some("Pod");
+    yaml_path(yaml, &["spec", "template", "spec"])
+        .or_else(|| yaml_path(yaml, &["spec", "jobTemplate", "spec", "template", "spec"]))
+        .or_else(|| yaml.get("spec").filter(|_| is_pod))
+}
+
+fn push_container_summaries(pod_spec: &serde_yaml::Value, parts: &mut Vec<String>) {
+    for container in yaml_seq(pod_spec, "containers") {
+        if let (Some(name), Some(image)) =
+            (yaml_str(container, "name"), yaml_str(container, "image"))
+        {
+            parts.push(format!("container: {} ({})", name, image));
         }
     }
 }
@@ -198,18 +205,17 @@ fn k8s_spec_summary(yaml: &serde_yaml::Value) -> Option<String> {
         parts.push(format!("replicas: {}", replicas));
     }
 
-    push_container_summaries(spec, &mut parts);
+    if let Some(pod_spec) = pod_spec(yaml) {
+        push_container_summaries(pod_spec, &mut parts);
+    }
     push_port_summaries(spec, &mut parts);
     push_kind_specific_summary(yaml, spec, &mut parts);
 
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn push_container_image_refs(
-    template_spec: &serde_yaml::Value,
-    intents: &mut Vec<ReferenceIntent>,
-) {
-    for container in yaml_seq(template_spec, "containers") {
+fn push_container_image_refs(pod_spec: &serde_yaml::Value, intents: &mut Vec<ReferenceIntent>) {
+    for container in yaml_seq(pod_spec, "containers") {
         if let Some(image) = yaml_str(container, "image") {
             intents.push(ReferenceIntent::ValueReference {
                 value_name: image.to_string(),
@@ -232,20 +238,36 @@ fn resource_ref(namespace: &str, kind: &str, name: &str) -> ReferenceIntent {
 }
 
 fn push_volume_refs(
-    template_spec: &serde_yaml::Value,
+    pod_spec: &serde_yaml::Value,
     namespace: &str,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    for volume in yaml_seq(template_spec, "volumes") {
-        if let Some(cm) = volume.get("configMap")
-            && let Some(cm_name) = yaml_str(cm, "name")
-        {
-            intents.push(resource_ref(namespace, "ConfigMap", cm_name));
+    for volume in yaml_seq(pod_spec, "volumes") {
+        push_source_refs(volume, "secretName", namespace, intents);
+        if let Some(projected) = volume.get("projected") {
+            for source in yaml_seq(projected, "sources") {
+                push_source_refs(source, "name", namespace, intents);
+            }
         }
-        if let Some(secret) = volume.get("secret")
-            && let Some(secret_name) = yaml_str(secret, "secretName")
+    }
+}
+
+/// The ConfigMap or the Secret of a volume or of a source of a `projected`
+/// one, which writes the name of a Secret under another key (`secret_key`).
+fn push_source_refs(
+    source: &serde_yaml::Value,
+    secret_key: &str,
+    namespace: &str,
+    intents: &mut Vec<ReferenceIntent>,
+) {
+    for (field, key, kind) in [
+        ("configMap", "name", "ConfigMap"),
+        ("secret", secret_key, "Secret"),
+    ] {
+        if let Some(resource) = source.get(field)
+            && let Some(name) = yaml_str(resource, key)
         {
-            intents.push(resource_ref(namespace, "Secret", secret_name));
+            intents.push(resource_ref(namespace, kind, name));
         }
     }
 }
@@ -272,18 +294,19 @@ fn push_ingress_backend_refs(
     namespace: &str,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    if let Some(spec) = yaml.get("spec") {
-        for rule in yaml_seq(spec, "rules") {
-            if let Some(http) = rule.get("http") {
-                for path in yaml_seq(http, "paths") {
-                    if let Some(backend) = path.get("backend")
-                        && let Some(service) = backend.get("service")
-                        && let Some(svc_name) = yaml_str(service, "name")
-                    {
-                        intents.push(resource_ref(namespace, "Service", svc_name));
-                    }
-                }
-            }
+    let Some(spec) = yaml.get("spec") else {
+        return;
+    };
+    let rules = yaml_seq(spec, "rules").iter();
+    let paths = rules
+        .filter_map(|rule| rule.get("http"))
+        .flat_map(|http| yaml_seq(http, "paths"));
+    let backends = paths.filter_map(|path| path.get("backend"));
+    for backend in spec.get("defaultBackend").into_iter().chain(backends) {
+        if let Some(service) = backend.get("service")
+            && let Some(svc_name) = yaml_str(service, "name")
+        {
+            intents.push(resource_ref(namespace, "Service", svc_name));
         }
     }
 }
@@ -293,9 +316,9 @@ fn extract_k8s_references(
     namespace: &str,
     intents: &mut Vec<ReferenceIntent>,
 ) {
-    if let Some(template_spec) = yaml_path(yaml, &["spec", "template", "spec"]) {
-        push_container_image_refs(template_spec, intents);
-        push_volume_refs(template_spec, namespace, intents);
+    if let Some(pod_spec) = pod_spec(yaml) {
+        push_container_image_refs(pod_spec, intents);
+        push_volume_refs(pod_spec, namespace, intents);
     }
 
     push_selector_refs(yaml, intents);
@@ -348,6 +371,19 @@ spec:
                 name: web-svc
 ";
 
+    /// What the resource `fqn` of `source` refers to.
+    fn references(source: &str, fqn: &str) -> Vec<String> {
+        let entities = extract_entities_k8s(source, "all.yaml", "repo");
+        let resource = entities.iter().find(|e| e.fqn == fqn).expect("resource");
+        let intents = resource.reference_intents.iter();
+        intents
+            .filter_map(|intent| match intent {
+                ReferenceIntent::ValueReference { value_name, .. } => Some(value_name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Issue #113: each resource of a `---`-separated manifest gives its
     /// entity, at the lines of its document; a document that is no
     /// resource gives none.
@@ -386,27 +422,89 @@ spec:
     /// uses by the FQN that resource has in its own namespace.
     #[test]
     fn test_resource_references_carry_the_target_fqn() {
-        let entities = extract_entities_k8s(MULTI_DOCUMENT, "all.yaml", "repo");
-        let references = |fqn: &str| -> Vec<String> {
-            entities
-                .iter()
-                .find(|e| e.fqn == fqn)
-                .expect("resource")
-                .reference_intents
-                .iter()
-                .filter_map(|intent| match intent {
-                    ReferenceIntent::ValueReference { value_name, .. } => Some(value_name.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
         assert_eq!(
-            references("k8s:shop/Deployment/web"),
+            references(MULTI_DOCUMENT, "k8s:shop/Deployment/web"),
             ["k8s:shop/ConfigMap/web-config", "k8s:shop/Secret/web-tls"]
         );
         assert_eq!(
-            references("k8s:default/Ingress/web"),
+            references(MULTI_DOCUMENT, "k8s:default/Ingress/web"),
             ["k8s:default/Service/web-svc"]
+        );
+    }
+
+    /// Issue #314: a Pod holds the spec that a workload has in its template,
+    /// and a CronJob in that of its jobs.
+    #[test]
+    fn test_pods_and_cron_jobs_are_read_like_deployments() {
+        let pod = "{containers: [{name: app, image: app:v1}], \
+                   volumes: [{configMap: {name: cfg}}, {secret: {secretName: sec}}]}";
+        for (kind, spec) in [
+            ("Deployment", "{template: {spec: POD}}"),
+            ("CronJob", "{jobTemplate: {spec: {template: {spec: POD}}}}"),
+            ("Pod", "POD"),
+        ] {
+            let source = "apiVersion: v1\nkind: KIND\nmetadata: {name: x}\nspec: SPEC\n"
+                .replace("KIND", kind)
+                .replace("SPEC", spec)
+                .replace("POD", pod);
+            assert_eq!(
+                references(&source, &format!("k8s:default/{kind}/x")),
+                [
+                    "app:v1",
+                    "k8s:default/ConfigMap/cfg",
+                    "k8s:default/Secret/sec"
+                ],
+                "{kind}"
+            );
+            let entities = extract_entities_k8s(&source, "all.yaml", "repo");
+            let summary = entities[0].docstring.as_deref();
+            assert_eq!(summary, Some("container: app (app:v1)"), "{kind}");
+        }
+        // The `spec` of anything else is no pod.
+        let other = "apiVersion: v1\nkind: Widget\nmetadata: {name: x}\nspec: POD\n";
+        let other = other.replace("POD", pod);
+        assert!(references(&other, "k8s:default/Widget/x").is_empty());
+    }
+
+    /// Issue #314: a `projected` volume mounts several resources, and writes
+    /// the name of a Secret under `name`.
+    #[test]
+    fn test_projected_volume_names_each_of_its_sources() {
+        let source = "\
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web}
+spec:
+  template:
+    spec:
+      volumes:
+        - name: all
+          projected:
+            sources:
+              - configMap: {name: cfg}
+              - secret: {name: sec}
+              - serviceAccountToken: {path: token}
+";
+        assert_eq!(
+            references(source, "k8s:default/Deployment/web"),
+            ["k8s:default/ConfigMap/cfg", "k8s:default/Secret/sec"]
+        );
+    }
+
+    /// Issue #314: an Ingress may send what no rule takes to a Service, with
+    /// or without rules.
+    #[test]
+    fn test_default_backend_of_an_ingress_is_referenced() {
+        let ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: web}\n\
+                       spec:\n  defaultBackend: {service: {name: fallback}}\n";
+        let rules = "  rules: [{http: {paths: [{backend: {service: {name: api}}}]}}]\n";
+        assert_eq!(
+            references(ingress, "k8s:default/Ingress/web"),
+            ["k8s:default/Service/fallback"]
+        );
+        assert_eq!(
+            references(&format!("{ingress}{rules}"), "k8s:default/Ingress/web"),
+            ["k8s:default/Service/fallback", "k8s:default/Service/api"]
         );
     }
 
