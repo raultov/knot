@@ -387,6 +387,68 @@ scratch_expect "$(vcl_scratch_lines "$VCL_SCRATCH_REPO" | tr ',' '\n' | grep -v 
 rm -rf "$VCL_SCRATCH"
 echo -e "${GREEN}✓ 29. What the comments say is no code, and each entity is at its own lines${NC}"
 
+# [30] VCL: an ACL, a probe and a backend are used whatever file declares them,
+# and only by what names one of them (issue #316).
+echo ""
+echo "30. ACLs, probes and backends of an included file (#316)..."
+VCL_SCRATCH="$(mktemp -d)"
+VCL_SCRATCH_REPO="varnish_scratch_included_e2e_repo"
+printf 'vcl 4.1;\n\nacl purgers {\n    "127.0.0.1";\n}\nprobe health { .url = "/"; }\nbackend tunnel { .host = "10.0.0.1"; }\n' \
+    > "$VCL_SCRATCH/shared.vcl"
+cat > "$VCL_SCRATCH/default.vcl" <<'VCL'
+vcl 4.1;
+include "shared.vcl";
+
+acl localnet {
+    "10.0.0.0"/8;
+}
+
+backend main {
+    .host = "10.0.0.2";
+    .via = tunnel;
+    .probe = health;
+}
+
+# Named as the ACL.
+sub purgers { }
+
+sub vcl_recv {
+    if (client.ip ~ localnet) {
+        return (pass);
+    }
+    if (req.method == "PURGE" && client.ip !~ purgers) {
+        return (synth(405));
+    }
+}
+
+sub vcl_deliver {
+    if (req.url ~ "^/purgers") {
+        unset resp.http.X-Cache;
+    }
+}
+VCL
+vcl_scratch_uses() { scratch_edges "$VCL_SCRATCH_REPO" "USES_ACL|USES_PROBE|USES_BACKEND" | sed "s/vcl:$VCL_SCRATCH_REPO://g"; }
+VCL_EXPECTED="main USES_BACKEND tunnel,main USES_PROBE health,vcl_recv USES_ACL localnet,vcl_recv USES_ACL purgers"
+scratch_index "$VCL_SCRATCH" "$VCL_SCRATCH_REPO" --clean
+scratch_expect "$(vcl_scratch_uses)" "$VCL_EXPECTED" "what the files use"
+scratch_expect "$("$KNOT_CLI_BIN" callers purgers -r "$VCL_SCRATCH_REPO" -o json | jq -r '[.uses_acl[]?.name] | unique | join(" ")')" \
+    "vcl_recv" "users of the ACL purgers"
+# The one that declares them alone, then the one that uses them.
+for vcl_file in shared.vcl default.vcl; do
+    printf '\n# touched\n' >> "$VCL_SCRATCH/$vcl_file"
+    scratch_index "$VCL_SCRATCH" "$VCL_SCRATCH_REPO"
+    scratch_expect "$(vcl_scratch_uses)" "$VCL_EXPECTED" "what the files use once $vcl_file is indexed again"
+done
+# Declared nowhere, then again.
+mv "$VCL_SCRATCH/shared.vcl" "$VCL_SCRATCH.vcl"
+scratch_index "$VCL_SCRATCH" "$VCL_SCRATCH_REPO"
+scratch_expect "$(vcl_scratch_uses)" "vcl_recv USES_ACL localnet" "what the files use without shared.vcl"
+mv "$VCL_SCRATCH.vcl" "$VCL_SCRATCH/shared.vcl"
+scratch_index "$VCL_SCRATCH" "$VCL_SCRATCH_REPO"
+scratch_expect "$(vcl_scratch_uses)" "$VCL_EXPECTED" "what the files use once shared.vcl is back"
+rm -rf "$VCL_SCRATCH"
+echo -e "${GREEN}✓ 30. vcl_recv uses purgers, and main its probe and its backend, all of shared.vcl${NC}"
+
 
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
