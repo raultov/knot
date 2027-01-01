@@ -1194,6 +1194,54 @@ scratch_expect "$(cs_st_edges)" "$CS_ST_CALLS" "calls once it is back"
 rm -rf "$CS_ST"
 echo -e "${GREEN}✓ Every run gives the calls of the class that the namespace leads to, or none${NC}"
 
+# Issue #307: Static.cs has a `using static` of Limits, and Inherited extends
+# Gauge: the `Limit` of their patterns is a constant of Limits.cs, and neither
+# file uses Qa.Billing. An edit of Limits.cs alone moves them as a full index does.
+echo ""
+echo "Scratch: a pattern on a constant of another file is linked to it, not to a class of that name (#307)..."
+CS_PT="$(mktemp -d)"
+CS_PT_REPO="csharp_scratch_constant_patterns_e2e_repo"
+cs_pt_limits() {
+    printf 'namespace Qa.Shared;\npublic static class Limits { %s }\npublic class Gauge { protected const int Limit = 6; }\n' "$1" > "$CS_PT/Limits.cs"
+}
+cs_pt_limits "public const int Limit = 5;"
+printf 'namespace Qa.Billing;\npublic class Limit { }\n' > "$CS_PT/Billing.cs"
+cat > "$CS_PT/Static.cs" <<'CS'
+using static Qa.Shared.Limits;
+namespace Qa.App;
+public class Static
+{
+    public bool Is(int x) { return x is Limit; }
+    public bool Case(int x) { switch (x) { case Limit: return true; default: return false; } }
+    public bool Written(int x) { return x is Qa.Shared.Limits.Limit; }
+}
+CS
+printf 'using Qa.Shared;\nnamespace Qa.App;\npublic class Inherited : Gauge { public bool IsNot(int x) { return x is not Limit; } }\n' > "$CS_PT/Inherited.cs"
+cs_pt_users() {
+    local named users
+    for named in Billing.Limit Shared.Limits.Limit Shared.Gauge.Limit; do
+        users="$("$KNOT_CLI_BIN" callers "Qa.$named" -r "$CS_PT_REPO" -o json 2>/dev/null \
+            | jq -r '[.[] | arrays[] | .name] | unique | join(" ")')"
+        echo "$named: $users"
+    done
+}
+cs_pt_edges() { scratch_edges "$CS_PT_REPO" REFERENCES; }
+CS_PT_USERS="Billing.Limit: "$'\n'"Shared.Limits.Limit: Case Is Static Written"$'\n'"Shared.Gauge.Limit: Inherited IsNot"
+scratch_expect_every_run "$CS_PT" "$CS_PT_REPO" cs_pt_users "$CS_PT_USERS" \
+    Limits.cs Billing.cs Static.cs Inherited.cs
+CS_PT_EDGES="$(cs_pt_edges)"
+cs_pt_limits ""
+scratch_index "$CS_PT" "$CS_PT_REPO"
+CS_PT_WITHOUT="$(cs_pt_edges)"
+[ "$CS_PT_WITHOUT" != "$CS_PT_EDGES" ] || scratch_fail "the references did not follow the constant removed from Limits"
+scratch_index "$CS_PT" "$CS_PT_REPO" --clean
+scratch_expect "$CS_PT_WITHOUT" "$(cs_pt_edges)" "references once Limits has no constant, as after a full index"
+cs_pt_limits "public const int Limit = 5;"
+scratch_index "$CS_PT" "$CS_PT_REPO"
+scratch_expect "$(cs_pt_edges)" "$CS_PT_EDGES" "references once Limits has its constant again"
+rm -rf "$CS_PT"
+echo -e "${GREEN}✓ Every run links the patterns to the constant that their class inherits or uses${NC}"
+
 # ── Results ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$FAILURES" -eq 0 ]; then
