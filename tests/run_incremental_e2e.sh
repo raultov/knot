@@ -74,6 +74,9 @@
 # 46. Rust callers follow the traits of the type their value is named after:
 #     gained, lost or replaced, in any file, for what the type is used as, for
 #     `str` or for any type (issue #308)
+# 47. Callers follow the superclass of the type their value is named after, in
+#     every other language: replaced, removed, added, or edited a level up, and
+#     so for the type itself, deleted and added (issue #313)
 #
 # Usage: ./tests/run_incremental_e2e.sh
 # Requirements: docker, docker-compose
@@ -1725,6 +1728,77 @@ named_step "" "by_alias,by_text,by_trait,run,typed" "another trait for any type"
 echo -e "${GREEN}✓ Every edit of an impl block, a Deref or a supertrait gives the callers of a full index${NC}"
 
 echo ""
+echo "Test 47: callers follow the superclass of the type their value is named after, in every language (#313)..."
+VALUE_DIR="$WORK_DIR/named_values"
+VALUE_TEXTS="$WORK_DIR/named_values_texts"
+VALUE_REPO="incremental_named_values_e2e_repo"
+mkdir -p "$VALUE_TEXTS"
+# value_language <prefix of its classes> <extension> <a class with a fetch>
+#   <a class, with what a superclass adds between ~> <a caller naming no class>
+#   [<extension of the caller>]
+value_language() {
+    mkdir -p "$VALUE_DIR/$1"
+    printf '%b\n' "${3//NAME/$1Load}" > "$VALUE_DIR/$1/Load.$2"
+    printf '%b\n' "${3//NAME/$1Save}" > "$VALUE_DIR/$1/Save.$2"
+    printf '%b\n' "$4" > "$VALUE_TEXTS/$1.$2"
+    printf '%b\n' "$5" > "$VALUE_DIR/$1/App.${6:-$2}"
+}
+# value_classes <name> [<superclass>]: that class, in each language.
+value_classes() {
+    local text language
+    for text in "$VALUE_TEXTS"/*; do
+        language="$(basename "${text%.*}")"
+        sed "$([ -n "${2:-}" ] || echo 's/~[^~]*~//g;') s/~//g; s/NAME/$language$1/g; s/SUPER/$language${2:-}/g; s/FILE/${2:-}/g" \
+            "$text" > "$VALUE_DIR/$language/$1.${text##*.}"
+    done
+}
+# expect_value_calls <class, or nothing> <what>: every language calls its
+# method, after an incremental run as after a full one.
+expect_value_calls() {
+    local expected="" calls
+    expect_full_index_edges "$VALUE_DIR" "$VALUE_REPO" "$2"
+    [ -z "$1" ] || expected="$(for text in "$VALUE_TEXTS"/*; do echo "$(basename "${text%.*}") $1"; done | sort)"
+    calls="$(neo4j_query_rows "MATCH (s:Entity {repo_name: '$VALUE_REPO'})-[:CALLS]->(t:Entity {name: 'fetch'})
+        RETURN DISTINCT split(s.file_path, '/')[0] + ' ' + split(split(t.file_path, '/')[1], '.')[0]" | sort)"
+    [ "$calls" = "$expected" ] || fail "$2: expected every language to call [$1], got:
+$calls"
+}
+value_language Ts ts 'export class NAME { fetch() {} }' '~import { SUPER } from "./FILE";~\nexport class NAME ~extends SUPER~ { }' \
+    'export function run(c: any) { const tsDisk = c.get(); tsDisk.fetch(); }'
+value_language Js js 'export class NAME { fetch() {} }' '~import { SUPER } from "./FILE";~\nexport class NAME ~extends SUPER~ { }' \
+    'export class App { run() { this.jsDisk.fetch(); } }'
+value_language Py py 'class NAME:\n    def fetch(self): pass' '~from FILE import SUPER~\nclass NAME~(SUPER)~: pass' \
+    'def run(c):\n    py_disk = c.get()\n    py_disk.fetch()'
+value_language Java java 'package q; public class NAME { public void fetch() {} }' 'package q; public class NAME ~extends SUPER~ { }' \
+    'package q; public class JavaApp { void run(Ctx c) { var javaDisk = c.get(); javaDisk.fetch(); } }'
+value_language Kt kt 'package q\nopen class NAME { fun fetch() {} }' 'package q\nopen class NAME ~: SUPER()~' \
+    'package q\nfun run(c: Ctx) { val ktDisk = c.get(); ktDisk.fetch() }'
+value_language Groovy groovy 'package q\nclass NAME { void fetch() {} }' 'package q\nclass NAME ~extends SUPER~ { }' \
+    'package q\nclass GroovyApp { void run(c) { def groovyDisk = c.get(); groovyDisk.fetch() } }'
+value_language Cs cs 'namespace Q; public class NAME { public void fetch() {} }' 'namespace Q; public class NAME ~: SUPER~ { }' \
+    'namespace Q; public class CsApp { void Run(Ctx c) { var _csDisk = c.Get(); _csDisk.fetch(); } }'
+value_language Cpp h 'class NAME { public: void fetch() {} };' '~#include "FILE.h"~\nclass NAME ~: public SUPER~ { };' \
+    '#include "Disk.h"\nvoid run(Ctx *c) { auto m_cpp_disk = c->get(); m_cpp_disk->fetch(); }' cpp
+value_language Objc m '@interface NAME : NSObject\n- (void)fetch;\n@end\n@implementation NAME\n- (void)fetch {}\n@end' '@interface NAME ~: SUPER~\n@end' \
+    '@interface ObjcApp : NSObject\n@end\n@implementation ObjcApp\n- (void)run:(id)c { id objcDisk = [c get]; [objcDisk fetch]; }\n@end'
+value_classes Mid Save
+value_classes Disk Load
+expect_value_calls Load "a full index"
+value_classes Disk Save
+expect_value_calls Save "another superclass"
+value_classes Disk
+expect_value_calls "" "no superclass"
+value_classes Disk Load
+expect_value_calls Load "a superclass"
+rm "$VALUE_DIR"/*/Disk.*
+expect_value_calls "" "the class deleted"
+value_classes Disk Mid
+expect_value_calls Save "the class added"
+value_classes Mid Load
+expect_value_calls Load "another superclass a level up"
+echo -e "${GREEN}✓ Every edit of a superclass, and of the class itself, gives the callers of a full index${NC}"
+
+echo ""
 echo -e "${GREEN}========================================${NC}"
 echo -e "${GREEN}All incremental E2E tests passed! ✓${NC}"
 echo -e "${GREEN}========================================${NC}"
@@ -1773,6 +1847,7 @@ echo "  ✓ Routes follow the constants of their own module (#287)"
 echo "  ✓ Calls and members follow the classes of their own module or project (#289)"
 echo "  ✓ Rust callers follow the globs their names come through, at any depth (#303)"
 echo "  ✓ Rust callers follow the traits of the type their value is named after (#308)"
+echo "  ✓ Callers follow the superclass of the type their value is named after, in every language (#313)"
 echo ""
 
 exit 0
