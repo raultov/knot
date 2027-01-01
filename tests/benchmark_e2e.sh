@@ -1,411 +1,166 @@
 #!/usr/bin/env bash
-# benchmark_e2e.sh — Full pipeline performance benchmarking with metrics capture.
+# benchmark_e2e.sh — Time and peak memory of full indexes, with one build of
+# knot-indexer against another (issue #312).
 #
-# Runs the knot-indexer on real test fixtures and captures timing,
-# memory, and throughput metrics in JSON format. Designed to be run
-# after all correctness E2E tests pass.
+# Both builds index the same trees into the same databases, started once, and
+# take turns: base, new, new, base... A change of the load of the machine then
+# falls on both. Every run is a full index, under a repository name of its own.
+# scripts/compare_perf_metrics.sh tells from the metrics whether the new build
+# is slower.
 #
 # Usage:
-#   ./tests/benchmark_e2e.sh [--focus <suite>] [--output-dir <path>]
+#   ./tests/benchmark_e2e.sh [--base <dir>] [--focus <suite>] [--output-dir <dir>]
 #
 # Options:
-#   --focus <suite>     Only benchmark a specific language suite
-#                       (rust_e2e, java_e2e, kotlin_e2e, python_e2e)
-#   --output-dir <path> Directory for metrics output
+#   --base <dir>        Directory of the knot-indexer to compare with. Without
+#                       it one build is measured and nothing is compared
+#   --focus <suite>     Only measure this suite
+#   --output-dir <dir>  Directory for metrics.json and the log of each run
 #                       (default: /tmp/perf_results)
 #
-# Environment variables:
-#   PERF_ITERATIONS      Number of benchmark repetitions (default: 3)
+# Suites:
+#   rust, java, kotlin, python   The E2E fixtures of the language: a run of a few
+#                                seconds
+#   knot                         A part of knot's own sources and docs, about 1,250
+#                                entities: a run long enough for a slowdown to
+#                                stand out from the noise
 #
-# Requirements: docker, docker-compose, cargo build --release
+# Environment variables:
+#   PERF_ROUNDS                    Runs of each build on each suite (default: 3)
+#   KNOT_BIN_DIR, KNOT_SKIP_BUILD  The build to measure: see tests/lib/knot_bins.sh
+#
+# Requirements: docker, jq, GNU time
 
 set -euo pipefail
 
-# ─── Colors ──────────────────────────────────────────────────────────
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
-
-# ─── Defaults ────────────────────────────────────────────────────────
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="$SCRIPT_DIR/docker-compose.e2e.yml"
-unset KNOT_E2E_EXTERNAL_DB # the benchmark always starts its own databases
-source "$SCRIPT_DIR/lib/e2e_db.sh"
-FOCUS_SUITE="all"
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(dirname "$TESTS_DIR")"
+SUITES=(rust java kotlin python knot)
+ROUNDS="${PERF_ROUNDS:-3}"
 OUTPUT_DIR="/tmp/perf_results"
-PERF_ITERATIONS="${PERF_ITERATIONS:-3}"
-TIMEOUT_SECONDS=120
-HEALTH_CHECK_INTERVAL=2
+BASE_DIR=""
 
-# Parse CLI args
-while [[ $# -gt 0 ]]; do
+fail() {
+    echo "ERROR: $1" >&2
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
     case "$1" in
+        --base) BASE_DIR="$2" ;;
         --focus)
-            FOCUS_SUITE="$2"
-            shift 2
+            [[ " ${SUITES[*]} " == *" $2 "* ]] || fail "no suite '$2': there are ${SUITES[*]}"
+            SUITES=("$2")
             ;;
-        --output-dir)
-            OUTPUT_DIR="$2"
-            shift 2
-            ;;
-        *)
-            shift
-            ;;
+        --output-dir) OUTPUT_DIR="$2" ;;
+        *) fail "unknown option '$1'" ;;
     esac
+    shift 2
 done
 
-# ─── Timestamped output paths ────────────────────────────────────────
-RUN_DATE="$(date +%Y-%m-%d)"
-RUN_ID="run_$(date +%H%M%S)_$$"
-METRICS_DIR="${OUTPUT_DIR}/${RUN_DATE}/${RUN_ID}"
-mkdir -p "$METRICS_DIR"
+GNU_TIME=$(command -v gtime || command -v /usr/bin/time) \
+    || fail "GNU time is required (sudo apt-get install time, or brew install gnu-time)"
 
-# ─── Report header ───────────────────────────────────────────────────
-echo -e "${BLUE}${BOLD}========================================${NC}"
-echo -e "${BLUE}${BOLD}knot Performance Benchmark Runner${NC}"
-echo -e "${BLUE}${BOLD}========================================${NC}"
-echo -e "${CYAN}Focus:       ${FOCUS_SUITE}${NC}"
-echo -e "${CYAN}Iterations:  ${PERF_ITERATIONS}${NC}"
-echo -e "${CYAN}Output dir:  ${METRICS_DIR}${NC}"
-echo ""
+# knot's default options and databases of its own, whatever the shell of the
+# developer exports: KNOT_BATCH_SIZE alone changes the time and the memory.
+for variable in ${!KNOT_*}; do
+    case "$variable" in
+        KNOT_BIN_DIR | KNOT_SKIP_BUILD | KNOT_FASTEMBED_CACHE_DIR | KNOT_CUSTOM_CA_CERTS) ;;
+        *) unset "$variable" ;;
+    esac
+done
+# shellcheck source=lib/e2e_db.sh
+source "$TESTS_DIR/lib/e2e_db.sh"
 
-# ─── Detect hardware ─────────────────────────────────────────────────
-CPU_CORES="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "unknown")"
-RAM_GB="$(( $(grep MemTotal /proc/meminfo 2>/dev/null | awk '{print $2}' || echo 0) / 1024 / 1024 ))"
-OS_INFO="$(uname -s 2>/dev/null || echo "unknown")"
-COMMIT_HASH="$(cd "$PROJECT_ROOT" && git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+# Now that no other run of this checkout is going on: if this one fails, the
+# metrics of an earlier one are not compared in its place.
+mkdir -p "$OUTPUT_DIR"
+METRICS="$OUTPUT_DIR/metrics.json"
+rm -f "$METRICS"
 
-echo -e "${CYAN}Hardware:    ${CPU_CORES} cores, ${RAM_GB} GB RAM${NC}"
-echo -e "${CYAN}OS:          ${OS_INFO}${NC}"
-echo -e "${CYAN}Commit:      ${COMMIT_HASH}${NC}"
-echo ""
+# shellcheck source=lib/knot_bins.sh
+source "$TESTS_DIR/lib/knot_bins.sh"
+knot_build_bins
 
-# ─── Ensure dependencies are installed ─────────────────────────────────
-if [ ! -x "/usr/bin/time" ]; then
-    echo -e "${RED}Error: /usr/bin/time is required but not found.${NC}"
-    echo -e "Please install it (e.g., 'sudo apt-get install time' or 'brew install gnu-time')."
-    exit 1
-fi
-
-# ─── Ensure binaries are built ───────────────────────────────────────
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    echo -e "${YELLOW}KNOT_SKIP_BUILD=1 set — skipping cargo build; expecting pre-built binaries in target/release/${NC}"
-else
-    echo -e "${YELLOW}Building knot-indexer (release)...${NC}"
-    cd "$PROJECT_ROOT"
-    cargo build --release --bin knot-indexer 2>&1 | grep -E "(Compiling knot|Finished)" || true
-fi
-echo ""
-
-# ─── Helper: wait for port ──────────────────────────────────────────
-wait_for_port() {
-    local port="$1"
-    local service="$2"
-    local container="$3"
-    local elapsed=0
-
-    echo -n "  Waiting for $service"
-    while true; do
-        if [ "$service" = "Neo4j" ]; then
-            local status
-            status=$(docker inspect --format='{{.State.Health.Status}}' "$container" 2>/dev/null || echo "starting")
-            if [ "$status" = "healthy" ]; then
-                echo -e " ${GREEN}ready${NC}"
-                return 0
-            fi
-        else
-            if nc -z localhost "$port" 2>/dev/null; then
-                echo -e " ${GREEN}ready${NC}"
-                return 0
-            fi
-        fi
-
-        if [ $elapsed -ge $TIMEOUT_SECONDS ]; then
-            echo -e " ${RED}TIMEOUT${NC}"
-            return 1
-        fi
-        sleep $HEALTH_CHECK_INTERVAL
-        elapsed=$((elapsed + HEALTH_CHECK_INTERVAL))
-        echo -n "."
-    done
-}
-
-# ─── Helper: start databases ────────────────────────────────────────
-start_databases() {
-    cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-    rm -rf "$SCRIPT_DIR"/.e2e_* 2>/dev/null || true
-    sleep 2
-    docker compose -f "$COMPOSE_FILE" up -d
-    wait_for_port "$KNOT_E2E_NEO4J_BOLT_PORT" "Neo4j" "$E2E_NEO4J_CONTAINER"
-    wait_for_port "$KNOT_E2E_QDRANT_GRPC_PORT" "Qdrant" "$E2E_QDRANT_CONTAINER"
-    sleep 3
-}
-
-# ─── Helper: stop databases ────────────────────────────────────────
-stop_databases() {
-    cd "$SCRIPT_DIR"
-    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-    rm -rf "$SCRIPT_DIR"/.e2e_* 2>/dev/null || true
-}
-
-# ─── Helper: run single iteration and capture metrics ────────────────
-# Captures wall-clock time, peak memory, and parses log output for
-# per-stage timing breakdown.
-run_benchmark_iteration() {
-    local suite_name="$1"
-    local repo_dir="$2"
-    local repo_name="$3"
-    local iter="$4"
-
-    local iter_metrics="${METRICS_DIR}/${suite_name}_iter_${iter}.json"
-    local log_file="${METRICS_DIR}/${suite_name}_iter_${iter}.log"
-
-    echo -e "  ${CYAN}Iteration ${iter}/${PERF_ITERATIONS}${NC}"
-
-    # Time the indexer run. Use /usr/bin/time for peak RSS.
-    local time_output
-    time_output=$(export KNOT_REPO_PATH="$repo_dir"
-        export KNOT_REPO_NAME="$repo_name"
-        export KNOT_NEO4J_URI="$E2E_NEO4J_URI"
-        export KNOT_NEO4J_USER="neo4j"
-        export KNOT_NEO4J_PASSWORD="e2e_test_password"
-        export KNOT_QDRANT_URL="$E2E_QDRANT_URL"
-        export KNOT_QDRANT_COLLECTION="knot_perf_${suite_name}"
-        RUST_LOG=info /usr/bin/time -f "TIME_ELAPSED=%e\nMEM_MAX_RSS=%M" \
-            "${PROJECT_ROOT}/target/release/knot-indexer" \
-            2>&1 | tee "$log_file")
-
-    # Parse wall-clock time (in seconds, fractional)
-    local wall_secs
-    wall_secs=$(echo "$time_output" | grep -oP 'TIME_ELAPSED=\K[0-9.]+' | tail -1)
-
-    # Parse peak RSS (in KB) from /usr/bin/time
-    local mem_kb
-    mem_kb=$(echo "$time_output" | grep -oP 'MEM_MAX_RSS=\K[0-9]+' | tail -1)
-
-    # Parse entity count from logs
-    local entities_total
-    entities_total=$(echo "$time_output" | grep -oP 'Total entities parsed:\s*\K[0-9]+' | tail -1 || echo "0")
-
-    # Parse stage timings from log markers (adjust patterns as needed)
-    # Stage 2 (parse) - look for timing in logs
-    local parse_ms="0"
-    local embed_ms="0"
-    local ingest_ms="0"
-    local resolve_ms="0"
-    local neo4j_queries="0"
-
-    # Attempt to extract per-stage timings from structured log output
-    parse_ms=$(echo "$time_output" | grep -oP 'Parsing completed in \K[0-9]+(?=ms)' | tail -1 || echo "0")
-    embed_ms=$(echo "$time_output" | grep -oP 'Embedding completed in \K[0-9]+(?=ms)' | tail -1 || echo "0")
-    ingest_ms=$(echo "$time_output" | grep -oP 'Ingestion completed in \K[0-9]+(?=ms)' | tail -1 || echo "0")
-    resolve_ms=$(echo "$time_output" | grep -oP 'Relationship resolution completed in \K[0-9]+(?=ms)' | tail -1 || echo "0")
-    neo4j_queries=$(echo "$time_output" | grep -oP 'Neo4j queries:\s*\K[0-9]+' | tail -1 || echo "0")
-
-    # Convert wall time to ms
-    local wall_ms
-    wall_ms=$(awk "BEGIN {printf \"%.0f\", ${wall_secs:-0} * 1000}")
-
-    # Convert mem to MB
-    local mem_mb
-    mem_mb=$(awk "BEGIN {printf \"%.0f\", ${mem_kb:-0} / 1024}")
-
-    # Compute entities per second
-    local eps
-    eps=$(awk "BEGIN {printf \"%.0f\", ${entities_total:-0} / ((${wall_secs:-1}) + 0.001)}")
-
-    cat > "$iter_metrics" <<JSON
-{
-  "suite": "${suite_name}",
-  "iteration": ${iter},
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "commit": "${COMMIT_HASH}",
-  "total_ms": ${wall_ms},
-  "stage_timings": {
-    "parse": { "ms": ${parse_ms}, "entities_total": ${entities_total} },
-    "embed": { "ms": ${embed_ms} },
-    "ingest": { "ms": ${ingest_ms}, "neo4j_queries": ${neo4j_queries} },
-    "resolve": { "ms": ${resolve_ms} }
-  },
-  "memory_peak_mb": ${mem_mb},
-  "entities_total": ${entities_total},
-  "entities_per_sec": ${eps}
-}
-JSON
-
-    echo -e "    ${GREEN}Total: ${wall_ms}ms | Mem: ${mem_mb}MB | Entities: ${entities_total}${NC}"
-}
-
-# ─── Helper: aggregate iterations ───────────────────────────────────
-aggregate_iterations() {
-    local suite_name="$1"
-    local output_file="${METRICS_DIR}/${suite_name}_aggregated.json"
-
-    # Collect values
-    local total_ms_list=()
-    local mem_list=()
-    local entities_list=()
-
-    for i in $(seq 1 $PERF_ITERATIONS); do
-        local iter_file="${METRICS_DIR}/${suite_name}_iter_${i}.json"
-        if [ -f "$iter_file" ]; then
-            local t m e
-            t=$(python3 -c "import json; d=json.load(open('$iter_file')); print(d['total_ms'])" 2>/dev/null || echo "0")
-            m=$(python3 -c "import json; d=json.load(open('$iter_file')); print(d['memory_peak_mb'])" 2>/dev/null || echo "0")
-            e=$(python3 -c "import json; d=json.load(open('$iter_file')); print(d['entities_total'])" 2>/dev/null || echo "0")
-            total_ms_list+=("$t")
-            mem_list+=("$m")
-            entities_list+=("$e")
-        fi
-    done
-
-    # Compute median (basic: sort + pick middle)
-    local median_time median_mem median_entities
-    median_time=$(printf '%s\n' "${total_ms_list[@]}" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
-    median_mem=$(printf '%s\n' "${mem_list[@]}" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
-    median_entities=$(printf '%s\n' "${entities_list[@]}" | sort -n | awk '{a[NR]=$0} END{print a[int((NR+1)/2)]}')
-
-    cat > "$output_file" <<JSON
-{
-  "suite": "${suite_name}",
-  "iterations": ${PERF_ITERATIONS},
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "commit": "${COMMIT_HASH}",
-  "hardware": {
-    "cpu_cores": "${CPU_CORES}",
-    "ram_gb": "${RAM_GB}",
-    "os": "${OS_INFO}"
-  },
-  "total_ms_median": ${median_time:-0},
-  "memory_peak_mb_median": ${median_mem:-0},
-  "entities_total_median": ${median_entities:-0}
-}
-JSON
-
-    echo -e "  ${GREEN}Median total: ${median_time}ms | Mem: ${median_mem}MB${NC}"
-}
-
-# ─── Helper: run a single suite ─────────────────────────────────────
-benchmark_suite() {
-    local suite_name="$1"
-    local test_files_dir="$2"
-    local repo_name="$3"
-
-    echo -e "\n${YELLOW}${BOLD}[Suite: ${suite_name}]${NC}"
-
-    # Create isolated repo directory
-    local tmp_repo
-    tmp_repo="$(mktemp -d)"
-    cp "$test_files_dir"/* "$tmp_repo/" 2>/dev/null || true
-
-    echo -e "  ${CYAN}Files: $(find "$tmp_repo" -type f | wc -l)${NC}"
-
-    for i in $(seq 1 "$PERF_ITERATIONS"); do
-        start_databases
-        run_benchmark_iteration "$suite_name" "$tmp_repo" "$repo_name" "$i"
-        stop_databases
-    done
-
-    aggregate_iterations "$suite_name"
-    rm -rf "$tmp_repo"
-
-    echo -e "  ${GREEN}Suite ${suite_name} complete${NC}"
-}
-
-# ─── Main benchmark logic ────────────────────────────────────────────
-
-# Use dotenvy to load .env if available
-if [ -f "$PROJECT_ROOT/.env" ]; then
-    set -a
-    # shellcheck source=/dev/null
-    . "$PROJECT_ROOT/.env"
-    set +a
-fi
-
-# Trap cleanup on exit
+WORK_DIR=$(mktemp -d)
 cleanup() {
-    echo -e "\n${YELLOW}Cleaning up benchmark environment...${NC}"
-    stop_databases
-    echo -e "${GREEN}Cleanup complete${NC}"
+    e2e_db_down_all 2>/dev/null
+    rm -rf "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# Build once (unless caller provides pre-built binaries via KNOT_SKIP_BUILD=1)
-if [ "${KNOT_SKIP_BUILD:-0}" = "1" ]; then
-    echo -e "${YELLOW}KNOT_SKIP_BUILD=1 set — skipping cargo build; expecting pre-built binaries in target/release/${NC}"
-else
-    echo -e "${YELLOW}Building knot-indexer (release)...${NC}"
-    cd "$PROJECT_ROOT"
-    cargo build --release --bin knot-indexer 2>&1 | tail -3
-fi
-echo ""
+export KNOT_NEO4J_URI="$E2E_NEO4J_URI" KNOT_NEO4J_USER="neo4j" KNOT_NEO4J_PASSWORD="e2e_test_password"
+export KNOT_QDRANT_URL="$E2E_QDRANT_URL"
+export KNOT_FASTEMBED_CACHE_DIR="${KNOT_FASTEMBED_CACHE_DIR:-$HOME/.cache/knot/fastembed_cache}"
+export KNOT_CONFIG_DIR="$WORK_DIR" # not the .env of the developer
+export RUST_LOG=info
 
-# Run benchmarks
-TESTING_FILES="$SCRIPT_DIR/testing_files"
+new_version=$("$KNOT_INDEXER_BIN" --version)
+base_version="none"
+[ -z "$BASE_DIR" ] || base_version=$("$BASE_DIR/knot-indexer" --version)
+echo "new:  $new_version in $KNOT_BIN_DIR"
+echo "base: $base_version${BASE_DIR:+ in $BASE_DIR}"
 
-case "${FOCUS_SUITE}" in
-    rust_e2e|rust)
-        benchmark_suite "rust_e2e" "${TESTING_FILES}" "perf_rust_e2e"
-        ;;
-    java_e2e|java)
-        benchmark_suite "java_e2e" "${TESTING_FILES}" "perf_java_e2e"
-        ;;
-    kotlin_e2e|kotlin)
-        benchmark_suite "kotlin_e2e" "${TESTING_FILES}" "perf_kotlin_e2e"
-        ;;
-    python_e2e|python)
-        benchmark_suite "python_e2e" "${TESTING_FILES}" "perf_python_e2e"
-        ;;
-    all|*)
-        # These need specific file sets per language
-        benchmark_suite "rust_e2e" "${TESTING_FILES}" "perf_rust_e2e"
-        benchmark_suite "java_e2e" "${TESTING_FILES}" "perf_java_e2e"
-        benchmark_suite "kotlin_e2e" "${TESTING_FILES}" "perf_kotlin_e2e"
-        benchmark_suite "python_e2e" "${TESTING_FILES}" "perf_python_e2e"
-        ;;
-esac
-
-# ─── Generate aggregated summary ─────────────────────────────────────
-SUMMARY_FILE="${METRICS_DIR}/aggregated.json"
-echo -e "\n${BLUE}${BOLD}Generating aggregated summary...${NC}"
-
-cat > "$SUMMARY_FILE" <<JSON
-{
-  "run_id": "${RUN_ID}",
-  "date": "${RUN_DATE}",
-  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-  "commit": "${COMMIT_HASH}",
-  "hardware": {
-    "cpu_cores": "${CPU_CORES}",
-    "ram_gb": "${RAM_GB}",
-    "os": "${OS_INFO}"
-  },
-  "suites": {}
+# write_tree <suite> <dir>: what the suite indexes, as the commit has it.
+write_tree() {
+    mkdir "$2"
+    case "$1" in
+        warmup) git -C "$PROJECT_ROOT" archive HEAD:tests/testing_files rust java kotlin python ;;
+        knot) git -C "$PROJECT_ROOT" archive HEAD \
+            Cargo.toml src/lib.rs src/bin src/db src/mcp_tools src/models docs/agent-skills ;;
+        *) git -C "$PROJECT_ROOT" archive "HEAD:tests/testing_files/$1" ;;
+    esac | tar -x -C "$2"
 }
-JSON
 
-# Merge suite results into summary (basic: just list files)
-suite_list=$(find "$METRICS_DIR" -name '*_aggregated.json' -type f 2>/dev/null || true)
+# index <build> <tree> <name>: index the tree in full as repository <name> and
+# print the metrics of the run.
+index() {
+    local bin_dir="$KNOT_BIN_DIR" log="$OUTPUT_DIR/$3.log" entities
+    [ "$1" = new ] || bin_dir="$BASE_DIR"
+    rm -rf "$2/.knot"
+    KNOT_REPO_PATH="$2" KNOT_REPO_NAME="$3" "$GNU_TIME" -f '{"time_s": %e, "kib": %M}' -o "$WORK_DIR/usage" \
+        "$bin_dir/knot-indexer" > "$log" 2>&1 || { tail -20 "$log" >&2; fail "$3: knot-indexer failed ($log)"; }
+    entities=$(sed -n 's/.*Indexing complete: \([0-9]*\) entities.*/\1/p' "$log")
+    [ "${entities:-0}" -gt 0 ] || fail "$3: the log tells of no entity indexed ($log)"
+    jq -c --argjson entities "$entities" '{time_s, memory_mib: (.kib / 1024 | round), entities: $entities}' "$WORK_DIR/usage"
+}
 
-if [ -n "$suite_list" ]; then
-    echo -e "${GREEN}Results saved to:${NC}"
-    echo -e "  ${CYAN}${METRICS_DIR}${NC}"
-    echo ""
-    echo -e "${GREEN}Suite aggregated files:${NC}"
-    for f in $suite_list; do
-        echo -e "  ${CYAN}$(basename "$f")${NC}"
+echo "Starting the databases..."
+e2e_db_down_all 2>/dev/null
+docker compose -f "$TESTS_DIR/docker-compose.e2e.yml" up -d --wait --quiet-pull
+
+# Every suite is named before it runs: one that has no run is not forgotten.
+jq -n --arg commit "$(git -C "$PROJECT_ROOT" rev-parse --short HEAD)" --argjson cpus "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)" \
+    --arg base "$base_version" --arg new "$new_version" \
+    '{commit: $commit, cpus: $cpus, builds: {base: $base, new: $new}, suites: ($ARGS.positional | map({(.): []}) | add)}' \
+    --args "${SUITES[@]}" > "$METRICS"
+
+# Not counted: Neo4j is slower the first time it sees the queries of a language,
+# and a build may have to download its model.
+echo "Warming up..."
+write_tree warmup "$WORK_DIR/warmup"
+for build in ${BASE_DIR:+base} new; do
+    index "$build" "$WORK_DIR/warmup" "warmup_$build" > /dev/null
+done
+
+for suite in "${SUITES[@]}"; do
+    write_tree "$suite" "$WORK_DIR/$suite"
+    for ((round = 1; round <= ROUNDS; round++)); do
+        turns="${BASE_DIR:+base} new"
+        [ $((round % 2)) -eq 1 ] || turns="new ${BASE_DIR:+base}"
+        for build in $turns; do
+            run=$(index "$build" "$WORK_DIR/$suite" "${suite}_${round}_$build")
+            echo "$suite, round $round, $build: $run"
+            jq --arg suite "$suite" --argjson round "$round" --arg build "$build" --argjson run "$run" \
+                '.suites[$suite] += [{round: $round, build: $build} + $run]' "$METRICS" > "$WORK_DIR/metrics.json"
+            mv "$WORK_DIR/metrics.json" "$METRICS"
+        done
     done
+done
+
+echo "Metrics and logs in $OUTPUT_DIR"
+if [ -z "$BASE_DIR" ]; then
+    echo "Nothing was compared: one build was measured, and --base <dir> gives the other."
 fi
-
-echo ""
-echo -e "${BLUE}${BOLD}========================================${NC}"
-echo -e "${GREEN}${BOLD}Performance benchmarks complete${NC}"
-echo -e "${BLUE}${BOLD}========================================${NC}"
-
-exit 0

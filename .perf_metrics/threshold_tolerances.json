@@ -1,12 +1,5 @@
 {
-  "total_time_regression_pct": 5.0,
-  "memory_regression_pct": 10.0,
-  "stage_regression_pct": 10.0,
-  "per_stage_tolerances": {
-    "parse": 10.0,
-    "embed": 15.0,
-    "ingest": 20.0,
-    "resolve": 10.0
-  },
-  "notes": "Regress tolerances are relaxed initially (wider gates). Tighten after 2 weeks of baseline history once variance is understood."
+  "time_s": { "percent": 20, "difference": 1 },
+  "memory_mib": { "percent": 15, "difference": 100 },
+  "notes": "scripts/compare_perf_metrics.sh fails when the median of a suite is over both numbers. They come from knot 1.41.0 against itself, on 4 CPUs of a busy machine: the median of 3 rounds moved by up to 17% in the knot suite and by up to 0.7 s in the short ones, and 5 of 45 runs of the knot suite peaked 9 to 14% higher than the others. On GitHub's runners, two runs in a row differ by up to 4%."
 }

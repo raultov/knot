@@ -15,6 +15,10 @@ name: CI
 # pre-built binaries and pass KNOT_SKIP_BUILD=1 to the test scripts so
 # they do NOT rebuild. `test-unit` runs its own debug/test build in
 # parallel (different target profile, not worth sharing).
+#
+# `test-performance` stores no baseline: it times the pre-built binaries
+# and those of the last release one after the other, on the same runner,
+# and fails when the commit is slower or takes more memory (issue #312).
 
 on:
   push:
@@ -190,9 +194,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust (for any auxiliary cargo invocations)
-        uses: dtolnay/rust-toolchain@1.100.0
-
       - name: Download pre-built binaries
         uses: actions/download-artifact@v4
         with:
@@ -201,18 +202,6 @@ jobs:
 
       - name: Make binaries executable
         run: chmod +x target/release/knot-indexer target/release/knot target/release/knot-mcp
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
 
       # fastembed stores models in the HF-hub layout under this dir.
       # The key follows the lockfile so a fastembed bump re-primes instead
@@ -225,20 +214,30 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fastembed-v3-
 
+      # The latest release may be the one of this very commit, published while
+      # the E2E tests ran: only those published before the commit count.
+      - name: Download the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          committed=$(git log -1 --format=%ct)
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName,publishedAt \
+            --jq "map(select((.publishedAt | fromdate) < $committed)) | max_by(.publishedAt).tagName")
+          [ -n "$tag" ] || { echo "::error::No release was published before this commit"; exit 1; }
+          echo "Comparing with $tag"
+          gh release download "$tag" --pattern knot-x86_64-unknown-linux-gnu.tar.xz --dir /tmp/last-release
+          tar -xJf /tmp/last-release/knot-x86_64-unknown-linux-gnu.tar.xz -C /tmp/last-release --strip-components 1
 
-      - name: Install dependencies (netcat, time)
-        run: sudo apt-get update && sudo apt-get install -y netcat-openbsd time
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Install dependencies (time)
+        run: sudo apt-get update && sudo apt-get install -y time
 
       - name: Run Performance Benchmarks
         env:
           KNOT_SKIP_BUILD: "1"
         run: |
-          ./tests/benchmark_e2e.sh --focus java_e2e --output-dir /tmp/perf_results
-          scripts/compare_perf_metrics.sh /tmp/perf_results .perf_metrics/baseline.json
-        timeout-minutes: 10
+          ./tests/benchmark_e2e.sh --base /tmp/last-release --output-dir /tmp/perf_results
+          ./scripts/compare_perf_metrics.sh /tmp/perf_results
+        timeout-minutes: 25
 
       - name: Upload performance metrics
         if: always()
@@ -247,14 +246,3 @@ jobs:
           name: perf-metrics
           path: /tmp/perf_results/
           retention-days: 30
-
-      - name: Update Baseline (on main/master merge)
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-        run: |
-          LATEST_AGG=$(find /tmp/perf_results -name aggregated.json -type f | sort | tail -1)
-          if [ -n "$LATEST_AGG" ]; then
-            cp "$LATEST_AGG" .perf_metrics/baseline.json
-            echo "Baseline updated for $(git rev-parse --short HEAD)"
-          else
-            echo "WARNING: No aggregated.json found in /tmp/perf_results"
-          fi
