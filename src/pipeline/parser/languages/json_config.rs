@@ -1,5 +1,8 @@
+use tracing::warn;
+
 use crate::models::{EntityKind, ParsedEntity};
 use crate::pipeline::ingest::{IMPORTED_AS, PACKAGE_ENTRY};
+use crate::pipeline::parser::comments::comment_length;
 use crate::pipeline::parser::key_path::KeyPath;
 use crate::pipeline::parser::utils::truncate_string;
 
@@ -13,9 +16,13 @@ pub(crate) fn extract_entities_json_config(
 ) -> Vec<ParsedEntity> {
     let mut entities = Vec::new();
 
-    let value: serde_json::Value = match serde_json::from_str(source) {
-        Ok(v) => v,
-        Err(_) => return entities,
+    let value = match parse_json(source) {
+        Ok(Some(value)) => value,
+        Ok(None) => return entities,
+        Err(error) => {
+            warn!("Skipping {file_path}: {error}");
+            return entities;
+        }
     };
 
     // package.json is identified by filename, not by content: a
@@ -47,6 +54,61 @@ pub(crate) fn extract_entities_json_config(
     }
 
     entities
+}
+
+/// What a JSON `source` holds, `None` when that is nothing but comments.
+fn parse_json(source: &str) -> serde_json::Result<Option<serde_json::Value>> {
+    if let Ok(value) = serde_json::from_str(source) {
+        return Ok(Some(value));
+    }
+    let json = strict_json(source);
+    if json.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&json).map(Some)
+}
+
+/// `source` with its comments blanked, and the comma that ends a list or an
+/// object: TypeScript reads a `tsconfig.json` with both (issue #315).
+fn strict_json(source: &str) -> String {
+    let mut json = String::with_capacity(source.len());
+    // The comma that only spaces and comments follow so far.
+    let mut comma = None;
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let comment = comment_length(rest, false);
+        let length = match comment {
+            Some(length) => length,
+            None if first == '"' => string_length(rest),
+            None => first.len_utf8(),
+        };
+        let (text, after) = rest.split_at(length);
+        rest = after;
+        if comment.is_some() {
+            let blank = |byte| if byte == b'\n' { '\n' } else { ' ' };
+            json.extend(text.bytes().map(blank));
+            continue;
+        }
+        if let Some(comma) = comma.filter(|_| matches!(first, ']' | '}')) {
+            json.replace_range(comma..=comma, " ");
+        }
+        if !first.is_whitespace() {
+            comma = (first == ',').then_some(json.len());
+        }
+        json.push_str(text);
+    }
+    json
+}
+
+/// The length of the string that `text` starts with, its quotes included.
+fn string_length(text: &str) -> usize {
+    let mut is_escaped = false;
+    let end = text.char_indices().skip(1).find(|&(_, c)| {
+        let is_end = c == '"' && !is_escaped;
+        is_escaped = c == '\\' && !is_escaped;
+        is_end
+    });
+    end.map_or(text.len(), |(quote, _)| quote + 1)
 }
 
 fn extract_package_json(
@@ -642,6 +704,41 @@ mod tests {
         let target = props.iter().find(|p| p.name == "target").unwrap();
         assert!(target.fqn.contains("compilerOptions.target"));
         assert_eq!(target.signature.as_ref().unwrap(), "ES2022");
+    }
+
+    /// Issue #315: the comments and the commas that TypeScript accepts in a
+    /// `tsconfig.json` are no part of what it holds.
+    #[test]
+    fn comments_and_trailing_commas_are_read_past() {
+        for (source, expected) in [
+            ("{ // one\n \"a\": 1 }", "a = 1"),
+            ("/* é\n */ { \"a\": 1, /* two */ }", "a = 1"),
+            ("{ \"a\": [1, 2,\n], }", "a[0] = 1, a[1] = 2"),
+            ("{ \"a\": [1, // one,\n 2] }", "a[0] = 1, a[1] = 2"),
+            // What looks like them in a string is text.
+            (
+                r#"{ "a": "http://b/*c*/,]", "d\"//": "\\", }"#,
+                r#"a = http://b/*c*/,], d"// = \"#,
+            ),
+            // Nothing to read, as in an empty file.
+            ("", ""),
+            (" // none\n", ""),
+            // No JSON even so.
+            ("{ \"a\" 1 }", ""),
+            ("{ \"a\": [1,,] }", ""),
+            ("{ \"a\": \"", ""),
+            ("{ /* never ends", ""),
+        ] {
+            let entities = extract_entities_json_config(source, "tsconfig.json", "qa");
+            let settings = entities.iter().map(|e| {
+                let key = e.fqn.strip_prefix("qa:tsconfig.json:").unwrap();
+                format!("{key} = {}", e.signature.as_deref().unwrap())
+            });
+            let settings: Vec<String> = settings.collect();
+            assert_eq!(settings.join(", "), expected, "{source}");
+        }
+        let error = parse_json("{\n/* a\nb */ \"c\" 1 }").unwrap_err();
+        assert_eq!((error.line(), error.column()), (3, 10));
     }
 
     #[test]
