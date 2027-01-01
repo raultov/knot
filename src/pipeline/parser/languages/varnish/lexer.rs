@@ -36,8 +36,8 @@ pub(crate) enum ByteUnit {
     Tb,
 }
 
-/// Tokenize VCL source code.
-pub(crate) fn tokenize(source: &str) -> Vec<Token> {
+/// Tokenize VCL source code, with the line each token starts at.
+pub(crate) fn tokenize(source: &str) -> (Vec<Token>, Vec<usize>) {
     Lexer::new(source).tokenize()
 }
 
@@ -56,19 +56,24 @@ impl Lexer {
         }
     }
 
-    fn tokenize(&mut self) -> Vec<Token> {
+    fn tokenize(&mut self) -> (Vec<Token>, Vec<usize>) {
         let mut tokens = Vec::new();
+        let mut lines = Vec::new();
+        let mut line = 1;
         while self.pos < self.chars.len() {
-            let c = self.chars[self.pos];
-            if c.is_whitespace() {
+            let start = self.pos;
+            if self.chars[start].is_whitespace() {
                 self.pos += 1;
-                continue;
+            } else {
+                tokens.push(self.scan_token());
+                lines.push(line);
             }
-            let tok = self.scan_token();
-            tokens.push(tok);
+            let read = self.chars[start..self.pos].iter();
+            line += read.filter(|c| **c == '\n').count();
         }
         tokens.push(Token::Eof);
-        tokens
+        lines.push(line);
+        (tokens, lines)
     }
 
     fn peek(&self, offset: usize) -> Option<char> {
@@ -468,6 +473,10 @@ fn parse_byte_unit(s: &str) -> Option<ByteUnit> {
 mod tests {
     use super::*;
 
+    fn tokenize(source: &str) -> Vec<Token> {
+        super::tokenize(source).0
+    }
+
     // ---- Gotcha 1: ACL mask outside quotes ----
     #[test]
     fn test_gotcha_1_acl_mask() {
@@ -613,6 +622,14 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_each_token_has_its_line() {
+        let source = "a # one\n{\"b\nc\"}\n\n/* d\ne */ f\n";
+        let (tokens, lines) = super::tokenize(source);
+        assert_eq!(tokens.len(), 6);
+        assert_eq!(lines, [1, 1, 2, 5, 6, 7]);
+    }
+
     // ---- General tests ----
     #[test]
     fn test_tokenize_empty() {
@@ -649,6 +666,6 @@ mod tests {
 #[test]
 fn test_debug_acl_tokens() {
     let source = "acl foo -pedantic +log +table +fold(-report) {";
-    let tokens = tokenize(source);
+    let (tokens, _) = tokenize(source);
     println!("{:#?}", tokens);
 }

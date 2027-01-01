@@ -32,7 +32,7 @@ mod tests {
     use super::super::lexer::tokenize;
 
     fn is_fastly_vcl(source: &str) -> bool {
-        super::is_fastly_vcl(&tokenize(source))
+        super::is_fastly_vcl(&tokenize(source).0)
     }
 
     #[test]

@@ -5,6 +5,8 @@ use crate::models::{EntityKind, ParsedEntity, ReferenceIntent};
 /// Token stream wrapper for parser convenience.
 struct Parser<'a> {
     tokens: &'a [Token],
+    /// The line each of them starts at.
+    lines: &'a [usize],
     pos: usize,
     #[expect(
         dead_code,
@@ -47,22 +49,13 @@ impl<'a> Parser<'a> {
     }
 
     fn line_of_pos(&self, token_pos: usize) -> usize {
-        let mut line = self.line_offset + 1;
-        for (i, t) in self.tokens.iter().enumerate() {
-            if i >= token_pos {
-                break;
-            }
-            match t {
-                Token::LongString(s) | Token::ShortString(s) => {
-                    line += s.chars().filter(|&ch| ch == '\n').count();
-                }
-                Token::Comment(c) => {
-                    line += c.chars().filter(|&ch| ch == '\n').count();
-                }
-                _ => {}
-            }
-        }
-        line
+        let last = self.lines.len() - 1;
+        self.line_offset + self.lines[token_pos.min(last)]
+    }
+
+    /// The line of the last token read: that a declaration ends at, once read.
+    fn end_line(&self) -> usize {
+        self.line_of_pos(self.pos.saturating_sub(1))
     }
 }
 
@@ -80,7 +73,7 @@ pub(crate) fn extract_entities_vcl_with_offset(
     repo_name: &str,
     line_offset: usize,
 ) -> Vec<ParsedEntity> {
-    let tokens = tokenize(source);
+    let (tokens, lines) = tokenize(source);
 
     // Fastly dialect guard
     if is_fastly_vcl(&tokens) {
@@ -90,6 +83,7 @@ pub(crate) fn extract_entities_vcl_with_offset(
 
     let mut parser = Parser {
         tokens: &tokens,
+        lines: &lines,
         pos: 0,
         source,
         file_path,
@@ -351,7 +345,7 @@ impl Parser<'_> {
                 "vcl",
                 self.file_path,
                 start_line,
-                self.line_of_pos(self.pos),
+                self.end_line(),
                 None,
                 self.repo_name,
             );
@@ -448,7 +442,7 @@ impl Parser<'_> {
             "vcl",
             self.file_path,
             start_line,
-            self.line_of_pos(self.pos),
+            self.end_line(),
             None,
             self.repo_name,
         );
@@ -541,7 +535,7 @@ impl Parser<'_> {
             "vcl",
             self.file_path,
             start_line,
-            self.line_of_pos(self.pos),
+            self.end_line(),
             None,
             self.repo_name,
         );
@@ -583,7 +577,7 @@ impl Parser<'_> {
             "vcl",
             self.file_path,
             start_line,
-            self.line_of_pos(self.pos),
+            self.end_line(),
             None,
             self.repo_name,
         );
@@ -1302,6 +1296,32 @@ backend b {
             entities
                 .iter()
                 .any(|e| e.kind == EntityKind::VclAcl && e.name == "foo")
+        );
+    }
+
+    /// Every entity was at the line of the first token, the line breaks between
+    /// two tokens not being counted.
+    #[test]
+    fn test_entities_are_at_their_lines() {
+        let source = "vcl 4.1;\n\nimport std;\n\nbackend one {\n  .host = \"a\";\n}\n\
+                      probe two {\n  .url = \"/\";\n}\n\nacl three {\n  \"a\";\n}\n\
+                      sub four {\n  set req.http.a = {\"b\n\n\"};\n}\n\nsub five { }\n";
+        let entities = extract_entities_vcl(source, "test.vcl", "test-repo");
+        let lines = entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.start_line, e.end_line));
+        let lines: Vec<_> = lines.collect();
+        assert_eq!(
+            lines,
+            [
+                ("vcl 4.1", 1, 1),
+                ("std", 3, 3),
+                ("one", 5, 7),
+                ("two", 8, 10),
+                ("three", 12, 14),
+                ("four", 15, 19),
+                ("five", 21, 21),
+            ]
         );
     }
 

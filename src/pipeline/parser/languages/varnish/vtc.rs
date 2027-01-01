@@ -57,7 +57,7 @@ impl VtcContext<'_> {
             return i + 1;
         };
         let start_line = i + 1;
-        let (body, next_i) = extract_brace_block(self.lines, i, trimmed);
+        let Block { body, next, .. } = extract_brace_block(self.lines, i, trimmed);
         let mut refs: Vec<ReferenceIntent> = Vec::new();
         // Build refs for VTC entity names
         for (sname, sline) in self.server_names {
@@ -90,7 +90,7 @@ impl VtcContext<'_> {
         entity.is_test_context = true;
         entity.reference_intents = refs;
         self.entities.push(entity);
-        next_i
+        next
     }
 
     fn handle_client(&mut self, i: usize, trimmed: &str) -> usize {
@@ -98,7 +98,7 @@ impl VtcContext<'_> {
             return i + 1;
         };
         let start_line = i + 1;
-        let (_, next_i) = extract_brace_block(self.lines, i, trimmed);
+        let next = extract_brace_block(self.lines, i, trimmed).next;
         let mut entity = ParsedEntity::new(
             name.clone(),
             EntityKind::VtcClient,
@@ -114,7 +114,7 @@ impl VtcContext<'_> {
         );
         entity.is_test_context = true;
         self.entities.push(entity);
-        next_i
+        next
     }
 
     fn handle_varnish(&mut self, i: usize, trimmed: &str) -> usize {
@@ -140,7 +140,7 @@ impl VtcContext<'_> {
             return i + 1;
         };
         let start_line = i + 1;
-        let (_, next_i) = extract_brace_block(self.lines, i, trimmed);
+        let next = extract_brace_block(self.lines, i, trimmed).next;
         let mut entity = ParsedEntity::new(
             name.clone(),
             EntityKind::VtcLogexpect,
@@ -156,7 +156,7 @@ impl VtcContext<'_> {
         );
         entity.is_test_context = true;
         self.entities.push(entity);
-        next_i
+        next
     }
 
     fn handle_barrier(&mut self, i: usize, trimmed: &str) -> usize {
@@ -286,28 +286,42 @@ fn scan_block_line(line: &str, depth: &mut usize, is_first_line: bool) -> (Strin
     (content, started)
 }
 
-fn resume_block_on_next_line(lines: &[&str], i: usize, first_line: &str) -> (String, usize) {
+fn resume_block_on_next_line(lines: &[&str], i: usize, first_line: &str) -> Block {
     if first_line.contains("-vcl+backend") && i + 1 < lines.len() {
         let trimmed_next = lines[i + 1].trim();
         if trimmed_next.starts_with('{') {
             return extract_brace_block(lines, i + 1, lines[i + 1]);
         }
     }
-    (String::new(), i + 1)
+    Block {
+        body: String::new(),
+        start: i,
+        next: i + 1,
+    }
+}
+
+/// A brace-delimited block of a command.
+struct Block {
+    body: String,
+    /// The index of the line that `body` starts in.
+    start: usize,
+    /// The index of the line after the block.
+    next: usize,
 }
 
 /// Extract a brace-delimited block, handling embedded VCL `{"...}` long strings.
-fn extract_brace_block(lines: &[&str], start: usize, first_line: &str) -> (String, usize) {
+fn extract_brace_block(lines: &[&str], mut i: usize, first_line: &str) -> Block {
     let mut body = String::new();
-    let mut i = start;
     let mut depth = 0;
 
     let (first_content, started) = scan_block_line(first_line, &mut depth, true);
 
     if started {
+        let mut start = i + 1;
         if !first_content.trim().is_empty() {
             body.push_str(&first_content);
             body.push('\n');
+            start = i;
         }
         i += 1;
 
@@ -320,7 +334,11 @@ fn extract_brace_block(lines: &[&str], start: usize, first_line: &str) -> (Strin
             }
             i += 1;
         }
-        (body, i)
+        Block {
+            body,
+            start,
+            next: i,
+        }
     } else {
         resume_block_on_next_line(lines, i, first_line)
     }
@@ -345,11 +363,11 @@ fn parse_varnish_command(
     let has_errvcl = first_line.contains("-errvcl");
     let has_vcl_plus_backend = first_line.contains("-vcl+backend");
 
-    let (vcl_body, next_i) = extract_brace_block(lines, i, first_line);
+    let vcl = extract_brace_block(lines, i, first_line);
 
-    if !has_errvcl && !vcl_body.is_empty() {
+    if !has_errvcl && !vcl.body.is_empty() {
         let mut vcl_entities =
-            extract_entities_vcl_with_offset(&vcl_body, file_path, repo_name, start_line);
+            extract_entities_vcl_with_offset(&vcl.body, file_path, repo_name, vcl.start);
         for mut e in vcl_entities.drain(..) {
             e.is_test_context = true;
             entities.push(e);
@@ -399,7 +417,7 @@ fn parse_varnish_command(
     entity.is_test_context = true;
     entities.push(entity);
 
-    next_i
+    vcl.next
 }
 
 #[cfg(test)]
@@ -539,6 +557,22 @@ varnish v1 -vcl+backend {
         assert_eq!(backends[0].name, "s1");
     }
 
+    /// An entity of a block of VCL is at the line it has in the test.
+    #[test]
+    fn test_vtc_vcl_entities_have_the_lines_of_the_test() {
+        let src = "varnishtest \"test\"\nvarnish v1 -vcl {\n\n\tsub one {\n\t}\n} -start\n\
+                   varnish v2 -vcl { sub two { } } -start\n\
+                   varnish v3 -vcl+backend\n{\n\tsub three { }\n} -start\n\
+                   varnish v4 -vcl { } -start\n";
+        let entities = extract_entities_vtc(src, "test.vtc", "test-repo");
+        let subs = entities
+            .iter()
+            .filter(|e| e.language == "vcl" && e.kind != EntityKind::VclVersion)
+            .map(|e| (e.name.as_str(), e.start_line, e.end_line));
+        let subs: Vec<_> = subs.collect();
+        assert_eq!(subs, [("one", 4, 5), ("two", 7, 7), ("three", 10, 10)]);
+    }
+
     #[test]
     fn test_vtc_errvcl_skipped() {
         let src = r#"varnishtest "test"
@@ -578,17 +612,17 @@ varnish v1 -vcl+backend { sub vcl_recv { } } -start"#;
             "    }",
             "} -start",
         ];
-        let (body, end_idx) = extract_brace_block(&lines, 0, lines[0]);
-        assert_eq!(end_idx, 5);
-        assert!(body.contains("vcl_recv"));
-        assert!(body.contains("foo{bar}"));
+        let block = extract_brace_block(&lines, 0, lines[0]);
+        assert_eq!((block.start, block.next), (1, 5));
+        assert!(block.body.contains("vcl_recv"));
+        assert!(block.body.contains("foo{bar}"));
     }
 
     #[test]
     fn test_extract_brace_block_vcl_backend_next_line() {
         let lines = vec!["varnish v1 -vcl+backend", "{", "    sub vcl_recv { }", "}"];
-        let (body, end_idx) = extract_brace_block(&lines, 0, lines[0]);
-        assert_eq!(end_idx, 4);
-        assert!(body.contains("vcl_recv"));
+        let block = extract_brace_block(&lines, 0, lines[0]);
+        assert_eq!((block.start, block.next), (2, 4));
+        assert!(block.body.contains("vcl_recv"));
     }
 }
