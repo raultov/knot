@@ -138,6 +138,7 @@ sub otherwise {
 sub condition {
     if (req.http.a && !qatools.sane(\"z\")) { return (synth(404, qatools.lower(\"NO\", 2))); }
 }
+sub added { set beresp.ttl += qatools.lower(\"1s\"); }
 sub nested {
     set req.http.a = \"a\" + regsub(qatools.lower(req.url), \"a\", \"b\");
     std.log(qatools.lower({\"qatools.note(\"}));
@@ -155,6 +156,7 @@ sub vcl_recv {
     assert_eq!(
         called_by("main.vcl", program),
         [
+            "added -> vcc:qatools::lower",
             "body -> vcc:qatools::note",
             "condition -> vcc:qatools::lower",
             "condition -> vcc:qatools::sane",

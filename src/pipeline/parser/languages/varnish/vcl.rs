@@ -592,7 +592,7 @@ impl Parser<'_> {
         self.advance(); // skip 'set'
         // Read the target variable (e.g. req.backend_hint or bereq.backend)
         let target = self.current_name();
-        self.skip_until_assignment_or_semicolon();
+        self.skip_to_assignment();
 
         if matches!(self.current(), Token::Punct('=')) {
             self.advance(); // skip '='
@@ -819,10 +819,12 @@ impl Parser<'_> {
         self.skip_semicolon();
     }
 
-    fn skip_until_assignment_or_semicolon(&mut self) {
+    /// Past the target of a `set`, to its `=`, `+=` or the like: what follows
+    /// is left to read.
+    fn skip_to_assignment(&mut self) {
         while !matches!(
             self.current(),
-            Token::Punct('=') | Token::Punct(';') | Token::Eof
+            Token::Punct('=' | ';') | Token::Op(_) | Token::Eof
         ) {
             self.advance();
         }
