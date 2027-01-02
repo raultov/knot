@@ -1,6 +1,8 @@
 //! Issue #313: the calls on the values whose type only their name tells, once
 //! the class of that name inherits from another one, or is added or deleted.
 
+use std::collections::BTreeSet;
+
 use super::test_utils::{Tree, rerun};
 
 /// The files of `tree`, each one after a line `=== <path>`, with `supertype`
@@ -666,6 +668,23 @@ class Disk : public Mid { public: void fetch() {} };
 void run(Ctx *c) { auto thing = c->get(); thing->fetch(); }
 "#,
     ),
+    (
+        "Kotlin, an object without a name",
+        r#"
+=== q/Load.kt
+package q
+open class Load { fun fetch() {} }
+=== q/Save.kt
+package q
+open class Save { fun fetch() {} }
+=== q/Holder.kt
+package q
+object Holder { val thing = object<| : $S()|> {} }
+=== q/App.kt
+package q
+fun run() { Holder.thing.fetch() }
+"#,
+    ),
 ];
 
 /// How a class extends one `Base` or another, which has the `fetch` of `$S`:
@@ -885,4 +904,67 @@ fn a_supertype_is_followed_through_others() {
 fn a_supertype_is_told_from_one_of_the_same_name() {
     let wrong = left_by_edits(SAME_NAME);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A class without a name, known by the module it is the export of, and a file
+/// that has the word which stands for its name.
+const WITHOUT_NAME: &str = r#"
+=== Load.js
+export class Load { fetch() {} }
+=== Save.js
+export class Save { fetch() {} }
+=== Mid.js
+import { Load } from "./Load";
+import { Save } from "./Save";
+export default class<| extends $S|> {}
+=== Sub.js
+import Mid from "./Mid";
+export class Sub extends Mid { own() { this.fetch(); } }
+=== Page.js
+export default function page(kind) { switch (kind) { default: return kind.fetch(); } }
+"#;
+
+/// Objects without a name, in a function whose body is edited.
+const OBJECTS: &str = r#"
+=== Load.kt
+package q
+open class Load { fun fetch() {} }
+=== Setup.kt
+package q
+fun setup(c: Ctx) {
+<|    c.start()
+|>    c.put(object : Token<List<String>>() {})
+    c.put(object : Load() {})
+}
+=== App.kt
+package q
+// Not anonymous.
+fun run(c: Ctx) { c.fetch() }
+"#;
+
+/// What has no name is not told by a word: those importing its module are bound
+/// again, not every file with a `default`.
+#[test]
+fn a_class_without_a_name_binds_the_files_importing_it_alone() {
+    let [load, save, none] =
+        [Some("Load"), Some("Save"), None].map(|supertype| tree_with(WITHOUT_NAME, supertype));
+    let mut without = load.clone();
+    without.remove("Mid.js");
+    for (edit, before, after) in [
+        ("another supertype", &load, &save),
+        ("no supertype", &load, &none),
+        ("the class deleted", &load, &without),
+        ("the class added", &without, &load),
+    ] {
+        let [bound, _, left] = rerun(before, after);
+        assert_eq!(bound, BTreeSet::from(["Sub.js".to_string()]), "{edit}");
+        assert_eq!(left, BTreeSet::new(), "{edit}");
+    }
+}
+
+#[test]
+fn an_object_on_another_line_binds_no_file() {
+    let [longer, shorter] = [Some("Load"), None].map(|lines| tree_with(OBJECTS, lines));
+    let [bound, ..] = rerun(&shorter, &longer);
+    assert_eq!(bound, BTreeSet::new());
 }

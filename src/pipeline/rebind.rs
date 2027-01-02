@@ -656,11 +656,7 @@ impl ChangedDeclarations {
             return;
         }
         let family = LanguageFamily::of_file(&declaration.file_path);
-        // `<module>` stands for the file, and `default` for the export of one
-        // ([`Self::add_modules`]).
-        if declaration.name.starts_with('<')
-            || is_unnamed_export(&declaration.name, &declaration.file_path)
-        {
+        if !is_named(&declaration.name, &declaration.file_path) {
             return;
         }
         if declaration.name == PYTHON_CONSTRUCTOR
@@ -701,7 +697,7 @@ impl ChangedDeclarations {
     fn rebase_type(&mut self, name: &str, file: &str) {
         if is_unnamed_export(name, file) {
             self.changed_modules.insert(file.to_string());
-        } else {
+        } else if is_named(name, file) {
             self.rebase_values(name, LanguageFamily::of_file(file));
         }
     }
@@ -785,6 +781,13 @@ struct OfModule<'a> {
     given: BTreeMap<&'a str, Vec<&'a str>>,
 }
 
+/// Whether others know what `file` declares as `name` by that name: `<module>`
+/// stands for the file, `<anonymous>` for an object written where it is used, and
+/// `default` for the export of a module ([`ChangedDeclarations::add_modules`]).
+fn is_named(name: &str, file: &str) -> bool {
+    !name.starts_with('<') && !is_unnamed_export(name, file)
+}
+
 /// The names of the types that `declarations` hold, and those a module gives the
 /// ones it takes from another, each with what tells it from another type. Those
 /// of Rust are left out: a value has the methods its `impl` blocks give it.
@@ -793,6 +796,7 @@ fn types_of(declarations: &BTreeSet<Declaration>) -> BTreeSet<(&str, [&str; 5])>
         let is_type = TYPE_KINDS.contains(&declared.kind.as_str());
         (is_type || !declared.alias_module_path.is_empty()) && !declared.file_path.ends_with(".rs")
     });
+    let types = types.filter(|declared| is_named(&declared.name, &declared.file_path));
     types
         .map(|declared| {
             // As in [`type_name`].
