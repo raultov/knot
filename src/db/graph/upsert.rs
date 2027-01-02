@@ -2,7 +2,7 @@ use super::{GraphDb, utils};
 use crate::models::{
     EmbeddedEntity, EntityKind, LanguageFamily, RelationshipType, ResolutionEntity, RustFileFacts,
 };
-use crate::pipeline::ingest::extended_type;
+use crate::pipeline::ingest::{extended_type, is_associated_function};
 use anyhow::{Context, Result};
 use neo4rs::{BoltType, query};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,9 @@ pub struct EntityMappings {
     pub class_parents: HashMap<Uuid, Vec<(Uuid, String)>>,
     /// The type each function read extends, if any, by its simple name.
     pub extended_types: HashMap<Uuid, String>,
+    /// The Rust functions of an `impl` block or a trait without `self`: none is
+    /// called on a value.
+    pub associated_functions: HashSet<Uuid>,
     /// What the batch's entities carry, for the local repository's entities
     /// read: FQN, file and signature. An overload outside the batch is then
     /// told apart by arity as one of the batch is (issue #112).
@@ -120,6 +123,10 @@ impl EntityMappings {
             .and_then(|signature| extended_type(signature, &row.file_path));
         self.extended_types
             .extend(extended.map(|extended| (row.uuid, extended)));
+        let takes_no_self = |kind: &EntityKind| is_associated_function(kind, signature.as_deref());
+        if kind.as_ref().is_some_and(takes_no_self) {
+            self.associated_functions.insert(row.uuid);
+        }
         if !is_local {
             self.dependency_uuids.insert(row.uuid);
         } else {

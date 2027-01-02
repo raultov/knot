@@ -71,6 +71,25 @@ pub fn tank_level() { let m = Tank::filled(); m.level(); }
     assert_eq!(calls_of("level", app, &[GAUGES]), [""; 0]);
 }
 
+/// A function without `self` is never called on a value, whichever repository
+/// declares it.
+#[test]
+fn a_value_is_not_called_with_an_associated_function() {
+    let app = "
+=== src/lib.rs
+mod given;
+fn of_a_value() { let m = given::value(); m.filled(); }
+fn of_the_type() { qa_probe::Tank::filled(); }
+";
+    let with_its_own = format!("{app}pub struct Own;\nimpl Own {{ pub fn filled() {{}} }}\n");
+    for app in [app, &with_its_own] {
+        assert_eq!(
+            calls_of("filled", app, &[GAUGES]),
+            ["of_the_type -> Tank::filled"]
+        );
+    }
+}
+
 /// The name of a method tells its type when a single one has it, whichever of
 /// the repositories declares the others.
 #[test]

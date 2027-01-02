@@ -30,4 +30,6 @@ pub use resolve::{
     resolve_and_save_relationships_with_progress, resolve_reference_intents,
     resolve_reference_intents_with_context,
 };
-pub(crate) use resolve::{resolve_relationships, save_relationships, scope_of};
+pub(crate) use resolve::{
+    is_associated_function, resolve_relationships, save_relationships, scope_of,
+};

@@ -302,8 +302,6 @@ struct Known<'a> {
 struct DeclarationMaps {
     uuid_to_file: HashMap<Uuid, String>,
     uuid_to_arg_count: HashMap<Uuid, usize>,
-    /// The Rust functions of an `impl` block without `self`.
-    associated_functions: HashSet<Uuid>,
     uuid_to_fqn: HashMap<Uuid, String>,
     /// The entities declaring each FQN, in declaration order, but for those of
     /// a function: it alone sees them.
@@ -373,12 +371,6 @@ impl DeclarationMaps {
             })
             .collect();
 
-        let takes_no_self = |e: &&Known<'_>| {
-            kinds.get(&e.uuid) == Some(&EntityKind::RustMethod)
-                && e.signature.is_some_and(|signature| !takes_self(signature))
-        };
-        let associated_functions = known.iter().filter(takes_no_self).map(|e| e.uuid).collect();
-
         let mut declared: HashMap<String, Vec<Uuid>> = HashMap::new();
         for e in known.iter().filter(|e| !e.is_local) {
             declared.entry(e.fqn.to_string()).or_default().push(e.uuid);
@@ -390,7 +382,6 @@ impl DeclarationMaps {
                 .map(|e| (e.uuid, e.file_path.to_string()))
                 .collect(),
             uuid_to_arg_count,
-            associated_functions,
             uuid_to_fqn: known.iter().map(|e| (e.uuid, e.fqn.to_string())).collect(),
             declared,
             order: known.iter().enumerate().map(|(i, e)| (e.uuid, i)).collect(),
@@ -498,6 +489,9 @@ fn add_batch(
         mappings
             .extended_types
             .extend(extended.map(|extended| (e.uuid, extended)));
+        if is_associated_function(&e.kind, e.signature.as_deref()) {
+            mappings.associated_functions.insert(e.uuid);
+        }
         if e.internal_linkage {
             mappings.internal_functions.insert(e.uuid);
         }
@@ -633,7 +627,6 @@ impl LookupMaps {
         let DeclarationMaps {
             uuid_to_file,
             uuid_to_arg_count,
-            associated_functions,
             uuid_to_fqn,
             declared,
             order,
@@ -657,6 +650,7 @@ impl LookupMaps {
             supertypes,
             class_parents,
             extended_types,
+            associated_functions,
             local_entities,
             file_representatives,
             internal_functions,
@@ -1520,6 +1514,12 @@ fn type_in_enclosing_scopes(
 /// Resolve the batch by itself: no other entity is known.
 pub fn resolve_reference_intents(entities: &mut [ResolutionEntity]) -> RunMetrics {
     resolve_reference_intents_with_mappings(entities, EntityMappings::default())
+}
+
+/// Whether an entity is a function that a Rust `impl` block or trait declares
+/// without `self`: it is called on the type, never on a value.
+pub(crate) fn is_associated_function(kind: &EntityKind, signature: Option<&str>) -> bool {
+    *kind == EntityKind::RustMethod && signature.is_some_and(|signature| !takes_self(signature))
 }
 
 /// Whether the first parameter of a Rust `signature` is `self`, by value or
