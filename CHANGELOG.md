@@ -5,7 +5,7 @@ For the upcoming roadmap see [README.md → Upcoming](README.md#-roadmap).
 
 ---
 
-## Unreleased
+## v1.42.0
 
 - **Changed(performance)**: With fastembed 9 (#319), a full index of 10,000 entities peaks at 0.6 GiB of memory instead of 1.3 with the default model, and at 1.2 GiB instead of 1.9 with BGE-base. On 16 cores it takes 55 s instead of 68, and 274 s instead of 331. fastembed 9 has the threads of the model spin while they wait for work, which took twice the time there: knot turns it off. The vectors are the same: no new index is needed for it. A search takes the same time.
 - **Fixed(download)**: A model download that was cut off failed the run (#319). It is now tried again up to three times, and goes on where it stopped.
