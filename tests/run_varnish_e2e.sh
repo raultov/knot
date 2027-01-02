@@ -265,7 +265,7 @@ assert_cypher_exists "21. VCC \$Method 'incr' bound to counter" \
 # of that VMOD alone (issue #318).
 VMOD_SCRATCH="$(mktemp -d)"
 VMOD_SCRATCH_REPO="varnish_scratch_vmod_e2e_repo"
-printf '$Module qatools 3 "QA tools"\n\n$Function VOID note(STRING msg)\n\n$Function BOOL sane(STRING name)\n\n$Function STRING lower(STRING s)\n\n$Object pool()\n\n$Method VOID .add(STRING s)\n' \
+printf '$Module qatools 3 "QA tools"\n\n$Function VOID note(STRING msg)\n\n$Function BOOL sane(STRING name)\n\n$Function STRING lower(STRING s)\n\n$Function DURATION grace(STRING s)\n\n$Object pool()\n\n$Method VOID .add(STRING s)\n' \
     > "$VMOD_SCRATCH/vmod_qatools.vcc"
 printf '$Module other 3 "Another one"\n\n$Function VOID log(STRING msg)\n\n$Object box()\n\n$Method VOID .add(STRING s)\n' \
     > "$VMOD_SCRATCH/vmod_other.vcc"
@@ -307,6 +307,10 @@ sub e_nested {
     std.log(qatools.lower("B"));
 }
 
+sub e_ttl {
+    set beresp.ttl += qatools.grace("1s");
+}
+
 sub vcl_init {
     new all = qatools.pool();
     if (req.url) {
@@ -317,7 +321,7 @@ VCL
 # Included by main.vcl, which tells what these names are.
 printf 'sub f_lib {\n    all.add("l");\n    qt.note("l");\n}\n' > "$VMOD_SCRATCH/lib.vcl"
 vmod_scratch_edges() { scratch_edges "$VMOD_SCRATCH_REPO" "CALLS|IMPORTS_VMOD" | sed "s/vcl:$VMOD_SCRATCH_REPO://g; s/vcc://g"; }
-VMOD_CALLS="a_top CALLS qatools::note,b_body CALLS qatools::note,c_else CALLS qatools::note,d_cond CALLS qatools::lower,d_cond CALLS qatools::sane,e_nested CALLS qatools::lower"
+VMOD_CALLS="a_top CALLS qatools::note,b_body CALLS qatools::note,c_else CALLS qatools::note,d_cond CALLS qatools::lower,d_cond CALLS qatools::sane,e_nested CALLS qatools::lower,e_ttl CALLS qatools::grace"
 scratch_index "$VMOD_SCRATCH" "$VMOD_SCRATCH_REPO" --clean
 scratch_expect "$(vmod_scratch_edges)" \
     "$VMOD_CALLS,f_lib CALLS qatools::note,f_lib CALLS qatools::pool::add,import:qatools IMPORTS_VMOD qatools,import:qatools IMPORTS_VMOD qatools,vcl_init CALLS qatools::pool,vcl_init CALLS qatools::pool::add" \

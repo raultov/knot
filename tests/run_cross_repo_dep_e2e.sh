@@ -2019,7 +2019,10 @@ impl Tank {
 }
 pub fn open() -> Gauge { Gauge }
 RS
-printf 'pub fn helper() -> qa_value_lib::Gauge { qa_value_lib::Gauge::named() }\n' > "$VALUE_DIR/app/src/helpers.rs"
+cat > "$VALUE_DIR/app/src/helpers.rs" <<'RS'
+pub fn helper() -> qa_value_lib::Gauge { qa_value_lib::Gauge::named() }
+pub fn cup() -> qa_not_indexed::Cup { qa_not_indexed::Cup }
+RS
 cat > "$VALUE_DIR/app/src/lib.rs" <<'RS'
 pub mod helpers;
 use qa_value_lib::{Gauge, Tank};
@@ -2032,17 +2035,19 @@ pub fn e_library_function() { let m = qa_value_lib::open(); m.ping(); }
 pub fn f_function_of_another_file() { let m = helpers::helper(); m.ping(); }
 pub fn gauge_level() { let m = Gauge::named(); m.level(); }
 pub fn tank_level() { let m = Tank::filled(); m.level(); }
+pub fn cup_filled() { let m = helpers::cup(); m.filled(); }
 RS
 scratch_index "$VALUE_DIR/lib" value-lib --clean
 value_callers() {
     local method
-    for method in Gauge::ping Gauge::level Tank::level; do
+    for method in Gauge::ping Gauge::level Tank::level Tank::filled; do
         echo "$method: $(scratch_callers "$method" value-lib)"
     done
 }
-# Two types have a `level`: its name does not tell which one a call means.
+# Two types have a `level`: its name does not tell which one a call means. No
+# value is called with `filled`, which has no `self`.
 scratch_expect_every_run "$VALUE_DIR/app" value-app value_callers \
-    $'Gauge::ping: a_typed,b_function_of_this_file,c_associated_function,d_awaited_result,e_library_function,f_function_of_another_file\nGauge::level: \nTank::level: ' \
+    $'Gauge::ping: a_typed,b_function_of_this_file,c_associated_function,d_awaited_result,e_library_function,f_function_of_another_file\nGauge::level: \nTank::level: \nTank::filled: tank_level' \
     src/lib.rs
 rm -rf "$VALUE_DIR"
 echo -e "${GREEN}✓ On the only ping of the library, and on no level when two types have one${NC}"
