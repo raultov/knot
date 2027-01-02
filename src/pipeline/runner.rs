@@ -870,7 +870,9 @@ const MAX_PREALLOCATED_BATCH: usize = 1024;
 /// it runs together to the longest one: with the 128 of a batch, most of what
 /// it computed was padding. fastembed sorts the texts by length, eight
 /// inference batches at a time, so 16 is also the least that sorts those 128
-/// together (`docs/measurements/fastembed82_batches.md`, issue #306).
+/// together (`docs/measurements/fastembed82_batches.md`, issue #306). It also
+/// stops a batch at 2,048 padded tokens, so a larger number gains nothing
+/// (`docs/measurements/fastembed9_batches.md`, issue #319).
 ///
 /// Public for the parity gate of `tools/embed-parity`, which compares the
 /// vectors of the batches knot runs.

@@ -9,7 +9,7 @@
 //!
 //! # Why knot owns the prefixes
 //!
-//! fastembed 8.2 has `query_embed` and `passage_embed`, which put the
+//! fastembed has `query_embed` and `passage_embed`, which put the
 //! prompts of its own model table before the texts. knot keeps its own: the
 //! vectors of the existing indexes were made with the prefixes of the table
 //! below, and a release of fastembed that changes a prompt must not change

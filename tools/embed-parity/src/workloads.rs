@@ -1,6 +1,6 @@
-//! The captured batches: what the runner passed to the embedder, call by
-//! call, in the order the parser delivered the entities and with their
-//! duplicates.
+//! The calls embedded as they are: those captured, what the runner passed to
+//! the embedder in the order the parser delivered the entities and with their
+//! duplicates, and one of long texts.
 
 use std::path::Path;
 
@@ -8,9 +8,9 @@ use anyhow::{Context, Result, anyhow};
 use knot::models::ParsedEntity;
 use serde_json::json;
 
-use crate::models::{CALL, MODELS, Pair, Variant, load_pair};
+use crate::models::{CALL, MAX_TEXT_TOKENS, MODELS, Pair, SHIPPED, Variant, load_pair};
 
-/// Batches captured from one tree.
+/// Calls of one kind.
 pub struct Workload {
     pub name: String,
     /// The number of each batch in its run, and its texts.
@@ -19,6 +19,8 @@ pub struct Workload {
 
 /// The inference batches compared.
 pub const SIZES: [usize; 4] = [CALL, 64, 32, 16];
+/// The texts of the call of long ones: two batches of what knot 1.41 ran.
+const LONG_TEXTS: usize = 32;
 
 pub fn read() -> Result<Vec<Workload>> {
     let mut workloads: Vec<Workload> = Vec::new();
@@ -42,7 +44,22 @@ pub fn read() -> Result<Vec<Workload>> {
         let workload = workloads.last_mut().context("no workload")?;
         workload.batches.push((number, Vec::new()));
     }
+    workloads.push(Workload {
+        name: "long".to_string(),
+        batches: vec![(1, long_texts())],
+    });
     Ok(workloads)
+}
+
+/// Distinct texts that both models truncate: each fills the tokens of the
+/// longest input, whatever the words.
+fn long_texts() -> Vec<String> {
+    (0..LONG_TEXTS)
+        .map(|text| {
+            let words = (0..MAX_TEXT_TOKENS).map(|word| format!("step {text} reads {word}"));
+            words.collect::<Vec<_>>().join("; ")
+        })
+        .collect()
 }
 
 /// The entities of `repo` in the order the runner receives them: that in
@@ -105,8 +122,8 @@ pub fn padding_share(real: usize, padded: usize) -> f64 {
     100.0 * (1.0 - real as f64 / padded as f64)
 }
 
-/// Prints the real and the padded tokens of every captured batch. The two
-/// models share a vocabulary, but knot has BGE match `[sep]` and the like as
+/// Prints the real and the padded tokens of every call, and its inference
+/// batches. The two models share a vocabulary, but knot has BGE match `[sep]` and the like as
 /// one token, so their counts differ a little.
 pub fn print_tokens() -> Result<()> {
     let environment = ort::init().build()?;
@@ -122,33 +139,31 @@ pub fn print_tokens() -> Result<()> {
 }
 
 fn print_workload_tokens(pair: &Pair, workload: &Workload) -> Result<()> {
-    let variants: Vec<Variant> = SIZES
-        .iter()
-        .map(|&size| Variant::Old(size))
-        .chain(SIZES[1..].iter().map(|&size| Variant::New(size)))
-        .collect();
-    print!("| Batch | Tokens of a text: median (min–max) | Real tokens |");
+    let variants = [&[SHIPPED][..], &SIZES.map(Variant::New)].concat();
+    print!("| Call | Tokens of a text: median (min–max) | Real tokens |");
     for variant in &variants {
         print!(" {variant} |");
     }
     println!("\n|---|---|---|{}", "---|".repeat(variants.len()));
-    let print_row = |label: &str, real: usize, padded: &[usize]| {
+    let print_row = |label: &str, real: usize, batches: &[Vec<usize>]| {
         print!("| {label} | {real} |");
-        for &padded in padded {
-            print!(" {padded} ({:.0}%) |", padding_share(real, padded));
+        for batches in batches {
+            let padded = batches.iter().sum();
+            let share = padding_share(real, padded);
+            print!(" {padded} ({share:.0}%) in {} |", batches.len());
         }
         println!();
     };
     let mut real_total = 0;
-    let mut totals = vec![0; variants.len()];
+    let mut totals = vec![Vec::new(); variants.len()];
     for (number, texts) in &workload.batches {
         let lengths = pair.token_lengths(&pair.passages(texts))?;
         let real: usize = lengths.iter().sum();
-        let padded: Vec<usize> = variants.iter().map(|v| v.padded_tokens(&lengths)).collect();
-        print_row(&format!("{number} | {}", spread(&lengths)), real, &padded);
+        let batches: Vec<Vec<usize>> = variants.iter().map(|v| v.batches(&lengths)).collect();
+        print_row(&format!("{number} | {}", spread(&lengths)), real, &batches);
         real_total += real;
-        for (total, padded) in totals.iter_mut().zip(padded) {
-            *total += padded;
+        for (total, batches) in totals.iter_mut().zip(batches) {
+            total.extend(batches);
         }
     }
     print_row("all | ", real_total, &totals);

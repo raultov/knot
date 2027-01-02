@@ -1,15 +1,15 @@
 # embed-parity
 
-Parity gate and benchmark for a fastembed upgrade (issues #160, #306). One
-binary links the previous release, fastembed 8.0.0 with knot 1.40's tokenizer
-fix-up, next to the fastembed knot builds with now. knot's side is loaded
-through knot's own `text_init_options` and `with_legacy_tokenization`. Both
-releases pin `ort` 2.0.0-rc.15, so they run in one ONNX Runtime environment:
-any difference comes from tokenization, from the batches the model runs or
-from fastembed itself.
+Parity gate and benchmark for a fastembed upgrade (issues #160, #306, #319).
+One binary links the previous release, fastembed 8.2.0 with knot 1.41's
+tokenizer fix-up, next to the fastembed knot builds with now. knot's side is
+loaded through knot's own `text_init_options` and `with_legacy_tokenization`.
+Both releases pin `ort` 2.0.0-rc.15, so they run in one ONNX Runtime
+environment: any difference comes from tokenization, from the batches the model
+runs or from fastembed itself.
 
-Cargo takes one 8.x of a registry, so the old side is the upstream git tag
-`v8.0.0`, the commit the published 8.0.0 was made from. Two releases that pin
+Cargo takes one release of a major version from a registry: an old side of the
+same major as the new one comes from its upstream git tag. Two releases that pin
 different `ort` versions would need two builds.
 
 It is its own Cargo workspace, never built by knot's `cargo build` or
@@ -35,13 +35,14 @@ token drift.
 ## The gate
 
 It compares what each side ships. knot gives the embedder 128 entities per
-call. knot 1.40 had the model run them as one batch; it now runs
-`MAX_INFERENCE_BATCH` at a time, which the gate reads from knot. Queries are
-embedded one at a time, as every search does. For AllMiniLML6V2 and
+call, and the model runs at most `MAX_INFERENCE_BATCH` of them at a time, which
+the gate reads from knot: 16, as in knot 1.41. fastembed 9 also stops a batch at
+2,048 padded tokens, so four texts of 512 tokens run together where 16 did.
+Queries are embedded one at a time, as every search does. For AllMiniLML6V2 and
 BGEBaseENV15:
 
 - the token IDs of both sides are identical, for every text of
-  `corpus.jsonl` and `batches.jsonl`;
+  `corpus.jsonl`, of `batches.jsonl` and of the call of long texts below;
 - the vectors of the passages and of the queries (BGE queries with knot's
   instruction prefix) agree within 1e-5 per component, at a cosine of at
   least 0.99999; one that is missing or not finite is an error;
@@ -55,13 +56,15 @@ BGE texts changed their token IDs.
 
 ## The benchmark
 
-It embeds one captured call of each workload in every way compared: the old
-release at 128, 64, 32 and 16 texts per inference batch, the same after a
-sort by token length, the new release at those sizes, and one text at a time.
-The ways are interleaved, and the tables give the median (min–max) of the
-rounds. The number given is about how many minutes it lasts on 16 cores; each
-way is timed at least 3 times, so a slower machine takes longer. Run it on an
-idle machine.
+It embeds one call of each workload in every way compared: the old release at 16
+and 32 texts per inference batch, the new one at 128, 64, 32 and 16, the last
+also with threads that spin between operators
+(`session.intra_op.allow_spinning`), and one text at a time. The ways are
+interleaved, with a pause between them so that the threads of one do not spin
+while the next is timed, and the tables give the median (min–max) of the rounds.
+The number given is about how many minutes it lasts on 16 cores; each way is
+timed at least 3 times, so a slower machine takes longer. Run it on an idle
+machine.
 
 ## The texts
 
@@ -88,6 +91,11 @@ the entities, duplicates kept. They come from full runs on knot at v1.40.0:
 - `similar`: the first call when only the texts of 50 to 70 tokens fill
   them. It is the case against small batches: there is little padding to
   save, and little work in each to share between the cores.
+
+A third workload, `long`, is written by the harness: one call of 32 distinct
+texts that both models truncate to 512 tokens. They fill two batches of what knot
+1.41 ran and eight of fastembed 9's, and the gate fails if they do not: a text
+given the vector of another would show there.
 
 The files parsed at the same time end in another order in each run, so a new
 capture holds other calls: print them all, look at them with `tokens`, and

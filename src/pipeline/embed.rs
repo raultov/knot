@@ -42,6 +42,11 @@ fn load_model(
 
 /// The options knot loads `choice` with from `cache_dir`.
 ///
+/// The threads of ONNX Runtime sleep as soon as they have nothing to do.
+/// fastembed has them spin between two operators since 9.0, for a short text not
+/// to wait for them: on 16 cores a full index then takes up to twice the time,
+/// and a query no less (issue #319, `docs/measurements/fastembed9_batches.md`).
+///
 /// Public, as [`with_legacy_tokenization`], for the parity harness of
 /// `tools/embed-parity`, which loads knot's model next to the previous
 /// fastembed release's in one ONNX Runtime environment.
@@ -53,6 +58,7 @@ pub fn text_init_options(
     TextInitOptions::new(choice.model.clone())
         .with_cache_dir(cache_dir.to_path_buf())
         .with_show_download_progress(show_download_progress)
+        .with_session_config("session.intra_op.allow_spinning", "0")
 }
 
 /// `model` with the tokenization the existing indexes of `choice` were
@@ -346,6 +352,22 @@ mod tests {
             .err()
             .expect("a missing token is an error");
         assert!(error.to_string().contains("[NOPE]"), "{error}");
+    }
+
+    /// Issue #319: fastembed has the idle threads of ONNX Runtime spin unless
+    /// told otherwise, and a full index on 16 cores then took twice the time.
+    #[test]
+    fn no_model_is_loaded_with_threads_that_spin() {
+        for (name, choice) in EmbedModelChoice::supported() {
+            let options = text_init_options(choice, std::path::Path::new("cache"), false);
+            let spinning: Vec<&str> = options
+                .session_config
+                .iter()
+                .filter(|(key, _)| key == "session.intra_op.allow_spinning")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(spinning, ["0"], "{name}");
+        }
     }
 
     fn entities(names: &[&str]) -> Vec<ParsedEntity> {

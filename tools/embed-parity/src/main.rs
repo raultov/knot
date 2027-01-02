@@ -1,5 +1,5 @@
 //! Parity gate and benchmark of knot's embeddings across a fastembed upgrade
-//! (issues #160, #306): fastembed 8.0.0, the release knot 1.40 shipped,
+//! (issues #160, #306, #319): fastembed 8.2.0, the release knot 1.41 shipped,
 //! against the fastembed knot builds with now, loaded through knot's own
 //! options and tokenizer fix-up. Both releases pin `ort` 2.0.0-rc.15, so one
 //! ONNX Runtime environment, created here and handed to both (each refuses

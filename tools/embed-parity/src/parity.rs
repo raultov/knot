@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use knot::pipeline::runner::MAX_INFERENCE_BATCH;
 
-use crate::models::{CALL, MODELS, Pair, Variant, Vectors, load_pair};
+use crate::models::{CALL, MAX_TEXT_TOKENS, MODELS, Pair, SHIPPED, Variant, Vectors, load_pair};
 use crate::workloads::{self, SIZES};
 
 const TOP_K: usize = 10;
@@ -34,10 +34,8 @@ impl Options {
             match *arg {
                 "--without-legacy-tokens" => options.legacy_tokens = false,
                 "--all-shapes" => {
-                    let old = [CALL, 64, 32, 16, 1].map(Variant::Old);
-                    let sorted = [64, 32, 16].map(Variant::OldSorted);
-                    let new = SIZES.map(Variant::New);
-                    options.variants = [&old[1..], &sorted[..], &new[..]].concat();
+                    let old = [CALL, 64, 32, 1].map(Variant::Old);
+                    options.variants = [&old[..], &SIZES.map(Variant::New)].concat();
                     options.control = true;
                 }
                 "--models" => {
@@ -162,12 +160,29 @@ impl Texts {
         let corpus = self.labels.iter().map(String::as_str).zip(&self.passages);
         let captured = self.batches.iter().flatten();
         let mut differing = Vec::new();
-        for (label, text) in corpus.chain(captured.map(|text| ("a captured text", text))) {
+        for (label, text) in corpus.chain(captured.map(|text| ("a text of a call", text))) {
             if pair.old_ids(text)? != pair.new_ids(text)? {
                 differing.push(label);
             }
         }
         Ok(differing)
+    }
+
+    /// Fails unless a call holds so many long texts that the new side splits
+    /// what the old one runs together: else the gate would not see a text that
+    /// gets the vector of another.
+    fn ensure_a_long_call(&self, pair: &Pair) -> Result<()> {
+        for call in &self.batches {
+            let distinct: std::collections::BTreeSet<&String> = call.iter().collect();
+            let lengths = pair.token_lengths(&pair.passages(call))?;
+            if distinct.len() == call.len() && lengths.iter().all(|&l| l == MAX_TEXT_TOKENS) {
+                let [old, new] = [SHIPPED, Variant::New(MAX_INFERENCE_BATCH)]
+                    .map(|variant| variant.batches(&lengths).len());
+                ensure!(new > old, "the long texts run in {new} batches, as before");
+                return Ok(());
+            }
+        }
+        bail!("no call of distinct texts of {MAX_TEXT_TOKENS} tokens each")
     }
 }
 
@@ -182,7 +197,7 @@ fn embed_batches(pair: &mut Pair, variant: Variant, batches: &[Vec<String>]) -> 
 }
 
 /// The comparison of one model: the old side's vectors, at the shape knot
-/// 1.40 shipped, and the new side's queries.
+/// 1.41 shipped, and the new side's queries.
 struct Check<'a> {
     name: &'a str,
     texts: &'a Texts,
@@ -211,8 +226,8 @@ impl<'a> Check<'a> {
             name,
             texts,
             differing_ids,
-            old_passages: pair.embed_in_calls(Variant::Old(CALL), &passages)?,
-            old_batches: embed_batches(pair, Variant::Old(CALL), &texts.batches)?,
+            old_passages: pair.embed_in_calls(SHIPPED, &passages)?,
+            old_batches: embed_batches(pair, SHIPPED, &texts.batches)?,
             old_queries,
             new_queries,
         })
@@ -280,11 +295,11 @@ impl<'a> Check<'a> {
     /// entity does from one run to the next.
     fn print_control(&self, pair: &mut Pair) -> Result<()> {
         let reversed: Vec<&String> = self.texts.passages.iter().rev().collect();
-        let mut again = pair.embed_in_calls(Variant::Old(CALL), &pair.passages(&reversed))?;
+        let mut again = pair.embed_in_calls(SHIPPED, &pair.passages(&reversed))?;
         again.reverse();
         let (diff, cos) = vector_agreement(&self.old_passages, &again)?;
         println!(
-            "| {} | 8.0.0, {CALL}, corpus reversed (control) | – | {diff:.1e} / – / – | {cos:.8} | {} / {} | – |",
+            "| {} | {SHIPPED}, corpus reversed (control) | – | {diff:.1e} / – / – | {cos:.8} | {} / {} | – |",
             self.name,
             self.retrieve(&self.old_queries, &again).identical,
             self.texts.real
@@ -299,7 +314,7 @@ pub fn run(args: &[&str]) -> Result<()> {
     let environment = ort::init().build()?;
     let texts = Texts::read()?;
     println!(
-        "Passages: {} texts ({} real, {} synthetic) in calls of {CALL}, and {} captured batches. Queries: the {} texts, one at a time.\n",
+        "Passages: {} texts ({} real, {} synthetic) in calls of {CALL}, and {} calls of their own. Queries: the {} texts, one at a time.\n",
         texts.passages.len(),
         texts.real,
         texts.passages.len() - texts.real,
@@ -307,12 +322,13 @@ pub fn run(args: &[&str]) -> Result<()> {
         texts.passages.len()
     );
     println!(
-        "| Model | Against 8.0.0 at {CALL} | Token IDs differing | Max abs. component diff (corpus / captured / queries) | Min cosine | Top-10 identical, old passages | Top-10 identical, mixed passages |"
+        "| Model | Against {SHIPPED} | Token IDs differing | Max abs. component diff (corpus / calls / queries) | Min cosine | Top-10 identical, old passages | Top-10 identical, mixed passages |"
     );
     println!("|---|---|---|---|---|---|---|");
     let mut failures = Vec::new();
     for name in options.models {
         let mut pair = load_pair(name, &cache, &environment, options.legacy_tokens)?;
+        texts.ensure_a_long_call(&pair)?;
         let differing = texts.differing_ids(&pair)?;
         if !differing.is_empty() {
             failures.push(format!(

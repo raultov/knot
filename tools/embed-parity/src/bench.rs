@@ -1,11 +1,11 @@
-//! The benchmark: a captured batch of each workload, replayed in every way
-//! compared.
+//! The benchmark: a call of each workload, replayed in every way compared.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use knot::pipeline::runner::MAX_INFERENCE_BATCH;
 
-use crate::models::{CALL, MODELS, Pair, Variant, load_pair};
+use crate::models::{CALL, MODELS, Pair, SHIPPED, Variant, load_pair};
 use crate::workloads::{self, SIZES, Workload, padding_share};
 
 pub const DEFAULT_MINUTES: f64 = 11.0;
@@ -13,10 +13,12 @@ pub const DEFAULT_MINUTES: f64 = 11.0;
 const MIN_ROUNDS: usize = 3;
 /// Queries timed one at a time.
 const SINGLE_QUERIES: usize = 200;
+/// Long enough for the threads of a session to stop spinning: what is timed
+/// next would share the cores with them.
+const QUIET: Duration = Duration::from_millis(50);
 
 /// What a model replays, and its share of the time given: BGE-base takes
-/// about four times as long per text, so it leaves out the sort on 8.0.0,
-/// which gives the model the batches of 8.2.0.
+/// about four times as long per text.
 struct Plan {
     model: &'static str,
     ways: Vec<Variant>,
@@ -25,28 +27,25 @@ struct Plan {
 
 fn plans() -> [Plan; 2] {
     // Today's way first: the others are compared with it.
-    let old = SIZES.map(Variant::Old);
-    // A call holds one batch of 128: nothing to sort at that size.
-    let sorted = [64, 32, 16].map(Variant::OldSorted);
-    let new = SIZES.map(Variant::New);
-    let alone = [Variant::Old(1)];
-    [
-        Plan {
-            model: MODELS[0],
-            ways: [&old[..], &sorted, &new, &alone].concat(),
-            share: 0.25,
-        },
-        Plan {
-            model: MODELS[1],
-            ways: [&old[..], &new, &alone].concat(),
-            share: 0.75,
-        },
+    let ways = [
+        &[SHIPPED, Variant::Old(32)][..],
+        &SIZES.map(Variant::New),
+        &[Variant::Spinning(MAX_INFERENCE_BATCH)],
+        &[Variant::Old(1)],
     ]
+    .concat();
+    let [small, large] = MODELS;
+    let plan = |model, share| Plan {
+        model,
+        ways: ways.clone(),
+        share,
+    };
+    [plan(small, 0.25), plan(large, 0.75)]
 }
 
-/// The share of a model's time each workload gets, in the order of the
-/// file: a round of the mixed one takes about four times as long.
-const WORKLOAD_SHARES: [f64; 2] = [0.8, 0.2];
+/// The share of a model's time each workload gets, in the order of
+/// [`workloads::read`]: a round of the mixed one takes the longest.
+const WORKLOAD_SHARES: [f64; 3] = [0.5, 0.15, 0.35];
 
 /// `(median, minimum, maximum)`.
 fn spread(samples: &[f64]) -> (f64, f64, f64) {
@@ -64,6 +63,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn seconds(pair: &mut Pair, variant: Variant, texts: &[String]) -> Result<f64> {
+    std::thread::sleep(QUIET);
     let start = Instant::now();
     let vectors = pair.embed(variant, texts)?;
     let elapsed = start.elapsed().as_secs_f64();
@@ -82,9 +82,9 @@ fn time_rounds(
     batch: &[String],
     budget: Duration,
 ) -> Result<Vec<Vec<f64>>> {
-    // The arena of each side grows to its largest shape first.
+    // The arena of each session grows to its largest shape first.
     let start = Instant::now();
-    for variant in [Variant::Old(CALL), Variant::New(CALL)] {
+    for variant in [Variant::Old(32), Variant::New(CALL), Variant::Spinning(32)] {
         seconds(pair, variant, batch)?;
     }
     let budget = budget.saturating_sub(start.elapsed());
@@ -126,11 +126,12 @@ fn bench_workload(
         times[0].len()
     );
     println!(
-        "| Way | Padded tokens (padding) | ms per text | µs per padded token | Time against today's, by round |"
+        "| Way | Padded tokens (padding), batches | ms per text | µs per padded token | Time against today's, by round |"
     );
     println!("|---|---|---|---|---|");
     for (way, samples) in plan.ways.iter().zip(&times) {
-        let padded = way.padded_tokens(&lengths);
+        let batches = way.batches(&lengths);
+        let padded = batches.iter().sum();
         let (mid, low, high) = spread(samples);
         let per_text = |seconds: f64| seconds * 1e3 / batch.len() as f64;
         let ratios: Vec<f64> = samples
@@ -140,8 +141,9 @@ fn bench_workload(
             .collect();
         let (ratio, best, worst) = spread(&ratios);
         println!(
-            "| {way} | {padded} ({:.0}%) | {:.2} ({:.2}–{:.2}) | {:.0} | {ratio:.2} ({best:.2}–{worst:.2}) |",
+            "| {way} | {padded} ({:.0}%), {} | {:.2} ({:.2}–{:.2}) | {:.0} | {ratio:.2} ({best:.2}–{worst:.2}) |",
             padding_share(real, padded),
+            batches.len(),
             per_text(mid),
             per_text(low),
             per_text(high),
@@ -151,17 +153,21 @@ fn bench_workload(
     Ok(())
 }
 
-/// One query at a time, as every search embeds it: `(old, new)` in ms.
-fn time_queries(pair: &mut Pair, queries: &[String]) -> Result<(Vec<f64>, Vec<f64>)> {
-    let (mut old, mut new) = (Vec::new(), Vec::new());
+/// The ways a search embeds its query.
+const QUERY_WAYS: [Variant; 3] = [Variant::Old(1), Variant::New(1), Variant::Spinning(1)];
+
+/// One query at a time, as every search embeds it: the ms of each way, sorted.
+fn time_queries(pair: &mut Pair, queries: &[String]) -> Result<[Vec<f64>; 3]> {
+    let mut times = [const { Vec::new() }; 3];
     for query in queries {
-        let one = std::slice::from_ref(query);
-        old.push(seconds(pair, Variant::Old(1), one)? * 1000.0);
-        new.push(seconds(pair, Variant::New(1), one)? * 1000.0);
+        for (way, times) in QUERY_WAYS.into_iter().zip(&mut times) {
+            times.push(seconds(pair, way, std::slice::from_ref(query))? * 1000.0);
+        }
     }
-    old.sort_by(f64::total_cmp);
-    new.sort_by(f64::total_cmp);
-    Ok((old, new))
+    for times in &mut times {
+        times.sort_by(f64::total_cmp);
+    }
+    Ok(times)
 }
 
 /// Times the models of `only`, both when it is empty, for about `minutes`
@@ -179,7 +185,7 @@ pub fn run(minutes: f64, only: &[&str]) -> Result<()> {
     let queries = crate::read_corpus()?;
     let threads = std::thread::available_parallelism()?;
     println!(
-        "{threads} threads. Each round embeds one call of {CALL} texts in every way, interleaved; median (min–max) of the rounds. The last column divides the time of each round by that of the first way in the same round: below 1 is faster."
+        "{threads} threads. Each round embeds one call in every way, interleaved; median (min–max) of the rounds. The last column divides the time of each round by that of the first way in the same round: below 1 is faster."
     );
     let mut single = Vec::new();
     for plan in plans() {
@@ -187,6 +193,7 @@ pub fn run(minutes: f64, only: &[&str]) -> Result<()> {
             continue;
         }
         let mut pair = load_pair(plan.model, &cache, &environment, true)?;
+        pair.load_spinning(&cache, &environment)?;
         for (workload, share) in workloads.iter().zip(WORKLOAD_SHARES) {
             let budget = Duration::from_secs_f64(minutes * 60.0 * plan.share * share);
             bench_workload(&mut pair, &plan, workload, budget)?;
@@ -198,17 +205,15 @@ pub fn run(minutes: f64, only: &[&str]) -> Result<()> {
             .collect();
         single.push((plan.model, time_queries(&mut pair, &texts)?));
     }
-    println!("\n### One query at a time ({SINGLE_QUERIES} queries), ms\n");
-    println!("| Model | 8.0.0 p50 | 8.2.0 p50 | 8.0.0 p95 | 8.2.0 p95 |");
-    println!("|---|---|---|---|---|");
-    for (model, (old, new)) in &single {
-        println!(
-            "| {model} | {:.2} | {:.2} | {:.2} | {:.2} |",
-            percentile(old, 0.5),
-            percentile(new, 0.5),
-            percentile(old, 0.95),
-            percentile(new, 0.95)
-        );
+    println!("\n### One query at a time ({SINGLE_QUERIES} queries), ms: p50 / p95\n");
+    println!("| Model | 8.2.0 | 9.0.0 | 9.0.0, spinning |\n|---|---|---|---|");
+    for (model, times) in &single {
+        print!("| {model} |");
+        for times in times {
+            let [p50, p95] = [0.5, 0.95].map(|p| percentile(times, p));
+            print!(" {p50:.2} / {p95:.2} |");
+        }
+        println!();
     }
     Ok(())
 }

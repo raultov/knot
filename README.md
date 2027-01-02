@@ -240,7 +240,7 @@ point them at any repository you have indexed to measure your own codebase.
 - **Real-time Watch Mode**: Automatically re-indexes changed files in seconds via `--watch`
 - **Embed-Text Recall**: Every entity's embed text carries its identifier surface — name, FQN and the camel/snake-case-tokenized form of both, plus the tokenized names of what it calls in its body. A function with no doc comment is still findable by the behaviour described in natural language ("authenticate user with email and password" surfaces a doc-less `login` through the `normalize_email` / `verify_credentials` vocabulary in its body). Rust signatures (`(email: &str, password: &str)`) survive extraction too. Requires one re-index when upgrading from an older index state version (automatic: old states are rejected with instructions).
 - **CPU Parallelism**: AST extraction via Rayon
-- **Scalable**: Configurable batch processing. A full index peaks at about 1.3 GB of memory with the default model, for 2,000 entities as for 10,000, and at 1.7 GB with BGE-base
+- **Scalable**: Configurable batch processing. A full index of 10,000 entities peaks at about 0.7 GB of memory with the default model, and at 1.3 GB with BGE-base
 - **Performance Benchmarking**: Multi-level validation framework
   - *Unit benchmarks*: Criterion-based benchmarks for parse, embed, and graph write throughput (`benches/`)
   - *E2E benchmarks*: Time and peak memory of full indexes, one build against another (`tests/benchmark_e2e.sh`)
@@ -581,7 +581,7 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 
 **How it works:**
 - Tracks file content via SHA-256 hashes in `.knot/index_state.json`
-- Stores the downloaded `fastembed` model in `.knot/fastembed_cache/` to keep the workspace clean, or in `KNOT_FASTEMBED_CACHE_DIR` (a leading `~/` is the home directory, in a `.env` file too)
+- Stores the downloaded `fastembed` model in `.knot/fastembed_cache/` to keep the workspace clean, or in `KNOT_FASTEMBED_CACHE_DIR` (a leading `~/` is the home directory, in a `.env` file too). A download that is cut off is tried again three times, and goes on where it stopped, in a later run too
 - Automatically detects: modified, added, and deleted files — deleting every supported file removes them all from the index too
 - Only re-embeds changed files; a modified file's previous entities are deleted first, so an entity that moved or was removed never lingers as a duplicate
 - Links unchanged files as a full run would: when a declaration was added, removed or given another signature, or a type other supertypes, the unchanged files mentioning its name are parsed again (never embedded) and the edges that differ are created or deleted. So are those with a value named after a type (`disk` for `Disk`) when it is added, removed or given another supertype, a trait in Rust. A caller indexed before its callee, or a class before its superclass, is linked by the run that adds it, and editing a signature keeps its callers. A run that only edits function bodies reads no other file. This covers the files of the repository: those of another one are bound again when that repository is re-indexed, so index a library before its consumers
@@ -608,7 +608,7 @@ knot-indexer --watch --repo-path /path/to/your/repo --neo4j-password secret
 **Performance:**
 - **Initial index (3800 files)**: ~60 minutes on standard hardware
 - **Incremental update (3 files changed)**: ~5-10 seconds
-- **Memory usage**: a peak of about 1.3 GB with the default model, 1.7 GB with BGE-base
+- **Memory usage**: a peak of about 0.7 GB with the default model, 1.3 GB with BGE-base
 
 #### Full Re-Index (Clean Mode)
 
