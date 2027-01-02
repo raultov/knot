@@ -4,7 +4,7 @@ Contributions are welcome! Please ensure:
 
 - All quality gates pass via `make check` (or individually: `cargo fmt`, `cargo clippy`, `cargo test`, `cargo dupes check`)
 - No new duplicated code is introduced (`cargo dupes check`); suppressions require a documented `reason`
-- Changes are compatible with Rust 2024 edition (requires Rust 1.90+)
+- Changes are compatible with Rust 2024 edition (requires Rust 1.94+)
 - Unit tests are added for new functionality
 - E2E regression tests are added for bug fixes
 - Performance regressions are validated with the benchmark framework before submitting PRs
