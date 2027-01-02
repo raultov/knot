@@ -273,9 +273,18 @@ Checked with the release build against a server on the loopback, named by
   next request asks for `Range: bytes=54232578-`, gets a 206, and the file is
   identical to an uninterrupted one. So it is for BGE-base, cut at 40%, and for
   a file cut three times. knot 1.41 fails in that run and goes on in the next.
+- **A private CA.** Without `KNOT_CUSTOM_CA_CERTS` the download fails, with an
+  error that names the setting; with it, it works, also when it is cut once. It
+  had not worked since knot 1.10.0, with fastembed 8.2.0 either: the client
+  fastembed uses trusts Mozilla's authorities alone. When the server's
+  certificate is not trusted, knot now fetches the files with the asynchronous
+  client of `hf-hub`, over the TLS of the system, and tries again as fastembed
+  does.
 - **The caches of 8.2.0** of both models load with 9.0.0 without a request, and
   those of 9.0.0 with 8.2.0.
 
 ## Not covered
 
 - Other processors: see *Parity* for the vectors. The times are of one machine.
+- macOS and Windows read the certificates of their own store, not the file of
+  `KNOT_CUSTOM_CA_CERTS`. That path was not run there.

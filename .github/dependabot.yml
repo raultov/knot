@@ -26,6 +26,9 @@ updates:
       # them: bumped by hand.
       - dependency-name: "fastembed"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # The version fastembed downloads the models with.
+      - dependency-name: "hf-hub"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: "ort"
       - dependency-name: "tokenizers"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]

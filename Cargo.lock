@@ -1288,16 +1288,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aef3982638978efa195ff11b305f51f1f22f4f0a6cabee7af79b383ebee6a213"
 dependencies = [
  "dirs",
+ "futures",
  "http",
  "indicatif",
  "libc",
  "log",
  "native-tls",
+ "num_cpus",
  "rand 0.9.3",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "ureq",
  "windows-sys 0.61.2",
 ]
@@ -1802,6 +1805,7 @@ dependencies = [
  "criterion 0.8.2",
  "dotenvy",
  "fastembed",
+ "hf-hub",
  "ignore",
  "neo4rs",
  "notify",

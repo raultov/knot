@@ -1264,6 +1264,8 @@ echo "KNOT_CUSTOM_CA_CERTS=/etc/ssl/certs/corporate-bundle.pem" >> ~/.config/kno
 
 This works for all three binaries: `knot-indexer`, `knot-mcp`, and `knot`.
 
+knot trusts Mozilla's certificate authorities, and those of the system when the server's certificate comes from none of them. On Linux, the file you give stands for those of the system. macOS and Windows only read their own certificate store: add the CA there, and no setting is needed.
+
 ---
 
 ## 🔄 Workflow Example

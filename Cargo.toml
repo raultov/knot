@@ -86,6 +86,10 @@ tree-sitter-md = "0.5.3"
 # No `image-models`: knot embeds text only, and that feature's AVIF encoder
 # pulls the yanked `core2` crate (issue #84).
 fastembed = { version = "9", default-features = false, features = ["ort-download-binaries", "hf-hub-native-tls", "fancy-regex"] }
+# The crate fastembed downloads the models with, in its version. knot uses the
+# asynchronous client, over the TLS of the system, when the certificate of the
+# server is from none of Mozilla's authorities: a proxy that inspects TLS.
+hf-hub = { version = "0.5", default-features = false, features = ["tokio", "native-tls"] }
 ort = { version = "2.0.0-rc.15", features = ["download-binaries", "copy-dylibs", "ndarray"] }
 # The tokenizer fastembed loads; knot rebuilds it with special tokens
 # re-registered, through a JSON round trip (`serialize`: `to_json`;

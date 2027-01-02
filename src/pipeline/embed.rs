@@ -22,6 +22,7 @@ use anyhow::Context;
 use fastembed::{TextEmbedding, TextInitOptions};
 use tokenizers::Tokenizer;
 
+mod download;
 pub mod model;
 pub mod runtime;
 
@@ -29,14 +30,25 @@ pub use model::{DEFAULT_EMBED_MODEL, EmbedModelChoice};
 
 /// Load `choice` from `cache_dir` with the tokenization the existing indexes
 /// were built with: see [`EmbedModelChoice::legacy_normalized_special_tokens`].
+/// What the cache lacks is downloaded, again with the certificates of the system
+/// when that of the server is from none of Mozilla's authorities.
 fn load_model(
     choice: &EmbedModelChoice,
     cache_dir: &std::path::Path,
     show_download_progress: bool,
 ) -> Result<TextEmbedding> {
-    let model =
-        TextEmbedding::try_new(text_init_options(choice, cache_dir, show_download_progress))
-            .context("Failed to initialise fastembed TextEmbedding model")?;
+    let load =
+        || TextEmbedding::try_new(text_init_options(choice, cache_dir, show_download_progress));
+    let model = match load() {
+        Err(error) if download::distrusts_certificate(&error) => {
+            let error = anyhow::Error::from(error);
+            info!("{error:#}. Trying again with the certificates of the system…");
+            download::fetch_with_system_certificates(choice, cache_dir, show_download_progress)?;
+            load()
+        }
+        loaded => loaded,
+    };
+    let model = model.context("Failed to initialise fastembed TextEmbedding model")?;
     with_legacy_tokenization(model, choice)
 }
 
