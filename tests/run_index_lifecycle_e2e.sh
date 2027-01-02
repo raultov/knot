@@ -72,6 +72,9 @@
 # 37. The BGE runbook works with the .env.example that the README installs
 #     (issue #292)
 # 38. RUST_LOG is read from the .env file too (issue #293)
+# 40. A model download that is cut off goes on where it stopped, in the same
+#     run, and on Linux one from a server with a certificate of a private CA
+#     works with KNOT_CUSTOM_CA_CERTS, cut off too (issue #319)
 #
 # Usage: ./tests/run_index_lifecycle_e2e.sh
 # Requirements: docker, docker-compose, curl, jq
@@ -120,6 +123,8 @@ WATCH_PID=""
 # The runs of Test 35, one of which it pauses.
 FIRST_PID=""
 SECOND_PID=""
+# The server of Test 40.
+HUB_PID=""
 
 cleanup() {
     local exit_code=$?
@@ -127,7 +132,7 @@ cleanup() {
         kill "$WATCH_PID" 2>/dev/null || true
         wait "$WATCH_PID" 2>/dev/null || true
     fi
-    for pid in $FIRST_PID $SECOND_PID; do
+    for pid in $FIRST_PID $SECOND_PID $HUB_PID; do
         kill -KILL "$pid" 2>/dev/null || true
     done
     chmod -R u+rwx "$WORK_ROOT" 2>/dev/null || true
@@ -1575,6 +1580,72 @@ expect_info yes "" "$KNOT_MCP_BIN" --dry-run
 expect_info no "RUST_LOG=error" "$KNOT_MCP_BIN" --dry-run
 echo -e "${GREEN}✓ The three programs take their level from it, unless the shell sets one${NC}"
 
+echo ""
+echo "Test 40: a cut model download goes on, and one over a private CA works with it (#319)..."
+if command -v python3 > /dev/null 2>&1 && command -v openssl > /dev/null 2>&1; then
+    REPO_NAME="lifecycle_download_e2e"
+    REPO="$(new_dir)"
+    HUB_DIR="$(new_dir)"
+    HUB_LOG="$HUB_DIR/requests"
+    # The cache the other tests filled.
+    MODELS="${HF_HOME:-$KNOT_FASTEMBED_CACHE_DIR}"
+    MINILM="models--Qdrant--all-MiniLM-L6-v2-onnx"
+    MODEL_FILE="$MINILM/snapshots/$(cat "$MODELS/$MINILM/refs/main")/model.onnx"
+    printf 'def downloaded():\n    return 1\n' > "$REPO/a.py"
+    # A run that downloads its model from a hub of its own: download <hub option...> -- [VAR=value...]
+    download() {
+        local options=() port scheme=http code=0
+        while [ "$1" != -- ]; do options+=("$1"); shift; done
+        shift
+        [[ " ${options[*]} " != *" --cert "* ]] || scheme=https
+        rm -rf "$HUB_DIR/cache" "$HUB_LOG" "$HUB_DIR/port"
+        python3 "$SCRIPT_DIR/lib/model_hub.py" "$MODELS" "$HUB_LOG" "${options[@]}" > "$HUB_DIR/port" &
+        HUB_PID=$!
+        for _ in $(seq 100); do [ ! -s "$HUB_DIR/port" ] || break; sleep 0.1; done
+        port=$(cat "$HUB_DIR/port")
+        env -u HF_HOME -u SSL_CERT_FILE -u KNOT_CUSTOM_CA_CERTS -u http_proxy -u https_proxy -u all_proxy \
+            -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY "$@" HF_ENDPOINT="$scheme://localhost:$port" \
+            RUST_LOG=info KNOT_FASTEMBED_CACHE_DIR="$HUB_DIR/cache" KNOT_REPO_PATH="$REPO" KNOT_REPO_NAME="$REPO_NAME" \
+            "$KNOT_INDEXER_BIN" --clean > "$INDEX_LOG" 2>&1 || code=$?
+        kill "$HUB_PID" 2>/dev/null || true
+        wait "$HUB_PID" 2>/dev/null || true
+        HUB_PID=""
+        return $code
+    }
+    expect_model() { # <what>
+        cmp -s "$HUB_DIR/cache/$MODEL_FILE" "$MODELS/$MODEL_FILE" \
+            || fail "$1: the model is not the one the server has" "$(cat "$HUB_LOG")"
+        [ "$(entity_count "$REPO_NAME")" = "1" ] || fail "$1: nothing was indexed" "$(cat "$INDEX_LOG")"
+    }
+    download --cut model.onnx -- || fail "a download cut once: the run failed" "$(tail -n 8 "$INDEX_LOG")"
+    grep -qE '^206 bytes=[1-9][0-9]*- .*/model.onnx$' "$HUB_LOG" \
+        || fail "the download did not go on from where it was cut" "$(cat "$HUB_LOG")"
+    expect_model "a download cut once"
+    echo -e "${GREEN}✓ The model is whole after a cut${NC}"
+
+    # macOS reads the certificates of its own store alone.
+    if [ "$(uname)" = Linux ]; then
+        (
+            cd "$HUB_DIR"
+            printf 'subjectAltName=DNS:localhost\n' > names
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=Private CA" -keyout ca.key -out ca.pem
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout hub.key -out hub.csr
+            openssl x509 -req -days 2 -in hub.csr -CA ca.pem -CAkey ca.key -CAcreateserial -extfile names -out hub.pem
+        ) > "$INDEX_LOG" 2>&1 || fail "no certificates" "$(cat "$INDEX_LOG")"
+        PRIVATE_HUB=(--cert "$HUB_DIR/hub.pem" --key "$HUB_DIR/hub.key")
+        if download "${PRIVATE_HUB[@]}" --; then
+            fail "the certificate of an unknown CA was trusted" "$(cat "$INDEX_LOG")"
+        fi
+        grep -q "set KNOT_CUSTOM_CA_CERTS" "$INDEX_LOG" || fail "the error does not name the setting" "$(tail -n 8 "$INDEX_LOG")"
+        download "${PRIVATE_HUB[@]}" --cut model.onnx -- KNOT_CUSTOM_CA_CERTS="$HUB_DIR/ca.pem" \
+            || fail "a download with KNOT_CUSTOM_CA_CERTS: the run failed" "$(tail -n 8 "$INDEX_LOG")"
+        expect_model "a download with KNOT_CUSTOM_CA_CERTS"
+        echo -e "${GREEN}✓ A private CA is trusted once it is given, and a cut does not stop that download either${NC}"
+    fi
+else
+    echo -e "${YELLOW}! python3 or openssl is not installed: downloads not tested${NC}"
+fi
+
 echo -e "${YELLOW}[4/4] Done${NC}"
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -1621,6 +1692,7 @@ echo "  ✓ The runs of a directory wait for one another (#290)"
 echo "  ✓ A name too long for Neo4j is shortened, the rest indexed (#291), and is one name for what refers to it (#305)"
 echo "  ✓ The BGE runbook works with the shipped .env.example (#292)"
 echo "  ✓ RUST_LOG is read from the .env file (#293)"
+echo "  ✓ A cut model download goes on, and one over a private CA works with it (#319)"
 echo ""
 
 exit 0

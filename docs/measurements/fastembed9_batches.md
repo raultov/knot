@@ -267,7 +267,8 @@ machine busy: 87 s and 107 s, then 78 s and 61 s, the new build last.
 ## Downloads
 
 Checked with the release build against a server on the loopback, named by
-`HF_ENDPOINT`.
+`HF_ENDPOINT`; the index lifecycle E2E suite keeps the first two
+(`tests/lib/model_hub.py`).
 
 - **A cut download goes on.** With the answer for `model.onnx` cut at 60%, the
   next request asks for `Range: bytes=54232578-`, gets a 206, and the file is

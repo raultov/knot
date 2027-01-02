@@ -790,8 +790,8 @@ To ensure indexer stability, run the E2E integration test suite:
 # paths under a symlinked KNOT_REPO_PATH, unreadable source files, edits
 # saved during the initial --watch run, no read of gitignored or linked
 # files beyond discovery, one Rust crate discovery per run, a Qdrant
-# collection switched or lost; with `strace` installed, Test 17 also counts
-# the run's directory reads)
+# collection switched or lost, a model download cut off or behind a private
+# CA; with `strace` installed, Test 17 also counts the run's directory reads)
 ./tests/run_index_lifecycle_e2e.sh
 
 # Static checks on the E2E scripts (no database needed; part of `make check`)
